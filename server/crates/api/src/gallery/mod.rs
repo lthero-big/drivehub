@@ -1,0 +1,285 @@
+//! Public creative photo galleries (RHEA-325):
+//! - WebP thumbnail + EXIF + dominant color cache engine (`media`)
+//! - Anonymous public endpoints `/api/g/*` and admin endpoints `/api/galleries/*` (`api`)
+//! - VFS rename/move/delete hooks keeping `photo_meta` and `galleries.root_path` in sync.
+pub mod api;
+pub mod media;
+pub mod types;
+
+pub use media::GalleryEngine;
+pub use types::*;
+
+use crate::auth::{ct_eq, now, sha256_hex, Principal};
+use crate::error::{ApiError, ApiResult};
+use crate::AppState;
+use data_encoding::BASE64URL_NOPAD;
+use drivehub_core::acl::{EDIT, READ};
+use drivehub_storage::Entry;
+use hmac::{Hmac, Mac};
+use serde_json::{json, Value};
+use sha2::Sha256;
+
+pub const GALLERY_TOKEN_TTL: i64 = 24 * 3600;
+pub const GALLERY_TOKEN_HEADER: &str = "x-drivehub-gallery-token";
+
+pub const RESERVED_SLUGS: &[&str] = &["api", "admin", "s", "r", "d", "dav", "g", "new", "login"];
+
+pub const ALLOWED_VIEWS: &[&str] = &["wall", "deck", "corridor"];
+pub const ALLOWED_THEMES: &[&str] = &["auto", "light", "dark"];
+pub const ALLOWED_VISIBILITIES: &[&str] = &["public", "password", "private"];
+pub const ALLOWED_SORT_ORDERS: &[&str] = &["taken_desc", "taken_asc", "name_asc", "modified_desc"];
+
+/// Validates a gallery slug: `^[a-z0-9][a-z0-9-]{1,62}[a-z0-9]$`, excluding reserved words.
+pub fn validate_slug(raw: &str) -> ApiResult<String> {
+    let s = raw.trim();
+    let bytes = s.as_bytes();
+    if !(3..=64).contains(&bytes.len()) {
+        return Err(ApiError::bad(
+            "slug must be 3–64 characters matching ^[a-z0-9][a-z0-9-]{1,62}[a-z0-9]$",
+        ));
+    }
+    let is_alnum = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit();
+    if !is_alnum(bytes[0])
+        || !is_alnum(bytes[bytes.len() - 1])
+        || !bytes.iter().all(|&b| is_alnum(b) || b == b'-')
+    {
+        return Err(ApiError::bad(
+            "slug may only contain lowercase letters, digits, and hyphens, starting/ending with alphanumeric",
+        ));
+    }
+    if RESERVED_SLUGS.contains(&s) {
+        return Err(ApiError::bad(format!("slug '{s}' is reserved")));
+    }
+    Ok(s.to_string())
+}
+
+/// Strictly validates a gallery-relative path (rejects `..`, `.`, leading `/`, `\`, NUL, empty segments).
+pub fn validate_rel_path(rel: &str) -> ApiResult<String> {
+    if rel.is_empty() || rel.starts_with('/') || rel.contains('\\') || rel.contains('\0') {
+        return Err(ApiError::bad("invalid relative photo path"));
+    }
+    for seg in rel.split('/') {
+        if seg.is_empty() || seg == "." || seg == ".." {
+            return Err(ApiError::bad("invalid relative photo path"));
+        }
+    }
+    Ok(rel.to_string())
+}
+
+/// Normalizes a real VFS path to `/mount/...` (must be inside a mount, not virtual root).
+pub fn normalize_real_path(path: &str) -> ApiResult<String> {
+    let n = drivehub_storage::norm(path)?;
+    if n.is_empty() {
+        return Err(ApiError::bad("root_path must be inside a mount"));
+    }
+    Ok(format!("/{n}"))
+}
+
+/// Percent-encodes each path segment of `rel` while preserving `/` separators.
+pub fn encode_rel_url(rel: &str) -> String {
+    rel.split('/')
+        .map(crate::fs_api::pct)
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+/// Returns true if `p` can manage/edit `g` (admin, or logged-in user with read+write on `g.root_path`).
+pub fn can_manage_gallery(st: &AppState, p: &Principal, g: &GalleryRow) -> bool {
+    if p.user.is_none() && !p.setup {
+        return false;
+    }
+    if p.is_admin() {
+        return true;
+    }
+    let real_no_slash = g.root_path.trim_start_matches('/');
+    st.perms(p, real_no_slash).has(READ | EDIT)
+}
+
+// ---------------------------------------------------------------- HMAC-SHA256 guest tokens
+
+type HmacSha256 = Hmac<Sha256>;
+
+fn sign_gallery(st: &AppState, payload: &str) -> String {
+    let mut m = HmacSha256::new_from_slice(&st.auth.jwt_secret).unwrap();
+    m.update(b"drivehub-gallery\0");
+    m.update(payload.as_bytes());
+    BASE64URL_NOPAD.encode(&m.finalize().into_bytes()[..24])
+}
+
+fn password_tag(password_hash: &str) -> String {
+    sha256_hex(password_hash)[..16].to_string()
+}
+
+/// Issues a 24-hour HMAC-SHA256 visitor token bound to `slug` and the current `password_hash` prefix.
+pub fn issue_guest_token(st: &AppState, slug: &str, password_hash: &str) -> String {
+    let payload = json!({
+        "s": slug,
+        "p": password_tag(password_hash),
+        "e": now() + GALLERY_TOKEN_TTL,
+    });
+    let encoded = BASE64URL_NOPAD.encode(payload.to_string().as_bytes());
+    let sig = sign_gallery(st, &encoded);
+    format!("{encoded}.{sig}")
+}
+
+/// Verifies a visitor token against the gallery's current `slug` and `password_hash`.
+pub fn verify_guest_token(st: &AppState, g: &GalleryRow, tok: &str) -> bool {
+    let Some(pw_hash) = g.password_hash.as_deref() else {
+        return false;
+    };
+    let Some((encoded, sig)) = tok.split_once('.') else {
+        return false;
+    };
+    let want = sign_gallery(st, encoded);
+    if !ct_eq(want.as_bytes(), sig.as_bytes()) {
+        return false;
+    }
+    let Ok(bytes) = BASE64URL_NOPAD.decode(encoded.as_bytes()) else {
+        return false;
+    };
+    let Ok(v) = serde_json::from_slice::<Value>(&bytes) else {
+        return false;
+    };
+    let Some(slug) = v["s"].as_str() else {
+        return false;
+    };
+    let Some(ptag) = v["p"].as_str() else {
+        return false;
+    };
+    let Some(exp) = v["e"].as_i64() else {
+        return false;
+    };
+    exp > now() && slug == g.slug && ct_eq(ptag.as_bytes(), password_tag(pw_hash).as_bytes())
+}
+
+// ---------------------------------------------------------------- VFS scanning
+
+/// Scans all supported image entries under `g.root_path`, returning `(gallery_rel, Entry)`.
+pub async fn scan_gallery_entries(
+    st: &AppState,
+    g: &GalleryRow,
+) -> ApiResult<Vec<(String, Entry)>> {
+    let root_no_slash = g.root_path.trim_start_matches('/');
+    let (mount, base_rel) = st.vfs.resolve_in(root_no_slash, false)?;
+    let raw_entries = if g.recursive != 0 {
+        mount.driver.list_recursive(&base_rel).await?
+    } else {
+        mount.driver.list(&base_rel).await?
+    };
+    let prefix = if base_rel.is_empty() {
+        String::new()
+    } else {
+        format!("{base_rel}/")
+    };
+    let mut out = Vec::new();
+    for e in raw_entries {
+        if e.is_dir || !media::is_supported_image(&e.name) {
+            continue;
+        }
+        let rel = if prefix.is_empty() {
+            e.path.clone()
+        } else if let Some(stripped) = e.path.strip_prefix(&prefix) {
+            stripped.to_string()
+        } else {
+            continue;
+        };
+        if validate_rel_path(&rel).is_err() {
+            continue;
+        }
+        out.push((rel, e));
+    }
+    Ok(out)
+}
+
+// ---------------------------------------------------------------- VFS path lifecycle hooks
+
+/// Keeps `photo_meta.path`, `galleries.root_path`, and `galleries.cover_path` in sync after rename/move.
+pub async fn on_move(st: &AppState, from: &str, to: &str) {
+    let from_clean = from.trim_matches('/');
+    let to_clean = to.trim_matches('/');
+    if from_clean.is_empty() || to_clean.is_empty() {
+        return;
+    }
+    let from_p = format!("/{from_clean}");
+    let to_p = format!("/{to_clean}");
+    let n = from_p.chars().count() as i64;
+    let ts = now();
+
+    let _ = sqlx::query(
+        "UPDATE OR REPLACE photo_meta
+         SET path = ? || substr(path, ? + 1), updated_at = ?
+         WHERE path = ? OR substr(path, 1, ? + 1) = ? || '/'",
+    )
+    .bind(&to_p)
+    .bind(n)
+    .bind(ts)
+    .bind(&from_p)
+    .bind(n)
+    .bind(&from_p)
+    .execute(&st.db)
+    .await;
+
+    let _ = sqlx::query(
+        "UPDATE galleries
+         SET root_path = ? || substr(root_path, ? + 1), updated_at = ?
+         WHERE root_path = ? OR substr(root_path, 1, ? + 1) = ? || '/'",
+    )
+    .bind(&to_p)
+    .bind(n)
+    .bind(ts)
+    .bind(&from_p)
+    .bind(n)
+    .bind(&from_p)
+    .execute(&st.db)
+    .await;
+
+    // Also update cover_path if a file/dir inside a gallery was moved within that same gallery.
+    let galleries: Vec<(i64, String, Option<String>)> = sqlx::query_as(
+        "SELECT id, root_path, cover_path FROM galleries WHERE cover_path IS NOT NULL",
+    )
+    .fetch_all(&st.db)
+    .await
+    .unwrap_or_default();
+    for (gid, root_path, cover_path) in galleries {
+        let Some(cover_rel) = cover_path else {
+            continue;
+        };
+        let root_trim = root_path.trim_end_matches('/');
+        let cover_full = format!("{root_trim}/{cover_rel}");
+        let new_full = if cover_full == from_p {
+            Some(to_p.clone())
+        } else {
+            cover_full
+                .strip_prefix(&format!("{from_p}/"))
+                .map(|rest| format!("{to_p}/{rest}"))
+        };
+        if let Some(nf) = new_full {
+            if let Some(new_rel) = nf.strip_prefix(&format!("{root_trim}/")) {
+                let _ =
+                    sqlx::query("UPDATE galleries SET cover_path = ?, updated_at = ? WHERE id = ?")
+                        .bind(new_rel)
+                        .bind(ts)
+                        .bind(gid)
+                        .execute(&st.db)
+                        .await;
+            }
+        }
+    }
+}
+
+/// Drops `photo_meta` rows of a deleted file or directory subtree.
+pub async fn on_delete(st: &AppState, real: &str) {
+    let real_clean = real.trim_matches('/');
+    if real_clean.is_empty() {
+        return;
+    }
+    let real_p = format!("/{real_clean}");
+    let n = real_p.chars().count() as i64;
+    let _ =
+        sqlx::query("DELETE FROM photo_meta WHERE path = ? OR substr(path, 1, ? + 1) = ? || '/'")
+            .bind(&real_p)
+            .bind(n)
+            .bind(&real_p)
+            .execute(&st.db)
+            .await;
+}

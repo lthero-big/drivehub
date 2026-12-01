@@ -704,6 +704,7 @@ pub const CH_DAV: &str = "webdav";
 pub const CH_AUTH: &str = "auth";
 pub const CH_SHARE: &str = "share";
 pub const CH_ADMIN: &str = "admin";
+pub const CH_GALLERY: &str = "gallery";
 
 impl AppState {
     /// Effective permissions of `p` on the real normalized path. Single entry point used by

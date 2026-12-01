@@ -6,6 +6,7 @@ pub mod auth_api;
 pub mod dav;
 pub mod error;
 pub mod fs_api;
+pub mod gallery;
 pub mod geoip;
 pub mod roles_api;
 pub mod search_api;
@@ -63,6 +64,8 @@ pub struct AppState {
     pub data_dir: Option<PathBuf>,
     /// Auto-update engine (DEPTAI-484).
     pub updater: Arc<update::Updater>,
+    /// Public gallery thumbnail / EXIF / warmup engine (RHEA-325).
+    pub gallery: Arc<gallery::GalleryEngine>,
 }
 
 impl AppState {
@@ -89,8 +92,10 @@ impl AppState {
         let audit_log = audit::AuditLog::start(db.clone(), auth.clone()).await?;
         let updater =
             update::Updater::new(db.clone(), data_dir, audit_log.clone(), auth.clone()).await;
+        let gallery = Arc::new(gallery::GalleryEngine::new(data_dir));
         let st = Self {
             updater,
+            gallery,
             data_dir: data_dir.map(|d| d.to_path_buf()),
             audit_log,
             share_guard: Arc::new(share_api::ShareGuard::from_env()),
@@ -318,7 +323,20 @@ impl AppState {
         update_api::apply,
         update_api::put_settings,
         update_api::android_latest,
-        update_api::android_download
+        update_api::android_download,
+        gallery::api::public_list,
+        gallery::api::public_get,
+        gallery::api::public_unlock,
+        gallery::api::public_thumb,
+        gallery::api::public_original,
+        gallery::api::admin_list,
+        gallery::api::admin_create,
+        gallery::api::admin_get,
+        gallery::api::admin_patch,
+        gallery::api::admin_delete,
+        gallery::api::admin_warmup_start,
+        gallery::api::admin_warmup_status,
+        gallery::api::admin_patch_photo_meta
     ),
     components(schemas(
         VersionInfo,
@@ -376,7 +394,19 @@ impl AppState {
         update::LastCheck,
         update::Effective,
         update::manifest::Manifest,
-        update::manifest::Artifact
+        update::manifest::Artifact,
+        gallery::types::PublicGallerySummary,
+        gallery::types::PublicGalleryDetail,
+        gallery::types::PublicPhotoItem,
+        gallery::types::PublicExif,
+        gallery::types::UnlockNeeded,
+        gallery::types::UnlockBody,
+        gallery::types::UnlockResp,
+        gallery::types::AdminGallery,
+        gallery::types::CreateGalleryBody,
+        gallery::types::PatchGalleryBody,
+        gallery::types::PatchPhotoMetaBody,
+        gallery::types::WarmupStatus
     ))
 )]
 pub struct ApiDoc;
@@ -613,17 +643,44 @@ pub fn router(mut state: AppState, web_dir: Option<PathBuf>) -> Router {
         .route("/admin/update/check", post(update_api::check))
         .route("/admin/update/apply", post(update_api::apply))
         .route("/admin/update/settings", put(update_api::put_settings))
+        // Public gallery admin & inline edit API (RHEA-325)
+        .route(
+            "/galleries",
+            get(gallery::api::admin_list).post(gallery::api::admin_create),
+        )
+        .route(
+            "/galleries/{id}",
+            get(gallery::api::admin_get)
+                .patch(gallery::api::admin_patch)
+                .delete(gallery::api::admin_delete),
+        )
+        .route(
+            "/galleries/{id}/warmup",
+            get(gallery::api::admin_warmup_status).post(gallery::api::admin_warmup_start),
+        )
+        .route(
+            "/galleries/{id}/photo-meta",
+            axum::routing::patch(gallery::api::admin_patch_photo_meta),
+        )
         .layer(DefaultBodyLimit::disable())
         .layer(middleware::from_fn_with_state(state.clone(), auth::authn))
         .layer(middleware::from_fn(version_gate));
-    // Android package discovery/download keeps the same authn boundary (anonymous is
-    // allowed; a bad bearer is still 401) but is not version-gated, so an app that
-    // the server already considers too old can still fetch an upgrade APK.
+    // Android package discovery/download and anonymous public gallery endpoints keep the
+    // same authn boundary (anonymous is allowed; optional bearer identifies admins for
+    // inline editing) without version_gate so <img> / WebGL texture requests work cleanly.
     let client_pkg = Router::new()
         .route("/client/android/latest", get(update_api::android_latest))
         .route(
             "/client/android/download",
             get(update_api::android_download),
+        )
+        .route("/g", get(gallery::api::public_list))
+        .route("/g/{slug}", get(gallery::api::public_get))
+        .route("/g/{slug}/unlock", post(gallery::api::public_unlock))
+        .route("/g/{slug}/thumb/{*rel}", get(gallery::api::public_thumb))
+        .route(
+            "/g/{slug}/original/{*rel}",
+            get(gallery::api::public_original),
         )
         .layer(DefaultBodyLimit::disable())
         .layer(middleware::from_fn_with_state(state.clone(), auth::authn));

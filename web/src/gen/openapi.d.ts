@@ -1232,6 +1232,163 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/g": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Lists all enabled public and password-protected galleries (never exposes private galleries or `root_path`). */
+        get: operations["gallery_public_list"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/g/{slug}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Gets a single public gallery and its visible photo list. */
+        get: operations["gallery_public_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/g/{slug}/original/{rel}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Streams the original photo file (with `Range` support) when `allow_download = 1` or caller can edit. */
+        get: operations["gallery_public_original"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/g/{slug}/thumb/{rel}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Serves an on-demand cached WebP thumbnail (`sm` 480px or `lg` 1440px) with `ETag` / `304`. */
+        get: operations["gallery_public_thumb"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/g/{slug}/unlock": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Unlocks a password-protected gallery and returns a 24h HMAC-SHA256 guest token. */
+        post: operations["gallery_public_unlock"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/galleries": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Lists galleries manageable by the authenticated user. */
+        get: operations["galleries_list"];
+        put?: never;
+        /** Creates a new gallery. */
+        post: operations["galleries_create"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/galleries/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Gets one gallery by id. */
+        get: operations["galleries_get"];
+        put?: never;
+        post?: never;
+        /** Deletes a gallery configuration (files and photo_meta captions are preserved). */
+        delete: operations["galleries_delete"];
+        options?: never;
+        head?: never;
+        /** Updates an existing gallery. */
+        patch: operations["galleries_patch"];
+        trace?: never;
+    };
+    "/api/galleries/{id}/photo-meta": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        /** Updates handwritten caption/title/location/hidden/featured metadata of a photo in-place. */
+        patch: operations["galleries_photo_meta_patch"];
+        trace?: never;
+    };
+    "/api/galleries/{id}/warmup": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Returns the current warmup progress for a gallery. */
+        get: operations["galleries_warmup_status"];
+        put?: never;
+        /** Starts asynchronous thumbnail & EXIF/color pre-generation for all photos in a gallery. */
+        post: operations["galleries_warmup_start"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/mounts": {
         parameters: {
             query?: never;
@@ -1683,6 +1840,35 @@ export interface paths {
 export type webhooks = Record<string, never>;
 export interface components {
     schemas: {
+        /** @description Admin view of a gallery returned by `/api/galleries/*`. */
+        AdminGallery: {
+            allow_download: boolean;
+            cover_path?: string | null;
+            cover_url?: string | null;
+            /** Format: int64 */
+            created_at: number;
+            default_view: string;
+            description: string;
+            enabled: boolean;
+            has_password: boolean;
+            /** Format: int64 */
+            id: number;
+            /** Format: int64 */
+            owner_id: number;
+            photo_count: number;
+            recursive: boolean;
+            root_path: string;
+            show_exif: boolean;
+            slug: string;
+            sort_order: string;
+            strip_gps: boolean;
+            subtitle: string;
+            theme: string;
+            title: string;
+            /** Format: int64 */
+            updated_at: number;
+            visibility: string;
+        };
         AlertBody: {
             /** @description burst: comma list of actions, e.g. "download,share_download" or "delete" */
             actions?: string;
@@ -1795,6 +1981,31 @@ export interface components {
             reason: string;
             /** @enum {string} */
             status: "invalid";
+        };
+        /** @description Request body for `POST /api/galleries`. */
+        CreateGalleryBody: {
+            allow_download?: boolean | null;
+            cover_path?: string | null;
+            /** @description `wall` | `deck` | `corridor` */
+            default_view?: string | null;
+            description?: string;
+            enabled?: boolean | null;
+            /** @description Required when `visibility == "password"`. */
+            password?: string | null;
+            recursive?: boolean | null;
+            /** @description Virtual path inside a mount, e.g. `/local/Photos/Kyoto`. */
+            root_path: string;
+            show_exif?: boolean | null;
+            slug: string;
+            /** @description `taken_desc` | `taken_asc` | `name_asc` | `modified_desc` */
+            sort_order?: string | null;
+            strip_gps?: boolean | null;
+            subtitle?: string;
+            /** @description `auto` | `light` | `dark` */
+            theme?: string | null;
+            title: string;
+            /** @description `public` | `password` | `private` */
+            visibility?: string | null;
         };
         /** @description Effective configuration (config file / env merged with admin settings). */
         Effective: {
@@ -1993,12 +2204,45 @@ export interface components {
              */
             task_id?: number | null;
         };
+        /** @description Request body for `PATCH /api/galleries/{id}`. */
+        PatchGalleryBody: {
+            allow_download?: boolean | null;
+            /** @description Empty string clears `cover_path`. */
+            cover_path?: string | null;
+            default_view?: string | null;
+            description?: string | null;
+            enabled?: boolean | null;
+            /** @description New password (invalidates previously issued guest tokens). */
+            password?: string | null;
+            recursive?: boolean | null;
+            root_path?: string | null;
+            show_exif?: boolean | null;
+            slug?: string | null;
+            sort_order?: string | null;
+            strip_gps?: boolean | null;
+            subtitle?: string | null;
+            theme?: string | null;
+            title?: string | null;
+            visibility?: string | null;
+        };
         PatchGroupBody: {
             /** @description Member user ids (replaces membership). */
             members?: number[] | null;
             name?: string | null;
             /** @description Role ids (replaces assignment). */
             roles?: number[] | null;
+        };
+        /** @description Request body for `PATCH /api/galleries/{id}/photo-meta`. */
+        PatchPhotoMetaBody: {
+            featured?: boolean | null;
+            hidden?: boolean | null;
+            location_label?: string | null;
+            /** @description Gallery-relative path of the photo. */
+            rel: string;
+            /** @description When true, sets this photo as the gallery's cover (`cover_path = rel`). */
+            set_as_cover?: boolean | null;
+            user_caption?: string | null;
+            user_title?: string | null;
         };
         PatchUserBody: {
             clear_visible_mounts?: boolean | null;
@@ -2032,6 +2276,93 @@ export interface components {
              * @description Keep events this many days (0 = forever).
              */
             retention_days: number;
+        };
+        /** @description EXIF metadata exposed on public gallery items (GPS omitted when `strip_gps = 1`). */
+        PublicExif: {
+            aperture?: string | null;
+            camera_make?: string | null;
+            camera_model?: string | null;
+            focal_length?: string | null;
+            /** Format: double */
+            gps_lat?: number | null;
+            /** Format: double */
+            gps_lon?: number | null;
+            /** Format: int64 */
+            iso?: number | null;
+            lens_model?: string | null;
+            shutter_speed?: string | null;
+        };
+        /** @description Full public gallery response returned by `GET /api/g/{slug}`. */
+        PublicGalleryDetail: {
+            allow_download: boolean;
+            can_edit: boolean;
+            cover_path?: string | null;
+            cover_url?: string | null;
+            default_view: string;
+            description: string;
+            /**
+             * Format: int64
+             * @description Gallery numeric id, only included when `can_edit` is true (for inline admin edits).
+             */
+            id?: number | null;
+            items: components["schemas"]["PublicPhotoItem"][];
+            photo_count: number;
+            show_exif: boolean;
+            slug: string;
+            sort_order: string;
+            strip_gps: boolean;
+            subtitle: string;
+            theme: string;
+            title: string;
+            /** Format: int64 */
+            updated_at: number;
+            visibility: string;
+        };
+        /** @description Public gallery summary returned by `GET /api/g`. Never contains `root_path` or `owner_id`. */
+        PublicGallerySummary: {
+            cover_url?: string | null;
+            default_view: string;
+            description: string;
+            photo_count: number;
+            slug: string;
+            subtitle: string;
+            theme: string;
+            title: string;
+            /** Format: int64 */
+            updated_at: number;
+            visibility: string;
+        };
+        /** @description One photo item inside `GET /api/g/{slug}` (and returned by `PATCH /api/galleries/{id}/photo-meta`). */
+        PublicPhotoItem: {
+            ai_caption?: string | null;
+            ai_title?: string | null;
+            caption?: string | null;
+            /** @description `user` | `ai` | `none` */
+            caption_source: string;
+            chapter: string;
+            dominant_color?: string | null;
+            exif?: null | components["schemas"]["PublicExif"];
+            featured: boolean;
+            /** Format: int64 */
+            height?: number | null;
+            hidden: boolean;
+            location_label?: string | null;
+            /** Format: int64 */
+            modified_unix?: number | null;
+            name: string;
+            original_url?: string | null;
+            rel: string;
+            /** Format: int64 */
+            size: number;
+            /** Format: int64 */
+            taken_at?: number | null;
+            thumb_lg_url: string;
+            thumb_sm_url: string;
+            title?: string | null;
+            user_caption?: string | null;
+            user_title?: string | null;
+            /** Format: int64 */
+            width?: number | null;
         };
         RefreshBody: {
             refresh_token: string;
@@ -2151,6 +2482,24 @@ export interface components {
             session_id: string;
             token_type: string;
         };
+        /** @description Request body for `POST /api/g/{slug}/unlock`. */
+        UnlockBody: {
+            password: string;
+        };
+        /** @description Returned with HTTP 401 when visiting a password-protected gallery without a valid token. */
+        UnlockNeeded: {
+            need_password: boolean;
+            slug: string;
+            subtitle: string;
+            theme: string;
+            title: string;
+        };
+        /** @description Response body for `POST /api/g/{slug}/unlock`. */
+        UnlockResp: {
+            /** Format: int64 */
+            expires_in: number;
+            token: string;
+        };
         UpdateOverview: {
             current_version: string;
             effective: components["schemas"]["Effective"];
@@ -2263,6 +2612,13 @@ export interface components {
              *     page whose own build id differs should offer a reload.
              */
             web_build?: string | null;
+        };
+        /** @description Progress snapshot for `POST/GET /api/galleries/{id}/warmup`. */
+        WarmupStatus: {
+            done: number;
+            failed: number;
+            running: boolean;
+            total: number;
         };
     };
     responses: never;
@@ -4300,6 +4656,483 @@ export interface operations {
                 };
             };
             403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
+    gallery_public_list: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PublicGallerySummary"][];
+                };
+            };
+        };
+    };
+    gallery_public_get: {
+        parameters: {
+            query?: {
+                /** @description Guest access token (for `password` visibility galleries). */
+                t?: string | null;
+                /** @description When true and caller has `can_edit`, includes hidden photos in the response. */
+                include_hidden?: boolean | null;
+            };
+            header?: never;
+            path: {
+                slug: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PublicGalleryDetail"];
+                };
+            };
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UnlockNeeded"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
+    gallery_public_original: {
+        parameters: {
+            query?: {
+                /** @description Guest access token (for `password` visibility galleries). */
+                t?: string | null;
+            };
+            header?: never;
+            path: {
+                slug: string;
+                rel: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description original image bytes */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description partial content */
+            206: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UnlockNeeded"];
+                };
+            };
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
+    gallery_public_thumb: {
+        parameters: {
+            query?: {
+                /** @description `sm` (480px, default) | `lg` (1440px) */
+                size?: string | null;
+                /** @description Guest access token (for `password` visibility galleries). */
+                t?: string | null;
+            };
+            header?: never;
+            path: {
+                slug: string;
+                rel: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description image/webp */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Not Modified */
+            304: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UnlockNeeded"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
+    gallery_public_unlock: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                slug: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["UnlockBody"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UnlockResp"];
+                };
+            };
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
+    galleries_list: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AdminGallery"][];
+                };
+            };
+        };
+    };
+    galleries_create: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CreateGalleryBody"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AdminGallery"];
+                };
+            };
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
+    galleries_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AdminGallery"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
+    galleries_delete: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description deleted */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
+    galleries_patch: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: number;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["PatchGalleryBody"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AdminGallery"];
+                };
+            };
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
+    galleries_photo_meta_patch: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: number;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["PatchPhotoMetaBody"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PublicPhotoItem"];
+                };
+            };
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
+    galleries_warmup_status: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["WarmupStatus"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
+    galleries_warmup_start: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["WarmupStatus"];
+                };
+            };
+            404: {
                 headers: {
                     [name: string]: unknown;
                 };
