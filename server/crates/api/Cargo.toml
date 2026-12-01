@@ -42,6 +42,8 @@ ed25519-dalek = { version = "2", features = ["rand_core"] }
 flate2 = "1.1.11"
 tar = "0.4.46"
 base64 = "0.22"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "gif", "bmp", "tiff"] }
+kamadak-exif = "0.5"
 
 [dev-dependencies]
 tower = { version = "0.5", features = ["util"] }

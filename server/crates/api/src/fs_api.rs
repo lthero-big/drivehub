@@ -544,7 +544,9 @@ pub async fn rename(
         "rename",
     )?;
     mount.driver.rename(&rel, &to).await?;
-    crate::tags_api::on_move(&st, &real, &format!("{}/{to}", mount.cfg.name)).await;
+    let to_real = format!("{}/{to}", mount.cfg.name);
+    crate::tags_api::on_move(&st, &real, &to_real).await;
+    crate::gallery::on_move(&st, &real, &to_real).await;
     st.audit(&p, CH_API, "rename", &real, true, &b.new_name);
     st.after_change(&mount.cfg.name);
     Ok(Json(OkResp {
@@ -592,6 +594,7 @@ async fn copy_or_move(
         if kind == "move" {
             sm.driver.r#move(&srel, &drel).await?;
             crate::tags_api::on_move(&st, &src, &dst).await;
+            crate::gallery::on_move(&st, &src, &dst).await;
         } else {
             sm.driver.copy(&srel, &drel).await?;
         }
@@ -650,6 +653,7 @@ pub async fn delete(
         .map(|e| e.size as i64);
     mount.driver.delete(&rel).await?;
     crate::tags_api::on_delete(&st, &real).await;
+    crate::gallery::on_delete(&st, &real).await;
     if let Some(sz) = size {
         st.add_usage(&p, -sz).await;
     }
