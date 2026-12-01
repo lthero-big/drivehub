@@ -25,13 +25,40 @@ const AclPage = lazy(() => import("./pages/admin/Acl").then((m) => ({ default: m
 const AuditPage = lazy(() => import("./pages/admin/Audit").then((m) => ({ default: m.AuditPage })));
 const StatsPage = lazy(() => import("./pages/Stats").then((m) => ({ default: m.StatsPage })));
 const SharesPage = lazy(() => import("./pages/Shares").then((m) => ({ default: m.SharesPage })));
+const GalleriesPage = lazy(() => import("./pages/Galleries").then((m) => ({ default: m.GalleriesPage })));
+const GalleryPublicPage = lazy(() => import("./pages/GalleryPublic").then((m) => ({ default: m.GalleryPublicPage })));
 const SharePublicPage = lazy(() => import("./pages/SharePublic").then((m) => ({ default: m.SharePublicPage })));
 const PickupBox = lazy(() => import("./pages/SharePublic").then((m) => ({ default: m.PickupBox })));
 const SettingsPage = lazy(() => import("./pages/admin/Settings").then((m) => ({ default: m.SettingsPage })));
 
 type Compat = { status: string; min_version?: string; reason?: string };
 
+function isGalleryRoute(pathname: string): boolean {
+  return pathname === "/g" || pathname.startsWith("/g/");
+}
+
 export default function App() {
+  // Completely bypass DriveHub login wall, sidebar, and bootstrap API calls on `/g` & `/g/*`
+  if (isGalleryRoute(location.pathname)) {
+    return (
+      <>
+        <Suspense
+          fallback={
+            <div className="flex min-h-dvh items-center justify-center bg-[#f5f2ea] text-sm text-[#6b655c]">
+              正在进入摄影展厅…
+            </div>
+          }
+        >
+          <GalleryPublicPage />
+        </Suspense>
+        <Overlays />
+      </>
+    );
+  }
+  return <DriveHubApp />;
+}
+
+function DriveHubApp() {
   const route = useRoute();
   const [theme, setTheme] = useTheme();
   useSkin();
@@ -158,6 +185,8 @@ export default function App() {
         return <TasksPage />;
       case "shares":
         return me ? <SharesPage /> : null;
+      case "galleries":
+        return me ? <GalleriesPage /> : null;
       case "stats":
         return me ? <StatsPage /> : null;
       case "account":

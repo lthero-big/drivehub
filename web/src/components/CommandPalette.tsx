@@ -1,6 +1,6 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { useSpring } from "../ui/r5";
-import { Command, FolderOpen, Moon, Palette, Search, Settings, Sun, Users, HardDrive, ListChecks, Shield, ScrollText, User, LayoutDashboard, Monitor, Share2, BarChart3, BadgeCheck, SlidersHorizontal } from "lucide-react";
+import { Command, FolderOpen, Images, Moon, Palette, Search, Settings, Sun, Users, HardDrive, ListChecks, Shield, ScrollText, User, LayoutDashboard, Monitor, Share2, BarChart3, BadgeCheck, SlidersHorizontal } from "lucide-react";
 import { client, ok, type FsItem, type SearchHit } from "../lib/api";
 import { useApp } from "../lib/app";
 import { filesHref, go } from "../lib/router";
@@ -66,6 +66,7 @@ export function CommandPalette({ open, onClose, setTheme }: { open: boolean; onC
       ...(me
         ? [
             { id: "shares", group: "跳转", label: "我的分享", kw: "shares wdfx", icon: <Share2 />, run: () => go("#/shares") },
+            { id: "galleries", group: "跳转", label: "公开相册", kw: "galleries gallery gkxc photo", icon: <Images />, run: () => go("#/galleries") },
             { id: "stats", group: "跳转", label: "访问统计", kw: "stats fwtj", icon: <BarChart3 />, run: () => go("#/stats") },
             { id: "account", group: "跳转", label: "账户与安全", kw: "account security zhyaq", icon: <User />, run: () => go("#/account") },
             { id: "prefs", group: "跳转", label: "界面偏好（原地打开文件等）", kw: "prefs settings jmph", icon: <SlidersHorizontal />, run: () => go("#/account/prefs") },

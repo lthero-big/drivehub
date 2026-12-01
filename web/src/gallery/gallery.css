@@ -1,0 +1,364 @@
+/*
+ * DriveHub Public Creative Photo Gallery (/g/ & /g/{slug})
+ * Museum-grade Paper Gallery (light) & Darkroom (dark) visual system.
+ * Completely independent of DriveHub admin chrome so anonymous visitors experience a pure photography gallery.
+ */
+
+.dh-gal-root {
+  --gal-serif: "Songti SC", "Noto Serif SC", "Source Han Serif SC", "Iowan Old Style", "Palatino Linotype", Georgia, serif;
+  --gal-sans: var(--font-body);
+  --gal-mono: var(--font-code);
+
+  /* Paper Gallery (Warm archival light default) */
+  --gal-bg: #f5f2ea;
+  --gal-bg-alt: #ece7dc;
+  --gal-surface: #fffefa;
+  --gal-surface-2: #f1ece2;
+  --gal-glass: rgba(248, 245, 238, 0.84);
+  --gal-glass-strong: rgba(255, 254, 250, 0.94);
+  --gal-border: rgba(36, 31, 25, 0.10);
+  --gal-border-strong: rgba(36, 31, 25, 0.18);
+  --gal-ink: #1b1916;
+  --gal-ink-2: #524c44;
+  --gal-ink-3: #867e73;
+  --gal-accent: #b84222;
+  --gal-accent-soft: rgba(184, 66, 34, 0.10);
+  --gal-paper-frame: #ffffff;
+  --gal-paper-inner: rgba(27, 25, 22, 0.08);
+  --gal-paper-shadow:
+    0 24px 48px -18px rgba(27, 25, 22, 0.24),
+    0 10px 20px -10px rgba(27, 25, 22, 0.14),
+    0 1px 2px rgba(27, 25, 22, 0.08);
+  --gal-card-shadow:
+    0 12px 30px -14px rgba(27, 25, 22, 0.16),
+    0 2px 6px -1px rgba(27, 25, 22, 0.06);
+  --gal-btn-light-bg: #ffffff;
+  --gal-btn-light-fg: #1b1916;
+  --gal-btn-dark-bg: #181715;
+  --gal-btn-dark-fg: #f8f5ef;
+
+  background: var(--gal-bg);
+  color: var(--gal-ink);
+  font-family: var(--gal-sans);
+  min-height: 100dvh;
+  overflow-x: clip;
+  color-scheme: light;
+}
+
+.dh-gal-root[data-gallery-theme="dark"] {
+  /* Darkroom (Warm charcoal matte gallery) */
+  --gal-bg: #11100f;
+  --gal-bg-alt: #181715;
+  --gal-surface: #1b1a18;
+  --gal-surface-2: #24221f;
+  --gal-glass: rgba(20, 19, 17, 0.82);
+  --gal-glass-strong: rgba(27, 26, 24, 0.94);
+  --gal-border: rgba(244, 238, 228, 0.11);
+  --gal-border-strong: rgba(244, 238, 228, 0.20);
+  --gal-ink: #f2ede5;
+  --gal-ink-2: #b5aea3;
+  --gal-ink-3: #7e786e;
+  --gal-accent: #eb7a58;
+  --gal-accent-soft: rgba(235, 122, 88, 0.15);
+  --gal-paper-frame: #f5f2eb;
+  --gal-paper-inner: rgba(20, 18, 16, 0.14);
+  --gal-paper-shadow:
+    0 30px 60px -16px rgba(0, 0, 0, 0.72),
+    0 12px 24px -10px rgba(0, 0, 0, 0.50),
+    0 0 0 1px rgba(255, 255, 255, 0.08);
+  --gal-card-shadow:
+    0 18px 40px -16px rgba(0, 0, 0, 0.60),
+    0 2px 8px rgba(0, 0, 0, 0.35);
+  --gal-btn-light-bg: #24221f;
+  --gal-btn-light-fg: #f2ede5;
+  --gal-btn-dark-bg: #f2ede5;
+  --gal-btn-dark-fg: #141311;
+
+  color-scheme: dark;
+}
+
+.dh-gal-serif {
+  font-family: var(--gal-serif);
+}
+
+.dh-gal-mono {
+  font-family: var(--gal-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+/* ---- Floating minimal top bar ---- */
+
+.dh-gal-topbar {
+  background: var(--gal-glass);
+  border: 1px solid var(--gal-border);
+  backdrop-filter: blur(18px) saturate(140%);
+  -webkit-backdrop-filter: blur(18px) saturate(140%);
+  box-shadow: var(--gal-card-shadow);
+}
+
+.dh-gal-pill-btn {
+  color: var(--gal-ink-2);
+  transition: background-color 160ms ease, color 160ms ease, border-color 160ms ease;
+}
+
+.dh-gal-pill-btn:hover {
+  color: var(--gal-ink);
+  background: color-mix(in oklab, var(--gal-ink) 7%, transparent);
+}
+
+.dh-gal-pill-btn[data-active="true"] {
+  background: var(--gal-btn-dark-bg);
+  color: var(--gal-btn-dark-fg);
+}
+
+/* ---- Overview page subtle paper grain ---- */
+
+.dh-gal-overview-card {
+  background: var(--gal-surface);
+  border: 1px solid var(--gal-border);
+  box-shadow: var(--gal-card-shadow);
+  transition: transform 280ms cubic-bezier(0.22, 1, 0.36, 1), box-shadow 280ms ease, border-color 220ms ease;
+}
+
+.dh-gal-overview-card:hover {
+  transform: translateY(-4px);
+  border-color: var(--gal-border-strong);
+}
+
+.dh-gal-overview-card img {
+  transition: transform 520ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.dh-gal-overview-card:hover img {
+  transform: scale(1.035);
+}
+
+/* ---- View 1: Spatial Wall (2D Roaming + District-locked In-place Expansion) ---- */
+
+.dh-wall-viewport {
+  position: relative;
+  width: 100%;
+  height: 100dvh;
+  overflow: hidden;
+  user-select: none;
+  -webkit-user-select: none;
+  touch-action: none;
+  cursor: grab;
+  background:
+    radial-gradient(circle at 18% 12%, color-mix(in oklab, var(--gal-accent) 5%, transparent), transparent 46%),
+    var(--gal-bg);
+}
+
+.dh-wall-viewport[data-dragging="true"] {
+  cursor: grabbing;
+}
+
+.dh-wall-world {
+  position: absolute;
+  top: 0;
+  left: 0;
+  transform-origin: 0 0;
+  will-change: transform;
+}
+
+.dh-wall-district {
+  position: absolute;
+  border-radius: 20px;
+  background: color-mix(in oklab, var(--gal-surface) 58%, transparent);
+  border: 1px solid var(--gal-border);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.04);
+}
+
+.dh-wall-tile {
+  position: absolute;
+  top: 0;
+  left: 0;
+  border-radius: 12px;
+  overflow: hidden;
+  background: var(--gal-surface);
+  border: 1px solid var(--gal-border);
+  box-shadow: var(--gal-card-shadow);
+  transition:
+    transform 420ms cubic-bezier(0.22, 1, 0.36, 1),
+    width 420ms cubic-bezier(0.22, 1, 0.36, 1),
+    height 420ms cubic-bezier(0.22, 1, 0.36, 1),
+    box-shadow 300ms ease,
+    border-color 220ms ease,
+    opacity 260ms ease;
+  will-change: transform, width, height;
+}
+
+.dh-wall-tile[data-expanded="false"]:hover {
+  border-color: var(--gal-border-strong);
+  z-index: 5;
+}
+
+.dh-wall-tile[data-expanded="false"]:hover .dh-wall-tile-img {
+  transform: scale(1.03);
+}
+
+.dh-wall-tile-img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+  pointer-events: none;
+  transition: transform 380ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.dh-wall-tile[data-expanded="true"] {
+  z-index: 20;
+  border-color: var(--gal-border-strong);
+  box-shadow: var(--gal-paper-shadow);
+  cursor: default;
+}
+
+.dh-wall-selectable {
+  user-select: text;
+  -webkit-user-select: text;
+  cursor: auto;
+}
+
+/* ---- View 2: Photo Deck (Physical Paper Prints + Spring Physics + Odometer) ---- */
+
+.dh-deck-stage {
+  position: relative;
+  min-height: 100dvh;
+  overflow-x: clip;
+  background: var(--gal-bg);
+}
+
+.dh-deck-ambient {
+  position: fixed;
+  inset: 0;
+  pointer-events: none;
+  z-index: 0;
+  transition: background 700ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.dh-deck-kicker-enter,
+.dh-deck-title-enter,
+.dh-deck-caption-enter {
+  animation: dh-deck-slide-up 520ms cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+.dh-deck-caption-enter {
+  animation-delay: 55ms;
+}
+
+@keyframes dh-deck-slide-up {
+  from {
+    opacity: 0;
+    transform: translateY(22px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+/* Two-digit odometer reel (900ms cubic-bezier(0.16, 1, 0.3, 1)) */
+.dh-odo-digit {
+  display: inline-block;
+  position: relative;
+  height: 1.15em;
+  width: 0.66em;
+  overflow: hidden;
+  vertical-align: bottom;
+}
+
+.dh-odo-reel {
+  display: flex;
+  flex-direction: column;
+  will-change: transform;
+  transition: transform 900ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+.dh-odo-cell {
+  height: 1.15em;
+  line-height: 1.15em;
+  text-align: center;
+  flex-shrink: 0;
+}
+
+/* Physical printed photo card with warm white archival border */
+.dh-deck-card {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  background: var(--gal-paper-frame);
+  border-radius: 10px;
+  padding: 11px 11px 18px;
+  box-shadow: var(--gal-paper-shadow);
+  will-change: transform, opacity;
+  user-select: none;
+  -webkit-user-select: none;
+  touch-action: pan-y;
+}
+
+.dh-deck-card-inner {
+  position: relative;
+  overflow: hidden;
+  border-radius: 4px;
+  background: #e7e2d9;
+  box-shadow: inset 0 0 0 1px var(--gal-paper-inner);
+}
+
+.dh-deck-card-inner img {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  pointer-events: none;
+  -webkit-user-drag: none;
+}
+
+.dh-deck-arrow-prev {
+  background: var(--gal-btn-light-bg);
+  color: var(--gal-btn-light-fg);
+  border: 1px solid var(--gal-border-strong);
+  box-shadow: 0 4px 12px -4px rgba(0, 0, 0, 0.14);
+  transition: transform 160ms ease, background-color 160ms ease, opacity 160ms ease;
+}
+
+.dh-deck-arrow-prev:hover:not(:disabled) {
+  transform: translateY(-1px);
+}
+
+.dh-deck-arrow-next {
+  background: var(--gal-btn-dark-bg);
+  color: var(--gal-btn-dark-fg);
+  border: 1px solid transparent;
+  box-shadow: 0 8px 20px -6px rgba(0, 0, 0, 0.28);
+  transition: transform 160ms ease, opacity 160ms ease;
+}
+
+.dh-deck-arrow-next:hover:not(:disabled) {
+  transform: translateY(-1px);
+}
+
+/* ---- Reduced motion accessibility ---- */
+
+@media (prefers-reduced-motion: reduce) {
+  .dh-wall-tile,
+  .dh-wall-tile-img,
+  .dh-gal-overview-card,
+  .dh-gal-overview-card img,
+  .dh-deck-ambient,
+  .dh-odo-reel {
+    transition-duration: 0.01ms !important;
+  }
+  .dh-deck-kicker-enter,
+  .dh-deck-title-enter,
+  .dh-deck-caption-enter {
+    animation: none !important;
+  }
+}
+
+/* ---- Mobile touch polish (<=640px) ---- */
+
+@media (max-width: 640px) {
+  .dh-deck-card {
+    padding: 8px 8px 14px;
+  }
+}
