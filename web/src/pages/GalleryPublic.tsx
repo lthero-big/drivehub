@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowLeft,
   Box,
@@ -412,7 +412,9 @@ function GalleryExhibit({
     const qv = parseViewParam(initialSearch);
     return qv === "deck" ? "deck" : "wall";
   });
-  const [viewInitialized, setViewInitialized] = useState(() => Boolean(parseViewParam(initialSearch)));
+  const viewInitializedRef = useRef(Boolean(parseViewParam(initialSearch)));
+  const applyDefaultThemeRef = useRef(onApplyDefaultTheme);
+  applyDefaultThemeRef.current = onApplyDefaultTheme;
   const [deckInitialRel, setDeckInitialRel] = useState<string | null>(null);
 
   const [editMode, setEditMode] = useState(false);
@@ -430,18 +432,18 @@ function GalleryExhibit({
         setGuestToken(res.guestToken);
         setStatus("ready");
         document.title = `${res.data.title} · 摄影展厅`;
-        onApplyDefaultTheme(res.data.theme);
-        if (!viewInitialized) {
+        applyDefaultThemeRef.current(res.data.theme);
+        if (!viewInitializedRef.current) {
           // Stage 2 supports wall & deck; gracefully fall back to wall if gallery default is Stage 3 corridor
           const dv = res.data.default_view === "deck" ? "deck" : "wall";
           setView(dv);
-          setViewInitialized(true);
+          viewInitializedRef.current = true;
         }
       } else if (res.kind === "locked") {
         setUnlockInfo(res.unlock);
         setStatus("locked");
         document.title = `${res.unlock.title} · 密码展厅`;
-        onApplyDefaultTheme(res.unlock.theme);
+        applyDefaultThemeRef.current(res.unlock.theme);
       } else if (res.kind === "not_found") {
         setErrMsgText(res.message);
         setStatus("not_found");
@@ -451,7 +453,7 @@ function GalleryExhibit({
         setStatus("error");
       }
     },
-    [slug, includeHidden, onApplyDefaultTheme, viewInitialized],
+    [slug, includeHidden],
   );
 
   useEffect(() => {
@@ -460,21 +462,19 @@ function GalleryExhibit({
 
   const switchView = useCallback((next: "wall" | "deck", focusRel?: string) => {
     setView(next);
-    if (focusRel) setDeckInitialRel(focusRel);
+    setDeckInitialRel(next === "deck" ? (focusRel ?? null) : null);
     const u = new URL(window.location.href);
     u.searchParams.set("view", next);
     window.history.replaceState(null, "", u.pathname + u.search);
   }, []);
 
   const toggleEditMode = useCallback(() => {
-    setEditMode((cur) => {
-      const next = !cur;
-      if (next && !includeHidden) {
-        setIncludeHidden(true);
-      }
-      return next;
-    });
-  }, [includeHidden]);
+    const next = !editMode;
+    setEditMode(next);
+    if (next && !includeHidden) {
+      setIncludeHidden(true);
+    }
+  }, [editMode, includeHidden]);
 
   const handlePhotoUpdated = useCallback((updated: PublicPhotoItem, setAsCover?: boolean) => {
     setDetail((prev) => {

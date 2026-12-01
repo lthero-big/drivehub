@@ -120,13 +120,21 @@ export function PhotoDeck({
     const idx = gallery.items.findIndex((i) => i.rel === initialRel);
     return idx >= 0 ? idx : 0;
   });
+  const consumedInitialRelRef = useRef<string | null>(initialRel ?? null);
 
-  // Jump to initialRel when navigated directly from Spatial Wall expanded card
+  // Consume initialRel once per explicit handoff so subsequent inline edits never snap back
   useEffect(() => {
-    if (!initialRel) return;
-    setSelectedChapter("__all__");
+    if (!initialRel) {
+      consumedInitialRelRef.current = null;
+      return;
+    }
+    if (consumedInitialRelRef.current === initialRel) return;
     const idx = gallery.items.findIndex((i) => i.rel === initialRel);
-    if (idx >= 0) setActiveIndex(idx);
+    if (idx >= 0) {
+      consumedInitialRelRef.current = initialRel;
+      setSelectedChapter("__all__");
+      setActiveIndex(idx);
+    }
   }, [initialRel, gallery.items]);
 
   // Keep activeIndex strictly in bounds when filtering or hiding photos
@@ -316,6 +324,13 @@ export function PhotoDeck({
 
   useEffect(() => stopRaf, [stopRaf]);
 
+  const isReducedNow = useCallback(
+    () =>
+      reducedMotion ||
+      (typeof window !== "undefined" && window.matchMedia("(prefers-reduced-motion: reduce)").matches),
+    [reducedMotion],
+  );
+
   const triggerNext = useCallback(
     (dir: 1 | -1 = 1, initialVx?: number) => {
       const total = totalRef.current;
@@ -323,7 +338,7 @@ export function PhotoDeck({
       const p = phys.current;
       if (p.mode === "fling") return;
 
-      if (reducedMotion) {
+      if (isReducedNow()) {
         p.x = 0;
         p.y = 0;
         p.mode = "idle";
@@ -340,7 +355,7 @@ export function PhotoDeck({
       };
       startPhysicsLoop();
     },
-    [reducedMotion, startPhysicsLoop],
+    [isReducedNow, startPhysicsLoop],
   );
 
   const triggerPrev = useCallback(() => {
@@ -349,7 +364,7 @@ export function PhotoDeck({
     stopRaf();
     const nextIdx = (activeIdxRef.current - 1 + total) % total;
 
-    if (reducedMotion) {
+    if (isReducedNow()) {
       phys.current.x = 0;
       phys.current.y = 0;
       phys.current.mode = "idle";
@@ -372,7 +387,7 @@ export function PhotoDeck({
       applyCardTransforms();
       startPhysicsLoop();
     });
-  }, [reducedMotion, stopRaf, applyCardTransforms, startPhysicsLoop]);
+  }, [isReducedNow, stopRaf, applyCardTransforms, startPhysicsLoop]);
 
   // Keyboard Left/Right navigation
   useEffect(() => {
@@ -472,7 +487,7 @@ export function PhotoDeck({
       p.targetY = 0;
       p.vx = vx * 0.35;
       p.vy = 0;
-      if (reducedMotion) {
+      if (isReducedNow()) {
         p.x = 0;
         p.y = 0;
         p.mode = "idle";

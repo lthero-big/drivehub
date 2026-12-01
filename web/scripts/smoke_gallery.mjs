@@ -506,13 +506,14 @@ try {
   await cdp.waitFor(`document.querySelector('[data-gallery-edit-toggle]')`);
   assert(true, "admin sees Edit Mode toggle on /g/kyoto-autumn");
 
-  // Enable edit mode, expand first photo, write handwritten story + set featured + set as cover
+  // Enable edit mode, expand first photo, wait for 420ms expansion settle, then write handwritten story + set featured + set as cover
   await cdp.click('[data-gallery-edit-toggle]');
-  await sleep(250);
+  await sleep(300);
   const firstRel = await cdp.eval(`document.querySelector('[data-wall-card]')?.getAttribute('data-wall-card')`);
   assert(Boolean(firstRel), "found first wall card to edit", firstRel);
   await cdp.click(`[data-wall-card="${firstRel}"]`);
   await cdp.waitFor(`document.querySelector('[data-photo-edit-panel]')`);
+  await sleep(540); // wait for 420ms CSS expansion + camera fly to settle completely
 
   await cdp.setInput('[data-edit-title]', "清水舞台的最后一缕暖红");
   await cdp.setInput('[data-edit-location]', "京都 · 清水寺");
@@ -521,14 +522,77 @@ try {
     "四点四十分的晚霞斜切过木构舞台，整片枫林像被暗房安全灯点亮，风吹过廊檐时只剩下木地板和快门的声音。",
   );
   await cdp.click('[data-edit-featured]');
-  await sleep(300);
+  await cdp.waitFor(`document.querySelector('[data-edit-featured]')?.getAttribute('aria-pressed') === 'true'`);
+  await cdp.waitFor(`document.querySelector('[data-edit-featured]')?.textContent?.includes('已精选')`);
+  assert(true, "featured toggle saved cleanly (已精选)");
+
   await cdp.click('[data-edit-cover]');
-  await sleep(350);
+  await cdp.waitFor(`document.querySelector('[data-edit-cover]')?.textContent?.includes('当前封面')`);
+  assert(true, "cover toggle saved cleanly (当前封面)");
   await cdp.shot("08_admin_inline_edit_1440");
 
-  // Reload to prove persistence from SQLite photo_meta
+  // Regression #2: Editing a photo in District 2 must NOT snap camera back to District 1
+  await cdp.click('[data-wall-collapse]');
+  await sleep(300);
+  await cdp.click('[data-chapter-jump="02-岚山晨雾"]');
+  await sleep(650);
+  const dist2Rel = await cdp.eval(
+    `document.querySelector('[data-wall-district="02-岚山晨雾"] [data-wall-card]')?.getAttribute('data-wall-card')`,
+  );
+  assert(Boolean(dist2Rel), "found District 2 card for camera-stability regression", dist2Rel);
+  await cdp.click(`[data-wall-card="${dist2Rel}"]`);
+  await cdp.waitFor(`document.querySelector('[data-wall-card="${dist2Rel}"][data-expanded="true"]')`);
+  await sleep(550);
+
+  const parseTranslateX = `(() => {
+    const tr = document.querySelector('.dh-wall-world')?.style.transform || '';
+    const m = /translate3d\\(([-0-9.]+)px/.exec(tr);
+    return m ? parseFloat(m[1]) : NaN;
+  })()`;
+  const camXBeforeEdit = await cdp.eval(parseTranslateX);
+  await cdp.setInput('[data-edit-title]', "岚山晨雾与静水");
+  await cdp.click('[data-edit-save]');
+  await sleep(500);
+  const camXAfterEdit = await cdp.eval(parseTranslateX);
+  assert(
+    Number.isFinite(camXBeforeEdit) && Number.isFinite(camXAfterEdit) && Math.abs(camXAfterEdit - camXBeforeEdit) < 30,
+    "editing in District 2 keeps Spatial Wall camera anchored (no jump back to District 1)",
+    `before=${camXBeforeEdit.toFixed(1)} after=${camXAfterEdit.toFixed(1)}`,
+  );
+
+  // Regression #3: Handing off from Spatial Wall -> Photo Deck, flipping to next card, then editing must NOT snap back to initialRel
+  await cdp.click('[data-open-in-deck]');
+  await cdp.waitFor(`document.querySelector('[data-photo-deck]')`);
+  await sleep(300);
+  const handedOffRel = await cdp.eval(`document.querySelector('[data-deck-depth="0"]')?.getAttribute('data-deck-card')`);
+  assert(handedOffRel === dist2Rel, "Spatial Wall handed off exact photo into Photo Deck", handedOffRel);
+
+  await cdp.click('[data-deck-next]');
+  await sleep(520);
+  const flippedState = await cdp.eval(`({
+    rel: document.querySelector('[data-deck-depth="0"]')?.getAttribute('data-deck-card'),
+    odo: document.querySelector('[data-deck-odometer] [aria-label]')?.getAttribute('aria-label'),
+  })`);
+  assert(flippedState.rel && flippedState.rel !== dist2Rel, "Photo Deck flipped to next photo after handoff", `${flippedState.odo}:${flippedState.rel}`);
+
+  await cdp.setInput('[data-edit-caption]', "翻页后在相纸叠卡原地补充的说明，保存后不应弹回首张。");
+  await cdp.click('[data-edit-save]');
+  await sleep(500);
+  const afterDeckEditState = await cdp.eval(`({
+    rel: document.querySelector('[data-deck-depth="0"]')?.getAttribute('data-deck-card'),
+    odo: document.querySelector('[data-deck-odometer] [aria-label]')?.getAttribute('aria-label'),
+  })`);
+  assert(
+    afterDeckEditState.rel === flippedState.rel && afterDeckEditState.odo === flippedState.odo,
+    "editing after flipping in Photo Deck does not snap back to initialRel",
+    `${afterDeckEditState.odo}:${afterDeckEditState.rel}`,
+  );
+
+  // Reload to prove persistence of title, location, caption, AND featured state from SQLite photo_meta
   await cdp.navigate(`${baseUrl}/g/kyoto-autumn`);
   await cdp.waitFor(`document.querySelector('[data-wall-card="${firstRel}"]')`);
+  const hasStarOnWall = await cdp.eval(`Boolean(document.querySelector('[data-wall-card="${firstRel}"] [title="精选作品"]'))`);
+  assert(hasStarOnWall, "featured star indicator persisted on Spatial Wall after reload");
   await cdp.click(`[data-wall-card="${firstRel}"]`);
   await cdp.waitFor(`document.querySelector('[data-wall-card="${firstRel}"][data-expanded="true"]')`);
   const persisted = await cdp.eval(`document.querySelector('[data-wall-card="${firstRel}"]')?.textContent || ''`);
@@ -568,10 +632,22 @@ try {
   assert(leakedReqs.length === 0, "anonymous /g/ sends ZERO auth/admin/fs API requests", JSON.stringify(leakedReqs));
   await cdp.shot("01_overview_1440");
 
-  // 2. Click into /g/kyoto-autumn -> Spatial Wall
+  // 2. Click into /g/kyoto-autumn -> Spatial Wall (Regression #1a: strictly 1 GET /api/g/kyoto-autumn)
+  const countDetailGets = () =>
+    cdp.requests.filter((r) => r.method === "GET" && new URL(r.url).pathname === "/api/g/kyoto-autumn").length;
+  const detailGetsBeforeEnter = countDetailGets();
+
   await cdp.click('[data-gallery-card="kyoto-autumn"]');
   await cdp.waitFor(`document.querySelector('[data-spatial-wall="desktop"]')`);
   await cdp.waitImagesLoaded('[data-spatial-wall="desktop"] img');
+  await sleep(300);
+
+  const detailGetsAfterEnter = countDetailGets() - detailGetsBeforeEnter;
+  assert(
+    detailGetsAfterEnter === 1,
+    "first visit to /g/kyoto-autumn issues strictly 1 GET /api/g/kyoto-autumn (no duplicate fetch)",
+    `count=${detailGetsAfterEnter}`,
+  );
 
   const wallInit = await cdp.eval(`({
     districts: Array.from(document.querySelectorAll('[data-wall-district]')).map((d) => ({
@@ -651,11 +727,13 @@ try {
     odo: document.querySelector('[data-deck-odometer]')?.textContent?.replace(/\\s+/g, ' ').trim(),
     ambient: document.querySelector('[data-deck-ambient]')?.getAttribute('data-dominant-color'),
     cards: document.querySelectorAll('[data-deck-card]').length,
+    hasFeaturedBadge: document.querySelector('[data-photo-deck]')?.textContent?.includes('精选') || false,
   })`);
   assert(deckInit.search.includes("view=deck"), "view switcher syncs ?view=deck URL param", deckInit.search);
   assert(deckInit.odo.includes("01") && deckInit.odo.includes("/ 12"), "Photo Deck renders two-digit odometer 01 / 12", deckInit.odo);
   assert(deckInit.cards === 4, "Photo Deck renders 4 stacked physical prints", `cards=${deckInit.cards}`);
   assert(/^#[0-9a-f]{6}$/i.test(deckInit.ambient || ""), "Photo Deck applies dominant_color ambient backdrop", deckInit.ambient);
+  assert(deckInit.hasFeaturedBadge, "Photo Deck displays persisted featured (精选) badge on first photo");
   await cdp.shot("04_deck_light_1440");
 
   // Test Photo Deck drag-and-fling physics (> 120px advances to 02 / 12)
@@ -679,11 +757,18 @@ try {
   const afterArrowLeft = await cdp.eval(`document.querySelector('[data-deck-odometer] [aria-label]')?.getAttribute('aria-label')`);
   assert(afterArrowLeft === "01", "ArrowLeft flies previous print back to top (01)", afterArrowLeft);
 
-  // Switch to Darkroom dark theme and capture
+  // Switch to Darkroom dark theme and capture (Regression #1b: first theme toggle must NOT refetch GET /api/g/kyoto-autumn)
+  const detailGetsBeforeTheme = countDetailGets();
   await cdp.click('[data-gallery-theme-toggle]');
-  await sleep(260);
+  await sleep(320);
   const darkTheme = await cdp.eval(`document.querySelector('.dh-gal-root')?.getAttribute('data-gallery-theme')`);
   assert(darkTheme === "dark", "Darkroom dark gallery theme activates cleanly");
+  const detailGetsAfterTheme = countDetailGets();
+  assert(
+    detailGetsAfterTheme === detailGetsBeforeTheme,
+    "first light/dark theme toggle triggers ZERO extra GET /api/g/kyoto-autumn requests",
+    `before=${detailGetsBeforeTheme} after=${detailGetsAfterTheme}`,
+  );
   await cdp.shot("05_deck_dark_1440");
 
   // Verify prefers-reduced-motion media query works with zero errors

@@ -518,30 +518,41 @@ export function SpatialWall({
     [getBounds],
   );
 
-  // Center on first district on initial load
+  // Reset camera initialization only when switching gallery or viewport mode
+  useEffect(() => {
+    cam.current.inited = false;
+  }, [gallery.slug, isMobile]);
+
+  // Center on first district on initial load; preserve camera position across in-place edits
   useEffect(() => {
     if (isMobile) return;
     const el = viewportRef.current;
     if (!el || world.districts.length === 0) return;
     const vw = el.clientWidth || window.innerWidth;
     const vh = el.clientHeight || window.innerHeight;
-    const first = world.districts[0];
-    const desiredX = vw / 2 - (first.x + first.w / 2);
-    const desiredY = Math.max(76, vh / 2 - (first.y + first.h / 2) + 20);
-    const clamped = clampTarget(desiredX, desiredY, 1);
-    cam.current.x = cam.current.tx = clamped.x;
-    cam.current.y = cam.current.ty = clamped.y;
-    cam.current.scale = cam.current.tScale = 1;
-    cam.current.inited = true;
-    if (worldElRef.current) {
-      worldElRef.current.style.transform = `translate3d(${clamped.x}px, ${clamped.y}px, 0) scale(1)`;
+    if (!cam.current.inited) {
+      const first = world.districts[0];
+      const desiredX = vw / 2 - (first.x + first.w / 2);
+      const desiredY = Math.max(76, vh / 2 - (first.y + first.h / 2) + 20);
+      const clamped = clampTarget(desiredX, desiredY, 1);
+      cam.current.x = cam.current.tx = clamped.x;
+      cam.current.y = cam.current.ty = clamped.y;
+      cam.current.scale = cam.current.tScale = 1;
+      cam.current.inited = true;
+      if (worldElRef.current) {
+        worldElRef.current.style.transform = `translate3d(${clamped.x}px, ${clamped.y}px, 0) scale(1)`;
+      }
+      setCullRect({
+        minX: -clamped.x - 360,
+        minY: -clamped.y - 360,
+        maxX: -clamped.x + vw + 360,
+        maxY: -clamped.y + vh + 360,
+      });
+    } else {
+      const clamped = clampTarget(cam.current.tx, cam.current.ty, cam.current.tScale);
+      cam.current.tx = clamped.x;
+      cam.current.ty = clamped.y;
     }
-    setCullRect({
-      minX: -clamped.x - 360,
-      minY: -clamped.y - 360,
-      maxX: -clamped.x + vw + 360,
-      maxY: -clamped.y + vh + 360,
-    });
   }, [isMobile, world, clampTarget]);
 
   // Main rAF physics loop (zero React re-renders during smooth pan/zoom)
