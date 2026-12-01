@@ -1,0 +1,1669 @@
+/**
+ * Native WebGL1 (with 2D Canvas fallback) 3D Curved Print Gallery Engine.
+ * Faithful to the spatial geometry & lighting of `web-ms-print-gallery`:
+ *   - Outer curved wall radius: 18.0 m
+ *   - Inner column radius: 12.2 m
+ *   - Corridor width: 5.8 m, wall height: 6.2 m
+ *   - Zero external 3D framework dependencies; explicit GPU resource tracking & disposal.
+ */
+
+import {
+  formatTakenDate,
+  hexToRgbTuple,
+  photoDisplayTitle,
+  type GalleryThemeMode,
+  type PublicPhotoItem,
+} from "../lib/gallery";
+
+// ---- Architectural Constants (exact web-ms-print-gallery proportions) ----
+export const R_OUT = 18.0;
+export const R_IN = 12.2;
+export const H_WALL = 6.2;
+export const PY = 1.95;
+export const WALK_D = 0.14;
+export const WALK_POSE = { r: 15.6, yaw: -0.3, y: 1.92, pitch: -0.12 } as const;
+
+export interface CorridorCamera {
+  th: number;
+  r: number;
+  yaw: number;
+  y: number;
+  pitch: number;
+}
+
+export interface CorridorSlot {
+  id: string;
+  wall: "out" | "in";
+  angle: number;
+  photoIndex: number; // index inside active room items
+  photo: PublicPhotoItem;
+  photoW: number;
+  photoH: number;
+  frameW: number;
+  frameH: number;
+  center: [number, number, number];
+  right: [number, number, number];
+  up: [number, number, number];
+  fwd: [number, number, number];
+  focusDist: number;
+}
+
+export interface ProjectedRect {
+  left: number;
+  top: number;
+  width: number;
+  height: number;
+}
+
+export interface CorridorEngineStats {
+  kind: "webgl" | "fallback2d";
+  texturesCreated: number;
+  texturesActive: number;
+  buffersActive: number;
+  disposed: boolean;
+}
+
+export interface CorridorEngine {
+  readonly kind: "webgl" | "fallback2d";
+  readonly slots: CorridorSlot[];
+  readonly stepAngle: number;
+  resize(): void;
+  setTheme(theme: GalleryThemeMode): void;
+  updatePhotoMeta(photoIndex: number, photo: PublicPhotoItem): void;
+  upgradePhotoToLarge(photoIndex: number): void;
+  render(cam: CorridorCamera, tSec: number, floatY: number): void;
+  pick(clientX: number, clientY: number): CorridorSlot | null;
+  projectRect(slot: CorridorSlot): ProjectedRect;
+  getStats(): CorridorEngineStats;
+  dispose(): void;
+}
+
+// Global telemetry counter for leak-free verification in automated tests
+let _activeWebGLContexts = 0;
+let _totalWebGLCreated = 0;
+let _totalWebGLDisposed = 0;
+
+export function getGlobalCorridorWebGLHealth() {
+  return {
+    activeContexts: _activeWebGLContexts,
+    totalCreated: _totalWebGLCreated,
+    totalDisposed: _totalWebGLDisposed,
+  };
+}
+
+// ---- Theme Palettes ----
+
+interface ThemePalette {
+  bgRgb: [number, number, number];
+  fogNear: number;
+  fogFar: number;
+  outerStops: Array<[number, string]>;
+  innerStops: Array<[number, string]>;
+  floorStops: Array<[number, string]>;
+  ceilingHex: [number, number, number];
+  frameFront: [number, number, number];
+  frameSide: [number, number, number];
+  matColor: [number, number, number];
+  haloInner: string;
+  haloOuter: string;
+  shadowInner: string;
+  shadowOuter: string;
+  plaqueTitle: string;
+  plaqueSub: string;
+  fallbackSky: [string, string, string];
+  fallbackFrame: string;
+  fallbackMat: string;
+  fallbackShadow: string;
+}
+
+const LIGHT_PALETTE: ThemePalette = {
+  bgRgb: [255 / 255, 249 / 255, 236 / 255], // #FFF9EC
+  fogNear: 10,
+  fogFar: 46,
+  outerStops: [
+    [0, "#F3E6D0"],
+    [0.04, "#F5EBD8"],
+    [0.2, "#FBF3E3"],
+    [0.6, "#FBF3E3"],
+    [0.86, "#F8EDD9"],
+    [0.955, "#EFDFC4"],
+    [0.97, "#E7D2B1"],
+    [1, "#E2CAA5"],
+  ],
+  innerStops: [
+    [0, "#F4E8D4"],
+    [0.04, "#F7EEDD"],
+    [0.3, "#FFFAF0"],
+    [0.8, "#FDF5E6"],
+    [0.955, "#F1E1C6"],
+    [0.97, "#E8D4B4"],
+    [1, "#E3CCA8"],
+  ],
+  floorStops: [
+    [0, "#EAD2AB"],
+    [0.12, "#EDD6B0"],
+    [0.55, "#F8E7D2"], // warm apricot #F8E7D2
+    [0.9, "#F1DEC0"],
+    [1, "#E8CFA8"],
+  ],
+  ceilingHex: [250 / 255, 241 / 255, 224 / 255], // #FAF1E0
+  frameFront: [211 / 255, 170 / 255, 114 / 255], // #D3AA72 warm oak
+  frameSide: [179 / 255, 138 / 255, 86 / 255],
+  matColor: [246 / 255, 234 / 255, 216 / 255], // #F6EAD8 archival cream mat
+  haloInner: "rgba(255,255,255,0.92)",
+  haloOuter: "rgba(255,249,236,0)",
+  shadowInner: "rgba(120,90,50,0.28)",
+  shadowOuter: "rgba(120,90,50,0)",
+  plaqueTitle: "#3A3550",
+  plaqueSub: "rgba(58,53,80,0.68)",
+  fallbackSky: ["#FAF1E0", "#FFF9EC", "#F1DCBA"],
+  fallbackFrame: "#D3AA72",
+  fallbackMat: "#F6EAD8",
+  fallbackShadow: "rgba(110,82,46,0.22)",
+};
+
+const DARK_PALETTE: ThemePalette = {
+  bgRgb: [18 / 255, 16 / 255, 14 / 255], // #12100E warm darkroom charcoal
+  fogNear: 9,
+  fogFar: 42,
+  outerStops: [
+    [0, "#141210"],
+    [0.05, "#191614"],
+    [0.24, "#231F1B"],
+    [0.62, "#24201C"],
+    [0.88, "#1C1916"],
+    [0.96, "#141210"],
+    [1, "#0E0D0B"],
+  ],
+  innerStops: [
+    [0, "#161311"],
+    [0.05, "#1C1815"],
+    [0.3, "#28231E"],
+    [0.8, "#221E1A"],
+    [0.96, "#161311"],
+    [1, "#100E0C"],
+  ],
+  floorStops: [
+    [0, "#161310"],
+    [0.5, "#1E1A16"],
+    [1, "#13110F"],
+  ],
+  ceilingHex: [18 / 255, 16 / 255, 14 / 255],
+  frameFront: [108 / 255, 88 / 255, 66 / 255], // dark walnut-bronze
+  frameSide: [74 / 255, 60 / 255, 45 / 255],
+  matColor: [236 / 255, 228 / 255, 214 / 255], // warm museum white mat under spotlight
+  haloInner: "rgba(255,228,186,0.18)", // focused low-glare museum spotlight glow
+  haloOuter: "rgba(255,228,186,0)",
+  shadowInner: "rgba(0,0,0,0.58)",
+  shadowOuter: "rgba(0,0,0,0)",
+  plaqueTitle: "#F2EDE5",
+  plaqueSub: "rgba(242,237,229,0.62)",
+  fallbackSky: ["#12100E", "#1C1815", "#14110F"],
+  fallbackFrame: "#6C5842",
+  fallbackMat: "#ECE4D6",
+  fallbackShadow: "rgba(0,0,0,0.52)",
+};
+
+function getPalette(theme: GalleryThemeMode): ThemePalette {
+  return theme === "dark" ? DARK_PALETTE : LIGHT_PALETTE;
+}
+
+// ---- Photo Frame Sizing & Ring Slot Layout ----
+
+function computeFrameMetrics(photo: PublicPhotoItem): {
+  photoW: number;
+  photoH: number;
+  frameW: number;
+  frameH: number;
+  focusDist: number;
+} {
+  const rawAspect = photo.width && photo.height && photo.height > 0 ? photo.width / photo.height : 4 / 3;
+  const aspect = Math.max(0.62, Math.min(1.68, rawAspect));
+
+  let photoW: number;
+  let photoH: number;
+  if (aspect < 1) {
+    photoH = 1.78;
+    photoW = Math.max(1.12, Math.min(1.78, photoH * aspect));
+  } else {
+    photoW = Math.max(1.52, Math.min(2.22, 1.54 * Math.sqrt(aspect)));
+    photoH = photoW / aspect;
+    if (photoH > 1.82) {
+      photoH = 1.82;
+      photoW = photoH * aspect;
+    }
+  }
+
+  const matPad = 0.09;
+  const frameBorder = 0.045;
+  const frameW = photoW + (matPad + frameBorder) * 2;
+  const frameH = photoH + (matPad + frameBorder) * 2;
+
+  // Comfortable viewing distance keeping the full framed print nicely centered (web-ms-print-gallery baseline 4.26m)
+  const focusDist = Math.max(3.95, Math.min(4.85, Math.max(4.15, frameW * 1.85, frameH * 1.98)));
+  return { photoW, photoH, frameW, frameH, focusDist };
+}
+
+export function buildRingSlots(photos: PublicPhotoItem[]): { slots: CorridorSlot[]; stepAngle: number } {
+  const n = photos.length;
+  if (n === 0) return { slots: [], stepAngle: (Math.PI * 2) / 24 };
+
+  // Generous spacing (>= 4.1m arc) around 113m outer wall & 76.6m inner wall,
+  // while keeping seamless cycles for any photo count 1..18.
+  let outerCount: number;
+  if (n >= 13) {
+    outerCount = n; // 13..18 unique works spaced cleanly around the 113m outer curve
+  } else if (n >= 10) {
+    outerCount = n * 2; // 20..24 slots (2 full seamless cycles)
+  } else {
+    const cycles = Math.max(2, Math.round(22 / n));
+    outerCount = Math.min(27, cycles * n);
+  }
+
+  let innerCount: number;
+  if (n >= 11) {
+    innerCount = Math.min(18, n);
+  } else {
+    const cycles = Math.max(1, Math.round(15 / n));
+    innerCount = Math.min(18, Math.max(12, cycles * n));
+  }
+
+  const slots: CorridorSlot[] = [];
+  const makeSlot = (wall: "out" | "in", angle: number, photoIndex: number, idx: number): CorridorSlot => {
+    const photo = photos[photoIndex];
+    const m = computeFrameMetrics(photo);
+    // Inward clearance on outer concave wall so even widest landscape frames & shadows never clip cylinder
+    const rad = wall === "out" ? R_OUT - 0.075 : R_IN + 0.035;
+    const cx = Math.cos(angle) * rad;
+    const cz = Math.sin(angle) * rad;
+    const fwd: [number, number, number] =
+      wall === "out" ? [-Math.cos(angle), 0, -Math.sin(angle)] : [Math.cos(angle), 0, Math.sin(angle)];
+    const up: [number, number, number] = [0, 1, 0];
+    // right = up x fwd (verified viewer-right on both outer & inner curved walls)
+    const right: [number, number, number] = [
+      up[1] * fwd[2] - up[2] * fwd[1],
+      up[2] * fwd[0] - up[0] * fwd[2],
+      up[0] * fwd[1] - up[1] * fwd[0],
+    ];
+
+    return {
+      id: `${wall}-${idx}-${photo.rel}`,
+      wall,
+      angle,
+      photoIndex,
+      photo,
+      ...m,
+      center: [cx, PY, cz],
+      right,
+      up,
+      fwd,
+    };
+  };
+
+  for (let s = 0; s < outerCount; s++) {
+    const angle = (s * Math.PI * 2) / outerCount;
+    slots.push(makeSlot("out", angle, s % n, s));
+  }
+
+  const innerOffset = Math.floor(n / 2);
+  for (let k = 0; k < innerCount; k++) {
+    const angle = ((k + 0.5) * Math.PI * 2) / innerCount;
+    slots.push(makeSlot("in", angle, (k + innerOffset) % n, k));
+  }
+
+  return { slots, stepAngle: (Math.PI * 2) / outerCount };
+}
+
+// ---- Minimal 4x4 Column-Major Matrix Math (Zero Dependencies) ----
+
+function mat4Identity(): Float32Array {
+  const m = new Float32Array(16);
+  m[0] = 1;
+  m[5] = 1;
+  m[10] = 1;
+  m[15] = 1;
+  return m;
+}
+
+function mat4Perspective(fovRad: number, aspect: number, near: number, far: number): Float32Array {
+  const f = 1.0 / Math.tan(fovRad * 0.5);
+  const nf = 1 / (near - far);
+  const m = new Float32Array(16);
+  m[0] = f / Math.max(0.01, aspect);
+  m[5] = f;
+  m[10] = (far + near) * nf;
+  m[11] = -1;
+  m[14] = 2 * far * near * nf;
+  return m;
+}
+
+function mat4LookAt(
+  eye: [number, number, number],
+  target: [number, number, number],
+  up: [number, number, number],
+): Float32Array {
+  let zx = eye[0] - target[0];
+  let zy = eye[1] - target[1];
+  let zz = eye[2] - target[2];
+  let len = Math.hypot(zx, zy, zz) || 1;
+  zx /= len;
+  zy /= len;
+  zz /= len;
+
+  let xx = up[1] * zz - up[2] * zy;
+  let xy = up[2] * zx - up[0] * zz;
+  let xz = up[0] * zy - up[1] * zx;
+  len = Math.hypot(xx, xy, xz) || 1;
+  xx /= len;
+  xy /= len;
+  xz /= len;
+
+  const yx = zy * xz - zz * xy;
+  const yy = zz * xx - zx * xz;
+  const yz = zx * xy - zy * xx;
+
+  const m = new Float32Array(16);
+  m[0] = xx;
+  m[1] = yx;
+  m[2] = zx;
+  m[3] = 0;
+  m[4] = xy;
+  m[5] = yy;
+  m[6] = zy;
+  m[7] = 0;
+  m[8] = xz;
+  m[9] = yz;
+  m[10] = zz;
+  m[11] = 0;
+  m[12] = -(xx * eye[0] + xy * eye[1] + xz * eye[2]);
+  m[13] = -(yx * eye[0] + yy * eye[1] + yz * eye[2]);
+  m[14] = -(zx * eye[0] + zy * eye[1] + zz * eye[2]);
+  m[15] = 1;
+  return m;
+}
+
+function mat4Multiply(a: Float32Array, b: Float32Array): Float32Array {
+  const out = new Float32Array(16);
+  for (let c = 0; c < 4; c++) {
+    const b0 = b[c * 4];
+    const b1 = b[c * 4 + 1];
+    const b2 = b[c * 4 + 2];
+    const b3 = b[c * 4 + 3];
+    out[c * 4] = a[0] * b0 + a[4] * b1 + a[8] * b2 + a[12] * b3;
+    out[c * 4 + 1] = a[1] * b0 + a[5] * b1 + a[9] * b2 + a[13] * b3;
+    out[c * 4 + 2] = a[2] * b0 + a[6] * b1 + a[10] * b2 + a[14] * b3;
+    out[c * 4 + 3] = a[3] * b0 + a[7] * b1 + a[11] * b2 + a[15] * b3;
+  }
+  return out;
+}
+
+function mat4Invert(m: Float32Array): Float32Array | null {
+  const inv = new Float32Array(16);
+  const a00 = m[0], a01 = m[1], a02 = m[2], a03 = m[3];
+  const a10 = m[4], a11 = m[5], a12 = m[6], a13 = m[7];
+  const a20 = m[8], a21 = m[9], a22 = m[10], a23 = m[11];
+  const a30 = m[12], a31 = m[13], a32 = m[14], a33 = m[15];
+
+  const b00 = a00 * a11 - a01 * a10;
+  const b01 = a00 * a12 - a02 * a10;
+  const b02 = a00 * a13 - a03 * a10;
+  const b03 = a01 * a12 - a02 * a11;
+  const b04 = a01 * a13 - a03 * a11;
+  const b05 = a02 * a13 - a03 * a12;
+  const b06 = a20 * a31 - a21 * a30;
+  const b07 = a20 * a32 - a22 * a30;
+  const b08 = a20 * a33 - a23 * a30;
+  const b09 = a21 * a32 - a22 * a31;
+  const b10 = a21 * a33 - a23 * a31;
+  const b11 = a22 * a33 - a23 * a32;
+
+  let det = b00 * b11 - b01 * b10 + b02 * b09 + b03 * b08 - b04 * b07 + b05 * b06;
+  if (Math.abs(det) < 1e-8) return null;
+  det = 1 / det;
+
+  inv[0] = (a11 * b11 - a12 * b10 + a13 * b09) * det;
+  inv[1] = (a02 * b10 - a01 * b11 - a03 * b09) * det;
+  inv[2] = (a31 * b05 - a32 * b04 + a33 * b03) * det;
+  inv[3] = (a22 * b04 - a21 * b05 - a23 * b03) * det;
+  inv[4] = (a12 * b08 - a10 * b11 - a13 * b07) * det;
+  inv[5] = (a00 * b11 - a02 * b08 + a03 * b07) * det;
+  inv[6] = (a32 * b02 - a30 * b05 - a33 * b01) * det;
+  inv[7] = (a20 * b05 - a22 * b02 + a23 * b01) * det;
+  inv[8] = (a10 * b10 - a11 * b08 + a13 * b06) * det;
+  inv[9] = (a01 * b08 - a00 * b10 - a03 * b06) * det;
+  inv[10] = (a30 * b04 - a31 * b02 + a33 * b00) * det;
+  inv[11] = (a21 * b02 - a20 * b04 - a23 * b00) * det;
+  inv[12] = (a11 * b07 - a10 * b09 - a12 * b06) * det;
+  inv[13] = (a00 * b09 - a01 * b07 + a02 * b06) * det;
+  inv[14] = (a31 * b01 - a30 * b03 - a32 * b00) * det;
+  inv[15] = (a20 * b03 - a21 * b01 + a22 * b00) * det;
+  return inv;
+}
+
+function transformPoint4(m: Float32Array, x: number, y: number, z: number): [number, number, number, number] {
+  return [
+    m[0] * x + m[4] * y + m[8] * z + m[12],
+    m[1] * x + m[5] * y + m[9] * z + m[13],
+    m[2] * x + m[6] * y + m[10] * z + m[14],
+    m[3] * x + m[7] * y + m[11] * z + m[15],
+  ];
+}
+
+function makeBasisMatrix(
+  origin: [number, number, number],
+  right: [number, number, number],
+  up: [number, number, number],
+  fwd: [number, number, number],
+  sx = 1,
+  sy = 1,
+  sz = 1,
+): Float32Array {
+  const m = new Float32Array(16);
+  m[0] = right[0] * sx;
+  m[1] = right[1] * sx;
+  m[2] = right[2] * sx;
+  m[4] = up[0] * sy;
+  m[5] = up[1] * sy;
+  m[6] = up[2] * sy;
+  m[8] = fwd[0] * sz;
+  m[9] = fwd[1] * sz;
+  m[10] = fwd[2] * sz;
+  m[12] = origin[0];
+  m[13] = origin[1];
+  m[14] = origin[2];
+  m[15] = 1;
+  return m;
+}
+
+// ---- Procedural Canvas Texture Builders ----
+
+function makeVerticalGradientCanvas(stops: Array<[number, string]>): HTMLCanvasElement {
+  const c = document.createElement("canvas");
+  c.width = 4;
+  c.height = 512;
+  const g = c.getContext("2d")!;
+  const gr = g.createLinearGradient(0, 0, 0, 512);
+  for (const [o, col] of stops) gr.addColorStop(o, col);
+  g.fillStyle = gr;
+  g.fillRect(0, 0, 4, 512);
+  return c;
+}
+
+function makeFloorRadialCanvas(stops: Array<[number, string]>): HTMLCanvasElement {
+  const c = document.createElement("canvas");
+  c.width = 512;
+  c.height = 512;
+  const g = c.getContext("2d")!;
+  const gr = g.createRadialGradient(256, 256, 256 * (R_IN / R_OUT), 256, 256, 256);
+  for (const [o, col] of stops) gr.addColorStop(o, col);
+  g.fillStyle = gr;
+  g.fillRect(0, 0, 512, 512);
+  return c;
+}
+
+function makeRadialSoftCanvas(innerCol: string, outerCol: string, midStop: number): HTMLCanvasElement {
+  const c = document.createElement("canvas");
+  c.width = 128;
+  c.height = 128;
+  const g = c.getContext("2d")!;
+  const gr = g.createRadialGradient(64, 64, 64 * midStop, 64, 64, 64);
+  gr.addColorStop(0, innerCol);
+  gr.addColorStop(1, outerCol);
+  g.fillStyle = gr;
+  g.fillRect(0, 0, 128, 128);
+  return c;
+}
+
+function makePlaqueCanvas(photo: PublicPhotoItem, palette: ThemePalette): HTMLCanvasElement {
+  // Power-of-two 512x256 so WebGL1 mipmaps + anisotropic filtering keep oblique plaque text razor sharp
+  const c = document.createElement("canvas");
+  c.width = 512;
+  c.height = 256;
+  const g = c.getContext("2d")!;
+  g.clearRect(0, 0, 512, 256);
+
+  const title = photoDisplayTitle(photo);
+  const subParts: string[] = [];
+  if (photo.location_label) subParts.push(photo.location_label);
+  const dateStr = formatTakenDate(photo.taken_at ?? photo.modified_unix);
+  if (dateStr) subParts.push(dateStr);
+  const subLine = subParts.join(" · ") || photo.chapter || "Exhibition Print";
+
+  g.fillStyle = palette.plaqueTitle;
+  g.font = '600 44px "Songti SC","Noto Serif SC",Georgia,serif';
+  g.textBaseline = "alphabetic";
+  // Truncate long title gracefully
+  let drawTitle = title;
+  while (drawTitle.length > 2 && g.measureText(drawTitle).width > 474) {
+    drawTitle = drawTitle.slice(0, -2) + "…";
+  }
+  g.fillText(drawTitle, 14, 68);
+
+  g.fillStyle = palette.plaqueSub;
+  g.font = '28px ui-monospace,SFMono-Regular,Menlo,Consolas,monospace';
+  let drawSub = subLine;
+  while (drawSub.length > 2 && g.measureText(drawSub).width > 474) {
+    drawSub = drawSub.slice(0, -2) + "…";
+  }
+  g.fillText(drawSub, 14, 126);
+
+  if (photo.featured) {
+    g.fillStyle = palette.plaqueSub;
+    g.font = '24px "PingFang SC","Noto Sans SC",system-ui,sans-serif';
+    g.fillText("★ 精选作品", 14, 178);
+  }
+  return c;
+}
+
+function softPlaceholderRgb(photo: PublicPhotoItem, theme: GalleryThemeMode): [number, number, number] {
+  const rgb = hexToRgbTuple(photo.dominant_color);
+  const base: [number, number, number] = theme === "dark" ? [42, 38, 34] : [235, 224, 206];
+  if (!rgb) return [base[0] / 255, base[1] / 255, base[2] / 255];
+  // Gently mix photo dominant color into archival paper base so placeholders feel cohesive
+  const mix = theme === "dark" ? 0.34 : 0.28;
+  return [
+    (base[0] * (1 - mix) + rgb[0] * mix) / 255,
+    (base[1] * (1 - mix) + rgb[1] * mix) / 255,
+    (base[2] * (1 - mix) + rgb[2] * mix) / 255,
+  ];
+}
+
+// ---- Geometry Builders (interleaved [x, y, z, u, v]) ----
+
+function buildCylinderMesh(radius: number, height: number, segs: number, inward: boolean): {
+  verts: Float32Array;
+  indices: Uint16Array;
+} {
+  const verts = new Float32Array((segs + 1) * 2 * 5);
+  const indices = new Uint16Array(segs * 6);
+  let vi = 0;
+  for (let i = 0; i <= segs; i++) {
+    const u = i / segs;
+    const a = u * Math.PI * 2;
+    const x = Math.cos(a) * radius;
+    const z = Math.sin(a) * radius;
+    // top vertex (v = 0)
+    verts[vi++] = x;
+    verts[vi++] = height;
+    verts[vi++] = z;
+    verts[vi++] = u;
+    verts[vi++] = 0;
+    // bottom vertex (v = 1)
+    verts[vi++] = x;
+    verts[vi++] = 0;
+    verts[vi++] = z;
+    verts[vi++] = u;
+    verts[vi++] = 1;
+  }
+  let ii = 0;
+  for (let i = 0; i < segs; i++) {
+    const a = i * 2;
+    const b = a + 1;
+    const c = a + 2;
+    const d = a + 3;
+    if (inward) {
+      indices[ii++] = a;
+      indices[ii++] = c;
+      indices[ii++] = b;
+      indices[ii++] = b;
+      indices[ii++] = c;
+      indices[ii++] = d;
+    } else {
+      indices[ii++] = a;
+      indices[ii++] = b;
+      indices[ii++] = c;
+      indices[ii++] = b;
+      indices[ii++] = d;
+      indices[ii++] = c;
+    }
+  }
+  return { verts, indices };
+}
+
+function buildAnnulusMesh(rIn: number, rOut: number, y: number, segs: number, faceUp: boolean): {
+  verts: Float32Array;
+  indices: Uint16Array;
+} {
+  const verts = new Float32Array((segs + 1) * 2 * 5);
+  const indices = new Uint16Array(segs * 6);
+  let vi = 0;
+  for (let i = 0; i <= segs; i++) {
+    const a = (i / segs) * Math.PI * 2;
+    const ca = Math.cos(a);
+    const sa = Math.sin(a);
+    // inner ring vertex
+    const ix = ca * rIn;
+    const iz = sa * rIn;
+    verts[vi++] = ix;
+    verts[vi++] = y;
+    verts[vi++] = iz;
+    verts[vi++] = (ix / rOut) * 0.5 + 0.5;
+    verts[vi++] = (iz / rOut) * 0.5 + 0.5;
+    // outer ring vertex
+    const ox = ca * rOut;
+    const oz = sa * rOut;
+    verts[vi++] = ox;
+    verts[vi++] = y;
+    verts[vi++] = oz;
+    verts[vi++] = (ox / rOut) * 0.5 + 0.5;
+    verts[vi++] = (oz / rOut) * 0.5 + 0.5;
+  }
+  let ii = 0;
+  for (let i = 0; i < segs; i++) {
+    const a = i * 2;
+    const b = a + 1;
+    const c = a + 2;
+    const d = a + 3;
+    if (faceUp) {
+      indices[ii++] = a;
+      indices[ii++] = c;
+      indices[ii++] = b;
+      indices[ii++] = b;
+      indices[ii++] = c;
+      indices[ii++] = d;
+    } else {
+      indices[ii++] = a;
+      indices[ii++] = b;
+      indices[ii++] = c;
+      indices[ii++] = b;
+      indices[ii++] = d;
+      indices[ii++] = c;
+    }
+  }
+  return { verts, indices };
+}
+
+function buildCurvedHalosMesh(slots: CorridorSlot[]): { verts: Float32Array; indices: Uint16Array } {
+  const segs = 6;
+  const vertsPerSlot = (segs + 1) * 2;
+  const idxPerSlot = segs * 6;
+  const verts = new Float32Array(slots.length * vertsPerSlot * 5);
+  const indices = new Uint16Array(slots.length * idxPerSlot);
+  let vi = 0;
+  let ii = 0;
+
+  for (let sIdx = 0; sIdx < slots.length; sIdx++) {
+    const s = slots[sIdx];
+    const baseVertex = sIdx * vertsPerSlot;
+    const rad = s.wall === "out" ? R_OUT - 0.015 : R_IN + 0.015;
+    const arcW = s.frameW * 2.15;
+    const halfAng = (arcW * 0.5) / rad;
+    const halfH = s.frameH * 0.92;
+    const yTop = PY + 0.06 + halfH;
+    const yBot = PY + 0.06 - halfH;
+
+    for (let i = 0; i <= segs; i++) {
+      const u = i / segs;
+      const a = s.angle + (u - 0.5) * 2 * halfAng;
+      const x = Math.cos(a) * rad;
+      const z = Math.sin(a) * rad;
+      verts[vi++] = x;
+      verts[vi++] = yTop;
+      verts[vi++] = z;
+      verts[vi++] = u;
+      verts[vi++] = 0;
+
+      verts[vi++] = x;
+      verts[vi++] = yBot;
+      verts[vi++] = z;
+      verts[vi++] = u;
+      verts[vi++] = 1;
+    }
+
+    for (let i = 0; i < segs; i++) {
+      const a = baseVertex + i * 2;
+      const b = a + 1;
+      const c = a + 2;
+      const d = a + 3;
+      indices[ii++] = a;
+      indices[ii++] = c;
+      indices[ii++] = b;
+      indices[ii++] = b;
+      indices[ii++] = c;
+      indices[ii++] = d;
+    }
+  }
+  return { verts, indices };
+}
+
+function buildUnitQuadMesh(): { verts: Float32Array; indices: Uint16Array } {
+  // Centered unit quad on XY plane facing +Z, UV (0,0) top-left -> (1,1) bottom-right
+  const verts = new Float32Array([
+    -0.5, 0.5, 0, 0, 0,
+    0.5, 0.5, 0, 1, 0,
+    0.5, -0.5, 0, 1, 1,
+    -0.5, -0.5, 0, 0, 1,
+  ]);
+  const indices = new Uint16Array([0, 3, 1, 1, 3, 2]);
+  return { verts, indices };
+}
+
+function buildFrameSidesMesh(): { verts: Float32Array; indices: Uint16Array } {
+  // 4 side bevel quads of a unit box spanning x:[-0.5,0.5], y:[-0.5,0.5], z:[0,1]
+  const verts = new Float32Array([
+    // Right (+X)
+    0.5, 0.5, 1, 0, 0, 0.5, 0.5, 0, 1, 0, 0.5, -0.5, 0, 1, 1, 0.5, -0.5, 1, 0, 1,
+    // Left (-X)
+    -0.5, 0.5, 0, 0, 0, -0.5, 0.5, 1, 1, 0, -0.5, -0.5, 1, 1, 1, -0.5, -0.5, 0, 0, 1,
+    // Top (+Y)
+    -0.5, 0.5, 0, 0, 0, 0.5, 0.5, 0, 1, 0, 0.5, 0.5, 1, 1, 1, -0.5, 0.5, 1, 0, 1,
+    // Bottom (-Y)
+    -0.5, -0.5, 1, 0, 0, 0.5, -0.5, 1, 1, 0, 0.5, -0.5, 0, 1, 1, -0.5, -0.5, 0, 0, 1,
+  ]);
+  const indices = new Uint16Array([
+    0, 3, 1, 1, 3, 2,
+    4, 7, 5, 5, 7, 6,
+    8, 11, 9, 9, 11, 10,
+    12, 15, 13, 13, 15, 14,
+  ]);
+  return { verts, indices };
+}
+
+// ---- WebGL1 Shader Source ----
+
+const VERT_SRC = `
+attribute vec3 aPos;
+attribute vec2 aUv;
+uniform mat4 uMvp;
+uniform mat4 uModel;
+uniform vec3 uCamPos;
+varying vec2 vUv;
+varying float vDist;
+void main() {
+  vec4 wp = uModel * vec4(aPos, 1.0);
+  vUv = aUv;
+  vDist = distance(wp.xyz, uCamPos);
+  gl_Position = uMvp * vec4(aPos, 1.0);
+}
+`;
+
+const FRAG_SRC = `
+precision mediump float;
+uniform sampler2D uTex;
+uniform float uUseTex;
+uniform vec4 uColor;
+uniform vec3 uPlaceholder;
+uniform float uFade;
+uniform vec3 uFogColor;
+uniform float uFogNear;
+uniform float uFogFar;
+varying vec2 vUv;
+varying float vDist;
+void main() {
+  vec4 base;
+  if (uUseTex > 0.5) {
+    vec4 tex = texture2D(uTex, vUv);
+    if (uFade < 0.999) {
+      base = vec4(mix(uPlaceholder, tex.rgb, uFade) * uColor.rgb, uColor.a);
+    } else {
+      base = tex * uColor;
+    }
+  } else {
+    base = uColor;
+  }
+  if (base.a < 0.004) discard;
+  float fog = clamp((vDist - uFogNear) / max(0.001, uFogFar - uFogNear), 0.0, 1.0);
+  vec3 rgb = mix(base.rgb, uFogColor, fog);
+  float alpha = base.a * (1.0 - fog * (1.0 - step(0.99, base.a)));
+  gl_FragColor = vec4(rgb, alpha);
+}
+`;
+
+function compileShader(gl: WebGLRenderingContext, type: number, src: string): WebGLShader {
+  const s = gl.createShader(type);
+  if (!s) throw new Error("Failed to create WebGL shader");
+  gl.shaderSource(s, src);
+  gl.compileShader(s);
+  if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) {
+    const info = gl.getShaderInfoLog(s) || "shader compile error";
+    gl.deleteShader(s);
+    throw new Error(info);
+  }
+  return s;
+}
+
+// ---- Ray vs Inner Cylinder Occlusion Check ----
+
+function rayHitsInnerCylinderCloserThan(
+  ro: [number, number, number],
+  rd: [number, number, number],
+  maxT: number,
+): boolean {
+  const a = rd[0] * rd[0] + rd[2] * rd[2];
+  if (a < 1e-8) return false;
+  const b = 2 * (ro[0] * rd[0] + ro[2] * rd[2]);
+  const c = ro[0] * ro[0] + ro[2] * ro[2] - (R_IN - 0.02) * (R_IN - 0.02);
+  const disc = b * b - 4 * a * c;
+  if (disc < 0) return false;
+  const sq = Math.sqrt(disc);
+  const t1 = (-b - sq) / (2 * a);
+  const t2 = (-b + sq) / (2 * a);
+  const hitT = t1 > 0.05 ? t1 : t2 > 0.05 ? t2 : -1;
+  if (hitT < 0 || hitT >= maxT - 0.08) return false;
+  const hy = ro[1] + rd[1] * hitT;
+  return hy >= -0.05 && hy <= H_WALL + 0.05;
+}
+
+// ---- Native WebGL1 Engine Implementation ----
+
+export interface CorridorEngineOptions {
+  container: HTMLElement;
+  photos: PublicPhotoItem[];
+  theme: GalleryThemeMode;
+  resolveUrl: (raw: string | null | undefined) => string;
+  onContextLost?: () => void;
+  forceFallback2D?: boolean;
+}
+
+interface GPUMesh {
+  vbo: WebGLBuffer;
+  ibo: WebGLBuffer;
+  count: number;
+}
+
+interface PhotoTexSlot {
+  tex: WebGLTexture;
+  loadedAt: number; // performance.now() when loaded, 0 if placeholder only
+  tier: "none" | "sm" | "lg";
+  upgrading: boolean;
+  failed: boolean;
+  placeholder: [number, number, number];
+}
+
+export function createCorridorEngine(opts: CorridorEngineOptions): CorridorEngine {
+  if (!opts.forceFallback2D) {
+    try {
+      return createWebGLEngine(opts);
+    } catch {
+      // Gracefully fall back to 2D Canvas curved corridor
+    }
+  }
+  return createFallback2DEngine(opts);
+}
+
+function createWebGLEngine(opts: CorridorEngineOptions): CorridorEngine {
+  const { container, photos, resolveUrl } = opts;
+  const canvas = document.createElement("canvas");
+  canvas.className = "dh-cor-canvas";
+  canvas.setAttribute("data-corridor-canvas", "webgl");
+
+  const gl =
+    (canvas.getContext("webgl", {
+      antialias: true,
+      alpha: false,
+      powerPreference: "high-performance",
+      preserveDrawingBuffer: false,
+    }) as WebGLRenderingContext | null) ||
+    (canvas.getContext("experimental-webgl", {
+      antialias: true,
+      alpha: false,
+    }) as WebGLRenderingContext | null);
+
+  if (!gl) {
+    throw new Error("WebGL unavailable");
+  }
+
+  _activeWebGLContexts += 1;
+  _totalWebGLCreated += 1;
+  container.prepend(canvas);
+
+  let disposed = false;
+  let theme: GalleryThemeMode = opts.theme;
+  let palette = getPalette(theme);
+  const photoList = photos.slice();
+  const { slots, stepAngle } = buildRingSlots(photoList);
+
+  const trackedTextures = new Set<WebGLTexture>();
+  const trackedBuffers = new Set<WebGLBuffer>();
+  let texturesCreated = 0;
+
+  const anisoExt =
+    gl.getExtension("EXT_texture_filter_anisotropic") ||
+    gl.getExtension("MOZ_EXT_texture_filter_anisotropic") ||
+    gl.getExtension("WEBKIT_EXT_texture_filter_anisotropic");
+  const maxAniso = anisoExt ? Math.min(8, gl.getParameter(anisoExt.MAX_TEXTURE_MAX_ANISOTROPY_EXT) || 4) : 1;
+
+  // Compile unified program
+  const vs = compileShader(gl, gl.VERTEX_SHADER, VERT_SRC);
+  const fs = compileShader(gl, gl.FRAGMENT_SHADER, FRAG_SRC);
+  const prog = gl.createProgram();
+  if (!prog) {
+    gl.deleteShader(vs);
+    gl.deleteShader(fs);
+    throw new Error("Failed to create WebGL program");
+  }
+  gl.attachShader(prog, vs);
+  gl.attachShader(prog, fs);
+  gl.linkProgram(prog);
+  gl.deleteShader(vs);
+  gl.deleteShader(fs);
+  if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) {
+    const info = gl.getProgramInfoLog(prog) || "program link error";
+    gl.deleteProgram(prog);
+    throw new Error(info);
+  }
+
+  const aPos = gl.getAttribLocation(prog, "aPos");
+  const aUv = gl.getAttribLocation(prog, "aUv");
+  const uMvp = gl.getUniformLocation(prog, "uMvp");
+  const uModel = gl.getUniformLocation(prog, "uModel");
+  const uCamPos = gl.getUniformLocation(prog, "uCamPos");
+  const uTex = gl.getUniformLocation(prog, "uTex");
+  const uUseTex = gl.getUniformLocation(prog, "uUseTex");
+  const uColor = gl.getUniformLocation(prog, "uColor");
+  const uPlaceholder = gl.getUniformLocation(prog, "uPlaceholder");
+  const uFade = gl.getUniformLocation(prog, "uFade");
+  const uFogColor = gl.getUniformLocation(prog, "uFogColor");
+  const uFogNear = gl.getUniformLocation(prog, "uFogNear");
+  const uFogFar = gl.getUniformLocation(prog, "uFogFar");
+
+  function uploadMesh(data: { verts: Float32Array; indices: Uint16Array }): GPUMesh {
+    const vbo = gl!.createBuffer()!;
+    const ibo = gl!.createBuffer()!;
+    trackedBuffers.add(vbo);
+    trackedBuffers.add(ibo);
+    gl!.bindBuffer(gl!.ARRAY_BUFFER, vbo);
+    gl!.bufferData(gl!.ARRAY_BUFFER, data.verts, gl!.STATIC_DRAW);
+    gl!.bindBuffer(gl!.ELEMENT_ARRAY_BUFFER, ibo);
+    gl!.bufferData(gl!.ELEMENT_ARRAY_BUFFER, data.indices, gl!.STATIC_DRAW);
+    return { vbo, ibo, count: data.indices.length };
+  }
+
+  function createTexFromSource(
+    source: HTMLCanvasElement | Uint8Array,
+    optsTex: { mipmap?: boolean; clamp?: boolean; width?: number; height?: number } = {},
+  ): WebGLTexture {
+    const tex = gl!.createTexture()!;
+    trackedTextures.add(tex);
+    texturesCreated += 1;
+    gl!.bindTexture(gl!.TEXTURE_2D, tex);
+    gl!.pixelStorei(gl!.UNPACK_FLIP_Y_WEBGL, 0);
+    if (source instanceof Uint8Array) {
+      gl!.texImage2D(
+        gl!.TEXTURE_2D,
+        0,
+        gl!.RGBA,
+        optsTex.width ?? 1,
+        optsTex.height ?? 1,
+        0,
+        gl!.RGBA,
+        gl!.UNSIGNED_BYTE,
+        source,
+      );
+    } else {
+      gl!.texImage2D(gl!.TEXTURE_2D, 0, gl!.RGBA, gl!.RGBA, gl!.UNSIGNED_BYTE, source);
+    }
+    const wrap = optsTex.clamp === false ? gl!.REPEAT : gl!.CLAMP_TO_EDGE;
+    gl!.texParameteri(gl!.TEXTURE_2D, gl!.TEXTURE_WRAP_S, wrap);
+    gl!.texParameteri(gl!.TEXTURE_2D, gl!.TEXTURE_WRAP_T, wrap);
+    if (optsTex.mipmap) {
+      gl!.generateMipmap(gl!.TEXTURE_2D);
+      gl!.texParameteri(gl!.TEXTURE_2D, gl!.TEXTURE_MIN_FILTER, gl!.LINEAR_MIPMAP_LINEAR);
+      gl!.texParameteri(gl!.TEXTURE_2D, gl!.TEXTURE_MAG_FILTER, gl!.LINEAR);
+      if (anisoExt) {
+        gl!.texParameterf(gl!.TEXTURE_2D, anisoExt.TEXTURE_MAX_ANISOTROPY_EXT, maxAniso);
+      }
+    } else {
+      gl!.texParameteri(gl!.TEXTURE_2D, gl!.TEXTURE_MIN_FILTER, gl!.LINEAR);
+      gl!.texParameteri(gl!.TEXTURE_2D, gl!.TEXTURE_MAG_FILTER, gl!.LINEAR);
+    }
+    return tex;
+  }
+
+  function replaceTexCanvas(tex: WebGLTexture, source: HTMLCanvasElement, mipmap = false) {
+    if (disposed) return;
+    gl!.bindTexture(gl!.TEXTURE_2D, tex);
+    gl!.texImage2D(gl!.TEXTURE_2D, 0, gl!.RGBA, gl!.RGBA, gl!.UNSIGNED_BYTE, source);
+    if (mipmap) {
+      gl!.generateMipmap(gl!.TEXTURE_2D);
+      gl!.texParameteri(gl!.TEXTURE_2D, gl!.TEXTURE_MIN_FILTER, gl!.LINEAR_MIPMAP_LINEAR);
+      if (anisoExt) {
+        gl!.texParameterf(gl!.TEXTURE_2D, anisoExt.TEXTURE_MAX_ANISOTROPY_EXT, maxAniso);
+      }
+    }
+  }
+
+  // Static architectural geometry
+  const outerWallMesh = uploadMesh(buildCylinderMesh(R_OUT, H_WALL, 128, true));
+  const innerWallMesh = uploadMesh(buildCylinderMesh(R_IN, H_WALL, 96, false));
+  const floorMesh = uploadMesh(buildAnnulusMesh(R_IN - 0.1, R_OUT + 0.1, 0, 128, true));
+  const ceilingMesh = uploadMesh(buildAnnulusMesh(R_IN - 0.1, R_OUT + 0.1, H_WALL, 128, false));
+  const curvedHalosMesh = uploadMesh(buildCurvedHalosMesh(slots));
+  const quadMesh = uploadMesh(buildUnitQuadMesh());
+  const frameSidesMesh = uploadMesh(buildFrameSidesMesh());
+
+  // Theme-reactive architectural & effect textures
+  const outerWallTex = createTexFromSource(makeVerticalGradientCanvas(palette.outerStops));
+  const innerWallTex = createTexFromSource(makeVerticalGradientCanvas(palette.innerStops));
+  const floorTex = createTexFromSource(makeFloorRadialCanvas(palette.floorStops));
+  const haloTex = createTexFromSource(makeRadialSoftCanvas(palette.haloInner, palette.haloOuter, 0.34));
+  const shadowTex = createTexFromSource(makeRadialSoftCanvas(palette.shadowInner, palette.shadowOuter, 0.24));
+
+  // Per-unique-photo textures (shared across repeated slots so GPU memory stays bounded to <= 18 textures)
+  const photoTexSlots: PhotoTexSlot[] = photoList.map((p) => {
+    const ph = softPlaceholderRgb(p, theme);
+    const seed = new Uint8Array([
+      Math.round(ph[0] * 255),
+      Math.round(ph[1] * 255),
+      Math.round(ph[2] * 255),
+      255,
+    ]);
+    return {
+      tex: createTexFromSource(seed, { width: 1, height: 1 }),
+      loadedAt: 0,
+      tier: "none",
+      upgrading: false,
+      failed: false,
+      placeholder: ph,
+    };
+  });
+
+  const plaqueTexs: WebGLTexture[] = photoList.map((p) =>
+    createTexFromSource(makePlaqueCanvas(p, palette), { mipmap: true }),
+  );
+
+  // Reusable power-of-two offscreen canvas for mipmapped crisp oblique textures
+  const uploadCanvas = document.createElement("canvas");
+  const uploadCtx = uploadCanvas.getContext("2d")!;
+  const activeImages = new Set<HTMLImageElement>();
+
+  function loadPhotoTexture(idx: number, tier: "sm" | "lg") {
+    const entry = photoTexSlots[idx];
+    const photo = photoList[idx];
+    if (!entry || !photo || disposed) return;
+    if (tier === "sm" && entry.tier !== "none") return;
+    if (tier === "lg" && (entry.tier === "lg" || entry.upgrading)) return;
+
+    const rawUrl = tier === "lg" ? photo.thumb_lg_url || photo.thumb_sm_url : photo.thumb_sm_url;
+    const url = resolveUrl(rawUrl);
+    if (!url) return;
+
+    if (tier === "lg") entry.upgrading = true;
+
+    const img = new Image();
+    img.crossOrigin = "anonymous";
+    img.decoding = "async";
+    activeImages.add(img);
+
+    img.onload = () => {
+      activeImages.delete(img);
+      if (disposed) return;
+      // Render into POT canvas (512 for sm, 1024 for lg) so WebGL1 mipmaps + anisotropy work cleanly!
+      const dim = tier === "lg" ? 1024 : 512;
+      uploadCanvas.width = dim;
+      uploadCanvas.height = dim;
+      uploadCtx.clearRect(0, 0, dim, dim);
+      uploadCtx.drawImage(img, 0, 0, dim, dim);
+      replaceTexCanvas(entry.tex, uploadCanvas, true);
+      if (entry.tier === "none") {
+        entry.loadedAt = performance.now();
+      }
+      entry.tier = tier;
+      entry.upgrading = false;
+      entry.failed = false;
+    };
+
+    img.onerror = () => {
+      activeImages.delete(img);
+      if (disposed) return;
+      entry.upgrading = false;
+      if (entry.tier === "none") entry.failed = true;
+    };
+
+    img.src = url;
+  }
+
+  // Kick off lightweight `thumb_sm_url` loads for the ring
+  for (let i = 0; i < photoList.length; i++) {
+    loadPhotoTexture(i, "sm");
+  }
+
+  // Precompute static model matrices per slot to avoid per-frame allocations
+  interface SlotMatrices {
+    shadow: Float32Array;
+    frameSides: Float32Array;
+    frameFront: Float32Array;
+    mat: Float32Array;
+    photo: Float32Array;
+    plaque: Float32Array;
+  }
+
+  const slotMatrices: SlotMatrices[] = slots.map((s) => {
+    const offset = (dr: number, du: number, df: number): [number, number, number] => [
+      s.center[0] + s.right[0] * dr + s.up[0] * du + s.fwd[0] * df,
+      s.center[1] + s.right[1] * dr + s.up[1] * du + s.fwd[1] * df,
+      s.center[2] + s.right[2] * dr + s.up[2] * du + s.fwd[2] * df,
+    ];
+    const plaqueW = 0.98;
+    const plaqueH = plaqueW * (256 / 512);
+    return {
+      shadow: makeBasisMatrix(offset(0.055, -0.065, 0.014), s.right, s.up, s.fwd, s.frameW * 1.18, s.frameH * 1.14, 1),
+      frameSides: makeBasisMatrix(offset(0, 0, 0.02), s.right, s.up, s.fwd, s.frameW, s.frameH, 0.058),
+      frameFront: makeBasisMatrix(offset(0, 0, 0.078), s.right, s.up, s.fwd, s.frameW, s.frameH, 1),
+      mat: makeBasisMatrix(offset(0, 0, 0.081), s.right, s.up, s.fwd, s.frameW - 0.09, s.frameH - 0.09, 1),
+      photo: makeBasisMatrix(offset(0, 0, 0.084), s.right, s.up, s.fwd, s.photoW, s.photoH, 1),
+      plaque: makeBasisMatrix(
+        offset(-s.frameW * 0.5 + plaqueW * 0.48, -s.frameH * 0.5 - 0.3, 0.022),
+        s.right,
+        s.up,
+        s.fwd,
+        plaqueW,
+        plaqueH,
+        1,
+      ),
+    };
+  });
+
+  const identity = mat4Identity();
+  let viewProj = mat4Identity();
+  let invViewProj: Float32Array | null = mat4Identity();
+  let proj = mat4Identity();
+  let lastCamPos: [number, number, number] = [0, WALK_POSE.y, 0];
+
+  function resize() {
+    if (disposed) return;
+    const w = Math.max(1, container.clientWidth || 640);
+    const h = Math.max(1, container.clientHeight || 400);
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    canvas.width = Math.round(w * dpr);
+    canvas.height = Math.round(h * dpr);
+    gl!.viewport(0, 0, canvas.width, canvas.height);
+    const fovDeg = w >= h ? 56 : 70;
+    proj = mat4Perspective((fovDeg * Math.PI) / 180, w / h, 0.05, 100);
+  }
+  resize();
+
+  function setTheme(next: GalleryThemeMode) {
+    if (disposed || next === theme) return;
+    theme = next;
+    palette = getPalette(theme);
+    replaceTexCanvas(outerWallTex, makeVerticalGradientCanvas(palette.outerStops));
+    replaceTexCanvas(innerWallTex, makeVerticalGradientCanvas(palette.innerStops));
+    replaceTexCanvas(floorTex, makeFloorRadialCanvas(palette.floorStops));
+    replaceTexCanvas(haloTex, makeRadialSoftCanvas(palette.haloInner, palette.haloOuter, 0.34));
+    replaceTexCanvas(shadowTex, makeRadialSoftCanvas(palette.shadowInner, palette.shadowOuter, 0.24));
+    for (let i = 0; i < photoList.length; i++) {
+      photoTexSlots[i].placeholder = softPlaceholderRgb(photoList[i], theme);
+      replaceTexCanvas(plaqueTexs[i], makePlaqueCanvas(photoList[i], palette), true);
+    }
+  }
+
+  function updatePhotoMeta(photoIndex: number, photo: PublicPhotoItem) {
+    if (disposed || photoIndex < 0 || photoIndex >= photoList.length) return;
+    photoList[photoIndex] = photo;
+    for (const s of slots) {
+      if (s.photoIndex === photoIndex) s.photo = photo;
+    }
+    replaceTexCanvas(plaqueTexs[photoIndex], makePlaqueCanvas(photo, palette), true);
+  }
+
+  function bindMesh(m: GPUMesh) {
+    gl!.bindBuffer(gl!.ARRAY_BUFFER, m.vbo);
+    gl!.enableVertexAttribArray(aPos);
+    gl!.vertexAttribPointer(aPos, 3, gl!.FLOAT, false, 20, 0);
+    gl!.enableVertexAttribArray(aUv);
+    gl!.vertexAttribPointer(aUv, 2, gl!.FLOAT, false, 20, 12);
+    gl!.bindBuffer(gl!.ELEMENT_ARRAY_BUFFER, m.ibo);
+  }
+
+  function drawMesh(
+    mesh: GPUMesh,
+    model: Float32Array,
+    tex: WebGLTexture | null,
+    color: [number, number, number, number],
+    placeholder: [number, number, number] = [0.9, 0.86, 0.8],
+    fade = 1,
+  ) {
+    const mvp = model === identity ? viewProj : mat4Multiply(viewProj, model);
+    gl!.uniformMatrix4fv(uMvp, false, mvp);
+    gl!.uniformMatrix4fv(uModel, false, model);
+    gl!.uniform4f(uColor, color[0], color[1], color[2], color[3]);
+    gl!.uniform3f(uPlaceholder, placeholder[0], placeholder[1], placeholder[2]);
+    gl!.uniform1f(uFade, fade);
+    if (tex) {
+      gl!.uniform1f(uUseTex, 1.0);
+      gl!.activeTexture(gl!.TEXTURE0);
+      gl!.bindTexture(gl!.TEXTURE_2D, tex);
+      gl!.uniform1i(uTex, 0);
+    } else {
+      gl!.uniform1f(uUseTex, 0.0);
+    }
+    gl!.drawElements(gl!.TRIANGLES, mesh.count, gl!.UNSIGNED_SHORT, 0);
+  }
+
+  const handleContextLost = (e: Event) => {
+    e.preventDefault();
+    if (disposed) return;
+    opts.onContextLost?.();
+  };
+  canvas.addEventListener("webglcontextlost", handleContextLost, false);
+
+  function render(cam: CorridorCamera, _tSec: number, floatY: number) {
+    if (disposed || gl!.isContextLost()) return;
+    const now = performance.now();
+
+    const cx = cam.r * Math.cos(cam.th);
+    const cy = cam.y + floatY;
+    const cz = cam.r * Math.sin(cam.th);
+    const tx = Math.sin(cam.th);
+    const tz = -Math.cos(cam.th);
+    const nx = Math.cos(cam.th);
+    const nz = Math.sin(cam.th);
+    const dx = Math.cos(cam.yaw) * tx + Math.sin(cam.yaw) * nx;
+    const dz = Math.cos(cam.yaw) * tz + Math.sin(cam.yaw) * nz;
+
+    lastCamPos = [cx, cy, cz];
+    const view = mat4LookAt(lastCamPos, [cx + dx, cy + cam.pitch, cz + dz], [0, 1, 0]);
+    viewProj = mat4Multiply(proj, view);
+    invViewProj = mat4Invert(viewProj);
+
+    const bg = palette.bgRgb;
+    gl!.clearColor(bg[0], bg[1], bg[2], 1);
+    gl!.clear(gl!.COLOR_BUFFER_BIT | gl!.DEPTH_BUFFER_BIT);
+    gl!.enable(gl!.DEPTH_TEST);
+    gl!.depthFunc(gl!.LEQUAL);
+    gl!.depthMask(true);
+    gl!.disable(gl!.BLEND);
+    gl!.disable(gl!.CULL_FACE);
+
+    gl!.useProgram(prog);
+    gl!.uniform3f(uCamPos, cx, cy, cz);
+    gl!.uniform3f(uFogColor, bg[0], bg[1], bg[2]);
+    gl!.uniform1f(uFogNear, palette.fogNear);
+    gl!.uniform1f(uFogFar, palette.fogFar);
+
+    const white: [number, number, number, number] = [1, 1, 1, 1];
+
+    // 1. Opaque architectural shell
+    bindMesh(outerWallMesh);
+    drawMesh(outerWallMesh, identity, outerWallTex, white);
+
+    bindMesh(innerWallMesh);
+    drawMesh(innerWallMesh, identity, innerWallTex, white);
+
+    bindMesh(floorMesh);
+    drawMesh(floorMesh, identity, floorTex, white);
+
+    bindMesh(ceilingMesh);
+    drawMesh(ceilingMesh, identity, null, [palette.ceilingHex[0], palette.ceilingHex[1], palette.ceilingHex[2], 1]);
+
+    // 2. Opaque artwork frames, mats, and photographs
+    const ff = palette.frameFront;
+    const fsCol = palette.frameSide;
+    const mc = palette.matColor;
+
+    bindMesh(frameSidesMesh);
+    for (let i = 0; i < slots.length; i++) {
+      drawMesh(frameSidesMesh, slotMatrices[i].frameSides, null, [fsCol[0], fsCol[1], fsCol[2], 1]);
+    }
+
+    bindMesh(quadMesh);
+    for (let i = 0; i < slots.length; i++) {
+      const m = slotMatrices[i];
+      drawMesh(quadMesh, m.frameFront, null, [ff[0], ff[1], ff[2], 1]);
+      drawMesh(quadMesh, m.mat, null, [mc[0], mc[1], mc[2], 1]);
+      const entry = photoTexSlots[slots[i].photoIndex];
+      const fade = entry.loadedAt > 0 ? Math.min(1, (now - entry.loadedAt) / 280) : 0;
+      drawMesh(quadMesh, m.photo, entry.tex, white, entry.placeholder, fade);
+    }
+
+    // 3. Transparent wall halos (curved flush against cylinder), contact shadows, and wall plaques
+    gl!.enable(gl!.BLEND);
+    gl!.blendFunc(gl!.SRC_ALPHA, gl!.ONE_MINUS_SRC_ALPHA);
+    gl!.depthMask(false);
+
+    if (curvedHalosMesh.count > 0) {
+      bindMesh(curvedHalosMesh);
+      drawMesh(curvedHalosMesh, identity, haloTex, white);
+    }
+
+    bindMesh(quadMesh);
+    for (let i = 0; i < slots.length; i++) {
+      const m = slotMatrices[i];
+      drawMesh(quadMesh, m.shadow, shadowTex, white);
+      drawMesh(quadMesh, m.plaque, plaqueTexs[slots[i].photoIndex], white);
+    }
+
+    gl!.depthMask(true);
+    gl!.disable(gl!.BLEND);
+  }
+
+  function pick(clientX: number, clientY: number): CorridorSlot | null {
+    if (disposed || !invViewProj) return null;
+    const rect = container.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return null;
+    const nx = ((clientX - rect.left) / rect.width) * 2 - 1;
+    const ny = -((clientY - rect.top) / rect.height) * 2 + 1;
+
+    const pNear = transformPoint4(invViewProj, nx, ny, -1);
+    const pFar = transformPoint4(invViewProj, nx, ny, 1);
+    if (Math.abs(pNear[3]) < 1e-6 || Math.abs(pFar[3]) < 1e-6) return null;
+
+    const ro: [number, number, number] = [pNear[0] / pNear[3], pNear[1] / pNear[3], pNear[2] / pNear[3]];
+    const farPt: [number, number, number] = [pFar[0] / pFar[3], pFar[1] / pFar[3], pFar[2] / pFar[3]];
+    let rdx = farPt[0] - ro[0];
+    let rdy = farPt[1] - ro[1];
+    let rdz = farPt[2] - ro[2];
+    const rlen = Math.hypot(rdx, rdy, rdz) || 1;
+    rdx /= rlen;
+    rdy /= rlen;
+    rdz /= rlen;
+    const rd: [number, number, number] = [rdx, rdy, rdz];
+
+    let bestSlot: CorridorSlot | null = null;
+    let bestT = 38;
+
+    for (const s of slots) {
+      const denom = rd[0] * s.fwd[0] + rd[1] * s.fwd[1] + rd[2] * s.fwd[2];
+      // Require ray to hit front face of painting
+      if (denom >= -0.06) continue;
+      const ox = s.center[0] + s.fwd[0] * 0.084 - ro[0];
+      const oy = s.center[1] + s.fwd[1] * 0.084 - ro[1];
+      const oz = s.center[2] + s.fwd[2] * 0.084 - ro[2];
+      const t = (ox * s.fwd[0] + oy * s.fwd[1] + oz * s.fwd[2]) / denom;
+      if (t <= 0.25 || t >= bestT) continue;
+
+      const hx = ro[0] + rd[0] * t - (s.center[0] + s.fwd[0] * 0.084);
+      const hy = ro[1] + rd[1] * t - (s.center[1] + s.fwd[1] * 0.084);
+      const hz = ro[2] + rd[2] * t - (s.center[2] + s.fwd[2] * 0.084);
+
+      const u = hx * s.right[0] + hy * s.right[1] + hz * s.right[2];
+      const v = hx * s.up[0] + hy * s.up[1] + hz * s.up[2];
+      if (Math.abs(u) <= s.frameW * 0.56 && Math.abs(v) <= s.frameH * 0.56) {
+        if (s.wall === "out" && rayHitsInnerCylinderCloserThan(ro, rd, t)) {
+          continue;
+        }
+        bestT = t;
+        bestSlot = s;
+      }
+    }
+
+    return bestSlot;
+  }
+
+  function projectRect(slot: CorridorSlot): ProjectedRect {
+    const rect = container.getBoundingClientRect();
+    const hw = slot.photoW * 0.5;
+    const hh = slot.photoH * 0.5;
+    const cx = slot.center[0] + slot.fwd[0] * 0.084;
+    const cy = slot.center[1] + slot.fwd[1] * 0.084;
+    const cz = slot.center[2] + slot.fwd[2] * 0.084;
+
+    const corners: Array<[number, number]> = [
+      [-hw, -hh],
+      [hw, -hh],
+      [-hw, hh],
+      [hw, hh],
+    ];
+    let minX = 1e9;
+    let maxX = -1e9;
+    let minY = 1e9;
+    let maxY = -1e9;
+
+    for (const [du, dv] of corners) {
+      const wx = cx + slot.right[0] * du + slot.up[0] * dv;
+      const wy = cy + slot.right[1] * du + slot.up[1] * dv;
+      const wz = cz + slot.right[2] * du + slot.up[2] * dv;
+      const clip = transformPoint4(viewProj, wx, wy, wz);
+      const w = Math.max(0.001, clip[3]);
+      const sx = ((clip[0] / w) * 0.5 + 0.5) * rect.width;
+      const sy = (-(clip[1] / w) * 0.5 + 0.5) * rect.height;
+      minX = Math.min(minX, sx);
+      maxX = Math.max(maxX, sx);
+      minY = Math.min(minY, sy);
+      maxY = Math.max(maxY, sy);
+    }
+
+    return {
+      left: minX,
+      top: minY,
+      width: Math.max(48, maxX - minX),
+      height: Math.max(48, maxY - minY),
+    };
+  }
+
+  function dispose() {
+    if (disposed) return;
+    disposed = true;
+    canvas.removeEventListener("webglcontextlost", handleContextLost);
+
+    for (const img of activeImages) {
+      img.onload = null;
+      img.onerror = null;
+      img.src = "";
+    }
+    activeImages.clear();
+
+    if (!gl!.isContextLost()) {
+      for (const tex of trackedTextures) gl!.deleteTexture(tex);
+      for (const buf of trackedBuffers) gl!.deleteBuffer(buf);
+      gl!.deleteProgram(prog);
+      // Explicitly release browser WebGL context slot so repeated view switches never exhaust context limits
+      gl!.getExtension("WEBGL_lose_context")?.loseContext();
+    }
+    trackedTextures.clear();
+    trackedBuffers.clear();
+    canvas.remove();
+    _activeWebGLContexts = Math.max(0, _activeWebGLContexts - 1);
+    _totalWebGLDisposed += 1;
+  }
+
+  return {
+    kind: "webgl",
+    slots,
+    stepAngle,
+    resize,
+    setTheme,
+    updatePhotoMeta,
+    upgradePhotoToLarge(photoIndex: number) {
+      loadPhotoTexture(photoIndex, "lg");
+    },
+    render,
+    pick,
+    projectRect,
+    getStats(): CorridorEngineStats {
+      return {
+        kind: "webgl",
+        texturesCreated,
+        texturesActive: trackedTextures.size,
+        buffersActive: trackedBuffers.size,
+        disposed,
+      };
+    },
+    dispose,
+  };
+}
+
+// ---- 2D Canvas Curved Corridor Graceful Fallback Engine ----
+
+function createFallback2DEngine(opts: CorridorEngineOptions): CorridorEngine {
+  const { container, photos, resolveUrl } = opts;
+  const canvas = document.createElement("canvas");
+  canvas.className = "dh-cor-canvas";
+  canvas.setAttribute("data-corridor-canvas", "fallback2d");
+  container.prepend(canvas);
+  const g = canvas.getContext("2d")!;
+
+  let disposed = false;
+  let theme: GalleryThemeMode = opts.theme;
+  let palette = getPalette(theme);
+  const photoList = photos.slice();
+  const { slots, stepAngle } = buildRingSlots(photoList);
+
+  const imgCache: Array<{ img: HTMLImageElement | null; ready: boolean; tier: "none" | "sm" | "lg" }> = photoList.map(
+    () => ({ img: null, ready: false, tier: "none" }),
+  );
+
+  function loadImg(idx: number, tier: "sm" | "lg") {
+    const entry = imgCache[idx];
+    const p = photoList[idx];
+    if (!entry || !p || disposed) return;
+    if (tier === "sm" && entry.tier !== "none") return;
+    if (tier === "lg" && entry.tier === "lg") return;
+    const url = resolveUrl(tier === "lg" ? p.thumb_lg_url || p.thumb_sm_url : p.thumb_sm_url);
+    if (!url) return;
+    const img = new Image();
+    img.crossOrigin = "anonymous";
+    img.onload = () => {
+      if (disposed) return;
+      entry.img = img;
+      entry.ready = true;
+      entry.tier = tier;
+    };
+    img.src = url;
+  }
+
+  for (let i = 0; i < photoList.length; i++) loadImg(i, "sm");
+
+  let drawn: Array<{ slot: CorridorSlot; left: number; top: number; width: number; height: number }> = [];
+
+  function resize() {
+    if (disposed) return;
+    const w = Math.max(1, container.clientWidth || 640);
+    const h = Math.max(1, container.clientHeight || 400);
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    canvas.width = Math.round(w * dpr);
+    canvas.height = Math.round(h * dpr);
+    g.setTransform(dpr, 0, 0, dpr, 0, 0);
+  }
+  resize();
+
+  function render(cam: CorridorCamera, _tSec: number, floatY: number) {
+    if (disposed) return;
+    const W = container.clientWidth || 640;
+    const H = container.clientHeight || 400;
+
+    const bg = g.createLinearGradient(0, 0, 0, H);
+    bg.addColorStop(0, palette.fallbackSky[0]);
+    bg.addColorStop(0.55, palette.fallbackSky[1]);
+    bg.addColorStop(1, palette.fallbackSky[2]);
+    g.fillStyle = bg;
+    g.fillRect(0, 0, W, H);
+
+    const cx = cam.r * Math.cos(cam.th);
+    const cz = cam.r * Math.sin(cam.th);
+    const tx = Math.sin(cam.th);
+    const tz = -Math.cos(cam.th);
+    const nx = Math.cos(cam.th);
+    const nz = Math.sin(cam.th);
+    const fx = Math.cos(cam.yaw) * tx + Math.sin(cam.yaw) * nx;
+    const fz = Math.cos(cam.yaw) * tz + Math.sin(cam.yaw) * nz;
+    const rx = -fz;
+    const rz = fx;
+    const focal = H * 0.92;
+
+    drawn = [];
+    const items: Array<{ sl: CorridorSlot; x: number; z: number }> = [];
+    for (const sl of slots) {
+      const wx = sl.center[0] - cx;
+      const wz = sl.center[2] - cz;
+      const z = wx * fx + wz * fz;
+      const x = wx * rx + wz * rz;
+      if (z > 1.1 && z < 34) items.push({ sl, x, z });
+    }
+    items.sort((a, b) => b.z - a.z);
+
+    for (const it of items) {
+      const scale = focal / it.z;
+      const sx = W * 0.5 + it.x * scale;
+      const sy = H * 0.52 - (PY - (cam.y + floatY)) * scale;
+      const pw = it.sl.photoW * scale * 0.86;
+      const ph = it.sl.photoH * scale * 0.86;
+      const pad = Math.max(3, 0.08 * scale);
+      if (sx + pw < -60 || sx - pw > W + 60) continue;
+      const alpha = Math.max(0, Math.min(1, 1 - (it.z - 10) / 26));
+
+      g.save();
+      g.globalAlpha = alpha;
+      // Shadow
+      g.fillStyle = palette.fallbackShadow;
+      g.fillRect(sx - pw / 2 - pad + 5, sy - ph / 2 - pad + 6, pw + pad * 2, ph + pad * 2);
+      // Outer wood/bronze frame
+      g.fillStyle = palette.fallbackFrame;
+      g.fillRect(sx - pw / 2 - pad - 3, sy - ph / 2 - pad - 3, pw + (pad + 3) * 2, ph + (pad + 3) * 2);
+      // Archival mat
+      g.fillStyle = palette.fallbackMat;
+      g.fillRect(sx - pw / 2 - pad, sy - ph / 2 - pad, pw + pad * 2, ph + pad * 2);
+
+      const entry = imgCache[it.sl.photoIndex];
+      if (entry?.ready && entry.img) {
+        g.drawImage(entry.img, sx - pw / 2, sy - ph / 2, pw, ph);
+      } else {
+        const phRgb = softPlaceholderRgb(it.sl.photo, theme);
+        g.fillStyle = `rgb(${Math.round(phRgb[0] * 255)},${Math.round(phRgb[1] * 255)},${Math.round(phRgb[2] * 255)})`;
+        g.fillRect(sx - pw / 2, sy - ph / 2, pw, ph);
+      }
+      g.restore();
+
+      drawn.push({
+        slot: it.sl,
+        left: sx - pw / 2 - pad,
+        top: sy - ph / 2 - pad,
+        width: pw + pad * 2,
+        height: ph + pad * 2,
+      });
+    }
+  }
+
+  return {
+    kind: "fallback2d",
+    slots,
+    stepAngle,
+    resize,
+    setTheme(next: GalleryThemeMode) {
+      theme = next;
+      palette = getPalette(theme);
+    },
+    updatePhotoMeta(photoIndex: number, photo: PublicPhotoItem) {
+      if (photoIndex < 0 || photoIndex >= photoList.length) return;
+      photoList[photoIndex] = photo;
+      for (const s of slots) {
+        if (s.photoIndex === photoIndex) s.photo = photo;
+      }
+    },
+    upgradePhotoToLarge(photoIndex: number) {
+      loadImg(photoIndex, "lg");
+    },
+    render,
+    pick(clientX: number, clientY: number) {
+      const rect = container.getBoundingClientRect();
+      const x = clientX - rect.left;
+      const y = clientY - rect.top;
+      for (let i = drawn.length - 1; i >= 0; i--) {
+        const d = drawn[i];
+        if (x >= d.left && x <= d.left + d.width && y >= d.top && y <= d.top + d.height) {
+          return d.slot;
+        }
+      }
+      return null;
+    },
+    projectRect(slot: CorridorSlot) {
+      const hit = drawn.find((d) => d.slot === slot);
+      if (hit) return hit;
+      const W = container.clientWidth || 640;
+      const H = container.clientHeight || 400;
+      return { left: W * 0.35, top: H * 0.2, width: W * 0.3, height: H * 0.5 };
+    },
+    getStats(): CorridorEngineStats {
+      return {
+        kind: "fallback2d",
+        texturesCreated: 0,
+        texturesActive: 0,
+        buffersActive: 0,
+        disposed,
+      };
+    },
+    dispose() {
+      if (disposed) return;
+      disposed = true;
+      for (const entry of imgCache) {
+        if (entry.img) {
+          entry.img.onload = null;
+          entry.img.src = "";
+          entry.img = null;
+        }
+      }
+      canvas.remove();
+    },
+  };
+}

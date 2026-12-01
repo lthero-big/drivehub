@@ -193,7 +193,7 @@ export function GalleryFormModal({
         {created ? (
           <div className="space-y-4 text-[13.5px]" data-gallery-created>
             <p className="text-muted">
-              匿名访客无需登录即可通过下方链接访问纯净的摄影展厅（包含空间漫游墙与相纸叠卡双视图）：
+              匿名访客无需登录即可通过下方链接访问纯净的摄影展厅（包含空间漫游墙、相纸叠卡与 3D 弯曲版画廊三视图）：
             </p>
             <div className="flex gap-2">
               <Input readOnly value={publicHref} className="min-w-0 flex-1 font-mono text-xs" onFocus={(e) => e.currentTarget.select()} />
@@ -310,7 +310,7 @@ export function GalleryFormModal({
                 <Select value={defaultView} onChange={(e) => setDefaultView(e.target.value)}>
                   <option value="wall">空间漫游墙（wall）</option>
                   <option value="deck">相纸叠卡（deck）</option>
-                  <option value="corridor">3D 环廊（Stage 3）</option>
+                  <option value="corridor">3D 弯曲版画廊（corridor）</option>
                 </Select>
               </Field>
               <Field label="画廊主题">

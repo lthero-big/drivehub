@@ -29,6 +29,7 @@ import {
   type PublicPhotoItem,
   type UnlockNeeded,
 } from "../lib/gallery";
+import { CorridorGallery } from "../gallery/CorridorGallery";
 import { GalleryLightbox } from "../gallery/Lightbox";
 import { PhotoDeck } from "../gallery/PhotoDeck";
 import { SpatialWall } from "../gallery/SpatialWall";
@@ -239,7 +240,7 @@ function GalleryOverview({
 
       <main className="mx-auto max-w-6xl px-5 pt-4 pb-20 sm:px-10">
         <p className="mb-8 max-w-2xl text-[14.5px] leading-relaxed" style={{ color: "var(--gal-ink-2)" }}>
-          择一帧光影步入展厅。每座画册均支持在空间漫游墙中俯瞰章节脉络，或切换至相纸叠卡逐张翻阅影像故事。
+          择一帧光影步入展厅。每座画册均支持在空间漫游墙中俯瞰章节脉络、在相纸叠卡中逐张翻阅影像故事，或步入 3D 弯曲版画廊沉浸漫步。
         </p>
 
         {error && (
@@ -409,8 +410,7 @@ function GalleryExhibit({
   const [errMsgText, setErrMsgText] = useState("");
 
   const [view, setView] = useState<GalleryViewMode>(() => {
-    const qv = parseViewParam(initialSearch);
-    return qv === "deck" ? "deck" : "wall";
+    return parseViewParam(initialSearch) ?? "wall";
   });
   const viewInitializedRef = useRef(Boolean(parseViewParam(initialSearch)));
   const applyDefaultThemeRef = useRef(onApplyDefaultTheme);
@@ -434,8 +434,10 @@ function GalleryExhibit({
         document.title = `${res.data.title} · 摄影展厅`;
         applyDefaultThemeRef.current(res.data.theme);
         if (!viewInitializedRef.current) {
-          // Stage 2 supports wall & deck; gracefully fall back to wall if gallery default is Stage 3 corridor
-          const dv = res.data.default_view === "deck" ? "deck" : "wall";
+          const dv: GalleryViewMode =
+            res.data.default_view === "deck" || res.data.default_view === "corridor"
+              ? res.data.default_view
+              : "wall";
           setView(dv);
           viewInitializedRef.current = true;
         }
@@ -460,7 +462,7 @@ function GalleryExhibit({
     void load();
   }, [load]);
 
-  const switchView = useCallback((next: "wall" | "deck", focusRel?: string) => {
+  const switchView = useCallback((next: GalleryViewMode, focusRel?: string) => {
     setView(next);
     setDeckInitialRel(next === "deck" ? (focusRel ?? null) : null);
     const u = new URL(window.location.href);
@@ -567,7 +569,7 @@ function GalleryExhibit({
             >
               <ArrowLeft className="size-4" />
             </a>
-            <div className="min-w-0 pr-1">
+            <div className="hidden min-w-0 pr-1 min-[440px]:block">
               <div className="flex items-baseline gap-2">
                 <span className="dh-gal-serif truncate text-[15px] font-medium tracking-tight">
                   {detail.title}
@@ -579,7 +581,7 @@ function GalleryExhibit({
             </div>
           </div>
 
-          {/* Center: View Switcher Capsule (Wall / Deck + Stage 3 3D Corridor slot) */}
+          {/* Center: View Switcher Capsule (Wall / Deck / 3D Corridor) */}
           <nav
             aria-label="展示视图切换"
             data-view-switcher
@@ -591,9 +593,9 @@ function GalleryExhibit({
               data-view-tab="wall"
               data-active={view === "wall" ? "true" : "false"}
               onClick={() => switchView("wall")}
-              className="dh-gal-pill-btn inline-flex h-7 items-center gap-1.5 rounded-full px-2.5 text-xs font-medium sm:px-3"
+              className="dh-gal-pill-btn inline-flex h-7 items-center gap-1 rounded-full px-2 text-[11.5px] font-medium sm:gap-1.5 sm:px-3 sm:text-xs"
             >
-              <LayoutGrid className="size-3.5" />
+              <LayoutGrid className="size-3.5 shrink-0" />
               <span>漫游墙</span>
             </button>
             <button
@@ -601,21 +603,20 @@ function GalleryExhibit({
               data-view-tab="deck"
               data-active={view === "deck" ? "true" : "false"}
               onClick={() => switchView("deck")}
-              className="dh-gal-pill-btn inline-flex h-7 items-center gap-1.5 rounded-full px-2.5 text-xs font-medium sm:px-3"
+              className="dh-gal-pill-btn inline-flex h-7 items-center gap-1 rounded-full px-2 text-[11.5px] font-medium sm:gap-1.5 sm:px-3 sm:text-xs"
             >
-              <Layers className="size-3.5" />
-              <span>相纸叠卡</span>
+              <Layers className="size-3.5 shrink-0" />
+              <span className="hidden sm:inline">相纸叠卡</span>
+              <span className="sm:hidden">叠卡</span>
             </button>
             <button
               type="button"
               data-view-tab="corridor"
-              disabled
-              aria-disabled="true"
-              title="3D 弯曲版画廊将在下一阶段接入"
-              className="hidden h-7 cursor-not-allowed items-center gap-1 rounded-full px-2.5 text-xs opacity-45 md:inline-flex"
-              style={{ color: "var(--gal-ink-3)" }}
+              data-active={view === "corridor" ? "true" : "false"}
+              onClick={() => switchView("corridor")}
+              className="dh-gal-pill-btn inline-flex h-7 items-center gap-1 rounded-full px-2 text-[11.5px] font-medium sm:gap-1.5 sm:px-3 sm:text-xs"
             >
-              <Box className="size-3.5" />
+              <Box className="size-3.5 shrink-0" />
               <span>3D 环廊</span>
             </button>
           </nav>
@@ -676,6 +677,16 @@ function GalleryExhibit({
             该目录中尚未发现受支持的图片，或所有照片已被设为隐藏。
           </p>
         </div>
+      ) : view === "corridor" ? (
+        <CorridorGallery
+          gallery={detail}
+          themeMode={themeMode}
+          guestToken={guestToken}
+          editMode={editMode}
+          onSwitchView={switchView}
+          onOpenLightbox={(rel) => setLightboxRel(rel)}
+          onPhotoUpdated={handlePhotoUpdated}
+        />
       ) : view === "deck" ? (
         <PhotoDeck
           gallery={detail}
