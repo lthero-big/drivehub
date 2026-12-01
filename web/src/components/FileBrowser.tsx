@@ -20,6 +20,7 @@ import { ask, Button, Checkbox, ConfirmButton, confirmDlg, ContextMenu, Empty, I
 import { SegmentedDrag } from "../ui/motion";
 import { DirPicker } from "./DirPicker";
 import { DetailsDialog } from "./FileDialogs";
+import { GalleryFormModal } from "./GalleryFormModal";
 import { ShareDialog } from "./ShareDialog";
 import { TagDialog } from "./TagDialog";
 import { WavePlayerBar, WaveRowExtra } from "./WaveList";
@@ -158,6 +159,7 @@ export function FileBrowser({ path, hidden }: { path: string; hidden?: boolean }
   const [ctxMenu, setCtxMenu] = useState<{ x: number; y: number; item: FsItem | null } | null>(null);
   const closeCtx = useCallback(() => setCtxMenu(null), []);
   const [sharing, setSharing] = useState<FsItem[]>([]);
+  const [publishGalleryPath, setPublishGalleryPath] = useState<string | null>(null);
   const [details, setDetails] = useState<FsItem | null>(null);
   const [gone, setGone] = useState<Set<string>>(new Set());
   const [opening, setOpening] = useState<string | null>(null);
@@ -588,6 +590,7 @@ export function FileBrowser({ path, hidden }: { path: string; hidden?: boolean }
         {many.length === 1 && !i.mount_kind && <MenuItem icon={<ExternalLink />} onClick={run(() => openInNewTab(i))}>在新标签页打开</MenuItem>}
         <MenuItem icon={many.length > 1 || i.is_dir ? <FileArchive /> : <Download />} onClick={run(() => download(many))}>{many.length > 1 || i.is_dir ? "打包下载" : "下载"}</MenuItem>
         {many.length === 1 && <MenuItem icon={<Share2 />} onClick={run(() => setSharing([i]))}>分享…</MenuItem>}
+        {me && many.length === 1 && i.is_dir && <MenuItem icon={<Images />} onClick={run(() => setPublishGalleryPath(i.path))}>发布为公开相册…</MenuItem>}
         <MenuSep />
         {!isRoot && many.length === 1 && <MenuItem icon={<Pencil />} kbd="F2" onClick={run(() => rename(i))}>重命名</MenuItem>}
         {!isRoot && <MenuItem icon={<FolderInput />} onClick={run(() => (setSel(new Set(many.map((x) => x.path))), setPicker("move")))}>移动到…</MenuItem>}
@@ -650,6 +653,11 @@ export function FileBrowser({ path, hidden }: { path: string; hidden?: boolean }
               <IconButton label="新建文件夹" onClick={mkdir}>
                 <FolderPlus className="size-4" />
               </IconButton>
+              {me && (
+                <IconButton label="发布此文件夹为公开相册" onClick={() => setPublishGalleryPath(path)} data-publish-current-gallery>
+                  <Images className="size-4" />
+                </IconButton>
+              )}
             </>
           )}
           <Menu
@@ -865,6 +873,7 @@ export function FileBrowser({ path, hidden }: { path: string; hidden?: boolean }
           {selected.length === 1 && <DockBtn icon={<Eye />} label="打开" onClick={() => open(selected[0])} />}
           <DockBtn icon={selected.length === 1 && !selected[0].is_dir ? <Download /> : <FileArchive />} label={selected.length === 1 && !selected[0].is_dir ? "下载" : "打包下载"} onClick={() => download(selected)} />
           {selected.length === 1 && <DockBtn className="max-sm:hidden" icon={<Share2 />} label="分享" onClick={() => setSharing(selected)} />}
+          {me && selected.length === 1 && selected[0].is_dir && <DockBtn className="max-sm:hidden" icon={<Images />} label="发布相册" onClick={() => setPublishGalleryPath(selected[0].path)} />}
           {!isRoot && selected.length === 1 && <DockBtn icon={<Pencil />} label="重命名" onClick={() => rename(selected[0])} />}
           {!isRoot && <DockBtn icon={<FolderInput />} label="移动到…" onClick={() => setPicker("move")} />}
           {!isRoot && <DockBtn className="max-sm:hidden" icon={<Copy />} label="复制到…" onClick={() => setPicker("copy")} />}
@@ -895,6 +904,12 @@ export function FileBrowser({ path, hidden }: { path: string; hidden?: boolean }
         }
       </ContextMenu>
       <ShareDialog items={sharing} onClose={() => setSharing([])} />
+      <GalleryFormModal
+        open={publishGalleryPath !== null}
+        initialRootPath={publishGalleryPath ?? undefined}
+        onClose={() => setPublishGalleryPath(null)}
+        onSaved={() => {}}
+      />
       <WavePlayerBar />
       <DetailsDialog item={details} onClose={() => setDetails(null)} />
       {tagging && <TagDialog items={tagging} current={tagMap} onClose={() => setTagging(null)} onChanged={(m) => setTagMap((t) => ({ ...t, ...m }))} />}

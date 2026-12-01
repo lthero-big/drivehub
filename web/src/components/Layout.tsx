@@ -9,6 +9,7 @@ import {
   FolderLock,
   FolderOpen,
   HardDrive,
+  Images,
   LayoutDashboard,
   ListChecks,
   LogIn,
@@ -376,6 +377,11 @@ export function Layout({
           </NavLink>
         )}
         {me && (
+          <NavLink mini={mini} href="#/galleries" icon={<Images />} active={at("galleries")}>
+            公开相册
+          </NavLink>
+        )}
+        {me && (
           <NavLink mini={mini} href="#/stats" icon={<BarChart3 />} active={at("stats")}>
             访问统计
           </NavLink>
@@ -566,6 +572,7 @@ export function Layout({
   const TITLES: Record<string, string> = {
     stats: "访问统计",
     shares: "我的分享",
+    galleries: "公开相册",
     files: "文件",
     search: "搜索",
     tasks: "任务中心",

@@ -1,0 +1,851 @@
+import { useCallback, useEffect, useMemo, useState } from "react";
+import {
+  ArrowLeft,
+  Box,
+  Compass,
+  Eye,
+  EyeOff,
+  FolderKanban,
+  KeyRound,
+  Layers,
+  LayoutGrid,
+  Loader2,
+  Lock,
+  Moon,
+  Pencil,
+  Sun,
+} from "lucide-react";
+import "../gallery/gallery.css";
+import {
+  checkLoggedInAdminHint,
+  fetchPublicGalleries,
+  fetchPublicGallery,
+  unlockPublicGallery,
+  VIEW_LABELS,
+  type GalleryThemeMode,
+  type GalleryViewMode,
+  type PublicGalleryDetail,
+  type PublicGallerySummary,
+  type PublicPhotoItem,
+  type UnlockNeeded,
+} from "../lib/gallery";
+import { GalleryLightbox } from "../gallery/Lightbox";
+import { PhotoDeck } from "../gallery/PhotoDeck";
+import { SpatialWall } from "../gallery/SpatialWall";
+
+const GALLERY_THEME_KEY = "dh_gallery_theme";
+
+function resolveThemePref(galleryDefault?: string): GalleryThemeMode {
+  try {
+    const saved = sessionStorage.getItem(GALLERY_THEME_KEY);
+    if (saved === "light" || saved === "dark") return saved;
+  } catch {
+    // ignore
+  }
+  if (galleryDefault === "light" || galleryDefault === "dark") return galleryDefault;
+  if (typeof window !== "undefined" && window.matchMedia("(prefers-color-scheme: dark)").matches) {
+    return "dark";
+  }
+  return "light";
+}
+
+function parseGalleryPath(pathname: string): { mode: "overview" } | { mode: "detail"; slug: string } {
+  const trimmed = pathname.replace(/^\/g\/?/, "").replace(/\/+$/, "");
+  if (!trimmed) return { mode: "overview" };
+  const slug = decodeURIComponent(trimmed.split("/")[0]);
+  return { mode: "detail", slug };
+}
+
+function parseViewParam(search: string): GalleryViewMode | null {
+  const v = new URLSearchParams(search).get("view");
+  if (v === "wall" || v === "deck" || v === "corridor") return v;
+  return null;
+}
+
+/** Standalone zero-login public gallery experience for `/g/` and `/g/{slug}`. */
+export function GalleryPublicPage() {
+  const [locPath, setLocPath] = useState(() => window.location.pathname);
+  const [locSearch, setLocSearch] = useState(() => window.location.search);
+  const [themeMode, setThemeMode] = useState<GalleryThemeMode>(() => resolveThemePref());
+  const [userPickedTheme, setUserPickedTheme] = useState(() => {
+    try {
+      const s = sessionStorage.getItem(GALLERY_THEME_KEY);
+      return s === "light" || s === "dark";
+    } catch {
+      return false;
+    }
+  });
+
+  useEffect(() => {
+    const onPop = () => {
+      setLocPath(window.location.pathname);
+      setLocSearch(window.location.search);
+    };
+    window.addEventListener("popstate", onPop);
+    return () => window.removeEventListener("popstate", onPop);
+  }, []);
+
+  const navigate = useCallback((nextPath: string) => {
+    window.history.pushState(null, "", nextPath);
+    const u = new URL(nextPath, window.location.origin);
+    setLocPath(u.pathname);
+    setLocSearch(u.search);
+  }, []);
+
+  const toggleTheme = useCallback(() => {
+    setThemeMode((cur) => {
+      const next: GalleryThemeMode = cur === "dark" ? "light" : "dark";
+      setUserPickedTheme(true);
+      try {
+        sessionStorage.setItem(GALLERY_THEME_KEY, next);
+      } catch {
+        // ignore
+      }
+      return next;
+    });
+  }, []);
+
+  const applyGalleryDefaultTheme = useCallback(
+    (gTheme?: string) => {
+      if (userPickedTheme) return;
+      if (gTheme === "light" || gTheme === "dark") {
+        setThemeMode(gTheme);
+      }
+    },
+    [userPickedTheme],
+  );
+
+  useEffect(() => {
+    const html = document.documentElement;
+    const prevHtmlBg = html.style.backgroundColor;
+    const prevBodyBg = document.body.style.backgroundColor;
+    const prevScheme = html.style.colorScheme;
+    const prevGutter = html.style.scrollbarGutter;
+    const bg = themeMode === "dark" ? "#11100f" : "#f5f2ea";
+    html.style.backgroundColor = bg;
+    document.body.style.backgroundColor = bg;
+    html.style.colorScheme = themeMode;
+    html.style.scrollbarGutter = "auto";
+    return () => {
+      html.style.backgroundColor = prevHtmlBg;
+      document.body.style.backgroundColor = prevBodyBg;
+      html.style.colorScheme = prevScheme;
+      html.style.scrollbarGutter = prevGutter;
+    };
+  }, [themeMode]);
+
+  const parsed = useMemo(() => parseGalleryPath(locPath), [locPath]);
+
+  return (
+    <div className="dh-gal-root" data-gallery-theme={themeMode}>
+      {parsed.mode === "overview" ? (
+        <GalleryOverview
+          themeMode={themeMode}
+          onToggleTheme={toggleTheme}
+          onOpenSlug={(slug) => navigate(`/g/${encodeURIComponent(slug)}`)}
+        />
+      ) : (
+        <GalleryExhibit
+          key={parsed.slug}
+          slug={parsed.slug}
+          initialSearch={locSearch}
+          themeMode={themeMode}
+          onToggleTheme={toggleTheme}
+          onApplyDefaultTheme={applyGalleryDefaultTheme}
+          onBackOverview={() => navigate("/g/")}
+        />
+      )}
+    </div>
+  );
+}
+
+// ============================================================================
+// Overview Page (`/g/`)
+// ============================================================================
+
+function GalleryOverview({
+  themeMode,
+  onToggleTheme,
+  onOpenSlug,
+}: {
+  themeMode: GalleryThemeMode;
+  onToggleTheme: () => void;
+  onOpenSlug: (slug: string) => void;
+}) {
+  const [galleries, setGalleries] = useState<PublicGallerySummary[] | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [isAdminHint, setIsAdminHint] = useState(false);
+
+  useEffect(() => {
+    document.title = "摄影展厅 · Gallery";
+    fetchPublicGalleries()
+      .then((list) => {
+        setGalleries(list);
+        setError(null);
+      })
+      .catch((e) => setError(e instanceof Error ? e.message : "加载展厅失败"));
+
+    // Only checks auth status when browser already has a DriveHub token; zero requests for anonymous visitors
+    checkLoggedInAdminHint().then(setIsAdminHint);
+  }, []);
+
+  return (
+    <div data-gallery-overview className="min-h-dvh">
+      {/* Quiet museum masthead */}
+      <header className="mx-auto flex max-w-6xl items-center justify-between gap-4 px-5 pt-7 pb-4 sm:px-10 sm:pt-10">
+        <div className="min-w-0">
+          <p className="dh-gal-mono text-[11px] tracking-[0.22em] uppercase" style={{ color: "var(--gal-accent)" }}>
+            Curated Photographic Exhibits
+          </p>
+          <h1 className="dh-gal-serif mt-1.5 text-[28px] leading-tight font-medium tracking-tight sm:text-[38px]">
+            公开摄影展厅
+          </h1>
+        </div>
+
+        <div className="flex shrink-0 items-center gap-2">
+          {isAdminHint && (
+            <a
+              href="/#/galleries"
+              data-gallery-admin-link
+              className="inline-flex h-9 items-center gap-1.5 rounded-full border px-3.5 text-xs font-medium transition hover:opacity-80"
+              style={{
+                borderColor: "var(--gal-border-strong)",
+                background: "var(--gal-surface)",
+                color: "var(--gal-ink-2)",
+              }}
+            >
+              <FolderKanban className="size-3.5" />
+              <span className="hidden sm:inline">返回网盘 · 管理展厅</span>
+              <span className="sm:hidden">管理</span>
+            </a>
+          )}
+          <button
+            type="button"
+            onClick={onToggleTheme}
+            data-gallery-theme-toggle
+            aria-label={themeMode === "dark" ? "切换到暖纸白" : "切换到暗房黑"}
+            title={themeMode === "dark" ? "暖纸白（Paper Gallery）" : "暗房黑（Darkroom）"}
+            className="inline-flex size-9 items-center justify-center rounded-full border transition hover:opacity-80"
+            style={{
+              borderColor: "var(--gal-border-strong)",
+              background: "var(--gal-surface)",
+              color: "var(--gal-ink-2)",
+            }}
+          >
+            {themeMode === "dark" ? <Sun className="size-4" /> : <Moon className="size-4" />}
+          </button>
+        </div>
+      </header>
+
+      <main className="mx-auto max-w-6xl px-5 pt-4 pb-20 sm:px-10">
+        <p className="mb-8 max-w-2xl text-[14.5px] leading-relaxed" style={{ color: "var(--gal-ink-2)" }}>
+          择一帧光影步入展厅。每座画册均支持在空间漫游墙中俯瞰章节脉络，或切换至相纸叠卡逐张翻阅影像故事。
+        </p>
+
+        {error && (
+          <div
+            className="rounded-2xl border p-8 text-center text-sm"
+            style={{ borderColor: "var(--gal-border)", background: "var(--gal-surface)", color: "var(--gal-ink-2)" }}
+          >
+            {error}
+          </div>
+        )}
+
+        {galleries === null && !error && (
+          <div className="grid grid-cols-1 gap-6 sm:grid-cols-2 lg:grid-cols-3">
+            {[0, 1, 2].map((i) => (
+              <div
+                key={i}
+                className="overflow-hidden rounded-2xl border"
+                style={{ borderColor: "var(--gal-border)", background: "var(--gal-surface)" }}
+              >
+                <div className="aspect-[4/3] animate-pulse" style={{ background: "var(--gal-bg-alt)" }} />
+                <div className="space-y-2.5 p-5">
+                  <div className="h-5 w-2/3 animate-pulse rounded" style={{ background: "var(--gal-bg-alt)" }} />
+                  <div className="h-3.5 w-1/2 animate-pulse rounded" style={{ background: "var(--gal-bg-alt)" }} />
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
+
+        {galleries && galleries.length === 0 && (
+          <div
+            className="rounded-3xl border px-6 py-20 text-center"
+            style={{ borderColor: "var(--gal-border)", background: "var(--gal-surface)" }}
+          >
+            <Compass className="mx-auto mb-3 size-9 opacity-35" />
+            <h2 className="dh-gal-serif text-xl font-medium">暂无公开中的摄影展厅</h2>
+            <p className="mt-2 text-sm" style={{ color: "var(--gal-ink-3)" }}>
+              展厅策展完成后将自动呈现在这里。
+            </p>
+          </div>
+        )}
+
+        {galleries && galleries.length > 0 && (
+          <div className="grid grid-cols-1 gap-6 sm:grid-cols-2 lg:grid-cols-3">
+            {galleries.map((g) => {
+              const isLocked = g.visibility === "password";
+              const viewLabel =
+                VIEW_LABELS[(g.default_view as GalleryViewMode) ?? "wall"] ?? VIEW_LABELS.wall;
+              return (
+                <a
+                  key={g.slug}
+                  href={`/g/${encodeURIComponent(g.slug)}`}
+                  data-gallery-card={g.slug}
+                  onClick={(e) => {
+                    if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) return;
+                    e.preventDefault();
+                    onOpenSlug(g.slug);
+                  }}
+                  className="dh-gal-overview-card group flex flex-col overflow-hidden rounded-2xl text-left"
+                >
+                  {/* Cover */}
+                  <div
+                    className="relative aspect-[4/3] w-full overflow-hidden"
+                    style={{ background: "var(--gal-bg-alt)" }}
+                  >
+                    {g.cover_url ? (
+                      <img
+                        src={g.cover_url}
+                        alt={g.title}
+                        loading="lazy"
+                        className="size-full object-cover"
+                      />
+                    ) : (
+                      <div className="flex size-full flex-col items-center justify-center gap-2.5 p-6 text-center">
+                        <div
+                          className="flex size-12 items-center justify-center rounded-full border"
+                          style={{ borderColor: "var(--gal-border-strong)", color: "var(--gal-ink-3)" }}
+                        >
+                          {isLocked ? <Lock className="size-5" /> : <LayoutGrid className="size-5" />}
+                        </div>
+                        <span className="dh-gal-mono text-[11px] tracking-widest uppercase" style={{ color: "var(--gal-ink-3)" }}>
+                          {isLocked ? "Protected Exhibit" : "Exhibition"}
+                        </span>
+                      </div>
+                    )}
+
+                    {/* Top badges */}
+                    <div className="absolute top-3 right-3 flex items-center gap-1.5">
+                      {isLocked && (
+                        <span
+                          data-gallery-lock-badge
+                          className="inline-flex items-center gap-1 rounded-full bg-black/65 px-2.5 py-1 text-[11px] font-medium text-white backdrop-blur-md"
+                        >
+                          <Lock className="size-3" />
+                          密码展厅
+                        </span>
+                      )}
+                      <span className="rounded-full bg-black/55 px-2.5 py-1 text-[11px] text-white backdrop-blur-md">
+                        {viewLabel}
+                      </span>
+                    </div>
+                  </div>
+
+                  {/* Card typography */}
+                  <div className="flex flex-1 flex-col p-5">
+                    <div className="flex items-baseline justify-between gap-3">
+                      <h2 className="dh-gal-serif truncate text-[21px] font-medium tracking-tight">
+                        {g.title}
+                      </h2>
+                      <span
+                        className="dh-gal-mono shrink-0 text-xs"
+                        style={{ color: "var(--gal-ink-3)" }}
+                      >
+                        {g.photo_count} 帧
+                      </span>
+                    </div>
+                    {g.subtitle && (
+                      <p
+                        className="mt-1.5 line-clamp-2 text-[13.5px] leading-relaxed"
+                        style={{ color: "var(--gal-ink-2)" }}
+                      >
+                        {g.subtitle}
+                      </p>
+                    )}
+                    {!g.subtitle && g.description && (
+                      <p
+                        className="mt-1.5 line-clamp-2 text-[13.5px] leading-relaxed"
+                        style={{ color: "var(--gal-ink-2)" }}
+                      >
+                        {g.description}
+                      </p>
+                    )}
+                  </div>
+                </a>
+              );
+            })}
+          </div>
+        )}
+      </main>
+    </div>
+  );
+}
+
+// ============================================================================
+// Single Exhibit Page (`/g/{slug}`)
+// ============================================================================
+
+function GalleryExhibit({
+  slug,
+  initialSearch,
+  themeMode,
+  onToggleTheme,
+  onApplyDefaultTheme,
+  onBackOverview,
+}: {
+  slug: string;
+  initialSearch: string;
+  themeMode: GalleryThemeMode;
+  onToggleTheme: () => void;
+  onApplyDefaultTheme: (gTheme?: string) => void;
+  onBackOverview: () => void;
+}) {
+  const [status, setStatus] = useState<"loading" | "ready" | "locked" | "not_found" | "error">("loading");
+  const [detail, setDetail] = useState<PublicGalleryDetail | null>(null);
+  const [guestToken, setGuestToken] = useState<string | null>(null);
+  const [unlockInfo, setUnlockInfo] = useState<UnlockNeeded | null>(null);
+  const [errMsgText, setErrMsgText] = useState("");
+
+  const [view, setView] = useState<GalleryViewMode>(() => {
+    const qv = parseViewParam(initialSearch);
+    return qv === "deck" ? "deck" : "wall";
+  });
+  const [viewInitialized, setViewInitialized] = useState(() => Boolean(parseViewParam(initialSearch)));
+  const [deckInitialRel, setDeckInitialRel] = useState<string | null>(null);
+
+  const [editMode, setEditMode] = useState(false);
+  const [includeHidden, setIncludeHidden] = useState(false);
+  const [lightboxRel, setLightboxRel] = useState<string | null>(null);
+
+  const load = useCallback(
+    async (opts?: { tok?: string | null; hidden?: boolean }) => {
+      const res = await fetchPublicGallery(slug, {
+        guestToken: opts?.tok,
+        includeHidden: opts?.hidden ?? includeHidden,
+      });
+      if (res.kind === "ok") {
+        setDetail(res.data);
+        setGuestToken(res.guestToken);
+        setStatus("ready");
+        document.title = `${res.data.title} · 摄影展厅`;
+        onApplyDefaultTheme(res.data.theme);
+        if (!viewInitialized) {
+          // Stage 2 supports wall & deck; gracefully fall back to wall if gallery default is Stage 3 corridor
+          const dv = res.data.default_view === "deck" ? "deck" : "wall";
+          setView(dv);
+          setViewInitialized(true);
+        }
+      } else if (res.kind === "locked") {
+        setUnlockInfo(res.unlock);
+        setStatus("locked");
+        document.title = `${res.unlock.title} · 密码展厅`;
+        onApplyDefaultTheme(res.unlock.theme);
+      } else if (res.kind === "not_found") {
+        setErrMsgText(res.message);
+        setStatus("not_found");
+        document.title = "未找到展厅";
+      } else {
+        setErrMsgText(res.message);
+        setStatus("error");
+      }
+    },
+    [slug, includeHidden, onApplyDefaultTheme, viewInitialized],
+  );
+
+  useEffect(() => {
+    void load();
+  }, [load]);
+
+  const switchView = useCallback((next: "wall" | "deck", focusRel?: string) => {
+    setView(next);
+    if (focusRel) setDeckInitialRel(focusRel);
+    const u = new URL(window.location.href);
+    u.searchParams.set("view", next);
+    window.history.replaceState(null, "", u.pathname + u.search);
+  }, []);
+
+  const toggleEditMode = useCallback(() => {
+    setEditMode((cur) => {
+      const next = !cur;
+      if (next && !includeHidden) {
+        setIncludeHidden(true);
+      }
+      return next;
+    });
+  }, [includeHidden]);
+
+  const handlePhotoUpdated = useCallback((updated: PublicPhotoItem, setAsCover?: boolean) => {
+    setDetail((prev) => {
+      if (!prev) return prev;
+      const items = prev.items.map((it) => (it.rel === updated.rel ? updated : it));
+      return {
+        ...prev,
+        items,
+        cover_path: setAsCover ? updated.rel : prev.cover_path,
+      };
+    });
+  }, []);
+
+  // ---- Password Gate Screen ----
+  if (status === "locked" && unlockInfo) {
+    return (
+      <PasswordGate
+        unlock={unlockInfo}
+        themeMode={themeMode}
+        onToggleTheme={onToggleTheme}
+        onBackOverview={onBackOverview}
+        onUnlocked={(token) => {
+          setStatus("loading");
+          void load({ tok: token });
+        }}
+      />
+    );
+  }
+
+  // ---- Loading / Not Found / Error ----
+  if (status === "loading") {
+    return (
+      <div className="flex min-h-dvh flex-col items-center justify-center gap-3">
+        <Loader2 className="size-6 animate-spin opacity-50" />
+        <span className="dh-gal-mono text-xs tracking-wider uppercase" style={{ color: "var(--gal-ink-3)" }}>
+          Loading Exhibit
+        </span>
+      </div>
+    );
+  }
+
+  if (status === "not_found" || status === "error" || !detail) {
+    return (
+      <div className="flex min-h-dvh flex-col items-center justify-center px-5 text-center">
+        <div
+          className="w-full max-w-md rounded-3xl border p-8"
+          style={{ background: "var(--gal-surface)", borderColor: "var(--gal-border)", boxShadow: "var(--gal-card-shadow)" }}
+        >
+          <h1 className="dh-gal-serif text-2xl font-medium">
+            {status === "not_found" ? "展厅不存在或暂未公开" : "无法打开展厅"}
+          </h1>
+          <p className="mt-2 text-sm" style={{ color: "var(--gal-ink-2)" }}>
+            {errMsgText || "请检查链接是否正确，或返回展厅总览浏览其他作品集。"}
+          </p>
+          <button
+            type="button"
+            onClick={onBackOverview}
+            className="mt-6 inline-flex h-10 items-center gap-1.5 rounded-full px-5 text-sm font-medium"
+            style={{ background: "var(--gal-btn-dark-bg)", color: "var(--gal-btn-dark-fg)" }}
+          >
+            <ArrowLeft className="size-4" />
+            返回公开展厅总览
+          </button>
+        </div>
+      </div>
+    );
+  }
+
+  const lightboxIdx = lightboxRel ? detail.items.findIndex((i) => i.rel === lightboxRel) : -1;
+  const needsAdminAuth = detail.can_edit && (detail.visibility !== "public" || detail.items.some((i) => i.hidden));
+
+  return (
+    <div data-gallery-exhibit={detail.slug} data-active-view={view} className="relative min-h-dvh">
+      {/* Floating Minimal Gallery Top Bar */}
+      <header className="pointer-events-none fixed inset-x-0 top-3.5 z-40 flex justify-center px-3 sm:px-5">
+        <div className="dh-gal-topbar pointer-events-auto flex w-full max-w-5xl items-center justify-between gap-2 rounded-full px-2.5 py-1.5 sm:px-3">
+          {/* Left: Back to /g/ + Title & count */}
+          <div className="flex min-w-0 items-center gap-2">
+            <a
+              href="/g/"
+              data-gallery-back
+              onClick={(e) => {
+                if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) return;
+                e.preventDefault();
+                onBackOverview();
+              }}
+              aria-label="返回全部展厅"
+              title="返回全部展厅"
+              className="dh-gal-pill-btn inline-flex size-8 shrink-0 items-center justify-center rounded-full"
+            >
+              <ArrowLeft className="size-4" />
+            </a>
+            <div className="min-w-0 pr-1">
+              <div className="flex items-baseline gap-2">
+                <span className="dh-gal-serif truncate text-[15px] font-medium tracking-tight">
+                  {detail.title}
+                </span>
+                <span className="dh-gal-mono hidden shrink-0 text-[11px] sm:inline" style={{ color: "var(--gal-ink-3)" }}>
+                  {detail.photo_count} 帧
+                </span>
+              </div>
+            </div>
+          </div>
+
+          {/* Center: View Switcher Capsule (Wall / Deck + Stage 3 3D Corridor slot) */}
+          <nav
+            aria-label="展示视图切换"
+            data-view-switcher
+            className="flex shrink-0 items-center gap-0.5 rounded-full border p-0.5"
+            style={{ borderColor: "var(--gal-border)", background: "color-mix(in oklab, var(--gal-bg) 55%, transparent)" }}
+          >
+            <button
+              type="button"
+              data-view-tab="wall"
+              data-active={view === "wall" ? "true" : "false"}
+              onClick={() => switchView("wall")}
+              className="dh-gal-pill-btn inline-flex h-7 items-center gap-1.5 rounded-full px-2.5 text-xs font-medium sm:px-3"
+            >
+              <LayoutGrid className="size-3.5" />
+              <span>漫游墙</span>
+            </button>
+            <button
+              type="button"
+              data-view-tab="deck"
+              data-active={view === "deck" ? "true" : "false"}
+              onClick={() => switchView("deck")}
+              className="dh-gal-pill-btn inline-flex h-7 items-center gap-1.5 rounded-full px-2.5 text-xs font-medium sm:px-3"
+            >
+              <Layers className="size-3.5" />
+              <span>相纸叠卡</span>
+            </button>
+            <button
+              type="button"
+              data-view-tab="corridor"
+              disabled
+              aria-disabled="true"
+              title="3D 弯曲版画廊将在下一阶段接入"
+              className="hidden h-7 cursor-not-allowed items-center gap-1 rounded-full px-2.5 text-xs opacity-45 md:inline-flex"
+              style={{ color: "var(--gal-ink-3)" }}
+            >
+              <Box className="size-3.5" />
+              <span>3D 环廊</span>
+            </button>
+          </nav>
+
+          {/* Right: Theme Toggle + Admin-only Edit Mode */}
+          <div className="flex shrink-0 items-center gap-1">
+            {detail.can_edit && editMode && (
+              <button
+                type="button"
+                data-gallery-toggle-hidden
+                onClick={() => setIncludeHidden((v) => !v)}
+                aria-pressed={includeHidden}
+                title={includeHidden ? "当前显示隐藏照片" : "隐藏照片已过滤"}
+                className="dh-gal-pill-btn hidden h-8 items-center gap-1 rounded-full px-2.5 text-xs sm:inline-flex"
+                data-active={includeHidden ? "true" : "false"}
+              >
+                {includeHidden ? <Eye className="size-3.5" /> : <EyeOff className="size-3.5" />}
+                <span className="hidden lg:inline">{includeHidden ? "含隐藏图" : "仅公开图"}</span>
+              </button>
+            )}
+
+            {detail.can_edit && (
+              <button
+                type="button"
+                data-gallery-edit-toggle
+                data-active={editMode ? "true" : "false"}
+                aria-pressed={editMode}
+                onClick={toggleEditMode}
+                className="dh-gal-pill-btn inline-flex h-8 items-center gap-1.5 rounded-full border px-2.5 text-xs font-medium sm:px-3"
+                style={{
+                  borderColor: editMode ? "transparent" : "var(--gal-border-strong)",
+                }}
+              >
+                <Pencil className="size-3.5" />
+                <span className="hidden sm:inline">{editMode ? "退出编辑" : "编辑模式"}</span>
+              </button>
+            )}
+
+            <button
+              type="button"
+              onClick={onToggleTheme}
+              data-gallery-theme-toggle
+              aria-label={themeMode === "dark" ? "切换到暖纸白" : "切换到暗房黑"}
+              title={themeMode === "dark" ? "暖纸白" : "暗房黑"}
+              className="dh-gal-pill-btn inline-flex size-8 items-center justify-center rounded-full"
+            >
+              {themeMode === "dark" ? <Sun className="size-4" /> : <Moon className="size-4" />}
+            </button>
+          </div>
+        </div>
+      </header>
+
+      {/* Main Exhibition Stage */}
+      {detail.items.length === 0 ? (
+        <div className="flex min-h-dvh flex-col items-center justify-center px-6 text-center">
+          <h2 className="dh-gal-serif text-2xl font-medium">展厅暂无可见照片</h2>
+          <p className="mt-2 max-w-md text-sm" style={{ color: "var(--gal-ink-2)" }}>
+            该目录中尚未发现受支持的图片，或所有照片已被设为隐藏。
+          </p>
+        </div>
+      ) : view === "deck" ? (
+        <PhotoDeck
+          gallery={detail}
+          themeMode={themeMode}
+          guestToken={guestToken}
+          editMode={editMode}
+          initialRel={deckInitialRel}
+          onOpenLightbox={(rel) => setLightboxRel(rel)}
+          onPhotoUpdated={handlePhotoUpdated}
+        />
+      ) : (
+        <SpatialWall
+          gallery={detail}
+          guestToken={guestToken}
+          editMode={editMode}
+          onOpenInDeck={(rel) => switchView("deck", rel)}
+          onOpenLightbox={(rel) => setLightboxRel(rel)}
+          onPhotoUpdated={handlePhotoUpdated}
+        />
+      )}
+
+      {/* Distraction-free Fullscreen Lightbox */}
+      {lightboxIdx >= 0 && (
+        <GalleryLightbox
+          items={detail.items}
+          index={lightboxIdx}
+          onIndexChange={(next) => {
+            const it = detail.items[next];
+            if (it) setLightboxRel(it.rel);
+          }}
+          onClose={() => setLightboxRel(null)}
+          guestToken={guestToken}
+          needsAdminAuth={needsAdminAuth}
+          allowDownload={detail.allow_download || detail.can_edit}
+          showExif={detail.show_exif}
+        />
+      )}
+    </div>
+  );
+}
+
+// ============================================================================
+// Minimalist Museum Password Gate
+// ============================================================================
+
+function PasswordGate({
+  unlock,
+  themeMode,
+  onToggleTheme,
+  onBackOverview,
+  onUnlocked,
+}: {
+  unlock: UnlockNeeded;
+  themeMode: GalleryThemeMode;
+  onToggleTheme: () => void;
+  onBackOverview: () => void;
+  onUnlocked: (token: string) => void;
+}) {
+  const [password, setPassword] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState("");
+
+  const submit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!password.trim() || busy) return;
+    setBusy(true);
+    setErr("");
+    try {
+      const resp = await unlockPublicGallery(unlock.slug, password);
+      onUnlocked(resp.token);
+    } catch (ex) {
+      setErr(ex instanceof Error ? ex.message : "密码错误");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <div data-gallery-password-gate={unlock.slug} className="relative flex min-h-dvh flex-col items-center justify-center px-5 py-12">
+      <div className="fixed top-5 right-5 flex items-center gap-2">
+        <button
+          type="button"
+          onClick={onToggleTheme}
+          aria-label={themeMode === "dark" ? "切换到暖纸白" : "切换到暗房黑"}
+          className="inline-flex size-9 items-center justify-center rounded-full border"
+          style={{ borderColor: "var(--gal-border-strong)", background: "var(--gal-surface)", color: "var(--gal-ink-2)" }}
+        >
+          {themeMode === "dark" ? <Sun className="size-4" /> : <Moon className="size-4" />}
+        </button>
+      </div>
+
+      <div
+        className="w-full max-w-sm rounded-3xl border p-8 text-center"
+        style={{
+          background: "var(--gal-surface)",
+          borderColor: "var(--gal-border)",
+          boxShadow: "var(--gal-paper-shadow)",
+        }}
+      >
+        <div
+          className="mx-auto mb-5 flex size-12 items-center justify-center rounded-full border"
+          style={{ borderColor: "var(--gal-border-strong)", background: "var(--gal-bg-alt)", color: "var(--gal-accent)" }}
+        >
+          <Lock className="size-5" />
+        </div>
+
+        <p className="dh-gal-mono text-[11px] tracking-[0.2em] uppercase" style={{ color: "var(--gal-ink-3)" }}>
+          Private Exhibition
+        </p>
+        <h1 className="dh-gal-serif mt-2 text-2xl font-medium tracking-tight">{unlock.title}</h1>
+        {unlock.subtitle && (
+          <p className="mt-1.5 text-[13.5px]" style={{ color: "var(--gal-ink-2)" }}>
+            {unlock.subtitle}
+          </p>
+        )}
+
+        <form onSubmit={submit} className="mt-6 space-y-3 text-left">
+          <div className="relative">
+            <KeyRound
+              className="pointer-events-none absolute top-1/2 left-3.5 size-4 -translate-y-1/2"
+              style={{ color: "var(--gal-ink-3)" }}
+            />
+            <input
+              type="password"
+              autoFocus
+              value={password}
+              onChange={(e) => setPassword(e.target.value)}
+              placeholder="请输入展厅访问密码"
+              aria-label="展厅访问密码"
+              data-gallery-password-input
+              className="h-11 w-full rounded-xl border pr-3.5 pl-10 text-sm outline-none focus:ring-2"
+              style={{
+                background: "var(--gal-bg)",
+                borderColor: "var(--gal-border-strong)",
+                color: "var(--gal-ink)",
+              }}
+            />
+          </div>
+
+          {err && (
+            <p role="alert" data-gallery-password-error className="text-center text-xs text-red-600">
+              {err}
+            </p>
+          )}
+
+          <button
+            type="submit"
+            disabled={busy || !password.trim()}
+            data-gallery-password-submit
+            className="inline-flex h-11 w-full items-center justify-center gap-2 rounded-xl text-sm font-medium transition disabled:opacity-50"
+            style={{
+              background: "var(--gal-btn-dark-bg)",
+              color: "var(--gal-btn-dark-fg)",
+            }}
+          >
+            {busy && <Loader2 className="size-4 animate-spin" />}
+            解锁进入展厅
+          </button>
+        </form>
+
+        <button
+          type="button"
+          onClick={onBackOverview}
+          className="mt-5 inline-flex items-center gap-1 text-xs underline-offset-4 hover:underline"
+          style={{ color: "var(--gal-ink-3)" }}
+        >
+          <ArrowLeft className="size-3.5" />
+          返回公开展厅总览
+        </button>
+      </div>
+    </div>
+  );
+}
