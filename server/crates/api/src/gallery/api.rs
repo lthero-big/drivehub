@@ -362,26 +362,50 @@ async fn to_admin_gallery(st: &AppState, g: &GalleryRow) -> AdminGallery {
     }
 }
 
+enum PublicAccess {
+    Allowed {
+        gallery: Box<GalleryRow>,
+        can_edit: bool,
+        guest_token: Option<String>,
+    },
+    Denied(Box<Response>),
+}
+
+struct ResolvedPhoto {
+    real_path: String,
+    mount: std::sync::Arc<crate::vfs::Mount>,
+    driver_rel: String,
+    entry: Entry,
+    is_hidden: bool,
+}
+
 /// Checks anonymous/guest/admin access to a gallery.
-/// Returns `Ok((gallery, can_edit, verified_guest_token))` or an HTTP `Response` (404 / 401).
 async fn resolve_public_access(
     st: &AppState,
     p: &Principal,
     slug: &str,
     headers: &HeaderMap,
     query_t: Option<&str>,
-) -> Result<(GalleryRow, bool, Option<String>), Response> {
+) -> PublicAccess {
     let g = match load_gallery_by_slug(st, slug).await {
         Ok(Some(g)) => g,
-        Ok(None) => return Err(ApiError::not_found("gallery not found").into_response()),
-        Err(e) => return Err(e.into_response()),
+        Ok(None) => {
+            return PublicAccess::Denied(Box::new(
+                ApiError::not_found("gallery not found").into_response(),
+            ))
+        }
+        Err(e) => return PublicAccess::Denied(Box::new(e.into_response())),
     };
     let can_edit = can_manage_gallery(st, p, &g);
     if g.enabled == 0 && !can_edit {
-        return Err(ApiError::not_found("gallery not found").into_response());
+        return PublicAccess::Denied(Box::new(
+            ApiError::not_found("gallery not found").into_response(),
+        ));
     }
     if g.visibility == "private" && !can_edit {
-        return Err(ApiError::not_found("gallery not found").into_response());
+        return PublicAccess::Denied(Box::new(
+            ApiError::not_found("gallery not found").into_response(),
+        ));
     }
     let mut verified_tok = None;
     if g.visibility == "password" && !can_edit {
@@ -397,21 +421,27 @@ async fn resolve_public_access(
                 subtitle: g.subtitle,
                 theme: g.theme,
             };
-            return Err((StatusCode::UNAUTHORIZED, Json(body)).into_response());
+            return PublicAccess::Denied(Box::new(
+                (StatusCode::UNAUTHORIZED, Json(body)).into_response(),
+            ));
         }
         verified_tok = tok;
     }
-    Ok((g, can_edit, verified_tok))
+    PublicAccess::Allowed {
+        gallery: Box::new(g),
+        can_edit,
+        guest_token: verified_tok,
+    }
 }
 
-/// Resolves a gallery-relative photo path into `(real_path, mount, driver_rel, entry)`.
+/// Resolves a gallery-relative photo path into `ResolvedPhoto`.
 /// Enforces anti-traversal, `recursive`, supported image check, and `hidden` visibility.
 async fn resolve_gallery_photo(
     st: &AppState,
     g: &GalleryRow,
     rel: &str,
     can_edit: bool,
-) -> ApiResult<(String, std::sync::Arc<crate::vfs::Mount>, String, Entry)> {
+) -> ApiResult<ResolvedPhoto> {
     let clean_rel = validate_rel_path(rel)?;
     if g.recursive == 0 && clean_rel.contains('/') {
         return Err(ApiError::not_found("photo not found"));
@@ -428,15 +458,13 @@ async fn resolve_gallery_photo(
         return Err(ApiError::bad("path escapes gallery root"));
     }
 
-    if !can_edit {
-        let hidden: Option<i64> =
-            sqlx::query_scalar("SELECT hidden FROM photo_meta WHERE path = ?")
-                .bind(&norm_real)
-                .fetch_optional(&st.db)
-                .await?;
-        if hidden.unwrap_or(0) != 0 {
-            return Err(ApiError::not_found("photo not found"));
-        }
+    let hidden: Option<i64> = sqlx::query_scalar("SELECT hidden FROM photo_meta WHERE path = ?")
+        .bind(&norm_real)
+        .fetch_optional(&st.db)
+        .await?;
+    let is_hidden = hidden.unwrap_or(0) != 0;
+    if is_hidden && !can_edit {
+        return Err(ApiError::not_found("photo not found"));
     }
 
     let (mount, driver_rel) = st
@@ -446,7 +474,13 @@ async fn resolve_gallery_photo(
     if entry.is_dir {
         return Err(ApiError::not_found("photo not found"));
     }
-    Ok((norm_real, mount, driver_rel, entry))
+    Ok(ResolvedPhoto {
+        real_path: norm_real,
+        mount,
+        driver_rel,
+        entry,
+        is_hidden,
+    })
 }
 
 fn require_logged_in(p: &Principal) -> ApiResult<i64> {
@@ -528,8 +562,12 @@ pub async fn public_get(
 ) -> Response {
     let (g, can_edit, guest_tok) =
         match resolve_public_access(&st, &p, &slug, &headers, q.t.as_deref()).await {
-            Ok(v) => v,
-            Err(r) => return r,
+            PublicAccess::Allowed {
+                gallery,
+                can_edit,
+                guest_token,
+            } => (*gallery, can_edit, guest_token),
+            PublicAccess::Denied(r) => return *r,
         };
     let include_hidden = can_edit && q.include_hidden.unwrap_or(false);
     let items = match collect_items_for_gallery(&st, &g, include_hidden, guest_tok.as_deref()).await
@@ -538,6 +576,12 @@ pub async fn public_get(
         Err(e) => return e.into_response(),
     };
     let cover_url = pick_cover_url(&g, &items, false, guest_tok.as_deref());
+    let cover_path = if can_edit {
+        g.cover_path
+    } else {
+        g.cover_path
+            .filter(|cp| items.iter().any(|it| it.rel == *cp && !it.hidden))
+    };
     let detail = PublicGalleryDetail {
         id: can_edit.then_some(g.id),
         slug: g.slug,
@@ -551,7 +595,7 @@ pub async fn public_get(
         strip_gps: g.strip_gps != 0,
         show_exif: g.show_exif != 0,
         sort_order: g.sort_order,
-        cover_path: g.cover_path,
+        cover_path,
         cover_url,
         can_edit,
         photo_count: items.len(),
@@ -665,26 +709,38 @@ pub async fn public_thumb(
         Some(v) => v,
         None => return ApiError::bad("size must be sm or lg").into_response(),
     };
-    let (g, can_edit, _) =
-        match resolve_public_access(&st, &p, &slug, &headers, q.t.as_deref()).await {
-            Ok(v) => v,
-            Err(r) => return r,
-        };
-    let (real, mount, driver_rel, entry) =
-        match resolve_gallery_photo(&st, &g, &rel, can_edit).await {
-            Ok(v) => v,
-            Err(e) => return e.into_response(),
-        };
+    let (g, can_edit) = match resolve_public_access(&st, &p, &slug, &headers, q.t.as_deref()).await
+    {
+        PublicAccess::Allowed {
+            gallery, can_edit, ..
+        } => (*gallery, can_edit),
+        PublicAccess::Denied(r) => return *r,
+    };
+    let photo = match resolve_gallery_photo(&st, &g, &rel, can_edit).await {
+        Ok(v) => v,
+        Err(e) => return e.into_response(),
+    };
 
-    let hash =
-        crate::gallery::GalleryEngine::cache_hash(&real, entry.size, entry.modified_unix, variant);
+    let hash = crate::gallery::GalleryEngine::cache_hash(
+        &photo.real_path,
+        photo.entry.size,
+        photo.entry.modified_unix,
+        variant,
+    );
     let etag = crate::gallery::GalleryEngine::etag_for(&hash);
+    let cache_control = if g.enabled != 0 && g.visibility == "public" && !photo.is_hidden {
+        "public, max-age=86400"
+    } else {
+        "private, max-age=86400"
+    };
+    let vary = HeaderValue::from_static("Authorization, x-drivehub-gallery-token");
 
     if etag_matches(&headers, &etag) && st.gallery.has_cached(&hash).await {
         let resp = Response::builder()
             .status(StatusCode::NOT_MODIFIED)
             .header(header::ETAG, etag)
-            .header(header::CACHE_CONTROL, "public, max-age=86400")
+            .header(header::CACHE_CONTROL, cache_control)
+            .header(header::VARY, vary)
             .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff");
         return resp
             .body(axum::body::Body::empty())
@@ -693,25 +749,26 @@ pub async fn public_thumb(
 
     match st
         .gallery
-        .get_or_create_thumb(&st, &real, &mount, &driver_rel, &entry, variant)
+        .get_or_create_thumb(
+            &st,
+            &photo.real_path,
+            &photo.mount,
+            &photo.driver_rel,
+            &photo.entry,
+            variant,
+        )
         .await
     {
-        Ok((bytes, etag)) => {
-            let mut resp = Response::builder()
-                .status(StatusCode::OK)
-                .header(header::CONTENT_TYPE, "image/webp")
-                .header(header::CONTENT_LENGTH, bytes.len())
-                .header(header::ETAG, etag)
-                .header(header::CACHE_CONTROL, "public, max-age=86400")
-                .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
-                .body(axum::body::Body::from(bytes))
-                .unwrap();
-            resp.headers_mut().insert(
-                header::VARY,
-                HeaderValue::from_static("x-drivehub-gallery-token"),
-            );
-            resp
-        }
+        Ok((bytes, etag)) => Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, "image/webp")
+            .header(header::CONTENT_LENGTH, bytes.len())
+            .header(header::ETAG, etag)
+            .header(header::CACHE_CONTROL, cache_control)
+            .header(header::VARY, vary)
+            .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
+            .body(axum::body::Body::from(bytes))
+            .unwrap(),
         Err(e) => e.into_response(),
     }
 }
@@ -737,21 +794,30 @@ pub async fn public_original(
     Path((slug, rel)): Path<(String, String)>,
     Query(q): Query<OriginalQuery>,
 ) -> Response {
-    let (g, can_edit, _) =
-        match resolve_public_access(&st, &p, &slug, &headers, q.t.as_deref()).await {
-            Ok(v) => v,
-            Err(r) => return r,
-        };
+    let (g, can_edit) = match resolve_public_access(&st, &p, &slug, &headers, q.t.as_deref()).await
+    {
+        PublicAccess::Allowed {
+            gallery, can_edit, ..
+        } => (*gallery, can_edit),
+        PublicAccess::Denied(r) => return *r,
+    };
     if g.allow_download == 0 && !can_edit {
         return ApiError::forbidden("original download is disabled for this gallery")
             .into_response();
     }
-    let (real, mount, driver_rel, entry) =
-        match resolve_gallery_photo(&st, &g, &rel, can_edit).await {
-            Ok(v) => v,
-            Err(e) => return e.into_response(),
-        };
-    match serve_entry(&mount, &driver_rel, &entry, &headers, false).await {
+    let photo = match resolve_gallery_photo(&st, &g, &rel, can_edit).await {
+        Ok(v) => v,
+        Err(e) => return e.into_response(),
+    };
+    match serve_entry(
+        &photo.mount,
+        &photo.driver_rel,
+        &photo.entry,
+        &headers,
+        false,
+    )
+    .await
+    {
         Ok(resp) => {
             if counts_as_download(&headers) {
                 st.audit_ev(
@@ -759,11 +825,11 @@ pub async fn public_original(
                         &p,
                         CH_GALLERY,
                         "gallery_original",
-                        &real,
+                        &photo.real_path,
                         true,
                         &format!("slug={slug}"),
                     )
-                    .bytes(entry.size as i64),
+                    .bytes(photo.entry.size as i64),
                 );
             }
             resp
@@ -1191,8 +1257,9 @@ pub async fn admin_patch_photo_meta(
     require_manage_gallery(&st, &p, &g)?;
 
     let clean_rel = validate_rel_path(&b.rel)?;
-    let (real, _mount, _driver_rel, entry) =
-        resolve_gallery_photo(&st, &g, &clean_rel, true).await?;
+    let photo = resolve_gallery_photo(&st, &g, &clean_rel, true).await?;
+    let real = photo.real_path;
+    let entry = photo.entry;
     let ts = now();
 
     // Ensure a row exists for `real` while preserving any already-extracted EXIF/AI data.

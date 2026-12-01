@@ -1438,3 +1438,279 @@ async fn non_admin_acl_and_delete_cleanup() {
             .unwrap();
     assert_eq!(rem, 0, "photo_meta should be cleaned up on file delete");
 }
+
+#[tokio::test]
+async fn thumb_cache_control_and_vary_headers_by_visibility_and_hidden() {
+    let env = Env::new().await;
+    env.mkdir("/local/CachePub").await;
+    env.mkdir("/local/CachePw").await;
+    env.mkdir("/local/CachePriv").await;
+    env.upload(
+        "/local/CachePub/visible.png",
+        make_png(160, 120, [50, 140, 210]),
+    )
+    .await;
+    env.upload(
+        "/local/CachePub/hidden.png",
+        make_png(160, 120, [210, 80, 50]),
+    )
+    .await;
+    env.upload("/local/CachePw/pw.png", make_png(160, 120, [100, 50, 180]))
+        .await;
+    env.upload(
+        "/local/CachePriv/priv.png",
+        make_png(160, 120, [40, 180, 90]),
+    )
+    .await;
+
+    let g_pub = env
+        .call(
+            "POST",
+            "/api/galleries",
+            Some(&env.admin_tok),
+            Some(json!({
+                "slug": "cache-pub",
+                "title": "Cache Public",
+                "root_path": "/local/CachePub",
+                "visibility": "public"
+            })),
+        )
+        .await
+        .json();
+    let pub_id = g_pub["id"].as_i64().unwrap();
+
+    let _ = env
+        .call(
+            "PATCH",
+            &format!("/api/galleries/{pub_id}/photo-meta"),
+            Some(&env.admin_tok),
+            Some(json!({"rel": "hidden.png", "hidden": true})),
+        )
+        .await;
+
+    let _ = env
+        .call(
+            "POST",
+            "/api/galleries",
+            Some(&env.admin_tok),
+            Some(json!({
+                "slug": "cache-pw",
+                "title": "Cache Password",
+                "root_path": "/local/CachePw",
+                "visibility": "password",
+                "password": "pw-cache-1"
+            })),
+        )
+        .await;
+
+    let _ = env
+        .call(
+            "POST",
+            "/api/galleries",
+            Some(&env.admin_tok),
+            Some(json!({
+                "slug": "cache-priv",
+                "title": "Cache Private",
+                "root_path": "/local/CachePriv",
+                "visibility": "private"
+            })),
+        )
+        .await;
+
+    let want_vary = "Authorization, x-drivehub-gallery-token";
+
+    // 1. Public visible photo -> public, max-age=86400 + Vary on both 200 and 304
+    let r_pub = env
+        .raw(
+            Request::get("/api/g/cache-pub/thumb/visible.png?size=sm")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(r_pub.status, StatusCode::OK);
+    assert_eq!(
+        r_pub.headers.get(header::CACHE_CONTROL).unwrap(),
+        "public, max-age=86400"
+    );
+    assert_eq!(r_pub.headers.get(header::VARY).unwrap(), want_vary);
+    let etag_pub = r_pub
+        .headers
+        .get(header::ETAG)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+
+    let r_pub_304 = env
+        .raw(
+            Request::get("/api/g/cache-pub/thumb/visible.png?size=sm")
+                .header(header::IF_NONE_MATCH, &etag_pub)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(r_pub_304.status, StatusCode::NOT_MODIFIED);
+    assert_eq!(
+        r_pub_304.headers.get(header::CACHE_CONTROL).unwrap(),
+        "public, max-age=86400"
+    );
+    assert_eq!(r_pub_304.headers.get(header::VARY).unwrap(), want_vary);
+
+    // 2. Hidden photo inside public gallery accessed by admin -> private, max-age=86400 + Vary
+    let r_hid = env
+        .raw(
+            Request::get("/api/g/cache-pub/thumb/hidden.png?size=sm")
+                .header(header::AUTHORIZATION, format!("Bearer {}", env.admin_tok))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(r_hid.status, StatusCode::OK);
+    assert_eq!(
+        r_hid.headers.get(header::CACHE_CONTROL).unwrap(),
+        "private, max-age=86400"
+    );
+    assert_eq!(r_hid.headers.get(header::VARY).unwrap(), want_vary);
+
+    // 3. Password gallery unlocked photo -> private, max-age=86400 + Vary on both 200 and 304
+    let unlock = env
+        .call(
+            "POST",
+            "/api/g/cache-pw/unlock",
+            None,
+            Some(json!({"password": "pw-cache-1"})),
+        )
+        .await;
+    assert_eq!(unlock.status, StatusCode::OK);
+    let tok = unlock.json()["token"].as_str().unwrap().to_string();
+
+    let r_pw = env
+        .raw(
+            Request::get(format!("/api/g/cache-pw/thumb/pw.png?size=sm&t={tok}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(r_pw.status, StatusCode::OK);
+    assert_eq!(
+        r_pw.headers.get(header::CACHE_CONTROL).unwrap(),
+        "private, max-age=86400"
+    );
+    assert_eq!(r_pw.headers.get(header::VARY).unwrap(), want_vary);
+    let etag_pw = r_pw
+        .headers
+        .get(header::ETAG)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+
+    let r_pw_304 = env
+        .raw(
+            Request::get(format!("/api/g/cache-pw/thumb/pw.png?size=sm&t={tok}"))
+                .header(header::IF_NONE_MATCH, &etag_pw)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(r_pw_304.status, StatusCode::NOT_MODIFIED);
+    assert_eq!(
+        r_pw_304.headers.get(header::CACHE_CONTROL).unwrap(),
+        "private, max-age=86400"
+    );
+    assert_eq!(r_pw_304.headers.get(header::VARY).unwrap(), want_vary);
+
+    // 4. Private gallery accessed by admin -> private, max-age=86400 + Vary
+    let r_priv = env
+        .raw(
+            Request::get("/api/g/cache-priv/thumb/priv.png?size=sm")
+                .header(header::AUTHORIZATION, format!("Bearer {}", env.admin_tok))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(r_priv.status, StatusCode::OK);
+    assert_eq!(
+        r_priv.headers.get(header::CACHE_CONTROL).unwrap(),
+        "private, max-age=86400"
+    );
+    assert_eq!(r_priv.headers.get(header::VARY).unwrap(), want_vary);
+}
+
+#[tokio::test]
+async fn extensionless_files_ignored_and_hidden_cover_path_redacted() {
+    assert!(!drivehub_api::gallery::media::is_supported_image("jpg"));
+    assert!(!drivehub_api::gallery::media::is_supported_image("png"));
+    assert!(!drivehub_api::gallery::media::is_supported_image(".jpg"));
+    assert!(drivehub_api::gallery::media::is_supported_image(
+        "photo.JPG"
+    ));
+    assert!(drivehub_api::gallery::media::is_supported_image("a.b.webp"));
+
+    let env = Env::new().await;
+    env.mkdir("/local/Edge").await;
+    env.upload("/local/Edge/jpg", b"not an image".to_vec())
+        .await;
+    env.upload("/local/Edge/png", b"not an image".to_vec())
+        .await;
+    env.upload("/local/Edge/cover.png", make_png(120, 120, [200, 120, 60]))
+        .await;
+    env.upload("/local/Edge/other.png", make_png(120, 120, [60, 120, 200]))
+        .await;
+
+    let created = env
+        .call(
+            "POST",
+            "/api/galleries",
+            Some(&env.admin_tok),
+            Some(json!({
+                "slug": "edge-cases",
+                "title": "Edge Cases",
+                "root_path": "/local/Edge",
+                "cover_path": "cover.png"
+            })),
+        )
+        .await
+        .json();
+    let gid = created["id"].as_i64().unwrap();
+    // Extensionless files named "jpg" / "png" are not counted as images
+    assert_eq!(created["photo_count"], 2);
+
+    // Requesting /thumb on extensionless "jpg" is rejected as unsupported image format
+    let bad_ext = env
+        .raw(
+            Request::get("/api/g/edge-cases/thumb/jpg?size=sm")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(bad_ext.status, StatusCode::BAD_REQUEST);
+
+    // Hide the photo referenced by cover_path
+    let _ = env
+        .call(
+            "PATCH",
+            &format!("/api/galleries/{gid}/photo-meta"),
+            Some(&env.admin_tok),
+            Some(json!({"rel": "cover.png", "hidden": true})),
+        )
+        .await;
+
+    // Anonymous visitor must not see hidden cover_path, and cover_url falls back to visible photo
+    let anon = env
+        .call("GET", "/api/g/edge-cases", None, None)
+        .await
+        .json();
+    assert!(
+        anon["cover_path"].is_null(),
+        "hidden cover_path must not leak to anonymous visitor: {anon}"
+    );
+    assert!(anon["cover_url"].as_str().unwrap().contains("other.png"));
+
+    // Admin with can_edit = true still sees the stored cover_path
+    let adm = env
+        .call("GET", "/api/g/edge-cases", Some(&env.admin_tok), None)
+        .await
+        .json();
+    assert_eq!(adm["cover_path"], "cover.png");
+}

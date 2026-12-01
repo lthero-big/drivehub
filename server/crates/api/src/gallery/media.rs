@@ -50,12 +50,14 @@ impl ThumbSize {
 
 /// Returns true if the filename has a supported static image extension.
 pub fn is_supported_image(name: &str) -> bool {
+    let Some((stem, ext)) = name.rsplit_once('.') else {
+        return false;
+    };
+    if stem.is_empty() {
+        return false;
+    }
     matches!(
-        name.rsplit('.')
-            .next()
-            .unwrap_or("")
-            .to_ascii_lowercase()
-            .as_str(),
+        ext.to_ascii_lowercase().as_str(),
         "jpg" | "jpeg" | "png" | "webp" | "gif" | "bmp" | "tiff" | "tif"
     )
 }
