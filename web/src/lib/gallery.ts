@@ -13,9 +13,51 @@ export type CreateGalleryBody = Schemas["CreateGalleryBody"];
 export type PatchGalleryBody = Schemas["PatchGalleryBody"];
 export type PatchPhotoMetaBody = Schemas["PatchPhotoMetaBody"];
 export type WarmupStatus = Schemas["WarmupStatus"];
+export type SearchCapabilities = Schemas["SearchCapabilities"];
+export type GallerySearchHit = Schemas["GallerySearchHit"];
+export type GallerySearchResp = Schemas["GallerySearchResp"];
+export type GallerySimilarHit = Schemas["GallerySimilarHit"];
+export type GallerySimilarResp = Schemas["GallerySimilarResp"];
+export type AiSettingsView = Schemas["AiSettingsView"];
+export type AiSettingsPatch = Schemas["AiSettingsPatch"];
+export type AiTestResp = Schemas["AiTestResp"];
+export type AiVisionTestResult = Schemas["AiVisionTestResult"];
+export type AiEmbedTestResult = Schemas["AiEmbedTestResult"];
+export type AiCaptionBody = Schemas["AiCaptionBody"];
+export type AiCaptionBatchBody = Schemas["AiCaptionBatchBody"];
+export type AiEmbedBatchBody = Schemas["AiEmbedBatchBody"];
+export type AiJobStatus = Schemas["AiJobStatus"];
+export type AiConfiguredFlags = Schemas["AiConfiguredFlags"];
+export type GalleryAiJobsResp = Schemas["GalleryAiJobsResp"];
 
 export type GalleryViewMode = "wall" | "deck" | "corridor";
 export type GalleryThemeMode = "light" | "dark";
+export type GallerySearchMode = "hybrid" | "semantic" | "keyword";
+export type AiCaptionStyle = "editorial" | "diary" | "concise";
+
+export const AI_STYLE_LABELS: Record<AiCaptionStyle, string> = {
+  editorial: "画册风",
+  diary: "温柔随笔",
+  concise: "极简纪实",
+};
+
+export const AI_STYLE_OPTIONS: { value: AiCaptionStyle; label: string; desc: string }[] = [
+  { value: "editorial", label: "画册风", desc: "策展质感 · 克制而富画面感" },
+  { value: "diary", label: "温柔随笔", desc: "柔和细腻 · 像一封写给记忆的短笺" },
+  { value: "concise", label: "极简纪实", desc: "干净凝练 · 聚焦光影与构图" },
+];
+
+export const AI_KEY_SOURCE_LABELS: Record<string, string> = {
+  db: "数据库已保存",
+  env: "环境变量已就绪",
+  none: "未配置",
+};
+
+export const SEARCH_MODE_LABELS: Record<string, string> = {
+  hybrid: "语义+关键词",
+  semantic: "语义检索",
+  keyword: "关键词",
+};
 
 export const RESERVED_SLUGS = new Set(["api", "admin", "s", "r", "d", "dav", "g", "new", "login"]);
 export const SLUG_RE = /^[a-z0-9][a-z0-9-]{1,62}[a-z0-9]$/;
@@ -178,6 +220,82 @@ export async function unlockPublicGallery(slug: string, password: string): Promi
   return resp;
 }
 
+export class GalleryPublicApiError extends Error {
+  status: number;
+  needPassword?: boolean;
+  constructor(message: string, status: number, needPassword?: boolean) {
+    super(message);
+    this.status = status;
+    this.needPassword = needPassword;
+  }
+}
+
+export async function searchPublicGallery(
+  slug: string,
+  opts: {
+    q: string;
+    mode?: GallerySearchMode;
+    limit?: number;
+    guestToken?: string | null;
+    signal?: AbortSignal;
+  },
+): Promise<GallerySearchResp> {
+  const tok = opts.guestToken ?? guestTokens.get(slug);
+  const query = opts.q.trim().slice(0, 256);
+  const params = new URLSearchParams();
+  params.set("q", query);
+  params.set("mode", opts.mode ?? "hybrid");
+  if (opts.limit != null) params.set("limit", String(opts.limit));
+  if (tok) params.set("t", tok);
+  const r = await publicFetch(
+    `/api/g/${encodeURIComponent(slug)}/search?${params.toString()}`,
+    { signal: opts.signal },
+    tok,
+  );
+  const body = await r.json().catch(() => ({}));
+  if (!r.ok) {
+    if (r.status === 401 && body?.need_password) {
+      if (tok) guestTokens.clear(slug);
+      throw new GalleryPublicApiError("展厅访问凭证已失效，请重新输入密码解锁", 401, true);
+    }
+    if (r.status === 429) {
+      throw new GalleryPublicApiError("检索过于频繁，请稍后再试", 429);
+    }
+    throw new GalleryPublicApiError(body?.error ?? `检索失败 (${r.status})`, r.status);
+  }
+  return body as GallerySearchResp;
+}
+
+export async function fetchSimilarPhotos(
+  slug: string,
+  opts: {
+    rel: string;
+    limit?: number;
+    guestToken?: string | null;
+    signal?: AbortSignal;
+  },
+): Promise<GallerySimilarResp> {
+  const tok = opts.guestToken ?? guestTokens.get(slug);
+  const params = new URLSearchParams();
+  params.set("rel", opts.rel);
+  if (opts.limit != null) params.set("limit", String(opts.limit));
+  if (tok) params.set("t", tok);
+  const r = await publicFetch(
+    `/api/g/${encodeURIComponent(slug)}/similar?${params.toString()}`,
+    { signal: opts.signal },
+    tok,
+  );
+  const body = await r.json().catch(() => ({}));
+  if (!r.ok) {
+    if (r.status === 401 && body?.need_password) {
+      if (tok) guestTokens.clear(slug);
+      throw new GalleryPublicApiError("展厅访问凭证已失效，请重新输入密码解锁", 401, true);
+    }
+    throw new GalleryPublicApiError(body?.error ?? `查找相似照片失败 (${r.status})`, r.status);
+  }
+  return body as GallerySimilarResp;
+}
+
 /**
  * Appends `t` (guest token) or `access_token` (admin JWT for private/password/hidden assets)
  * to `<img>` / `<a>` URLs since HTML media tags do not send Authorization headers.
@@ -226,6 +344,19 @@ export const galleryAdmin = {
   warmupStatus: (id: number) => call<WarmupStatus>("GET", `/api/galleries/${id}/warmup`),
   patchPhotoMeta: (id: number, body: PatchPhotoMetaBody) =>
     call<PublicPhotoItem>("PATCH", `/api/galleries/${id}/photo-meta`, body),
+  aiCaption: (id: number, body: AiCaptionBody) =>
+    call<PublicPhotoItem>("POST", `/api/galleries/${id}/ai/caption`, body),
+  aiCaptionBatch: (id: number, body: AiCaptionBatchBody = {}) =>
+    call<AiJobStatus>("POST", `/api/galleries/${id}/ai/caption-batch`, body),
+  aiEmbedBatch: (id: number, body: AiEmbedBatchBody = {}) =>
+    call<AiJobStatus>("POST", `/api/galleries/${id}/ai/embed-batch`, body),
+  aiJobs: (id: number) => call<GalleryAiJobsResp>("GET", `/api/galleries/${id}/ai/jobs`),
+};
+
+export const aiAdmin = {
+  getSettings: () => call<AiSettingsView>("GET", "/api/admin/ai/settings"),
+  putSettings: (patch: AiSettingsPatch) => call<AiSettingsView>("PUT", "/api/admin/ai/settings", patch),
+  test: () => call<AiTestResp>("POST", "/api/admin/ai/test"),
 };
 
 // ---- Display & Formatting Helpers ----

@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
   Copy,
+  DatabaseZap,
   ExternalLink,
   Flame,
   Globe,
@@ -11,6 +12,8 @@ import {
   Pencil,
   Plus,
   RefreshCw,
+  Settings2,
+  Sparkles,
   Trash2,
 } from "lucide-react";
 import {
@@ -20,9 +23,12 @@ import {
   VISIBILITY_LABELS,
   withGalleryImgAuth,
   type AdminGallery,
+  type AiJobStatus,
+  type GalleryAiJobsResp,
   type GalleryViewMode,
   type WarmupStatus,
 } from "../lib/gallery";
+import { go } from "../lib/router";
 import { copy } from "../lib/shares";
 import { errMsg, fmtTime } from "../lib/util";
 import { GalleryFormModal } from "../components/GalleryFormModal";
@@ -39,7 +45,11 @@ export function GalleriesPage() {
   const [creating, setCreating] = useState(false);
   const [editing, setEditing] = useState<AdminGallery | null>(null);
   const [warmups, setWarmups] = useState<Record<number, WarmupStatus>>({});
+  const [aiJobs, setAiJobs] = useState<Record<number, GalleryAiJobsResp>>({});
+  const [aiSetupPromptSlug, setAiSetupPromptSlug] = useState<string | null>(null);
   const pollTimers = useRef<Record<number, number>>({});
+  const aiPollTimers = useRef<Record<number, number>>({});
+  const aiRunningRef = useRef<Record<number, { caption: boolean; embed: boolean }>>({});
 
   const stopPoll = useCallback((id: number) => {
     const t = pollTimers.current[id];
@@ -49,10 +59,20 @@ export function GalleriesPage() {
     }
   }, []);
 
+  const stopAiPoll = useCallback((id: number) => {
+    const t = aiPollTimers.current[id];
+    if (t) {
+      window.clearInterval(t);
+      delete aiPollTimers.current[id];
+    }
+  }, []);
+
   useEffect(() => {
     return () => {
       Object.values(pollTimers.current).forEach((t) => window.clearInterval(t));
       pollTimers.current = {};
+      Object.values(aiPollTimers.current).forEach((t) => window.clearInterval(t));
+      aiPollTimers.current = {};
     };
   }, []);
 
@@ -76,11 +96,47 @@ export function GalleriesPage() {
     [stopPoll],
   );
 
+  const pollAiJobs = useCallback(
+    (id: number) => {
+      stopAiPoll(id);
+      const tick = async () => {
+        try {
+          const st = await galleryAdmin.aiJobs(id);
+          setAiJobs((prev) => ({ ...prev, [id]: st }));
+          const was = aiRunningRef.current[id] ?? { caption: false, embed: false };
+          if (was.caption && !st.caption_job.running) {
+            const j = st.caption_job;
+            toast.ok(
+              `批量 AI 解读完成（生成 ${j.done}，跳过 ${j.skipped}${j.failed ? `，失败 ${j.failed}` : ""}）`,
+            );
+          }
+          if (was.embed && !st.embed_job.running) {
+            const j = st.embed_job;
+            toast.ok(
+              `文搜图索引建立完成（新增 ${j.done}，跳过 ${j.skipped}${j.failed ? `，失败 ${j.failed}` : ""}）`,
+            );
+          }
+          aiRunningRef.current[id] = {
+            caption: st.caption_job.running,
+            embed: st.embed_job.running,
+          };
+          if (!st.caption_job.running && !st.embed_job.running) {
+            stopAiPoll(id);
+          }
+        } catch {
+          stopAiPoll(id);
+        }
+      };
+      aiPollTimers.current[id] = window.setInterval(() => void tick(), 900);
+    },
+    [stopAiPoll],
+  );
+
   const load = useCallback(async () => {
     try {
       const list = await galleryAdmin.list();
       setRows(list);
-      // Fetch existing warmup states so reloads reflect running jobs
+      // Fetch existing warmup & AI job states so reloads reflect running jobs and coverage
       list.forEach((g) => {
         galleryAdmin
           .warmupStatus(g.id)
@@ -91,15 +147,107 @@ export function GalleriesPage() {
             }
           })
           .catch(() => {});
+
+        galleryAdmin
+          .aiJobs(g.id)
+          .then((st) => {
+            setAiJobs((prev) => ({ ...prev, [g.id]: st }));
+            aiRunningRef.current[g.id] = {
+              caption: st.caption_job.running,
+              embed: st.embed_job.running,
+            };
+            if (st.caption_job.running || st.embed_job.running) {
+              pollAiJobs(g.id);
+            }
+          })
+          .catch(() => {});
       });
     } catch (e) {
       toast.err(errMsg(e));
     }
-  }, [pollWarmup]);
+  }, [pollWarmup, pollAiJobs]);
 
   useEffect(() => {
     void load();
   }, [load]);
+
+  const startAiCaptionBatch = async (g: AdminGallery) => {
+    const st = aiJobs[g.id];
+    if (st && !st.ai_configured.vision) {
+      setAiSetupPromptSlug(g.slug);
+      toast.info("尚未配置 AI 视觉模型，请前往「后台设置 → AI 模型」配置");
+      return;
+    }
+    try {
+      const job = await galleryAdmin.aiCaptionBatch(g.id, {});
+      setAiJobs((prev) => {
+        const cur = prev[g.id];
+        return cur
+          ? { ...prev, [g.id]: { ...cur, caption_job: job } }
+          : prev;
+      });
+      aiRunningRef.current[g.id] = {
+        caption: job.running,
+        embed: aiRunningRef.current[g.id]?.embed ?? false,
+      };
+      setAiSetupPromptSlug(null);
+      if (job.running) {
+        toast.ok(`已启动「${g.title}」批量 AI 解读`);
+        pollAiJobs(g.id);
+      } else {
+        const latest = await galleryAdmin.aiJobs(g.id).catch(() => null);
+        if (latest) setAiJobs((prev) => ({ ...prev, [g.id]: latest }));
+        toast.ok(`批量 AI 解读完成（生成 ${job.done}，跳过 ${job.skipped}）`);
+      }
+    } catch (e) {
+      const msg = errMsg(e);
+      if (/not configured/i.test(msg)) {
+        setAiSetupPromptSlug(g.slug);
+        toast.err("尚未配置 AI 视觉模型，请先前往 AI 模型设置");
+      } else {
+        toast.err(msg);
+      }
+    }
+  };
+
+  const startAiEmbedBatch = async (g: AdminGallery) => {
+    const st = aiJobs[g.id];
+    if (st && !st.ai_configured.embedding) {
+      setAiSetupPromptSlug(g.slug);
+      toast.info("尚未配置多模态向量模型，请前往「后台设置 → AI 模型」配置");
+      return;
+    }
+    try {
+      const job = await galleryAdmin.aiEmbedBatch(g.id, {});
+      setAiJobs((prev) => {
+        const cur = prev[g.id];
+        return cur
+          ? { ...prev, [g.id]: { ...cur, embed_job: job } }
+          : prev;
+      });
+      aiRunningRef.current[g.id] = {
+        caption: aiRunningRef.current[g.id]?.caption ?? false,
+        embed: job.running,
+      };
+      setAiSetupPromptSlug(null);
+      if (job.running) {
+        toast.ok(`已启动「${g.title}」文搜图索引建立`);
+        pollAiJobs(g.id);
+      } else {
+        const latest = await galleryAdmin.aiJobs(g.id).catch(() => null);
+        if (latest) setAiJobs((prev) => ({ ...prev, [g.id]: latest }));
+        toast.ok(`文搜图索引完成（新增 ${job.done}，跳过 ${job.skipped}）`);
+      }
+    } catch (e) {
+      const msg = errMsg(e);
+      if (/not configured/i.test(msg)) {
+        setAiSetupPromptSlug(g.slug);
+        toast.err("尚未配置多模态向量模型，请先前往 AI 模型设置");
+      } else {
+        toast.err(msg);
+      }
+    }
+  };
 
   const startWarmup = async (g: AdminGallery) => {
     try {
@@ -136,6 +284,7 @@ export function GalleriesPage() {
     try {
       await galleryAdmin.remove(g.id);
       stopPoll(g.id);
+      stopAiPoll(g.id);
       setRows((prev) => prev?.filter((x) => x.id !== g.id) ?? null);
       toast.ok("展厅已删除");
     } catch (e) {
@@ -183,7 +332,41 @@ export function GalleriesPage() {
             const coverSrc = withGalleryImgAuth(g.cover_url, { needsAdminAuth: true });
             const wu = warmups[g.id];
             const wuPct = wu && wu.total > 0 ? Math.min(100, Math.round((wu.done / wu.total) * 100)) : 0;
+            const ai = aiJobs[g.id];
             const viewLabel = VIEW_LABELS[(g.default_view as GalleryViewMode) ?? "wall"] ?? g.default_view;
+            const renderAiJobBar = (job: AiJobStatus, labelRunning: string, labelDone: string, attrName: string) => {
+              if (!job.running && job.total === 0) return null;
+              const processed = job.done + job.skipped + job.failed;
+              const pct = job.total > 0 ? Math.min(100, Math.round((processed / job.total) * 100)) : 0;
+              return (
+                <div
+                  className="border-t border-line bg-panel-2/60 px-4 py-2 text-xs"
+                  {...{ [attrName]: g.slug }}
+                >
+                  <div className="mb-1 flex flex-wrap items-center justify-between gap-1 text-[11.5px]">
+                    <span className="inline-flex items-center gap-1.5 font-medium text-fg-2">
+                      {job.running && <Loader2 className="size-3.5 animate-spin text-accent" />}
+                      {job.running ? labelRunning : labelDone}
+                    </span>
+                    <span className="font-mono text-muted tabular-nums">
+                      完成 {job.done} · 跳过 {job.skipped}
+                      {job.failed > 0 ? ` · 失败 ${job.failed}` : ""} / {job.total} · {pct}%
+                    </span>
+                  </div>
+                  <div className="h-1.5 w-full overflow-hidden rounded-full bg-line">
+                    <div
+                      className="h-full rounded-full bg-accent transition-all duration-300"
+                      style={{ width: `${pct}%` }}
+                    />
+                  </div>
+                  {job.last_error && (
+                    <p className="mt-1 truncate text-[11px] text-danger" title={job.last_error}>
+                      最近错误：{job.last_error}
+                    </p>
+                  )}
+                </div>
+              );
+            };
 
             return (
               <article
@@ -248,8 +431,48 @@ export function GalleriesPage() {
                     <p className="truncate font-mono text-[11.5px] text-accent">
                       /g/{g.slug} <span className="text-faint">· 更新于 {fmtTime(g.updated_at)}</span>
                     </p>
+
+                    {/* AI Coverage Summary */}
+                    {ai && (
+                      <div
+                        className="flex flex-wrap items-center gap-1.5 pt-0.5"
+                        data-gallery-ai-coverage={g.slug}
+                      >
+                        <Badge tone={ai.captioned_count > 0 ? "accent" : "neutral"}>
+                          <span className="inline-flex items-center gap-1 tabular-nums">
+                            <Sparkles className="size-3" />
+                            AI 说明 {ai.captioned_count}/{ai.total_photos}
+                          </span>
+                        </Badge>
+                        <Badge tone={ai.embedded_count > 0 ? "ok" : "neutral"}>
+                          <span className="inline-flex items-center gap-1 tabular-nums">
+                            <DatabaseZap className="size-3" />
+                            向量索引 {ai.embedded_count}/{ai.total_photos}
+                          </span>
+                        </Badge>
+                      </div>
+                    )}
                   </div>
                 </div>
+
+                {/* Unconfigured AI guidance banner */}
+                {aiSetupPromptSlug === g.slug && (
+                  <div
+                    data-ai-setup-banner={g.slug}
+                    className="flex flex-wrap items-center justify-between gap-2 border-t border-line bg-warn/10 px-4 py-2 text-xs text-fg-2"
+                  >
+                    <span>尚未配置 Gemini / 视觉 AI 模型，配置后即可批量解读与建立文搜图索引。</span>
+                    <button
+                      type="button"
+                      data-ai-setup-link
+                      onClick={() => go("#/admin/settings/ai")}
+                      className="inline-flex items-center gap-1 font-medium text-accent underline underline-offset-2"
+                    >
+                      <Settings2 className="size-3.5" />
+                      前往 AI 模型设置
+                    </button>
+                  </div>
+                )}
 
                 {/* Live Warmup Progress Bar */}
                 {wu && (wu.running || wu.total > 0) && (
@@ -272,6 +495,10 @@ export function GalleriesPage() {
                     </div>
                   </div>
                 )}
+
+                {/* Live AI Caption & Embedding Batch Progress Bars */}
+                {ai && renderAiJobBar(ai.caption_job, "正在批量生成 AI 图像说明…", "批量 AI 解读已完成", "data-ai-caption-progress")}
+                {ai && renderAiJobBar(ai.embed_job, "正在建立多模态文搜图向量索引…", "文搜图向量索引已完成", "data-ai-embed-progress")}
 
                 {/* Action Footer */}
                 <div className="mt-auto flex flex-wrap items-center gap-1.5 border-t border-line bg-panel-2/40 px-3 py-2">
@@ -305,6 +532,34 @@ export function GalleriesPage() {
                   >
                     {wu?.running ? <Loader2 className="size-3.5 animate-spin" /> : <Flame className="size-3.5" />}
                     预热缩略图
+                  </Button>
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    disabled={Boolean(ai?.caption_job.running)}
+                    onClick={() => void startAiCaptionBatch(g)}
+                    data-ai-caption-batch={g.slug}
+                  >
+                    {ai?.caption_job.running ? (
+                      <Loader2 className="size-3.5 animate-spin" />
+                    ) : (
+                      <Sparkles className="size-3.5" />
+                    )}
+                    批量 AI 解读
+                  </Button>
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    disabled={Boolean(ai?.embed_job.running)}
+                    onClick={() => void startAiEmbedBatch(g)}
+                    data-ai-embed-batch={g.slug}
+                  >
+                    {ai?.embed_job.running ? (
+                      <Loader2 className="size-3.5 animate-spin" />
+                    ) : (
+                      <DatabaseZap className="size-3.5" />
+                    )}
+                    建立文搜图索引
                   </Button>
                   <div className="ml-auto flex items-center gap-0.5">
                     <IconButton size="sm" label="编辑展厅" onClick={() => setEditing(g)} data-edit-gallery={g.slug}>

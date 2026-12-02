@@ -1,17 +1,24 @@
 import { useEffect, useState } from "react";
-import { Check, Eye, EyeOff, Image as ImageIcon, Loader2, Sparkles, Star } from "lucide-react";
-import { galleryAdmin, type PublicPhotoItem } from "../lib/gallery";
+import { ArrowDownToLine, Check, Eye, EyeOff, Image as ImageIcon, Loader2, Sparkles, Star, Wand2 } from "lucide-react";
+import {
+  AI_STYLE_OPTIONS,
+  galleryAdmin,
+  type AiCaptionStyle,
+  type PublicPhotoItem,
+} from "../lib/gallery";
 import { errMsg } from "../lib/util";
 import { toast } from "../ui/ui";
 
 /**
- * In-place WYSIWYG editor for admins inside /g/{slug} (used in both Spatial Wall and Photo Deck).
+ * In-place WYSIWYG editor for admins inside /g/{slug} (used in Spatial Wall, Photo Deck, and 3D Corridor).
+ * Includes single-photo AI caption generation (multi-style) and one-click adopt-to-handwritten.
  * Never mounted or rendered for anonymous visitors (`can_edit` is strictly false).
  */
 export function PhotoEditPanel({
   galleryId,
   item,
   isCover,
+  aiVisionConfigured,
   onUpdated,
   onClose,
   compact,
@@ -19,6 +26,7 @@ export function PhotoEditPanel({
   galleryId: number;
   item: PublicPhotoItem;
   isCover: boolean;
+  aiVisionConfigured?: boolean;
   onUpdated: (updated: PublicPhotoItem, setAsCover?: boolean) => void;
   onClose?: () => void;
   compact?: boolean;
@@ -30,6 +38,9 @@ export function PhotoEditPanel({
   const [hidden, setHidden] = useState(item.hidden);
   const [saving, setSaving] = useState(false);
   const [savedAt, setSavedAt] = useState(0);
+
+  const [aiStyle, setAiStyle] = useState<AiCaptionStyle>("editorial");
+  const [aiBusy, setAiBusy] = useState(false);
 
   useEffect(() => {
     setTitle(item.user_title ?? "");
@@ -66,6 +77,37 @@ export function PhotoEditPanel({
     }
   };
 
+  const runAiCaption = async () => {
+    if (aiBusy) return;
+    setAiBusy(true);
+    try {
+      const updated = await galleryAdmin.aiCaption(galleryId, {
+        rel: item.rel,
+        style: aiStyle,
+        force: true,
+      });
+      onUpdated(updated);
+      toast.ok("AI 图像解读已生成");
+    } catch (e) {
+      const msg = errMsg(e);
+      if (/not configured/i.test(msg)) {
+        toast.err("尚未配置 AI 视觉模型，请前往「后台设置 → AI 模型」配置");
+      } else {
+        toast.err(msg);
+      }
+    } finally {
+      setAiBusy(false);
+    }
+  };
+
+  const adoptAiToHandwritten = () => {
+    if (item.ai_title) setTitle(item.ai_title);
+    if (item.ai_caption) setCaption(item.ai_caption);
+    toast.ok("已采用 AI 文案到编辑框，可润色后点击「保存说明」");
+  };
+
+  const hasAiDraft = Boolean(item.ai_title?.trim() || item.ai_caption?.trim());
+
   return (
     <div
       data-photo-edit-panel
@@ -92,6 +134,130 @@ export function PhotoEditPanel({
           >
             收起编辑
           </button>
+        )}
+      </div>
+
+      {/* Admin AI Captioning Bar */}
+      <div
+        data-photo-ai-bar
+        className="space-y-2 rounded-lg border p-2.5"
+        style={{
+          background: "var(--gal-surface)",
+          borderColor: "var(--gal-border)",
+        }}
+      >
+        <div className="flex flex-wrap items-center justify-between gap-1.5">
+          <div className="flex flex-wrap items-center gap-1" role="group" aria-label="AI 解读风格">
+            {AI_STYLE_OPTIONS.map((opt) => {
+              const active = aiStyle === opt.value;
+              return (
+                <button
+                  key={opt.value}
+                  type="button"
+                  data-ai-style={opt.value}
+                  data-active={active ? "true" : "false"}
+                  title={opt.desc}
+                  disabled={aiBusy}
+                  onClick={() => setAiStyle(opt.value)}
+                  className="rounded-full border px-2 py-0.5 text-[11px] font-medium transition"
+                  style={{
+                    borderColor: active ? "var(--gal-accent)" : "var(--gal-border-strong)",
+                    background: active ? "var(--gal-accent-soft)" : "transparent",
+                    color: active ? "var(--gal-accent)" : "var(--gal-ink-2)",
+                  }}
+                >
+                  {opt.label}
+                </button>
+              );
+            })}
+          </div>
+
+          <button
+            type="button"
+            disabled={aiBusy}
+            onClick={() => void runAiCaption()}
+            data-ai-caption-btn
+            className="inline-flex h-7 items-center gap-1 rounded-full border px-2.5 text-[11.5px] font-medium transition hover:opacity-85 disabled:opacity-50"
+            style={{
+              borderColor: "var(--gal-accent)",
+              background: "var(--gal-accent-soft)",
+              color: "var(--gal-accent)",
+            }}
+          >
+            {aiBusy ? <Loader2 className="size-3 animate-spin" /> : <Wand2 className="size-3" />}
+            {aiBusy ? "解读中…" : hasAiDraft ? "重新 AI 解读" : "AI 解读"}
+          </button>
+        </div>
+
+        {aiVisionConfigured === false && (
+          <p className="text-[11px]" style={{ color: "var(--gal-ink-3)" }}>
+            未检测到 AI 视觉配置，可在{" "}
+            <a
+              href="/#/admin/settings/ai"
+              target="_blank"
+              rel="noreferrer"
+              className="underline underline-offset-2"
+              style={{ color: "var(--gal-accent)" }}
+            >
+              后台设置 → AI 模型
+            </a>{" "}
+            填写 API Key。
+          </p>
+        )}
+
+        {hasAiDraft && (
+          <div
+            data-ai-draft-box
+            className="space-y-1.5 rounded-lg border px-2.5 py-2 text-[12px]"
+            style={{
+              borderColor: "var(--gal-border)",
+              background: "var(--gal-bg-alt)",
+            }}
+          >
+            <div className="flex flex-wrap items-center justify-between gap-1.5">
+              <span className="inline-flex items-center gap-1 text-[10.5px] font-medium" style={{ color: "var(--gal-ink-3)" }}>
+                <Sparkles className="size-3" />
+                AI 解读底稿
+              </span>
+              <button
+                type="button"
+                data-ai-adopt-btn
+                onClick={adoptAiToHandwritten}
+                className="inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[11px] font-medium transition hover:opacity-85"
+                style={{
+                  borderColor: "var(--gal-border-strong)",
+                  background: "var(--gal-surface)",
+                  color: "var(--gal-ink)",
+                }}
+              >
+                <ArrowDownToLine className="size-3" />
+                采用 AI 文案到我的手写说明
+              </button>
+            </div>
+            {item.ai_title && (
+              <p className="font-medium leading-snug" style={{ color: "var(--gal-ink)" }}>
+                {item.ai_title}
+              </p>
+            )}
+            {item.ai_caption && (
+              <p className="line-clamp-3 leading-relaxed" style={{ color: "var(--gal-ink-2)" }}>
+                {item.ai_caption}
+              </p>
+            )}
+            {item.ai_tags && item.ai_tags.length > 0 && (
+              <div className="flex flex-wrap gap-1 pt-0.5">
+                {item.ai_tags.map((t) => (
+                  <span
+                    key={t}
+                    className="rounded-full px-1.5 py-0.5 text-[10.5px]"
+                    style={{ background: "var(--gal-surface)", color: "var(--gal-ink-3)" }}
+                  >
+                    #{t}
+                  </span>
+                ))}
+              </div>
+            )}
+          </div>
         )}
       </div>
 

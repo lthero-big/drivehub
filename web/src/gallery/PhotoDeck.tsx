@@ -7,6 +7,7 @@ import {
   MapPin,
   Maximize2,
   Pencil,
+  Sparkles,
   Star,
 } from "lucide-react";
 import {
@@ -83,16 +84,22 @@ export function PhotoDeck({
   guestToken,
   editMode,
   initialRel,
+  focusRequest,
   onOpenLightbox,
   onPhotoUpdated,
+  onFindSimilar,
+  onSearchTag,
 }: {
   gallery: PublicGalleryDetail;
   themeMode: GalleryThemeMode;
   guestToken: string | null;
   editMode: boolean;
   initialRel?: string | null;
+  focusRequest?: { rel: string; seq: number } | null;
   onOpenLightbox: (rel: string) => void;
   onPhotoUpdated: (updated: PublicPhotoItem, setAsCover?: boolean) => void;
+  onFindSimilar?: (item: PublicPhotoItem) => void;
+  onSearchTag?: (tag: string) => void;
 }) {
   const reducedMotion = useReducedMotion();
   const needsAdminAuth = gallery.can_edit && (gallery.visibility !== "public" || gallery.items.some((i) => i.hidden));
@@ -136,6 +143,18 @@ export function PhotoDeck({
       setActiveIndex(idx);
     }
   }, [initialRel, gallery.items]);
+
+  // External focus jump (e.g. clicking a photo inside SimilarPanel)
+  const lastFocusSeqRef = useRef(0);
+  useEffect(() => {
+    if (!focusRequest || focusRequest.seq <= lastFocusSeqRef.current) return;
+    const idx = gallery.items.findIndex((i) => i.rel === focusRequest.rel);
+    if (idx >= 0) {
+      lastFocusSeqRef.current = focusRequest.seq;
+      setSelectedChapter("__all__");
+      setActiveIndex(idx);
+    }
+  }, [focusRequest, gallery.items]);
 
   // Keep activeIndex strictly in bounds when filtering or hiding photos
   useEffect(() => {
@@ -392,7 +411,7 @@ export function PhotoDeck({
   // Keyboard Left/Right navigation
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (document.querySelector("[data-gallery-lightbox]")) return;
+      if (document.querySelector("[data-gallery-lightbox], [data-similar-panel], [data-gallery-search-panel]")) return;
       const target = e.target as HTMLElement | null;
       if (target?.closest("input, textarea, select, [contenteditable='true']")) return;
       if (e.key === "ArrowRight") {
@@ -590,6 +609,7 @@ export function PhotoDeck({
               )}
               {current.caption_source === "user" && (
                 <span
+                  data-caption-source="user"
                   className="rounded-full px-2 py-0.5 text-[10.5px] font-medium"
                   style={{ background: "var(--gal-accent-soft)", color: "var(--gal-accent)" }}
                 >
@@ -598,10 +618,12 @@ export function PhotoDeck({
               )}
               {current.caption_source === "ai" && (
                 <span
-                  className="rounded-full border px-2 py-0.5 text-[10.5px]"
+                  data-caption-source="ai"
+                  className="inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10.5px]"
                   style={{ borderColor: "var(--gal-border-strong)", color: "var(--gal-ink-2)" }}
                 >
-                  AI
+                  <Sparkles className="size-2.5" style={{ color: "var(--gal-accent)" }} />
+                  AI 解读
                 </span>
               )}
               {current.featured && (
@@ -645,6 +667,24 @@ export function PhotoDeck({
                 </p>
               )}
 
+              {/* Clickable AI Tags */}
+              {current.ai_tags && current.ai_tags.length > 0 && (
+                <div className="flex flex-wrap items-center gap-1.5 pt-0.5" data-ai-tags-row>
+                  {current.ai_tags.map((tag) => (
+                    <button
+                      key={tag}
+                      type="button"
+                      data-ai-tag={tag}
+                      onClick={() => onSearchTag?.(tag)}
+                      className="dh-gal-ai-tag rounded-full px-2.5 py-0.5 text-[11.5px] font-medium"
+                      title={`搜索「${tag}」`}
+                    >
+                      #{tag}
+                    </button>
+                  ))}
+                </div>
+              )}
+
               {/* Subtle EXIF Row */}
               {exifTokens.length > 0 && (
                 <p
@@ -664,6 +704,7 @@ export function PhotoDeck({
                   galleryId={gallery.id}
                   item={current}
                   isCover={gallery.cover_path === current.rel}
+                  aiVisionConfigured={gallery.search_capabilities?.ai_vision_configured}
                   onUpdated={onPhotoUpdated}
                   onClose={editMode ? undefined : () => setInlineEditOpen(false)}
                 />
@@ -710,8 +751,27 @@ export function PhotoDeck({
               </div>
             </div>
 
-            {/* Secondary subtle actions: Lightbox, Original Download, Inline Edit */}
-            <div className="flex items-center gap-1.5">
+            {/* Secondary subtle actions: Find Similar, Lightbox, Original Download, Inline Edit */}
+            <div className="flex flex-wrap items-center gap-1.5">
+              {onFindSimilar && (
+                <button
+                  type="button"
+                  data-deck-similar-btn
+                  onClick={() => onFindSimilar(current)}
+                  aria-label="找相似照片"
+                  title="找相似照片"
+                  className="inline-flex h-9 items-center gap-1.5 rounded-full border px-3 text-xs font-medium transition hover:opacity-85"
+                  style={{
+                    borderColor: "var(--gal-accent)",
+                    background: "var(--gal-accent-soft)",
+                    color: "var(--gal-accent)",
+                  }}
+                >
+                  <Sparkles className="size-3.5" />
+                  <span>找相似</span>
+                </button>
+              )}
+
               <button
                 type="button"
                 data-deck-lightbox-btn
