@@ -7,7 +7,7 @@
       "name": "AGPL-3.0-only",
       "identifier": "AGPL-3.0-only"
     },
-    "version": "0.1.2"
+    "version": "0.1.3"
   },
   "paths": {
     "/api/acl/catalog": {
@@ -169,6 +169,117 @@
         "responses": {
           "200": {
             "description": "deleted"
+          }
+        }
+      }
+    },
+    "/api/admin/ai/settings": {
+      "get": {
+        "tags": [
+          "gallery::api"
+        ],
+        "summary": "Returns masked AI model runtime settings (never exposes raw API keys).",
+        "operationId": "admin_ai_get_settings",
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AiSettingsView"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      },
+      "put": {
+        "tags": [
+          "gallery::api"
+        ],
+        "summary": "Updates AI model runtime settings (empty key fields never overwrite existing keys).",
+        "operationId": "admin_ai_put_settings",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AiSettingsPatch"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AiSettingsView"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/admin/ai/test": {
+      "post": {
+        "tags": [
+          "gallery::api"
+        ],
+        "summary": "Probes live connectivity to the configured Vision and Embedding providers.",
+        "operationId": "admin_ai_test",
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AiTestResp"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
           }
         }
       }
@@ -2987,6 +3098,221 @@
         }
       }
     },
+    "/api/g/{slug}/search": {
+      "get": {
+        "tags": [
+          "gallery::api"
+        ],
+        "summary": "Searches visible photos in a public gallery by keyword, semantic embedding, or hybrid ranking.\nStrictly isolated to the target gallery and never returns hidden (`hidden = 1`) photos.",
+        "operationId": "gallery_public_search",
+        "parameters": [
+          {
+            "name": "slug",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "q",
+            "in": "query",
+            "description": "Natural-language or keyword search query.",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          {
+            "name": "mode",
+            "in": "query",
+            "description": "`hybrid` (default) | `semantic` | `keyword`",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "description": "Maximum hits to return (default 30, range 1–100).",
+            "required": false,
+            "schema": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "minimum": 0
+            }
+          },
+          {
+            "name": "t",
+            "in": "query",
+            "description": "Guest access token (for `password` visibility galleries).",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GallerySearchResp"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UnlockNeeded"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/g/{slug}/similar": {
+      "get": {
+        "tags": [
+          "gallery::api"
+        ],
+        "summary": "Finds visually similar photos within the same public gallery (zero external API calls).\nUses cosine similarity on stored embeddings when available, falling back to Lab color distance.",
+        "operationId": "gallery_public_similar",
+        "parameters": [
+          {
+            "name": "slug",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "rel",
+            "in": "query",
+            "description": "Target photo relative path within the gallery.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "description": "Maximum similar photos to return (default 12, range 1–60).",
+            "required": false,
+            "schema": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "minimum": 0
+            }
+          },
+          {
+            "name": "t",
+            "in": "query",
+            "description": "Guest access token (for `password` visibility galleries).",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GallerySimilarResp"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UnlockNeeded"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/g/{slug}/thumb/{rel}": {
       "get": {
         "tags": [
@@ -3343,6 +3669,244 @@
             }
           },
           "409": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/galleries/{id}/ai/caption": {
+      "post": {
+        "tags": [
+          "gallery::api"
+        ],
+        "summary": "Generates an AI title, caption, and tags for a single photo (never overwrites user_title/user_caption).",
+        "operationId": "galleries_ai_caption",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AiCaptionBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PublicPhotoItem"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "502": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/galleries/{id}/ai/caption-batch": {
+      "post": {
+        "tags": [
+          "gallery::api"
+        ],
+        "summary": "Starts an asynchronous batch AI captioning job for a gallery (concurrency 2).",
+        "operationId": "galleries_ai_caption_batch",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AiCaptionBatchBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AiJobStatus"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/galleries/{id}/ai/embed-batch": {
+      "post": {
+        "tags": [
+          "gallery::api"
+        ],
+        "summary": "Starts an asynchronous batch multimodal embedding job for a gallery (concurrency 3).",
+        "operationId": "galleries_ai_embed_batch",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AiEmbedBatchBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AiJobStatus"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/galleries/{id}/ai/jobs": {
+      "get": {
+        "tags": [
+          "gallery::api"
+        ],
+        "summary": "Returns AI caption/embedding coverage summary and current batch job progress for a gallery.",
+        "operationId": "galleries_ai_jobs",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GalleryAiJobsResp"
+                }
+              }
+            }
+          },
+          "404": {
             "description": "",
             "content": {
               "application/json": {
@@ -5044,6 +5608,383 @@
           }
         }
       },
+      "AiCaptionBatchBody": {
+        "type": "object",
+        "description": "Request body for `POST /api/galleries/{id}/ai/caption-batch`.",
+        "properties": {
+          "overwrite_existing": {
+            "type": "boolean",
+            "description": "When `false` (default), skips photos that already have an `ai_caption`."
+          },
+          "style": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`editorial` | `diary` | `concise` (defaults to configured `vision_style`)."
+          }
+        }
+      },
+      "AiCaptionBody": {
+        "type": "object",
+        "description": "Request body for `POST /api/galleries/{id}/ai/caption`.",
+        "required": [
+          "rel"
+        ],
+        "properties": {
+          "force": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "Defaults to `true` for single-photo generation; set `false` to skip if `ai_caption` already exists."
+          },
+          "rel": {
+            "type": "string"
+          },
+          "style": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`editorial` | `diary` | `concise` (defaults to configured `vision_style`)."
+          }
+        }
+      },
+      "AiConfiguredFlags": {
+        "type": "object",
+        "description": "Configured status flags returned in `GET /api/galleries/{id}/ai/jobs`.",
+        "required": [
+          "vision",
+          "embedding"
+        ],
+        "properties": {
+          "embedding": {
+            "type": "boolean"
+          },
+          "vision": {
+            "type": "boolean"
+          }
+        }
+      },
+      "AiEmbedBatchBody": {
+        "type": "object",
+        "description": "Request body for `POST /api/galleries/{id}/ai/embed-batch`.",
+        "properties": {
+          "force": {
+            "type": "boolean",
+            "description": "When `false` (default), skips photos whose embedding already matches model, dim, and source_sig."
+          }
+        }
+      },
+      "AiEmbedTestResult": {
+        "type": "object",
+        "description": "Connectivity test outcome for Embedding in `POST /api/admin/ai/test`.",
+        "required": [
+          "ok",
+          "provider",
+          "model",
+          "latency_ms"
+        ],
+        "properties": {
+          "dim": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 0
+          },
+          "error": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "latency_ms": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "model": {
+            "type": "string"
+          },
+          "ok": {
+            "type": "boolean"
+          },
+          "provider": {
+            "type": "string"
+          }
+        }
+      },
+      "AiJobStatus": {
+        "type": "object",
+        "description": "Progress snapshot for an asynchronous gallery AI batch job (caption or embed).",
+        "required": [
+          "running",
+          "total",
+          "done",
+          "skipped",
+          "failed"
+        ],
+        "properties": {
+          "done": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "failed": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "last_error": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "running": {
+            "type": "boolean"
+          },
+          "skipped": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "total": {
+            "type": "integer",
+            "minimum": 0
+          }
+        }
+      },
+      "AiSettingsPatch": {
+        "type": "object",
+        "description": "Request body for `PUT /api/admin/ai/settings`.\nEmpty `gemini_api_key` / `openai_api_key` strings never overwrite stored keys;\nuse `clear_gemini_api_key: true` / `clear_openai_api_key: true` to clear explicitly.",
+        "properties": {
+          "clear_gemini_api_key": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "clear_openai_api_key": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "embed_dim": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "minimum": 0
+          },
+          "embed_model": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "embed_provider": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "gemini_api_key": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "gemini_base_url": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "openai_api_key": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "openai_base_url": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "openai_vision_model": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "vision_custom_prompt": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "vision_model": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "vision_provider": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "vision_style": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "AiSettingsView": {
+        "type": "object",
+        "description": "Masked AI runtime settings view returned by `GET/PUT /api/admin/ai/settings`.\nNever contains raw API keys.",
+        "required": [
+          "vision_provider",
+          "has_gemini_api_key",
+          "gemini_key_source",
+          "gemini_base_url",
+          "vision_model",
+          "vision_style",
+          "vision_custom_prompt",
+          "embed_provider",
+          "embed_model",
+          "embed_dim",
+          "openai_base_url",
+          "has_openai_api_key",
+          "openai_key_source",
+          "openai_vision_model",
+          "vision_configured",
+          "embedding_configured"
+        ],
+        "properties": {
+          "embed_dim": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "embed_model": {
+            "type": "string"
+          },
+          "embed_provider": {
+            "type": "string",
+            "description": "`gemini` (default)"
+          },
+          "embedding_configured": {
+            "type": "boolean"
+          },
+          "gemini_base_url": {
+            "type": "string"
+          },
+          "gemini_key_hint": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "gemini_key_source": {
+            "type": "string",
+            "description": "`db` | `env` | `none`"
+          },
+          "has_gemini_api_key": {
+            "type": "boolean"
+          },
+          "has_openai_api_key": {
+            "type": "boolean"
+          },
+          "openai_base_url": {
+            "type": "string"
+          },
+          "openai_key_hint": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "openai_key_source": {
+            "type": "string",
+            "description": "`db` | `env` | `none`"
+          },
+          "openai_vision_model": {
+            "type": "string"
+          },
+          "vision_configured": {
+            "type": "boolean"
+          },
+          "vision_custom_prompt": {
+            "type": "string"
+          },
+          "vision_model": {
+            "type": "string"
+          },
+          "vision_provider": {
+            "type": "string",
+            "description": "`gemini` (default) | `openai_compatible`"
+          },
+          "vision_style": {
+            "type": "string",
+            "description": "`editorial` | `diary` | `concise`"
+          }
+        }
+      },
+      "AiTestResp": {
+        "type": "object",
+        "description": "Response body for `POST /api/admin/ai/test`.",
+        "required": [
+          "vision",
+          "embedding"
+        ],
+        "properties": {
+          "embedding": {
+            "$ref": "#/components/schemas/AiEmbedTestResult"
+          },
+          "vision": {
+            "$ref": "#/components/schemas/AiVisionTestResult"
+          }
+        }
+      },
+      "AiVisionTestResult": {
+        "type": "object",
+        "description": "Connectivity test outcome for Vision in `POST /api/admin/ai/test`.",
+        "required": [
+          "ok",
+          "provider",
+          "model",
+          "latency_ms"
+        ],
+        "properties": {
+          "error": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "latency_ms": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "model": {
+            "type": "string"
+          },
+          "ok": {
+            "type": "boolean"
+          },
+          "provider": {
+            "type": "string"
+          }
+        }
+      },
       "AlertBody": {
         "type": "object",
         "required": [
@@ -5660,6 +6601,142 @@
             "type": "integer",
             "format": "int64",
             "minimum": 0
+          }
+        }
+      },
+      "GalleryAiJobsResp": {
+        "type": "object",
+        "description": "Response body for `GET /api/galleries/{id}/ai/jobs`.",
+        "required": [
+          "total_photos",
+          "captioned_count",
+          "embedded_count",
+          "ai_configured",
+          "caption_job",
+          "embed_job"
+        ],
+        "properties": {
+          "ai_configured": {
+            "$ref": "#/components/schemas/AiConfiguredFlags"
+          },
+          "caption_job": {
+            "$ref": "#/components/schemas/AiJobStatus"
+          },
+          "captioned_count": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "embed_job": {
+            "$ref": "#/components/schemas/AiJobStatus"
+          },
+          "embedded_count": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "total_photos": {
+            "type": "integer",
+            "minimum": 0
+          }
+        }
+      },
+      "GallerySearchHit": {
+        "type": "object",
+        "description": "Single search hit returned by `GET /api/g/{slug}/search`.",
+        "required": [
+          "score",
+          "match_kind",
+          "item"
+        ],
+        "properties": {
+          "item": {
+            "$ref": "#/components/schemas/PublicPhotoItem"
+          },
+          "match_kind": {
+            "type": "string",
+            "description": "`semantic` | `keyword` | `hybrid`"
+          },
+          "score": {
+            "type": "number",
+            "format": "float"
+          }
+        }
+      },
+      "GallerySearchResp": {
+        "type": "object",
+        "description": "Response body for `GET /api/g/{slug}/search`.",
+        "required": [
+          "query",
+          "mode_used",
+          "semantic_available",
+          "embedded_count",
+          "total_photos",
+          "hits"
+        ],
+        "properties": {
+          "embedded_count": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "hits": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/GallerySearchHit"
+            }
+          },
+          "mode_used": {
+            "type": "string",
+            "description": "`hybrid` | `semantic` | `keyword`"
+          },
+          "query": {
+            "type": "string"
+          },
+          "semantic_available": {
+            "type": "boolean"
+          },
+          "total_photos": {
+            "type": "integer",
+            "minimum": 0
+          }
+        }
+      },
+      "GallerySimilarHit": {
+        "type": "object",
+        "description": "Single visual-similarity hit returned by `GET /api/g/{slug}/similar`.",
+        "required": [
+          "score",
+          "item"
+        ],
+        "properties": {
+          "item": {
+            "$ref": "#/components/schemas/PublicPhotoItem"
+          },
+          "score": {
+            "type": "number",
+            "format": "float"
+          }
+        }
+      },
+      "GallerySimilarResp": {
+        "type": "object",
+        "description": "Response body for `GET /api/g/{slug}/similar`.",
+        "required": [
+          "rel",
+          "method",
+          "hits"
+        ],
+        "properties": {
+          "hits": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/GallerySimilarHit"
+            }
+          },
+          "method": {
+            "type": "string",
+            "description": "`embedding` | `color_fallback`"
+          },
+          "rel": {
+            "type": "string"
           }
         }
       },
@@ -6523,6 +7600,7 @@
           "can_edit",
           "photo_count",
           "updated_at",
+          "search_capabilities",
           "items"
         ],
         "properties": {
@@ -6567,6 +7645,9 @@
           "photo_count": {
             "type": "integer",
             "minimum": 0
+          },
+          "search_capabilities": {
+            "$ref": "#/components/schemas/SearchCapabilities"
           },
           "show_exif": {
             "type": "boolean"
@@ -6659,6 +7740,8 @@
           "name",
           "size",
           "caption_source",
+          "ai_tags",
+          "has_embedding",
           "featured",
           "hidden",
           "thumb_sm_url",
@@ -6670,6 +7753,12 @@
               "string",
               "null"
             ]
+          },
+          "ai_tags": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
           },
           "ai_title": {
             "type": [
@@ -6707,6 +7796,9 @@
             ]
           },
           "featured": {
+            "type": "boolean"
+          },
+          "has_embedding": {
             "type": "boolean"
           },
           "height": {
@@ -6933,6 +8025,31 @@
               "null"
             ],
             "format": "int64"
+          }
+        }
+      },
+      "SearchCapabilities": {
+        "type": "object",
+        "description": "Lightweight AI/search readiness capabilities advertised on `GET /api/g/{slug}`.",
+        "required": [
+          "keyword",
+          "semantic",
+          "embedded_count",
+          "ai_vision_configured"
+        ],
+        "properties": {
+          "ai_vision_configured": {
+            "type": "boolean"
+          },
+          "embedded_count": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "keyword": {
+            "type": "boolean"
+          },
+          "semantic": {
+            "type": "boolean"
           }
         }
       },

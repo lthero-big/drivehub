@@ -94,6 +94,41 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/admin/ai/settings": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Returns masked AI model runtime settings (never exposes raw API keys). */
+        get: operations["admin_ai_get_settings"];
+        /** Updates AI model runtime settings (empty key fields never overwrite existing keys). */
+        put: operations["admin_ai_put_settings"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/admin/ai/test": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Probes live connectivity to the configured Vision and Embedding providers. */
+        post: operations["admin_ai_test"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/admin/alerts": {
         parameters: {
             query?: never;
@@ -1283,6 +1318,46 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/g/{slug}/search": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Searches visible photos in a public gallery by keyword, semantic embedding, or hybrid ranking.
+         *     Strictly isolated to the target gallery and never returns hidden (`hidden = 1`) photos.
+         */
+        get: operations["gallery_public_search"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/g/{slug}/similar": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Finds visually similar photos within the same public gallery (zero external API calls).
+         *     Uses cosine similarity on stored embeddings when available, falling back to Lab color distance.
+         */
+        get: operations["gallery_public_similar"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/g/{slug}/thumb/{rel}": {
         parameters: {
             query?: never;
@@ -1352,6 +1427,74 @@ export interface paths {
         head?: never;
         /** Updates an existing gallery. */
         patch: operations["galleries_patch"];
+        trace?: never;
+    };
+    "/api/galleries/{id}/ai/caption": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Generates an AI title, caption, and tags for a single photo (never overwrites user_title/user_caption). */
+        post: operations["galleries_ai_caption"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/galleries/{id}/ai/caption-batch": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Starts an asynchronous batch AI captioning job for a gallery (concurrency 2). */
+        post: operations["galleries_ai_caption_batch"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/galleries/{id}/ai/embed-batch": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Starts an asynchronous batch multimodal embedding job for a gallery (concurrency 3). */
+        post: operations["galleries_ai_embed_batch"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/galleries/{id}/ai/jobs": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Returns AI caption/embedding coverage summary and current batch job progress for a gallery. */
+        get: operations["galleries_ai_jobs"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
         trace?: never;
     };
     "/api/galleries/{id}/photo-meta": {
@@ -1869,6 +2012,116 @@ export interface components {
             updated_at: number;
             visibility: string;
         };
+        /** @description Request body for `POST /api/galleries/{id}/ai/caption-batch`. */
+        AiCaptionBatchBody: {
+            /** @description When `false` (default), skips photos that already have an `ai_caption`. */
+            overwrite_existing?: boolean;
+            /** @description `editorial` | `diary` | `concise` (defaults to configured `vision_style`). */
+            style?: string | null;
+        };
+        /** @description Request body for `POST /api/galleries/{id}/ai/caption`. */
+        AiCaptionBody: {
+            /** @description Defaults to `true` for single-photo generation; set `false` to skip if `ai_caption` already exists. */
+            force?: boolean | null;
+            rel: string;
+            /** @description `editorial` | `diary` | `concise` (defaults to configured `vision_style`). */
+            style?: string | null;
+        };
+        /** @description Configured status flags returned in `GET /api/galleries/{id}/ai/jobs`. */
+        AiConfiguredFlags: {
+            embedding: boolean;
+            vision: boolean;
+        };
+        /** @description Request body for `POST /api/galleries/{id}/ai/embed-batch`. */
+        AiEmbedBatchBody: {
+            /** @description When `false` (default), skips photos whose embedding already matches model, dim, and source_sig. */
+            force?: boolean;
+        };
+        /** @description Connectivity test outcome for Embedding in `POST /api/admin/ai/test`. */
+        AiEmbedTestResult: {
+            dim?: number | null;
+            error?: string | null;
+            /** Format: int64 */
+            latency_ms: number;
+            model: string;
+            ok: boolean;
+            provider: string;
+        };
+        /** @description Progress snapshot for an asynchronous gallery AI batch job (caption or embed). */
+        AiJobStatus: {
+            done: number;
+            failed: number;
+            last_error?: string | null;
+            running: boolean;
+            skipped: number;
+            total: number;
+        };
+        /**
+         * @description Request body for `PUT /api/admin/ai/settings`.
+         *     Empty `gemini_api_key` / `openai_api_key` strings never overwrite stored keys;
+         *     use `clear_gemini_api_key: true` / `clear_openai_api_key: true` to clear explicitly.
+         */
+        AiSettingsPatch: {
+            clear_gemini_api_key?: boolean | null;
+            clear_openai_api_key?: boolean | null;
+            /** Format: int32 */
+            embed_dim?: number | null;
+            embed_model?: string | null;
+            embed_provider?: string | null;
+            gemini_api_key?: string | null;
+            gemini_base_url?: string | null;
+            openai_api_key?: string | null;
+            openai_base_url?: string | null;
+            openai_vision_model?: string | null;
+            vision_custom_prompt?: string | null;
+            vision_model?: string | null;
+            vision_provider?: string | null;
+            vision_style?: string | null;
+        };
+        /**
+         * @description Masked AI runtime settings view returned by `GET/PUT /api/admin/ai/settings`.
+         *     Never contains raw API keys.
+         */
+        AiSettingsView: {
+            /** Format: int32 */
+            embed_dim: number;
+            embed_model: string;
+            /** @description `gemini` (default) */
+            embed_provider: string;
+            embedding_configured: boolean;
+            gemini_base_url: string;
+            gemini_key_hint?: string | null;
+            /** @description `db` | `env` | `none` */
+            gemini_key_source: string;
+            has_gemini_api_key: boolean;
+            has_openai_api_key: boolean;
+            openai_base_url: string;
+            openai_key_hint?: string | null;
+            /** @description `db` | `env` | `none` */
+            openai_key_source: string;
+            openai_vision_model: string;
+            vision_configured: boolean;
+            vision_custom_prompt: string;
+            vision_model: string;
+            /** @description `gemini` (default) | `openai_compatible` */
+            vision_provider: string;
+            /** @description `editorial` | `diary` | `concise` */
+            vision_style: string;
+        };
+        /** @description Response body for `POST /api/admin/ai/test`. */
+        AiTestResp: {
+            embedding: components["schemas"]["AiEmbedTestResult"];
+            vision: components["schemas"]["AiVisionTestResult"];
+        };
+        /** @description Connectivity test outcome for Vision in `POST /api/admin/ai/test`. */
+        AiVisionTestResult: {
+            error?: string | null;
+            /** Format: int64 */
+            latency_ms: number;
+            model: string;
+            ok: boolean;
+            provider: string;
+        };
         AlertBody: {
             /** @description burst: comma list of actions, e.g. "download,share_download" or "delete" */
             actions?: string;
@@ -2045,6 +2298,46 @@ export interface components {
             read_only?: boolean | null;
             /** Format: int64 */
             size: number;
+        };
+        /** @description Response body for `GET /api/galleries/{id}/ai/jobs`. */
+        GalleryAiJobsResp: {
+            ai_configured: components["schemas"]["AiConfiguredFlags"];
+            caption_job: components["schemas"]["AiJobStatus"];
+            captioned_count: number;
+            embed_job: components["schemas"]["AiJobStatus"];
+            embedded_count: number;
+            total_photos: number;
+        };
+        /** @description Single search hit returned by `GET /api/g/{slug}/search`. */
+        GallerySearchHit: {
+            item: components["schemas"]["PublicPhotoItem"];
+            /** @description `semantic` | `keyword` | `hybrid` */
+            match_kind: string;
+            /** Format: float */
+            score: number;
+        };
+        /** @description Response body for `GET /api/g/{slug}/search`. */
+        GallerySearchResp: {
+            embedded_count: number;
+            hits: components["schemas"]["GallerySearchHit"][];
+            /** @description `hybrid` | `semantic` | `keyword` */
+            mode_used: string;
+            query: string;
+            semantic_available: boolean;
+            total_photos: number;
+        };
+        /** @description Single visual-similarity hit returned by `GET /api/g/{slug}/similar`. */
+        GallerySimilarHit: {
+            item: components["schemas"]["PublicPhotoItem"];
+            /** Format: float */
+            score: number;
+        };
+        /** @description Response body for `GET /api/g/{slug}/similar`. */
+        GallerySimilarResp: {
+            hits: components["schemas"]["GallerySimilarHit"][];
+            /** @description `embedding` | `color_fallback` */
+            method: string;
+            rel: string;
         };
         GateBody: {
             /** @description any of anonymous | logged_in | password (combinable); empty list removes the gate */
@@ -2307,6 +2600,7 @@ export interface components {
             id?: number | null;
             items: components["schemas"]["PublicPhotoItem"][];
             photo_count: number;
+            search_capabilities: components["schemas"]["SearchCapabilities"];
             show_exif: boolean;
             slug: string;
             sort_order: string;
@@ -2335,6 +2629,7 @@ export interface components {
         /** @description One photo item inside `GET /api/g/{slug}` (and returned by `PATCH /api/galleries/{id}/photo-meta`). */
         PublicPhotoItem: {
             ai_caption?: string | null;
+            ai_tags: string[];
             ai_title?: string | null;
             caption?: string | null;
             /** @description `user` | `ai` | `none` */
@@ -2343,6 +2638,7 @@ export interface components {
             dominant_color?: string | null;
             exif?: null | components["schemas"]["PublicExif"];
             featured: boolean;
+            has_embedding: boolean;
             /** Format: int64 */
             height?: number | null;
             hidden: boolean;
@@ -2402,6 +2698,13 @@ export interface components {
             subject: string;
             /** Format: int64 */
             subject_id?: number | null;
+        };
+        /** @description Lightweight AI/search readiness capabilities advertised on `GET /api/g/{slug}`. */
+        SearchCapabilities: {
+            ai_vision_configured: boolean;
+            embedded_count: number;
+            keyword: boolean;
+            semantic: boolean;
         };
         SearchHitDto: {
             ext: string;
@@ -2770,6 +3073,99 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content?: never;
+            };
+        };
+    };
+    admin_ai_get_settings: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AiSettingsView"];
+                };
+            };
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
+    admin_ai_put_settings: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AiSettingsPatch"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AiSettingsView"];
+                };
+            };
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
+    admin_ai_test: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AiTestResp"];
+                };
+            };
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
             };
         };
     };
@@ -4781,6 +5177,120 @@ export interface operations {
             };
         };
     };
+    gallery_public_search: {
+        parameters: {
+            query?: {
+                /** @description Natural-language or keyword search query. */
+                q?: string | null;
+                /** @description `hybrid` (default) | `semantic` | `keyword` */
+                mode?: string | null;
+                /** @description Maximum hits to return (default 30, range 1–100). */
+                limit?: number | null;
+                /** @description Guest access token (for `password` visibility galleries). */
+                t?: string | null;
+            };
+            header?: never;
+            path: {
+                slug: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["GallerySearchResp"];
+                };
+            };
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UnlockNeeded"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
+    gallery_public_similar: {
+        parameters: {
+            query: {
+                /** @description Target photo relative path within the gallery. */
+                rel: string;
+                /** @description Maximum similar photos to return (default 12, range 1–60). */
+                limit?: number | null;
+                /** @description Guest access token (for `password` visibility galleries). */
+                t?: string | null;
+            };
+            header?: never;
+            path: {
+                slug: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["GallerySimilarResp"];
+                };
+            };
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UnlockNeeded"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
     gallery_public_thumb: {
         parameters: {
             query?: {
@@ -5034,6 +5544,166 @@ export interface operations {
                 };
             };
             409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
+    galleries_ai_caption: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: number;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AiCaptionBody"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PublicPhotoItem"];
+                };
+            };
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            502: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
+    galleries_ai_caption_batch: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: number;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AiCaptionBatchBody"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AiJobStatus"];
+                };
+            };
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
+    galleries_ai_embed_batch: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: number;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AiEmbedBatchBody"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AiJobStatus"];
+                };
+            };
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
+    galleries_ai_jobs: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["GalleryAiJobsResp"];
+                };
+            };
+            404: {
                 headers: {
                     [name: string]: unknown;
                 };

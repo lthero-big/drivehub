@@ -705,6 +705,7 @@ pub const CH_AUTH: &str = "auth";
 pub const CH_SHARE: &str = "share";
 pub const CH_ADMIN: &str = "admin";
 pub const CH_GALLERY: &str = "gallery";
+pub const CH_AI: &str = "ai";
 
 impl AppState {
     /// Effective permissions of `p` on the real normalized path. Single entry point used by

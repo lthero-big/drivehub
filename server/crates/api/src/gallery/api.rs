@@ -1,8 +1,13 @@
-//! HTTP handlers for anonymous public galleries (`/api/g/*`) and admin management (`/api/galleries/*`).
+//! HTTP handlers for anonymous public galleries (`/api/g/*`), admin management (`/api/galleries/*`),
+//! and AI settings / caption / embedding / search / similarity endpoints.
 use crate::audit::AuditEvent;
-use crate::auth::{hash_password, now, verify_password, Principal, CH_GALLERY};
+use crate::auth::{hash_password, now, verify_password, Principal, CH_AI, CH_GALLERY};
 use crate::error::{ApiError, ApiResult, ErrorBody};
 use crate::fs_api::{counts_as_download, serve_entry};
+use crate::gallery::ai::{
+    self, load_gallery_embedding_paths, load_gallery_embeddings, parse_ai_tags, ResolvedAiConfig,
+    ALLOWED_VISION_STYLES,
+};
 use crate::gallery::media::{format_year_month, is_supported_image, ThumbSize};
 use crate::gallery::types::*;
 use crate::gallery::{
@@ -18,11 +23,11 @@ use axum::{
     response::{IntoResponse, Response},
     Extension, Json,
 };
-use drivehub_core::acl::{EDIT, READ};
+use drivehub_core::acl::{self, EDIT, READ};
 use drivehub_storage::Entry;
 use serde::Deserialize;
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use utoipa::IntoParams;
 
 // ---------------------------------------------------------------- query params
@@ -45,6 +50,28 @@ pub struct ThumbQuery {
 
 #[derive(Debug, Deserialize, IntoParams, Default)]
 pub struct OriginalQuery {
+    /// Guest access token (for `password` visibility galleries).
+    pub t: Option<String>,
+}
+
+#[derive(Debug, Deserialize, IntoParams, Default)]
+pub struct PublicSearchQuery {
+    /// Natural-language or keyword search query.
+    pub q: Option<String>,
+    /// `hybrid` (default) | `semantic` | `keyword`
+    pub mode: Option<String>,
+    /// Maximum hits to return (default 30, range 1–100).
+    pub limit: Option<usize>,
+    /// Guest access token (for `password` visibility galleries).
+    pub t: Option<String>,
+}
+
+#[derive(Debug, Deserialize, IntoParams)]
+pub struct PublicSimilarQuery {
+    /// Target photo relative path within the gallery.
+    pub rel: String,
+    /// Maximum similar photos to return (default 12, range 1–60).
+    pub limit: Option<usize>,
     /// Guest access token (for `password` visibility galleries).
     pub t: Option<String>,
 }
@@ -154,6 +181,7 @@ fn build_public_item(
     rel: &str,
     entry: &Entry,
     meta: Option<&PhotoMetaRow>,
+    has_embedding: bool,
     guest_token: Option<&str>,
 ) -> PublicPhotoItem {
     let taken_at = meta.and_then(|m| m.taken_at);
@@ -181,6 +209,7 @@ fn build_public_item(
     let ai_caption = meta
         .and_then(|m| m.ai_caption.clone())
         .filter(|s| !s.is_empty());
+    let ai_tags = parse_ai_tags(meta.and_then(|m| m.ai_tags.as_deref()));
 
     let title = user_title.clone().or_else(|| ai_title.clone());
     let caption = user_caption.clone().or_else(|| ai_caption.clone());
@@ -244,6 +273,8 @@ fn build_public_item(
         user_caption,
         ai_title,
         ai_caption,
+        ai_tags,
+        has_embedding,
         location_label: meta
             .and_then(|m| m.location_label.clone())
             .filter(|s| !s.is_empty()),
@@ -313,6 +344,7 @@ async fn collect_items_for_gallery(
     st: &AppState,
     g: &GalleryRow,
     include_hidden: bool,
+    embed_paths: Option<&HashSet<String>>,
     guest_token: Option<&str>,
 ) -> ApiResult<Vec<PublicPhotoItem>> {
     let entries = scan_gallery_entries(st, g).await?;
@@ -325,14 +357,22 @@ async fn collect_items_for_gallery(
         if !include_hidden && meta.is_some_and(|m| m.hidden != 0) {
             continue;
         }
-        items.push(build_public_item(g, &rel, &entry, meta, guest_token));
+        let has_embedding = embed_paths.is_some_and(|set| set.contains(&real));
+        items.push(build_public_item(
+            g,
+            &rel,
+            &entry,
+            meta,
+            has_embedding,
+            guest_token,
+        ));
     }
     sort_items(&mut items, &g.sort_order);
     Ok(items)
 }
 
 async fn to_admin_gallery(st: &AppState, g: &GalleryRow) -> AdminGallery {
-    let items = collect_items_for_gallery(st, g, false, None)
+    let items = collect_items_for_gallery(st, g, false, None, None)
         .await
         .unwrap_or_default();
     let cover_url = pick_cover_url(g, &items, false, None);
@@ -521,7 +561,7 @@ pub async fn public_list(State(st): State<AppState>) -> ApiResult<Json<Vec<Publi
 
     let mut out = Vec::with_capacity(rows.len());
     for g in rows {
-        let items = collect_items_for_gallery(&st, &g, false, None)
+        let items = collect_items_for_gallery(&st, &g, false, None, None)
             .await
             .unwrap_or_default();
         let cover_url = pick_cover_url(&g, &items, true, None);
@@ -570,10 +610,42 @@ pub async fn public_get(
             PublicAccess::Denied(r) => return *r,
         };
     let include_hidden = can_edit && q.include_hidden.unwrap_or(false);
-    let items = match collect_items_for_gallery(&st, &g, include_hidden, guest_tok.as_deref()).await
+    let ai_cfg = match ResolvedAiConfig::load(&st.db).await {
+        Ok(c) => c,
+        Err(e) => return ApiError::from(e).into_response(),
+    };
+    let embed_paths = match load_gallery_embedding_paths(
+        &st.db,
+        &g.root_path,
+        &ai_cfg.embed_model,
+        ai_cfg.embed_dim,
+    )
+    .await
+    {
+        Ok(s) => s,
+        Err(e) => return ApiError::from(e).into_response(),
+    };
+    let items = match collect_items_for_gallery(
+        &st,
+        &g,
+        include_hidden,
+        Some(&embed_paths),
+        guest_tok.as_deref(),
+    )
+    .await
     {
         Ok(v) => v,
         Err(e) => return e.into_response(),
+    };
+    let embedded_count = items
+        .iter()
+        .filter(|it| !it.hidden && it.has_embedding)
+        .count();
+    let search_capabilities = SearchCapabilities {
+        keyword: true,
+        semantic: ai_cfg.embedding_configured() && embedded_count > 0,
+        embedded_count,
+        ai_vision_configured: ai_cfg.vision_configured(),
     };
     let cover_url = pick_cover_url(&g, &items, false, guest_tok.as_deref());
     let cover_path = if can_edit {
@@ -600,6 +672,7 @@ pub async fn public_get(
         can_edit,
         photo_count: items.len(),
         updated_at: g.updated_at,
+        search_capabilities,
         items,
     };
     Json(detail).into_response()
@@ -1343,6 +1416,533 @@ pub async fn admin_patch_photo_meta(
         .bind(&real)
         .fetch_optional(&st.db)
         .await?;
-    let item = build_public_item(&g, &clean_rel, &entry, meta.as_ref(), None);
+    let ai_cfg = ResolvedAiConfig::load(&st.db).await?;
+    let has_emb: bool = sqlx::query_scalar::<_, i64>(
+        "SELECT COUNT(*) FROM photo_embeddings WHERE path = ? AND model = ? AND dim = ?",
+    )
+    .bind(&real)
+    .bind(&ai_cfg.embed_model)
+    .bind(ai_cfg.embed_dim as i64)
+    .fetch_one(&st.db)
+    .await?
+        > 0;
+    let item = build_public_item(&g, &clean_rel, &entry, meta.as_ref(), has_emb, None);
     Ok(Json(item))
+}
+
+// ================================================================
+// Anonymous Public Gallery AI Search & Similar API (`/api/g/{slug}/search|similar`)
+// ================================================================
+
+/// Searches visible photos in a public gallery by keyword, semantic embedding, or hybrid ranking.
+/// Strictly isolated to the target gallery and never returns hidden (`hidden = 1`) photos.
+#[utoipa::path(
+    operation_id = "gallery_public_search",
+    get,
+    path = "/api/g/{slug}/search",
+    params(("slug" = String, Path), PublicSearchQuery),
+    responses(
+        (status = 200, body = GallerySearchResp),
+        (status = 400, body = ErrorBody),
+        (status = 401, body = UnlockNeeded),
+        (status = 404, body = ErrorBody),
+        (status = 429, body = ErrorBody)
+    )
+)]
+pub async fn public_search(
+    State(st): State<AppState>,
+    Extension(p): Extension<Principal>,
+    headers: HeaderMap,
+    Path(slug): Path<String>,
+    Query(q): Query<PublicSearchQuery>,
+) -> Response {
+    let req_mode = q.mode.as_deref().unwrap_or("hybrid").trim();
+    if !matches!(req_mode, "hybrid" | "semantic" | "keyword") {
+        return ApiError::bad("mode must be one of hybrid|semantic|keyword").into_response();
+    }
+    let limit = q.limit.unwrap_or(30).clamp(1, 100);
+    let (g, guest_tok) = match resolve_public_access(&st, &p, &slug, &headers, q.t.as_deref()).await
+    {
+        PublicAccess::Allowed {
+            gallery,
+            guest_token,
+            ..
+        } => (*gallery, guest_token),
+        PublicAccess::Denied(r) => return *r,
+    };
+
+    if !st.gallery.ai.check_search_rate_limit(&p.ip) {
+        return ApiError(
+            StatusCode::TOO_MANY_REQUESTS,
+            "too many search requests, please slow down".into(),
+        )
+        .into_response();
+    }
+
+    let ai_cfg = match ResolvedAiConfig::load(&st.db).await {
+        Ok(c) => c,
+        Err(e) => return ApiError::from(e).into_response(),
+    };
+    let embeddings =
+        match load_gallery_embeddings(&st.db, &g.root_path, &ai_cfg.embed_model, ai_cfg.embed_dim)
+            .await
+        {
+            Ok(m) => m,
+            Err(e) => return ApiError::from(e).into_response(),
+        };
+    let embed_paths: HashSet<String> = embeddings.keys().cloned().collect();
+    // Strict isolation: NEVER include hidden=1 photos in public search.
+    let items =
+        match collect_items_for_gallery(&st, &g, false, Some(&embed_paths), guest_tok.as_deref())
+            .await
+        {
+            Ok(v) => v,
+            Err(e) => return e.into_response(),
+        };
+
+    let total_photos = items.len();
+    let embedded_count = items.iter().filter(|it| it.has_embedding).count();
+    let semantic_available = ai_cfg.embedding_configured() && embedded_count > 0;
+    let query = q.q.unwrap_or_default().trim().to_string();
+
+    if query.is_empty() {
+        let mode_used = if req_mode == "keyword" || !semantic_available {
+            "keyword".to_string()
+        } else {
+            req_mode.to_string()
+        };
+        return Json(GallerySearchResp {
+            query,
+            mode_used,
+            semantic_available,
+            embedded_count,
+            total_photos,
+            hits: Vec::new(),
+        })
+        .into_response();
+    }
+
+    let (mode_used, query_vec) = if req_mode == "keyword" || !semantic_available {
+        ("keyword".to_string(), None)
+    } else {
+        match st.gallery.ai.embed_text_cached(&ai_cfg, &query).await {
+            Ok(vec) => (req_mode.to_string(), Some(vec)),
+            Err(e) => {
+                tracing::warn!(
+                    slug = %g.slug,
+                    error = %e.1,
+                    "semantic query embedding failed, falling back to keyword search"
+                );
+                ("keyword".to_string(), None)
+            }
+        }
+    };
+
+    let hits = ai::rank_search_hits(
+        items,
+        &g.root_path,
+        &embeddings,
+        &query,
+        query_vec.as_deref(),
+        &mode_used,
+        limit,
+    );
+
+    Json(GallerySearchResp {
+        query,
+        mode_used,
+        semantic_available,
+        embedded_count,
+        total_photos,
+        hits,
+    })
+    .into_response()
+}
+
+/// Finds visually similar photos within the same public gallery (zero external API calls).
+/// Uses cosine similarity on stored embeddings when available, falling back to Lab color distance.
+#[utoipa::path(
+    operation_id = "gallery_public_similar",
+    get,
+    path = "/api/g/{slug}/similar",
+    params(("slug" = String, Path), PublicSimilarQuery),
+    responses(
+        (status = 200, body = GallerySimilarResp),
+        (status = 400, body = ErrorBody),
+        (status = 401, body = UnlockNeeded),
+        (status = 404, body = ErrorBody)
+    )
+)]
+pub async fn public_similar(
+    State(st): State<AppState>,
+    Extension(p): Extension<Principal>,
+    headers: HeaderMap,
+    Path(slug): Path<String>,
+    Query(q): Query<PublicSimilarQuery>,
+) -> Response {
+    let limit = q.limit.unwrap_or(12).clamp(1, 60);
+    let (g, guest_tok) = match resolve_public_access(&st, &p, &slug, &headers, q.t.as_deref()).await
+    {
+        PublicAccess::Allowed {
+            gallery,
+            guest_token,
+            ..
+        } => (*gallery, guest_token),
+        PublicAccess::Denied(r) => return *r,
+    };
+
+    let clean_rel = match validate_rel_path(&q.rel) {
+        Ok(r) => r,
+        Err(e) => return e.into_response(),
+    };
+    // Strictly require target photo to exist inside this gallery and NOT be hidden.
+    if let Err(e) = resolve_gallery_photo(&st, &g, &clean_rel, false).await {
+        return e.into_response();
+    }
+
+    let ai_cfg = match ResolvedAiConfig::load(&st.db).await {
+        Ok(c) => c,
+        Err(e) => return ApiError::from(e).into_response(),
+    };
+    let embeddings =
+        match load_gallery_embeddings(&st.db, &g.root_path, &ai_cfg.embed_model, ai_cfg.embed_dim)
+            .await
+        {
+            Ok(m) => m,
+            Err(e) => return ApiError::from(e).into_response(),
+        };
+    let embed_paths: HashSet<String> = embeddings.keys().cloned().collect();
+    let items =
+        match collect_items_for_gallery(&st, &g, false, Some(&embed_paths), guest_tok.as_deref())
+            .await
+        {
+            Ok(v) => v,
+            Err(e) => return e.into_response(),
+        };
+
+    let (method, hits) = ai::rank_similar_hits(items, &g.root_path, &clean_rel, &embeddings, limit);
+
+    Json(GallerySimilarResp {
+        rel: clean_rel,
+        method,
+        hits,
+    })
+    .into_response()
+}
+
+// ================================================================
+// Admin AI Settings & Connectivity API (`/api/admin/ai/*`)
+// ================================================================
+
+/// Returns masked AI model runtime settings (never exposes raw API keys).
+#[utoipa::path(
+    operation_id = "admin_ai_get_settings",
+    get,
+    path = "/api/admin/ai/settings",
+    responses((status = 200, body = AiSettingsView), (status = 403, body = ErrorBody))
+)]
+pub async fn admin_ai_get_settings(
+    State(st): State<AppState>,
+    Extension(p): Extension<Principal>,
+) -> ApiResult<Json<AiSettingsView>> {
+    st.require_cap(&p, acl::ADMIN_SETTINGS)?;
+    let cfg = ResolvedAiConfig::load(&st.db).await?;
+    Ok(Json(cfg.to_view()))
+}
+
+/// Updates AI model runtime settings (empty key fields never overwrite existing keys).
+#[utoipa::path(
+    operation_id = "admin_ai_put_settings",
+    put,
+    path = "/api/admin/ai/settings",
+    request_body = AiSettingsPatch,
+    responses(
+        (status = 200, body = AiSettingsView),
+        (status = 400, body = ErrorBody),
+        (status = 403, body = ErrorBody)
+    )
+)]
+pub async fn admin_ai_put_settings(
+    State(st): State<AppState>,
+    Extension(p): Extension<Principal>,
+    Json(b): Json<AiSettingsPatch>,
+) -> ApiResult<Json<AiSettingsView>> {
+    st.require_cap(&p, acl::ADMIN_SETTINGS)?;
+    let cfg = ResolvedAiConfig::apply(&st.db, &b).await?;
+    let view = cfg.to_view();
+    st.audit(
+        &p,
+        CH_AI,
+        "ai_settings_update",
+        "",
+        true,
+        &format!(
+            "vision={}/{} style={} embed={}/{} dim={} gemini_key={} openai_key={}",
+            view.vision_provider,
+            view.vision_model,
+            view.vision_style,
+            view.embed_provider,
+            view.embed_model,
+            view.embed_dim,
+            view.gemini_key_source,
+            view.openai_key_source
+        ),
+    );
+    Ok(Json(view))
+}
+
+/// Probes live connectivity to the configured Vision and Embedding providers.
+#[utoipa::path(
+    operation_id = "admin_ai_test",
+    post,
+    path = "/api/admin/ai/test",
+    responses((status = 200, body = AiTestResp), (status = 403, body = ErrorBody))
+)]
+pub async fn admin_ai_test(
+    State(st): State<AppState>,
+    Extension(p): Extension<Principal>,
+) -> ApiResult<Json<AiTestResp>> {
+    st.require_cap(&p, acl::ADMIN_SETTINGS)?;
+    let cfg = ResolvedAiConfig::load(&st.db).await?;
+    let resp = st.gallery.ai.test_connectivity(&cfg).await;
+    st.audit(
+        &p,
+        CH_AI,
+        "ai_test",
+        "",
+        resp.vision.ok && resp.embedding.ok,
+        &format!(
+            "vision_ok={}({}ms) embed_ok={}({}ms)",
+            resp.vision.ok, resp.vision.latency_ms, resp.embedding.ok, resp.embedding.latency_ms
+        ),
+    );
+    Ok(Json(resp))
+}
+
+// ================================================================
+// Gallery AI Caption & Embedding Management API (`/api/galleries/{id}/ai/*`)
+// ================================================================
+
+/// Generates an AI title, caption, and tags for a single photo (never overwrites user_title/user_caption).
+#[utoipa::path(
+    operation_id = "galleries_ai_caption",
+    post,
+    path = "/api/galleries/{id}/ai/caption",
+    params(("id" = i64, Path)),
+    request_body = AiCaptionBody,
+    responses(
+        (status = 200, body = PublicPhotoItem),
+        (status = 400, body = ErrorBody),
+        (status = 404, body = ErrorBody),
+        (status = 502, body = ErrorBody)
+    )
+)]
+pub async fn admin_ai_caption(
+    State(st): State<AppState>,
+    Extension(p): Extension<Principal>,
+    Path(id): Path<i64>,
+    Json(b): Json<AiCaptionBody>,
+) -> ApiResult<Json<PublicPhotoItem>> {
+    let g = load_gallery_by_id(&st, id).await?;
+    require_manage_gallery(&st, &p, &g)?;
+
+    let clean_rel = validate_rel_path(&b.rel)?;
+    let photo = resolve_gallery_photo(&st, &g, &clean_rel, true).await?;
+    let cfg = ResolvedAiConfig::load(&st.db).await?;
+
+    if let Some(style) = b.style.as_deref() {
+        validate_enum(style.trim(), ALLOWED_VISION_STYLES, "style")?;
+    }
+
+    let force = b.force.unwrap_or(true);
+    let existing_meta: Option<PhotoMetaRow> =
+        sqlx::query_as("SELECT * FROM photo_meta WHERE path = ?")
+            .bind(&photo.real_path)
+            .fetch_optional(&st.db)
+            .await?;
+    let already_has_ai = existing_meta
+        .as_ref()
+        .and_then(|m| m.ai_caption.as_deref())
+        .is_some_and(|c| !c.trim().is_empty());
+
+    if force || !already_has_ai {
+        if !cfg.vision_configured() {
+            return Err(ApiError::bad("AI vision provider is not configured"));
+        }
+        let jpeg = st
+            .gallery
+            .get_or_create_thumb_jpeg(
+                &st,
+                &photo.real_path,
+                &photo.mount,
+                &photo.driver_rel,
+                &photo.entry,
+            )
+            .await?;
+        let cap = st
+            .gallery
+            .ai
+            .generate_caption(&cfg, &jpeg, b.style.as_deref())
+            .await?;
+        ai::upsert_ai_caption(
+            &st.db,
+            &photo.real_path,
+            &photo.entry,
+            cfg.active_vision_model(),
+            &cap,
+        )
+        .await?;
+        st.audit(
+            &p,
+            CH_AI,
+            "gallery_ai_caption",
+            &photo.real_path,
+            true,
+            &format!(
+                "gallery_id={id} rel={clean_rel} model={}",
+                cfg.active_vision_model()
+            ),
+        );
+    }
+
+    let meta: Option<PhotoMetaRow> = sqlx::query_as("SELECT * FROM photo_meta WHERE path = ?")
+        .bind(&photo.real_path)
+        .fetch_optional(&st.db)
+        .await?;
+    let has_emb: bool = sqlx::query_scalar::<_, i64>(
+        "SELECT COUNT(*) FROM photo_embeddings WHERE path = ? AND model = ? AND dim = ?",
+    )
+    .bind(&photo.real_path)
+    .bind(&cfg.embed_model)
+    .bind(cfg.embed_dim as i64)
+    .fetch_one(&st.db)
+    .await?
+        > 0;
+    let item = build_public_item(&g, &clean_rel, &photo.entry, meta.as_ref(), has_emb, None);
+    Ok(Json(item))
+}
+
+/// Starts an asynchronous batch AI captioning job for a gallery (concurrency 2).
+#[utoipa::path(
+    operation_id = "galleries_ai_caption_batch",
+    post,
+    path = "/api/galleries/{id}/ai/caption-batch",
+    params(("id" = i64, Path)),
+    request_body = AiCaptionBatchBody,
+    responses(
+        (status = 200, body = AiJobStatus),
+        (status = 400, body = ErrorBody),
+        (status = 404, body = ErrorBody)
+    )
+)]
+pub async fn admin_ai_caption_batch(
+    State(st): State<AppState>,
+    Extension(p): Extension<Principal>,
+    Path(id): Path<i64>,
+    Json(b): Json<AiCaptionBatchBody>,
+) -> ApiResult<Json<AiJobStatus>> {
+    let g = load_gallery_by_id(&st, id).await?;
+    require_manage_gallery(&st, &p, &g)?;
+
+    let cfg = ResolvedAiConfig::load(&st.db).await?;
+    if !cfg.vision_configured() {
+        return Err(ApiError::bad("AI vision provider is not configured"));
+    }
+    let style = match b.style {
+        Some(s) => Some(validate_enum(s.trim(), ALLOWED_VISION_STYLES, "style")?.to_string()),
+        None => None,
+    };
+
+    st.audit(
+        &p,
+        CH_AI,
+        "gallery_ai_caption_batch",
+        &g.root_path,
+        true,
+        &format!(
+            "gallery_id={id} slug={} overwrite={}",
+            g.slug, b.overwrite_existing
+        ),
+    );
+    let status = st
+        .gallery
+        .ai
+        .start_caption_batch(st.clone(), g, cfg, style, b.overwrite_existing);
+    Ok(Json(status))
+}
+
+/// Starts an asynchronous batch multimodal embedding job for a gallery (concurrency 3).
+#[utoipa::path(
+    operation_id = "galleries_ai_embed_batch",
+    post,
+    path = "/api/galleries/{id}/ai/embed-batch",
+    params(("id" = i64, Path)),
+    request_body = AiEmbedBatchBody,
+    responses(
+        (status = 200, body = AiJobStatus),
+        (status = 400, body = ErrorBody),
+        (status = 404, body = ErrorBody)
+    )
+)]
+pub async fn admin_ai_embed_batch(
+    State(st): State<AppState>,
+    Extension(p): Extension<Principal>,
+    Path(id): Path<i64>,
+    Json(b): Json<AiEmbedBatchBody>,
+) -> ApiResult<Json<AiJobStatus>> {
+    let g = load_gallery_by_id(&st, id).await?;
+    require_manage_gallery(&st, &p, &g)?;
+
+    let cfg = ResolvedAiConfig::load(&st.db).await?;
+    if !cfg.embedding_configured() {
+        return Err(ApiError::bad("AI embedding provider is not configured"));
+    }
+
+    st.audit(
+        &p,
+        CH_AI,
+        "gallery_ai_embed_batch",
+        &g.root_path,
+        true,
+        &format!("gallery_id={id} slug={} force={}", g.slug, b.force),
+    );
+    let status = st.gallery.ai.start_embed_batch(st.clone(), g, cfg, b.force);
+    Ok(Json(status))
+}
+
+/// Returns AI caption/embedding coverage summary and current batch job progress for a gallery.
+#[utoipa::path(
+    operation_id = "galleries_ai_jobs",
+    get,
+    path = "/api/galleries/{id}/ai/jobs",
+    params(("id" = i64, Path)),
+    responses((status = 200, body = GalleryAiJobsResp), (status = 404, body = ErrorBody))
+)]
+pub async fn admin_ai_jobs(
+    State(st): State<AppState>,
+    Extension(p): Extension<Principal>,
+    Path(id): Path<i64>,
+) -> ApiResult<Json<GalleryAiJobsResp>> {
+    let g = load_gallery_by_id(&st, id).await?;
+    require_manage_gallery(&st, &p, &g)?;
+
+    let cfg = ResolvedAiConfig::load(&st.db).await?;
+    let embed_paths =
+        load_gallery_embedding_paths(&st.db, &g.root_path, &cfg.embed_model, cfg.embed_dim).await?;
+    let items = collect_items_for_gallery(&st, &g, false, Some(&embed_paths), None).await?;
+    let total_photos = items.len();
+    let captioned_count = items.iter().filter(|it| it.ai_caption.is_some()).count();
+    let embedded_count = items.iter().filter(|it| it.has_embedding).count();
+
+    Ok(Json(GalleryAiJobsResp {
+        total_photos,
+        captioned_count,
+        embedded_count,
+        ai_configured: AiConfiguredFlags {
+            vision: cfg.vision_configured(),
+            embedding: cfg.embedding_configured(),
+        },
+        caption_job: st.gallery.ai.caption_job_status(id),
+        embed_job: st.gallery.ai.embed_job_status(id),
+    }))
 }

@@ -329,6 +329,8 @@ impl AppState {
         gallery::api::public_unlock,
         gallery::api::public_thumb,
         gallery::api::public_original,
+        gallery::api::public_search,
+        gallery::api::public_similar,
         gallery::api::admin_list,
         gallery::api::admin_create,
         gallery::api::admin_get,
@@ -336,7 +338,14 @@ impl AppState {
         gallery::api::admin_delete,
         gallery::api::admin_warmup_start,
         gallery::api::admin_warmup_status,
-        gallery::api::admin_patch_photo_meta
+        gallery::api::admin_patch_photo_meta,
+        gallery::api::admin_ai_get_settings,
+        gallery::api::admin_ai_put_settings,
+        gallery::api::admin_ai_test,
+        gallery::api::admin_ai_caption,
+        gallery::api::admin_ai_caption_batch,
+        gallery::api::admin_ai_embed_batch,
+        gallery::api::admin_ai_jobs
     ),
     components(schemas(
         VersionInfo,
@@ -399,6 +408,7 @@ impl AppState {
         gallery::types::PublicGalleryDetail,
         gallery::types::PublicPhotoItem,
         gallery::types::PublicExif,
+        gallery::types::SearchCapabilities,
         gallery::types::UnlockNeeded,
         gallery::types::UnlockBody,
         gallery::types::UnlockResp,
@@ -406,7 +416,22 @@ impl AppState {
         gallery::types::CreateGalleryBody,
         gallery::types::PatchGalleryBody,
         gallery::types::PatchPhotoMetaBody,
-        gallery::types::WarmupStatus
+        gallery::types::WarmupStatus,
+        gallery::types::AiSettingsView,
+        gallery::types::AiSettingsPatch,
+        gallery::types::AiVisionTestResult,
+        gallery::types::AiEmbedTestResult,
+        gallery::types::AiTestResp,
+        gallery::types::AiCaptionBody,
+        gallery::types::AiCaptionBatchBody,
+        gallery::types::AiEmbedBatchBody,
+        gallery::types::AiConfiguredFlags,
+        gallery::types::AiJobStatus,
+        gallery::types::GalleryAiJobsResp,
+        gallery::types::GallerySearchHit,
+        gallery::types::GallerySearchResp,
+        gallery::types::GallerySimilarHit,
+        gallery::types::GallerySimilarResp
     ))
 )]
 pub struct ApiDoc;
@@ -643,7 +668,13 @@ pub fn router(mut state: AppState, web_dir: Option<PathBuf>) -> Router {
         .route("/admin/update/check", post(update_api::check))
         .route("/admin/update/apply", post(update_api::apply))
         .route("/admin/update/settings", put(update_api::put_settings))
-        // Public gallery admin & inline edit API (RHEA-325)
+        // Admin AI model settings & connectivity probe (RHEA-334)
+        .route(
+            "/admin/ai/settings",
+            get(gallery::api::admin_ai_get_settings).put(gallery::api::admin_ai_put_settings),
+        )
+        .route("/admin/ai/test", post(gallery::api::admin_ai_test))
+        // Public gallery admin & inline edit API (RHEA-325 / RHEA-334)
         .route(
             "/galleries",
             get(gallery::api::admin_list).post(gallery::api::admin_create),
@@ -662,6 +693,19 @@ pub fn router(mut state: AppState, web_dir: Option<PathBuf>) -> Router {
             "/galleries/{id}/photo-meta",
             axum::routing::patch(gallery::api::admin_patch_photo_meta),
         )
+        .route(
+            "/galleries/{id}/ai/caption",
+            post(gallery::api::admin_ai_caption),
+        )
+        .route(
+            "/galleries/{id}/ai/caption-batch",
+            post(gallery::api::admin_ai_caption_batch),
+        )
+        .route(
+            "/galleries/{id}/ai/embed-batch",
+            post(gallery::api::admin_ai_embed_batch),
+        )
+        .route("/galleries/{id}/ai/jobs", get(gallery::api::admin_ai_jobs))
         .layer(DefaultBodyLimit::disable())
         .layer(middleware::from_fn_with_state(state.clone(), auth::authn))
         .layer(middleware::from_fn(version_gate));
@@ -677,6 +721,8 @@ pub fn router(mut state: AppState, web_dir: Option<PathBuf>) -> Router {
         .route("/g", get(gallery::api::public_list))
         .route("/g/{slug}", get(gallery::api::public_get))
         .route("/g/{slug}/unlock", post(gallery::api::public_unlock))
+        .route("/g/{slug}/search", get(gallery::api::public_search))
+        .route("/g/{slug}/similar", get(gallery::api::public_similar))
         .route("/g/{slug}/thumb/{*rel}", get(gallery::api::public_thumb))
         .route(
             "/g/{slug}/original/{*rel}",
