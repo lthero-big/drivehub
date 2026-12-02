@@ -255,11 +255,20 @@ async fn mock_gemini_vision(
         );
     }
 
-    if st
-        .fail_first_vision_429
-        .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |v| v.checked_sub(1))
-        .is_ok()
-    {
+    let should_429 = loop {
+        let cur = st.fail_first_vision_429.load(Ordering::SeqCst);
+        if cur == 0 {
+            break false;
+        }
+        if st
+            .fail_first_vision_429
+            .compare_exchange(cur, cur - 1, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
+        {
+            break true;
+        }
+    };
+    if should_429 {
         return (
             StatusCode::TOO_MANY_REQUESTS,
             Json(json!({"error": {"message": "rate limit test"}})),
