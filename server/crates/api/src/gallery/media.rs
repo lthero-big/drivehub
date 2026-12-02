@@ -82,12 +82,13 @@ pub struct ExtractedMeta {
 type InFlightResult = Result<Vec<u8>, (u16, String)>;
 type InFlightMap = HashMap<String, watch::Receiver<Option<InFlightResult>>>;
 
-/// Runtime state for thumbnail caching, concurrency limiting, single-flight dedup, and warmups.
+/// Runtime state for thumbnail caching, concurrency limiting, single-flight dedup, warmups, and AI jobs/caches.
 pub struct GalleryEngine {
     pub thumbs_dir: PathBuf,
     semaphore: Arc<Semaphore>,
     in_flight: Arc<Mutex<InFlightMap>>,
     warmups: Arc<Mutex<HashMap<i64, WarmupStatus>>>,
+    pub ai: super::ai::AiEngine,
 }
 
 struct InFlightGuard {
@@ -122,6 +123,7 @@ impl GalleryEngine {
             semaphore: Arc::new(Semaphore::new(conc)),
             in_flight: Arc::new(Mutex::new(HashMap::new())),
             warmups: Arc::new(Mutex::new(HashMap::new())),
+            ai: super::ai::AiEngine::new(),
         }
     }
 
@@ -304,6 +306,29 @@ impl GalleryEngine {
             tracing::warn!(path = %real_path, error = %e, "failed to persist photo_meta");
         }
         Ok(webp)
+    }
+
+    /// Returns JPEG bytes (480px max edge) derived from the cached `sm` WebP thumbnail,
+    /// suitable for Gemini Vision / Embedding `inline_data` and OpenAI-compatible vision payloads.
+    pub async fn get_or_create_thumb_jpeg(
+        &self,
+        st: &AppState,
+        real_path: &str,
+        mount: &Mount,
+        driver_rel: &str,
+        entry: &Entry,
+    ) -> ApiResult<Vec<u8>> {
+        let (webp, _) = self
+            .get_or_create_thumb(st, real_path, mount, driver_rel, entry, ThumbSize::Sm)
+            .await?;
+        tokio::task::spawn_blocking(move || webp_to_jpeg(&webp))
+            .await
+            .map_err(|e| {
+                ApiError(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("jpeg encode worker panicked: {e}"),
+                )
+            })?
     }
 
     /// Generates both `sm` and `lg` thumbnails + `photo_meta` in a single decode pass (used by warmup).
@@ -548,6 +573,25 @@ fn encode_resized_webp(img: &DynamicImage, max_edge: u32) -> ApiResult<Vec<u8>> 
                 format!("webp encode failed: {e}"),
             )
         })?;
+    Ok(out)
+}
+
+fn webp_to_jpeg(webp: &[u8]) -> ApiResult<Vec<u8>> {
+    let img = image::load_from_memory(webp).map_err(|e| {
+        ApiError(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("thumbnail decode failed: {e}"),
+        )
+    })?;
+    let rgb = img.to_rgb8();
+    let mut out = Vec::new();
+    let mut encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 85);
+    encoder.encode_image(&rgb).map_err(|e| {
+        ApiError(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("jpeg encode failed: {e}"),
+        )
+    })?;
     Ok(out)
 }
 

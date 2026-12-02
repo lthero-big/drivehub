@@ -1,11 +1,14 @@
-//! Public creative photo galleries (RHEA-325):
+//! Public creative photo galleries (RHEA-325 / RHEA-334):
 //! - WebP thumbnail + EXIF + dominant color cache engine (`media`)
-//! - Anonymous public endpoints `/api/g/*` and admin endpoints `/api/galleries/*` (`api`)
-//! - VFS rename/move/delete hooks keeping `photo_meta` and `galleries.root_path` in sync.
+//! - Multimodal AI captioning, embeddings, semantic search & visual similarity (`ai`)
+//! - Anonymous public endpoints `/api/g/*` and admin endpoints `/api/galleries/*`, `/api/admin/ai/*` (`api`)
+//! - VFS rename/move/delete hooks keeping `photo_meta`, `photo_embeddings`, and `galleries.root_path` in sync.
+pub mod ai;
 pub mod api;
 pub mod media;
 pub mod types;
 
+pub use ai::AiEngine;
 pub use media::GalleryEngine;
 pub use types::*;
 
@@ -193,7 +196,7 @@ pub async fn scan_gallery_entries(
 
 // ---------------------------------------------------------------- VFS path lifecycle hooks
 
-/// Keeps `photo_meta.path`, `galleries.root_path`, and `galleries.cover_path` in sync after rename/move.
+/// Keeps `photo_meta.path`, `photo_embeddings.path`, `galleries.root_path`, and `galleries.cover_path` in sync after rename/move.
 pub async fn on_move(st: &AppState, from: &str, to: &str) {
     let from_clean = from.trim_matches('/');
     let to_clean = to.trim_matches('/');
@@ -207,6 +210,20 @@ pub async fn on_move(st: &AppState, from: &str, to: &str) {
 
     let _ = sqlx::query(
         "UPDATE OR REPLACE photo_meta
+         SET path = ? || substr(path, ? + 1), updated_at = ?
+         WHERE path = ? OR substr(path, 1, ? + 1) = ? || '/'",
+    )
+    .bind(&to_p)
+    .bind(n)
+    .bind(ts)
+    .bind(&from_p)
+    .bind(n)
+    .bind(&from_p)
+    .execute(&st.db)
+    .await;
+
+    let _ = sqlx::query(
+        "UPDATE OR REPLACE photo_embeddings
          SET path = ? || substr(path, ? + 1), updated_at = ?
          WHERE path = ? OR substr(path, 1, ? + 1) = ? || '/'",
     )
@@ -267,7 +284,7 @@ pub async fn on_move(st: &AppState, from: &str, to: &str) {
     }
 }
 
-/// Drops `photo_meta` rows of a deleted file or directory subtree.
+/// Drops `photo_meta` and `photo_embeddings` rows of a deleted file or directory subtree.
 pub async fn on_delete(st: &AppState, real: &str) {
     let real_clean = real.trim_matches('/');
     if real_clean.is_empty() {
@@ -282,4 +299,12 @@ pub async fn on_delete(st: &AppState, real: &str) {
             .bind(&real_p)
             .execute(&st.db)
             .await;
+    let _ = sqlx::query(
+        "DELETE FROM photo_embeddings WHERE path = ? OR substr(path, 1, ? + 1) = ? || '/'",
+    )
+    .bind(&real_p)
+    .bind(n)
+    .bind(&real_p)
+    .execute(&st.db)
+    .await;
 }

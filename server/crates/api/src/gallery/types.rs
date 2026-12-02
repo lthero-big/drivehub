@@ -140,6 +140,8 @@ pub struct PublicPhotoItem {
     pub user_caption: Option<String>,
     pub ai_title: Option<String>,
     pub ai_caption: Option<String>,
+    pub ai_tags: Vec<String>,
+    pub has_embedding: bool,
     pub location_label: Option<String>,
     pub featured: bool,
     pub hidden: bool,
@@ -149,6 +151,15 @@ pub struct PublicPhotoItem {
     pub thumb_lg_url: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub original_url: Option<String>,
+}
+
+/// Lightweight AI/search readiness capabilities advertised on `GET /api/g/{slug}`.
+#[derive(Debug, Clone, Default, Serialize, ToSchema)]
+pub struct SearchCapabilities {
+    pub keyword: bool,
+    pub semantic: bool,
+    pub embedded_count: usize,
+    pub ai_vision_configured: bool,
 }
 
 /// Full public gallery response returned by `GET /api/g/{slug}`.
@@ -173,6 +184,7 @@ pub struct PublicGalleryDetail {
     pub can_edit: bool,
     pub photo_count: usize,
     pub updated_at: i64,
+    pub search_capabilities: SearchCapabilities,
     pub items: Vec<PublicPhotoItem>,
 }
 
@@ -276,4 +288,184 @@ pub struct WarmupStatus {
     pub total: usize,
     pub done: usize,
     pub failed: usize,
+}
+
+// ================================================================
+// Phase 2 & Phase 3 AI DTOs (`/api/admin/ai/*`, `/api/galleries/{id}/ai/*`, `/api/g/{slug}/search|similar`)
+// ================================================================
+
+/// Masked AI runtime settings view returned by `GET/PUT /api/admin/ai/settings`.
+/// Never contains raw API keys.
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct AiSettingsView {
+    /// `gemini` (default) | `openai_compatible`
+    pub vision_provider: String,
+    pub has_gemini_api_key: bool,
+    pub gemini_key_hint: Option<String>,
+    /// `db` | `env` | `none`
+    pub gemini_key_source: String,
+    pub gemini_base_url: String,
+    pub vision_model: String,
+    /// `editorial` | `diary` | `concise`
+    pub vision_style: String,
+    pub vision_custom_prompt: String,
+    /// `gemini` (default)
+    pub embed_provider: String,
+    pub embed_model: String,
+    pub embed_dim: u32,
+    pub openai_base_url: String,
+    pub has_openai_api_key: bool,
+    pub openai_key_hint: Option<String>,
+    /// `db` | `env` | `none`
+    pub openai_key_source: String,
+    pub openai_vision_model: String,
+    pub vision_configured: bool,
+    pub embedding_configured: bool,
+}
+
+/// Request body for `PUT /api/admin/ai/settings`.
+/// Empty `gemini_api_key` / `openai_api_key` strings never overwrite stored keys;
+/// use `clear_gemini_api_key: true` / `clear_openai_api_key: true` to clear explicitly.
+#[derive(Debug, Clone, Default, Deserialize, ToSchema)]
+pub struct AiSettingsPatch {
+    pub vision_provider: Option<String>,
+    pub gemini_api_key: Option<String>,
+    pub clear_gemini_api_key: Option<bool>,
+    pub gemini_base_url: Option<String>,
+    pub vision_model: Option<String>,
+    pub vision_style: Option<String>,
+    pub vision_custom_prompt: Option<String>,
+    pub embed_provider: Option<String>,
+    pub embed_model: Option<String>,
+    pub embed_dim: Option<u32>,
+    pub openai_base_url: Option<String>,
+    pub openai_api_key: Option<String>,
+    pub clear_openai_api_key: Option<bool>,
+    pub openai_vision_model: Option<String>,
+}
+
+/// Connectivity test outcome for Vision in `POST /api/admin/ai/test`.
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct AiVisionTestResult {
+    pub ok: bool,
+    pub provider: String,
+    pub model: String,
+    pub latency_ms: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// Connectivity test outcome for Embedding in `POST /api/admin/ai/test`.
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct AiEmbedTestResult {
+    pub ok: bool,
+    pub provider: String,
+    pub model: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dim: Option<usize>,
+    pub latency_ms: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// Response body for `POST /api/admin/ai/test`.
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct AiTestResp {
+    pub vision: AiVisionTestResult,
+    pub embedding: AiEmbedTestResult,
+}
+
+/// Request body for `POST /api/galleries/{id}/ai/caption`.
+#[derive(Debug, Clone, Deserialize, ToSchema)]
+pub struct AiCaptionBody {
+    pub rel: String,
+    /// `editorial` | `diary` | `concise` (defaults to configured `vision_style`).
+    pub style: Option<String>,
+    /// Defaults to `true` for single-photo generation; set `false` to skip if `ai_caption` already exists.
+    pub force: Option<bool>,
+}
+
+/// Request body for `POST /api/galleries/{id}/ai/caption-batch`.
+#[derive(Debug, Clone, Default, Deserialize, ToSchema)]
+pub struct AiCaptionBatchBody {
+    /// `editorial` | `diary` | `concise` (defaults to configured `vision_style`).
+    pub style: Option<String>,
+    /// When `false` (default), skips photos that already have an `ai_caption`.
+    #[serde(default)]
+    pub overwrite_existing: bool,
+}
+
+/// Request body for `POST /api/galleries/{id}/ai/embed-batch`.
+#[derive(Debug, Clone, Default, Deserialize, ToSchema)]
+pub struct AiEmbedBatchBody {
+    /// When `false` (default), skips photos whose embedding already matches model, dim, and source_sig.
+    #[serde(default)]
+    pub force: bool,
+}
+
+/// Configured status flags returned in `GET /api/galleries/{id}/ai/jobs`.
+#[derive(Debug, Clone, Default, Serialize, ToSchema)]
+pub struct AiConfiguredFlags {
+    pub vision: bool,
+    pub embedding: bool,
+}
+
+/// Progress snapshot for an asynchronous gallery AI batch job (caption or embed).
+#[derive(Debug, Clone, Default, Serialize, ToSchema)]
+pub struct AiJobStatus {
+    pub running: bool,
+    pub total: usize,
+    pub done: usize,
+    pub skipped: usize,
+    pub failed: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
+}
+
+/// Response body for `GET /api/galleries/{id}/ai/jobs`.
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct GalleryAiJobsResp {
+    pub total_photos: usize,
+    pub captioned_count: usize,
+    pub embedded_count: usize,
+    pub ai_configured: AiConfiguredFlags,
+    pub caption_job: AiJobStatus,
+    pub embed_job: AiJobStatus,
+}
+
+/// Single search hit returned by `GET /api/g/{slug}/search`.
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct GallerySearchHit {
+    pub score: f32,
+    /// `semantic` | `keyword` | `hybrid`
+    pub match_kind: String,
+    pub item: PublicPhotoItem,
+}
+
+/// Response body for `GET /api/g/{slug}/search`.
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct GallerySearchResp {
+    pub query: String,
+    /// `hybrid` | `semantic` | `keyword`
+    pub mode_used: String,
+    pub semantic_available: bool,
+    pub embedded_count: usize,
+    pub total_photos: usize,
+    pub hits: Vec<GallerySearchHit>,
+}
+
+/// Single visual-similarity hit returned by `GET /api/g/{slug}/similar`.
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct GallerySimilarHit {
+    pub score: f32,
+    pub item: PublicPhotoItem,
+}
+
+/// Response body for `GET /api/g/{slug}/similar`.
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct GallerySimilarResp {
+    pub rel: String,
+    /// `embedding` | `color_fallback`
+    pub method: String,
+    pub hits: Vec<GallerySimilarHit>,
 }

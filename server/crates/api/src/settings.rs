@@ -19,6 +19,14 @@ pub async fn set_meta(db: &SqlitePool, key: &str, value: &str) -> sqlx::Result<(
         .map(|_| ())
 }
 
+pub async fn delete_meta(db: &SqlitePool, key: &str) -> sqlx::Result<()> {
+    sqlx::query("DELETE FROM meta WHERE key = ?")
+        .bind(key)
+        .execute(db)
+        .await
+        .map(|_| ())
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema, Default)]
 pub struct Settings {
     /// Allow self-service registration (default off).
