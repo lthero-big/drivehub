@@ -1067,9 +1067,11 @@ async fn embeddings_search_similar_isolation_and_rename_lifecycle() {
     assert_eq!(dim, 768);
     assert_eq!(blob.len(), 768 * 4);
     let norm_sq: f64 = blob
-        .chunks_exact(4)
-        .map(|c| {
-            let v = f32::from_le_bytes(c.try_into().unwrap()) as f64;
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|&c| {
+            let v = f32::from_le_bytes(c) as f64;
             v * v
         })
         .sum();
@@ -1150,6 +1152,46 @@ async fn embeddings_search_similar_isolation_and_rename_lifecycle() {
     assert_eq!(
         mock_state.embed_text_calls.load(Ordering::SeqCst),
         text_calls_before + 1
+    );
+
+    // Updating AI settings clears query_cache so the same query re-embeds cleanly.
+    let r = env
+        .call(
+            "PUT",
+            "/api/admin/ai/settings",
+            Some(&env.admin_tok),
+            Some(json!({"vision_style": "editorial"})),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK);
+    let r = env
+        .call(
+            "GET",
+            "/api/g/main-art/search?q=ocean&mode=semantic",
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert_eq!(
+        mock_state.embed_text_calls.load(Ordering::SeqCst),
+        text_calls_before + 2
+    );
+
+    // Over-long search query (> 256 chars) is rejected with 400 Bad Request without calling provider.
+    let long_q = "a".repeat(257);
+    let r = env
+        .call(
+            "GET",
+            &format!("/api/g/main-art/search?q={long_q}&mode=semantic"),
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        mock_state.embed_text_calls.load(Ordering::SeqCst),
+        text_calls_before + 2
     );
 
     // Hybrid search combining semantic ("日落" -> axis 0) and keyword ("京都" -> a_warm1.jpg).

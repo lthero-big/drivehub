@@ -1471,6 +1471,11 @@ pub async fn public_search(
         PublicAccess::Denied(r) => return *r,
     };
 
+    let query = q.q.unwrap_or_default().trim().to_string();
+    if query.chars().count() > 256 {
+        return ApiError::bad("search query must be at most 256 characters").into_response();
+    }
+
     if !st.gallery.ai.check_search_rate_limit(&p.ip) {
         return ApiError(
             StatusCode::TOO_MANY_REQUESTS,
@@ -1503,7 +1508,6 @@ pub async fn public_search(
     let total_photos = items.len();
     let embedded_count = items.iter().filter(|it| it.has_embedding).count();
     let semantic_available = ai_cfg.embedding_configured() && embedded_count > 0;
-    let query = q.q.unwrap_or_default().trim().to_string();
 
     if query.is_empty() {
         let mode_used = if req_mode == "keyword" || !semantic_available {
@@ -1669,6 +1673,7 @@ pub async fn admin_ai_put_settings(
 ) -> ApiResult<Json<AiSettingsView>> {
     st.require_cap(&p, acl::ADMIN_SETTINGS)?;
     let cfg = ResolvedAiConfig::apply(&st.db, &b).await?;
+    st.gallery.ai.clear_query_cache();
     let view = cfg.to_view();
     st.audit(
         &p,

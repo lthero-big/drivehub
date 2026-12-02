@@ -453,8 +453,8 @@ pub fn decode_f32_le(blob: &[u8], expected_dim: usize) -> Option<Vec<f32>> {
         return None;
     }
     let mut out = Vec::with_capacity(expected_dim);
-    for chunk in blob.chunks_exact(4) {
-        let arr: [u8; 4] = chunk.try_into().ok()?;
+    let (chunks, _) = blob.as_chunks::<4>();
+    for &arr in chunks {
         let v = f32::from_le_bytes(arr);
         if !v.is_finite() {
             return None;
@@ -1005,6 +1005,10 @@ impl AiEngine {
             });
         }
         true
+    }
+
+    pub fn clear_query_cache(&self) {
+        self.query_cache.lock().unwrap().clear();
     }
 
     pub fn caption_job_status(&self, gallery_id: i64) -> AiJobStatus {
