@@ -8,6 +8,7 @@ import {
   Maximize2,
   Minimize2,
   Pencil,
+  Sparkles,
   Star,
   X,
   ZoomIn,
@@ -421,16 +422,22 @@ export function SpatialWall({
   gallery,
   guestToken,
   editMode,
+  focusRequest,
   onOpenInDeck,
   onOpenLightbox,
   onPhotoUpdated,
+  onFindSimilar,
+  onSearchTag,
 }: {
   gallery: PublicGalleryDetail;
   guestToken: string | null;
   editMode: boolean;
+  focusRequest?: { rel: string; seq: number } | null;
   onOpenInDeck: (rel: string) => void;
   onOpenLightbox: (rel: string) => void;
   onPhotoUpdated: (updated: PublicPhotoItem, setAsCover?: boolean) => void;
+  onFindSimilar?: (item: PublicPhotoItem) => void;
+  onSearchTag?: (tag: string) => void;
 }) {
   const isMobile = useIsMobile(640);
   const reducedMotion = useReducedMotion();
@@ -688,11 +695,20 @@ export function SpatialWall({
     [isMobile, world.districts, flyToWorldPoint],
   );
 
+  // External focus jump (e.g. clicking a photo inside SimilarPanel)
+  const lastFocusSeqRef = useRef(0);
+  useEffect(() => {
+    if (!focusRequest || focusRequest.seq <= lastFocusSeqRef.current) return;
+    if (!gallery.items.some((it) => it.rel === focusRequest.rel)) return;
+    lastFocusSeqRef.current = focusRequest.seq;
+    expandPhoto(focusRequest.rel);
+  }, [focusRequest, gallery.items, expandPhoto]);
+
   // Keyboard navigation: Esc collapses, Arrows step between photos
   useEffect(() => {
     if (!expandedRel) return;
     const onKey = (e: KeyboardEvent) => {
-      if (document.querySelector("[data-gallery-lightbox]")) return;
+      if (document.querySelector("[data-gallery-lightbox], [data-similar-panel], [data-gallery-search-panel]")) return;
       const t = e.target as HTMLElement | null;
       const inField = Boolean(t?.closest("input, textarea, select, [contenteditable='true']"));
       if (e.key === "Escape") {
@@ -956,6 +972,8 @@ export function SpatialWall({
                 onToggleEdit={() => setInlineEditRel((cur) => (cur === activeItem.rel ? null : activeItem.rel))}
                 onOpenInDeck={() => onOpenInDeck(activeItem.rel)}
                 onOpenLightbox={() => onOpenLightbox(activeItem.rel)}
+                onFindSimilar={onFindSimilar ? () => onFindSimilar(activeItem) : undefined}
+                onSearchTag={onSearchTag}
                 onPhotoUpdated={onPhotoUpdated}
                 compact
               />
@@ -1205,6 +1223,8 @@ export function SpatialWall({
                                 }
                                 onOpenInDeck={() => onOpenInDeck(tile.item.rel)}
                                 onOpenLightbox={() => onOpenLightbox(tile.item.rel)}
+                                onFindSimilar={onFindSimilar ? () => onFindSimilar(tile.item) : undefined}
+                                onSearchTag={onSearchTag}
                                 onPhotoUpdated={onPhotoUpdated}
                                 compact
                               />
@@ -1282,6 +1302,8 @@ function ExpandedNarrativeBody({
   onToggleEdit,
   onOpenInDeck,
   onOpenLightbox,
+  onFindSimilar,
+  onSearchTag,
   onPhotoUpdated,
   compact,
 }: {
@@ -1293,6 +1315,8 @@ function ExpandedNarrativeBody({
   onToggleEdit: () => void;
   onOpenInDeck: () => void;
   onOpenLightbox: () => void;
+  onFindSimilar?: () => void;
+  onSearchTag?: (tag: string) => void;
   onPhotoUpdated: (updated: PublicPhotoItem, setAsCover?: boolean) => void;
   compact?: boolean;
 }) {
@@ -1317,6 +1341,7 @@ function ExpandedNarrativeBody({
           )}
           {item.caption_source === "user" && (
             <span
+              data-caption-source="user"
               className="rounded-full px-2 py-0.5 text-[10px] font-medium"
               style={{ background: "var(--gal-accent-soft)", color: "var(--gal-accent)" }}
             >
@@ -1325,9 +1350,11 @@ function ExpandedNarrativeBody({
           )}
           {item.caption_source === "ai" && (
             <span
-              className="rounded-full border px-2 py-0.5 text-[10px]"
+              data-caption-source="ai"
+              className="inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10px]"
               style={{ borderColor: "var(--gal-border-strong)", color: "var(--gal-ink-2)" }}
             >
+              <Sparkles className="size-2.5" style={{ color: "var(--gal-accent)" }} />
               AI 解读
             </span>
           )}
@@ -1344,6 +1371,26 @@ function ExpandedNarrativeBody({
         <p className="text-[12.5px] italic" style={{ color: "var(--gal-ink-3)" }}>
           {gallery.can_edit ? "暂无图像说明，点击下方「编辑说明」记录这一刻的故事。" : "静默帧 · 无附加文字说明"}
         </p>
+      )}
+
+      {item.ai_tags && item.ai_tags.length > 0 && (
+        <div className="flex flex-wrap items-center gap-1.5" data-ai-tags-row>
+          {item.ai_tags.map((tag) => (
+            <button
+              key={tag}
+              type="button"
+              data-ai-tag={tag}
+              onClick={(e) => {
+                e.stopPropagation();
+                onSearchTag?.(tag);
+              }}
+              className="dh-gal-ai-tag rounded-full px-2 py-0.5 text-[11px] font-medium"
+              title={`搜索「${tag}」`}
+            >
+              #{tag}
+            </button>
+          ))}
+        </div>
       )}
 
       {exifTokens.length > 0 && (
@@ -1376,6 +1423,26 @@ function ExpandedNarrativeBody({
           <Layers className="size-3.5" />
           切入相纸叠卡
         </button>
+
+        {onFindSimilar && (
+          <button
+            type="button"
+            data-wall-similar-btn
+            onClick={(e) => {
+              e.stopPropagation();
+              onFindSimilar();
+            }}
+            className="inline-flex h-8 items-center gap-1 rounded-full border px-2.5 text-xs font-medium transition hover:opacity-85"
+            style={{
+              borderColor: "var(--gal-accent)",
+              background: "var(--gal-accent-soft)",
+              color: "var(--gal-accent)",
+            }}
+          >
+            <Sparkles className="size-3.5" />
+            找相似
+          </button>
+        )}
 
         <button
           type="button"
@@ -1429,6 +1496,7 @@ function ExpandedNarrativeBody({
           galleryId={gallery.id}
           item={item}
           isCover={gallery.cover_path === item.rel}
+          aiVisionConfigured={gallery.search_capabilities?.ai_vision_configured}
           onUpdated={onPhotoUpdated}
           compact={compact}
         />

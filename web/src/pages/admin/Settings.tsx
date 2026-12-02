@@ -1,17 +1,19 @@
 import { useEffect, useState } from "react";
-import { ArrowUpCircle, Mail, ShieldCheck } from "lucide-react";
+import { ArrowUpCircle, Mail, ShieldCheck, Sparkles } from "lucide-react";
 import { BentoFocusGrid, type BentoFocusTile } from "../../components/BentoFocusGrid";
 import { call } from "../../lib/api";
 import { useApp } from "../../lib/app";
+import { aiAdmin, type AiSettingsView } from "../../lib/gallery";
 import { go } from "../../lib/router";
 import { useAdminUpdate } from "../../lib/update";
 import { errMsg } from "../../lib/util";
 import { Badge, Card, PageHeader, Switch, toast } from "../../ui/ui";
 import { Sk } from "../../ui/r6";
+import { AiSettingsPanel } from "./AiSettingsPanel";
 import { UpdatePage } from "./Update";
 
 type S = { open_registration: boolean; require_email_verification: boolean };
-type Tab = "access" | "service" | "update";
+type Tab = "access" | "service" | "ai" | "update";
 
 function UpdateHint() {
   const { overview, loading, loadError } = useAdminUpdate(true);
@@ -30,8 +32,10 @@ function UpdateHint() {
 export function SettingsPage({ tab }: { tab?: string }) {
   const { status, reload, isAdmin } = useApp();
   const [s, setS] = useState<S | null>(null);
+  const [aiView, setAiView] = useState<AiSettingsView | null>(null);
   useEffect(() => {
     call<S>("GET", "/api/admin/settings").then(setS).catch((e) => toast.err(errMsg(e)));
+    aiAdmin.getSettings().then(setAiView).catch(() => {});
   }, []);
   const put = async (patch: Partial<S>) => {
     try {
@@ -99,6 +103,29 @@ export function SettingsPage({ tab }: { tab?: string }) {
         </Card>
       ),
     },
+    {
+      id: "ai",
+      label: "AI 模型",
+      icon: <Sparkles className="size-4" />,
+      hint: aiView
+        ? aiView.vision_configured || aiView.embedding_configured
+          ? `${aiView.vision_model} · ${aiView.embed_model}`
+          : "未配置 API Key"
+        : "相册 AI 解读与文搜图",
+      home: (
+        <>
+          <p className="dh-set-stat">
+            {aiView ? (aiView.vision_configured && aiView.embedding_configured ? "已就绪" : aiView.vision_configured || aiView.embedding_configured ? "部分就绪" : "未配置") : "…"}
+          </p>
+          <p className="dh-set-hint">
+            {aiView
+              ? `${aiView.vision_model} · ${aiView.embed_model} (${aiView.embed_dim}d)`
+              : "正在读取 AI 模型配置"}
+          </p>
+        </>
+      ),
+      full: <AiSettingsPanel onChangeView={setAiView} />,
+    },
   ];
   if (isAdmin) {
     tiles.push({
@@ -115,12 +142,12 @@ export function SettingsPage({ tab }: { tab?: string }) {
 
   return (
     <div className="mx-auto max-w-5xl space-y-5">
-      <PageHeader title="后台设置" desc="注册策略、服务状态，以及系统更新" />
+      <PageHeader title="后台设置" desc="注册策略、服务状态、AI 模型，以及系统更新" />
       <BentoFocusGrid
         tiles={tiles}
         focus={focus}
         onFocus={(id) => go(id ? `#/admin/settings/${id}` : "#/admin/settings")}
-        cols={3}
+        cols={tiles.length === 4 ? 2 : 3}
         label="后台设置"
       />
     </div>

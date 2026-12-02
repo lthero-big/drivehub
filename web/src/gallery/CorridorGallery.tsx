@@ -155,17 +155,23 @@ export function CorridorGallery({
   themeMode,
   guestToken,
   editMode,
+  focusRequest,
   onSwitchView,
   onOpenLightbox,
   onPhotoUpdated,
+  onFindSimilar,
+  onSearchTag,
 }: {
   gallery: PublicGalleryDetail;
   themeMode: GalleryThemeMode;
   guestToken: string | null;
   editMode: boolean;
+  focusRequest?: { rel: string; seq: number } | null;
   onSwitchView: (next: GalleryViewMode, focusRel?: string) => void;
   onOpenLightbox: (rel: string) => void;
   onPhotoUpdated: (updated: PublicPhotoItem, setAsCover?: boolean) => void;
+  onFindSimilar?: (item: PublicPhotoItem) => void;
+  onSearchTag?: (tag: string) => void;
 }) {
   const reducedMotion = useReducedMotion();
   const reducedRef = useRef(reducedMotion);
@@ -572,6 +578,56 @@ export function CorridorGallery({
     });
   }, [roomItems]);
 
+  // External focus jump (e.g. clicking a hit inside SimilarPanel)
+  const lastFocusSeqRef = useRef(0);
+  const pendingFocusRelRef = useRef<string | null>(null);
+
+  const jumpToRoomPhoto = useCallback(
+    (idxInRoom: number) => {
+      const eng = engineRef.current;
+      if (eng) {
+        const candidates = eng.slots.filter((s) => s.photoIndex === idxInRoom);
+        if (candidates.length > 0) {
+          candidates.sort(
+            (a, b) =>
+              Math.abs(shortAngle(camRef.current.th, a.angle) - camRef.current.th) -
+              Math.abs(shortAngle(camRef.current.th, b.angle) - camRef.current.th),
+          );
+          focusOnSlot(candidates[0]);
+        }
+        eng.upgradePhotoToLarge(idxInRoom);
+      }
+      setDetailPhotoIdx(idxInRoom);
+      setDetailContentReady(true);
+    },
+    [focusOnSlot],
+  );
+
+  useEffect(() => {
+    if (!focusRequest || focusRequest.seq <= lastFocusSeqRef.current) return;
+    const targetRoomIdx = rooms.findIndex((rm) => rm.items.some((it) => it.rel === focusRequest.rel));
+    if (targetRoomIdx < 0) return;
+    lastFocusSeqRef.current = focusRequest.seq;
+    if (targetRoomIdx !== safeRoomIndex) {
+      pendingFocusRelRef.current = focusRequest.rel;
+      setRoomIndex(targetRoomIdx);
+    } else {
+      const idxInRoom = roomItems.findIndex((it) => it.rel === focusRequest.rel);
+      if (idxInRoom >= 0) jumpToRoomPhoto(idxInRoom);
+    }
+  }, [focusRequest, rooms, safeRoomIndex, roomItems, jumpToRoomPhoto]);
+
+  useEffect(() => {
+    const pending = pendingFocusRelRef.current;
+    if (!pending) return;
+    const idxInRoom = roomItems.findIndex((it) => it.rel === pending);
+    if (idxInRoom >= 0) {
+      pendingFocusRelRef.current = null;
+      const id = requestAnimationFrame(() => jumpToRoomPhoto(idxInRoom));
+      return () => cancelAnimationFrame(id);
+    }
+  }, [roomStructureKey, roomItems, jumpToRoomPhoto]);
+
   // Pointer & wheel interaction handlers on the 3D viewport
   useEffect(() => {
     const vp = viewportRef.current;
@@ -694,6 +750,7 @@ export function CorridorGallery({
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.defaultPrevented) return;
+      if (document.querySelector("[data-gallery-lightbox], [data-similar-panel], [data-gallery-search-panel]")) return;
       const target = e.target as HTMLElement | null;
       const typing =
         target && (target.tagName === "INPUT" || target.tagName === "TEXTAREA" || target.isContentEditable);
@@ -1104,6 +1161,7 @@ export function CorridorGallery({
                 )}
                 {detailPhoto.caption_source === "user" && (
                   <span
+                    data-caption-source="user"
                     className="rounded-full border px-2 py-0.5 text-[10.5px]"
                     style={{ borderColor: "var(--cor-ink-25)" }}
                   >
@@ -1112,10 +1170,11 @@ export function CorridorGallery({
                 )}
                 {detailPhoto.caption_source === "ai" && (
                   <span
+                    data-caption-source="ai"
                     className="inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10.5px]"
                     style={{ borderColor: "var(--cor-ink-25)" }}
                   >
-                    <Sparkles className="size-3" /> AI 说明
+                    <Sparkles className="size-3" style={{ color: "var(--gal-accent)" }} /> AI 解读
                   </span>
                 )}
               </div>
@@ -1133,6 +1192,27 @@ export function CorridorGallery({
                   <p className="italic opacity-65">这幅作品尚未撰写图像说明。</p>
                 )}
               </div>
+
+              {/* Clickable AI Tags */}
+              {detailPhoto.ai_tags && detailPhoto.ai_tags.length > 0 && (
+                <div className="flex flex-wrap items-center gap-1.5" data-ai-tags-row>
+                  {detailPhoto.ai_tags.map((tag) => (
+                    <button
+                      key={tag}
+                      type="button"
+                      data-ai-tag={tag}
+                      onClick={() => {
+                        closeDetailToCorridor();
+                        onSearchTag?.(tag);
+                      }}
+                      className="dh-gal-ai-tag rounded-full px-2.5 py-0.5 text-[11.5px] font-medium"
+                      title={`搜索「${tag}」`}
+                    >
+                      #{tag}
+                    </button>
+                  ))}
+                </div>
+              )}
 
               {/* EXIF Strip */}
               {detailExif.length > 0 && (
@@ -1153,6 +1233,22 @@ export function CorridorGallery({
 
               {/* Action Buttons */}
               <div className="flex flex-wrap items-center gap-2 pt-1">
+                {onFindSimilar && (
+                  <button
+                    type="button"
+                    data-corridor-similar-btn
+                    onClick={() => onFindSimilar(detailPhoto)}
+                    className="inline-flex h-9 items-center gap-1.5 rounded-full border px-4 text-xs font-medium transition hover:opacity-85"
+                    style={{
+                      borderColor: "var(--gal-accent)",
+                      background: "var(--gal-accent-soft)",
+                      color: "var(--gal-accent)",
+                    }}
+                  >
+                    <Sparkles className="size-3.5" /> 找相似
+                  </button>
+                )}
+
                 <button
                   type="button"
                   onClick={() => onOpenLightbox(detailPhoto.rel)}
@@ -1198,6 +1294,7 @@ export function CorridorGallery({
                     galleryId={gallery.id}
                     item={detailPhoto}
                     isCover={gallery.cover_path === detailPhoto.rel}
+                    aiVisionConfigured={gallery.search_capabilities?.ai_vision_configured}
                     onUpdated={onPhotoUpdated}
                     onClose={() => setInlineEditOpen(false)}
                   />
