@@ -5,6 +5,16 @@
 
 ## [Unreleased]
 
+## [0.1.4] - 2026-12-03
+
+### Server
+- 创意相册 AI 图像说明与原生多模态向量引擎（RHEA-334 / RHEA-302，PR #14）：新增 SQLite 迁移 `0013_gallery_ai_embeddings.sql`（`photo_embeddings` 存 L2 归一化 `768` 维 `f32` 向量，联动 VFS 重命名/移动/删除钩子自动清理或迁移）；新增管理员 AI 配置与连通性检测接口（`/api/admin/ai/settings`、`/api/admin/ai/test`），默认对接 `gemini-2.5-flash` 视觉解读与 `gemini-embedding-2` 多模态向量，支持 `DRIVEHUB_GEMINI_API_KEY` / `GEMINI_API_KEY` 环境变量兜底及可选 OpenAI-compatible 视觉备用，密钥严格掩码且绝不回显明文。
+- AI 批量任务与匿名隔离语义检索（RHEA-334）：新增单张/后台批量 AI 图像说明（严守绝不覆盖手写说明）与批量多模态向量化任务（含进度查询与 429 自动重试）；新增严格隔离在当前展厅内的匿名文搜图 `/api/g/{slug}/search`（`hybrid` / `semantic` / `keyword` 混合检索、查询缓存、限流、长度校验与未建索引平滑降级）及以图找相似 `/api/g/{slug}/similar`（零外部 API 调用秒级余弦相似 + 无向量色彩兜底）；同步更新 OpenAPI 契约与离线集成测试。
+
+### Web
+- 匿名展厅自然语言文搜图与三视图「找相似」（RHEA-335 / RHEA-302，PR #15）：公开相册 `/g/{slug}` 顶栏新增自然语言语义+关键词混合搜索栏（支持 `/` 与 `Cmd/Ctrl+K` 快捷键、结果直接筛选三视图或一键「用相纸叠卡翻看结果」）；**空间漫游墙 / Photo Deck 相纸叠卡 / 3D 弯曲版画廊** 三视图全面打通「找相似」入口与侧滑/底部「相似记忆」抽屉（展示匹配度百分比或色彩兜底、点击聚焦定位、一键切入相似相纸叠卡）。
+- AI 图像说明展示、原地多风格生成与后台批量管理（RHEA-335）：访客态低调展示 `AI 解读` 徽标与可点击搜索的 `#标签`；管理员登录态在展厅内支持单张多风格 AI 图像解读与一键转为手写说明；后台 `#/admin/settings` 新增「AI 模型」配置与连通性实测面板，`#/galleries` 新增 AI 说明/向量索引覆盖度徽标与批量解读/建索引进度条；补充真机 Chrome E2E 回归脚本 `web/scripts/smoke_gallery_ai.mjs`。
+
 ## [0.1.3] - 2026-12-01
 
 ### Server
