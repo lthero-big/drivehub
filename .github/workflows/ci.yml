@@ -1,11 +1,17 @@
 name: ci
-on: [push, pull_request]
+on:
+  push:
+    branches: [main]
+  pull_request:
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 jobs:
   version:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: VERSION matches Cargo / web / android / compose
+      - name: VERSION matches Cargo / web / android / compose / openapi
         run: scripts/check-version.sh
   server:
     runs-on: ubuntu-latest

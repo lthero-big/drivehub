@@ -29,6 +29,9 @@ for g in android/app/build.gradle android/app/build.gradle.kts; do
   if [[ "$code" == "$((a*10000+b*100+c))" ]]; then echo "ok   $g versionCode = $code"; else echo "FAIL $g versionCode = $code (want $((a*10000+b*100+c)))"; fail=1; fi
 done
 check deploy/docker-compose.yml "$(sed -nE 's/.*\$\{DRIVEHUB_TAG:-([^}]*)\}.*/\1/p' deploy/docker-compose.yml | head -1)"
+if [[ -f api/openapi.json ]]; then
+  check api/openapi.json "$(node -p 'const j=require("./api/openapi.json");(j.info&&j.info.version)||""')"
+fi
 if [[ $# -ge 1 ]]; then check "git tag $1" "${1#v}"; fi
 if [[ $fail -ne 0 ]]; then echo "version mismatch — run scripts/bump-version.sh to resync" >&2; exit 1; fi
 echo "all version consumers = $V"

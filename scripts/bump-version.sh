@@ -3,7 +3,8 @@
 #   scripts/bump-version.sh 0.2.0      # write VERSION and sync every consumer
 #   scripts/bump-version.sh            # re-sync consumers from the current VERSION
 # Consumers: Cargo.toml [workspace.package] (+ Cargo.lock drivehub-* entries),
-# web/package.json (+ package-lock.json), android versionName/versionCode (if android/ exists),
+# web/package.json (+ package-lock.json), api/openapi.json (info.version),
+# android versionName/versionCode (if android/ exists),
 # deploy/docker-compose.yml default image tag. Verify with scripts/check-version.sh.
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -58,5 +59,19 @@ done
 
 # docker-compose default tag: image: ${DRIVEHUB_IMAGE:-drivehub}:${DRIVEHUB_TAG:-X.Y.Z}
 sed -E -i "s/(\\\$\{DRIVEHUB_TAG:-)[^}]*\}/\1$V}/" deploy/docker-compose.yml
+
+# OpenAPI contract info.version (must stay in sync with `drivehub openapi` output).
+if [[ -f api/openapi.json ]]; then
+  node - "$V" <<'JS'
+const fs = require("fs");
+const v = process.argv[2];
+const f = "api/openapi.json";
+const j = JSON.parse(fs.readFileSync(f, "utf8"));
+if (j.info) {
+  j.info.version = v;
+  fs.writeFileSync(f, JSON.stringify(j, null, 2) + "\n");
+}
+JS
+fi
 
 echo "synced version $V (android versionCode $CODE)"
