@@ -834,7 +834,7 @@ checksum = "117240f60069e65410b3ae1bb213295bd828f707b5bec6596a1afc8793ce0cbc"
 
 [[package]]
 name = "drivehub-api"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "anyhow",
  "argon2",
@@ -878,7 +878,7 @@ dependencies = [
 
 [[package]]
 name = "drivehub-core"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "anyhow",
  "semver",
@@ -890,7 +890,7 @@ dependencies = [
 
 [[package]]
 name = "drivehub-search"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -905,7 +905,7 @@ dependencies = [
 
 [[package]]
 name = "drivehub-storage"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "aes",
  "async-trait",
@@ -934,7 +934,7 @@ dependencies = [
 
 [[package]]
 name = "drivehub-webdav"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "async-trait",
  "bytes",
