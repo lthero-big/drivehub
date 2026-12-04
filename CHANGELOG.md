@@ -5,6 +5,22 @@
 
 ## [Unreleased]
 
+## [0.1.6] - 2026-12-04
+
+### Server
+- 创意相册全栈性能加速（RHEA-350 / RHEA-302，PR #20）：
+  - 引入纯静态编译 `webp` 编码器，将缩略图从纯 Rust 无损 WebP 升级为真·有损 WebP（`sm` 480px 质量 `78`、`lg` 1440px 质量 `82`，保留 RGBA 透明通道与 EXIF 方向校正，体积缩小 10×–15×），缓存哈希升级 `v2:lossy-webp:` 前缀自然隔离并按路径清理旧 v1 缓存。
+  - 在 Axum 路由层挂载 `tower-http` `CompressionLayer`（`gzip` / `br`），自动压缩 JSON/文本响应并跳过图片/视频/二进制下载与 `Range` 流，不破坏断点续传与 `Content-Length`。
+  - 公开展厅缩略图 URL 与封面 URL 追加 8 位内容指纹 `&v=<tag>`，对 `public` 展厅带指纹缩略图返回 `Cache-Control: public, max-age=31536000, immutable`（保留 `ETag`/`304`，`private` / `password` 展厅严守 `private` 缓存与 `Vary` 隔离）。
+  - 优化 `list_gallery_photos` 为 `buffer_unordered(8)` 并发递归扫描，并增加 30s 轻量内存清单缓存（在展厅变更、预热完成与 VFS 写操作钩子中精准失效）。
+
+### Web
+- 3D 弯曲版画廊默认「全部日期」无缝滑窗虚拟漫游（RHEA-349 / RHEA-302，PR #19）：取消按子目录/月份强拆几十个分厅，进入 3D 环廊默认展示全展厅全部日期连续环廊；超 18 张时启用虚拟滑窗流式换画与有界 WebGL 纹理 LRU 回收（零显存泄漏），同步适配 2D 降级模式与详情层全量上下翻页；底栏实时显示当前年月与帧进度，并提供轻量「全部日期 / 仅看某月」选择器。
+- 拼接墙 60fps 性能优化、按图幅自适应大展开与相机 EXIF 外框水印（RHEA-351 / RHEA-302，PR #21）：
+  - 拼接墙（`SpatialWall.tsx` / `foliaWall.css`）移除静息卡片常驻 `will-change`（仅弹簧/展开动态挂载，平时双半世界仅 2 个 GPU 合成层）、新增纯平移帧快路径与 24 槽位 DOM 卡片复用池、移除静息角标 `backdrop-filter` 与拖拽中 hover 重绘、视口中心优先 `fetchpriority="high"` + 主色平滑淡入。
+  - 展开态打破固定 `6×6` 方框限制，按照片真实宽高比与安全区动态大展开：`9:16` 竖图高挑展开并紧贴照片比例（彻底消除两侧无效留白，有说明/编辑态自动切「左紧贴照片 + 右精巧叙事栏」），`3:2` 横图大幅加宽加高，同时保留同块 11 张邻卡的临界阻尼弹簧让位。
+  - 新增参考 `picseal` / `semi-utils` 的相机 EXIF 外框水印组件（`PhotoWatermarkFrame.tsx` / `cameraBrands.tsx`），内置 Nikon/Z、Leica、Fujifilm、Sony α、Canon、Hasselblad、Ricoh GR、Apple、DJI、Lumix、OM、Contax 纯矢量品牌徽标，支持 `classic` / `gallery` / `none` 三套风格切换与持久化；全屏灯箱新增纯前端 Canvas 一键 **「导出相框图」**。
+
 ## [0.1.5] - 2026-12-04
 
 ### Web
