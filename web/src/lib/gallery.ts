@@ -63,7 +63,7 @@ export const RESERVED_SLUGS = new Set(["api", "admin", "s", "r", "d", "dav", "g"
 export const SLUG_RE = /^[a-z0-9][a-z0-9-]{1,62}[a-z0-9]$/;
 
 export const VIEW_LABELS: Record<GalleryViewMode, string> = {
-  wall: "空间漫游墙",
+  wall: "拼接墙",
   deck: "相纸叠卡",
   corridor: "3D 环廊",
 };

@@ -1,18 +1,45 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import {
-  Compass,
   Download,
   EyeOff,
   Layers,
   MapPin,
   Maximize2,
-  Minimize2,
   Pencil,
   Sparkles,
   Star,
   X,
   ZoomIn,
 } from "lucide-react";
+import "./foliaWall.css";
+import {
+  BLOCK_H,
+  BLOCK_W,
+  BRAVAIS_SEAM,
+  BRAVAIS_TILT_DEG,
+  CARDS_PER_BLOCK,
+  SPRING_DEFAULT,
+  clampCamera,
+  computeExpandedCamera,
+  computeInPlaceSeamRecall,
+  createFoliaLayout,
+  cubicBezier,
+  getSeamGeometry,
+  getSeamSplitOffsets,
+  getTiltReach,
+  rotateAround,
+  rotateScreenDelta,
+  seamTiltInsets,
+  seamTransforms,
+  spiralIndex,
+  stepRectSpring,
+  withTilt,
+  type FoliaDistrictInfo,
+  type FoliaLayout,
+  type Point2D,
+  type SpringScalar,
+} from "./foliaMath";
 import {
   formatExifTokens,
   formatTakenDate,
@@ -24,404 +51,281 @@ import {
 } from "../lib/gallery";
 import { PhotoEditPanel } from "./PhotoEditPanel";
 
-// ---- Deterministic District & Tile Layout Engine (folia-major + RHEA-281 inspired) ----
+// ---- Constants & Helpers ----
 
-const CELL = 154;
-const TILE_GAP = 12;
-const DIST_PAD = 20;
-const DIST_HEADER_H = 66;
-const STREET_GAP = 104; // Visibly wider than TILE_GAP to form architectural "streets"
-const WORLD_MARGIN = 120;
+const MOBILE_BP = "(max-width: 760px)";
+const DRAG_THRESHOLD = 5;
+const TILT_STORAGE_KEY = "dh_wall_tilt";
+const TILT_DUR_MS = 480;
+const SEAM_ANIM_MS = 320;
+const SEAM_OPEN_W = BRAVAIS_SEAM.width;
+const TILT_EASE = cubicBezier(0.45, 0, 0.2, 1);
 
-export interface TileRect {
-  item: PublicPhotoItem;
-  x: number;
-  y: number;
-  w: number;
-  h: number;
-}
+type WallGrouping = "continuous" | "months" | "grouped";
+type WallSortOrder = "desc" | "asc";
 
-export interface DistrictLayout {
-  id: string;
-  index: number;
-  title: string;
+interface MonthAlbum {
+  ym: string; // "YYYY-MM" or "undated"
+  label: string; // "2026 年 11 月" or "未标注日期"
+  shortLabel: string; // "2026-11" or "未标注"
+  year: string;
+  monthNum: string;
+  count: number;
   dateSpan: string;
+  subtitle: string;
+  coverItem: PublicPhotoItem;
   items: PublicPhotoItem[];
-  x: number;
-  y: number;
-  w: number;
-  h: number;
-  innerW: number;
-  innerH: number;
-  tiles: TileRect[];
 }
 
-interface WorldLayout {
-  districts: DistrictLayout[];
+type WallEntry =
+  | { kind: "photo"; id: string; photo: PublicPhotoItem }
+  | { kind: "month"; id: string; album: MonthAlbum };
+
+interface CardRecord {
+  key: string;
+  blockKey: string;
+  slot: number;
+  side: "left" | "right";
+  entry: WallEntry;
+  el: HTMLElement;
+  portalHost: HTMLDivElement | null;
+  sx: SpringScalar;
+  sy: SpringScalar;
+  sw: SpringScalar;
+  sh: SpringScalar;
+  tx: number;
+  ty: number;
+  tw: number;
+  th: number;
+  expanded: boolean;
+  area: number;
+}
+
+interface SeamStateSnapshot {
+  visible: boolean;
+  collapsed: boolean;
+  userCollapsed: boolean;
+  screenX: number;
   width: number;
-  height: number;
+  side: "left" | "right";
+  anchorX: number | null;
+  tabVisible: boolean;
 }
 
-function tileSpanFor(item: PublicPhotoItem, idx: number, total: number, cols: number): [number, number] {
-  const ratio = item.width && item.height && item.height > 0 ? item.width / item.height : 1.25;
-  // Curated tight spreads for small chapters (1–5 photos) so districts look rich and balanced
-  if (total === 1) return [cols, 3];
-  if (total === 2) return [Math.ceil(cols / 2), 3];
-  if (total === 3) {
-    // 5-col × 3-row editorial spread: 3×2 hero + 2×3 portrait + 3×1 wide = 100% filled
-    if (idx === 0) return [3, 2];
-    if (idx === 1) return [2, 3];
-    return [3, 1];
-  }
-  if (total === 4) {
-    // 5-col × 3-row editorial spread: 3×2 + 2×2 + 2×1 + 3×1 = 100% filled
-    if (idx === 0) return [3, 2];
-    if (idx === 1) return [2, 2];
-    if (idx === 2) return [2, 1];
-    return [3, 1];
-  }
-  if (total === 5) {
-    // 5-col × 3-row spread: 3×2 + 2×1 + 2×2 + 1×1 + 2×1 = rich 100% coverage
-    if (idx === 0) return [3, 2];
-    if (idx === 1) return [2, 1];
-    if (idx === 2) return [2, 2];
-    if (idx === 3) return [2, 1];
-    return [1, 1];
-  }
-  if (item.featured) {
-    if (ratio >= 1.25 && cols >= 3) return [3, 2];
-    return [2, 2];
-  }
-  if (idx === 0 && cols >= 4) {
-    return ratio >= 1.3 ? [3, 2] : [2, 2];
-  }
-  if (ratio >= 1.45) return [2, 1];
-  if (ratio <= 0.78) return [1, 2];
-  // Periodic larger editorial anchor to break uniform grid monotony
-  if (idx % 5 === 3 && cols >= 4) return [2, 2];
-  return [1, 1];
+interface FocusBadgeState {
+  key: string;
+  kind: "photo" | "month";
+  title: string;
+  dotColor: string;
+  ym?: string;
 }
 
-function packDistrictTiles(
-  items: PublicPhotoItem[],
-  districtIndex: number,
-): { tiles: TileRect[]; innerW: number; innerH: number } {
-  const n = items.length;
-  const cols = n <= 2 ? 4 : n <= 5 ? 5 : 6;
-  const grid: boolean[][] = [];
-  const ensureRows = (r: number) => {
-    while (grid.length <= r) grid.push(Array(cols).fill(false));
-  };
-  const fits = (c: number, r: number, cw: number, ch: number) => {
-    if (c + cw > cols) return false;
-    ensureRows(r + ch - 1);
-    for (let dy = 0; dy < ch; dy++) {
-      for (let dx = 0; dx < cw; dx++) {
-        if (grid[r + dy][c + dx]) return false;
-      }
-    }
-    return true;
-  };
-  const mark = (c: number, r: number, cw: number, ch: number) => {
-    ensureRows(r + ch - 1);
-    for (let dy = 0; dy < ch; dy++) {
-      for (let dx = 0; dx < cw; dx++) {
-        grid[r + dy][c + dx] = true;
-      }
-    }
-  };
-
-  // Mirror X / scan direction by districtIndex so adjacent districts have varied visual rhythm
-  const mirrorX = districtIndex % 2 === 1;
-  const placed: { item: PublicPhotoItem; c: number; r: number; cw: number; ch: number }[] = [];
-  let maxRow = 0;
-
-  items.forEach((item, idx) => {
-    let [cw, ch] = tileSpanFor(item, idx, n, cols);
-    cw = Math.min(cw, cols);
-    let found: [number, number] | null = null;
-    for (let r = 0; r < 60 && !found; r++) {
-      for (let c = 0; c <= cols - cw; c++) {
-        if (fits(c, r, cw, ch)) {
-          found = [c, r];
-          break;
-        }
-      }
-    }
-    if (!found) {
-      cw = 1;
-      ch = 1;
-      for (let r = 0; r < 120 && !found; r++) {
-        for (let c = 0; c < cols; c++) {
-          if (fits(c, r, 1, 1)) {
-            found = [c, r];
-            break;
-          }
-        }
-      }
-    }
-    const [c, r] = found ?? [0, maxRow];
-    mark(c, r, cw, ch);
-    maxRow = Math.max(maxRow, r + ch);
-    placed.push({ item, c, r, cw, ch });
-  });
-
-  // Ensure every district inner canvas is tall enough for comfortable in-place expansion without pushing neighbors
-  const rows = Math.max(maxRow, 3);
-  const innerW = cols * CELL + (cols - 1) * TILE_GAP;
-  const innerH = Math.max(rows * CELL + (rows - 1) * TILE_GAP, 456);
-
-  const tiles: TileRect[] = placed.map(({ item, c, r, cw, ch }) => {
-    const colStart = mirrorX ? cols - c - cw : c;
-    return {
-      item,
-      x: colStart * (CELL + TILE_GAP),
-      y: r * (CELL + TILE_GAP),
-      w: cw * CELL + (cw - 1) * TILE_GAP,
-      h: ch * CELL + (ch - 1) * TILE_GAP,
-    };
-  });
-
-  return { tiles, innerW, innerH };
+interface ExpandedPortalState {
+  key: string;
+  rel: string;
+  hostEl: HTMLDivElement;
 }
 
-function buildWorldLayout(items: PublicPhotoItem[]): WorldLayout {
-  const groupMap = new Map<string, PublicPhotoItem[]>();
+const clamp = (v: number, a: number, b: number) => Math.max(a, Math.min(b, v));
+
+function escHtml(s: string | number | null | undefined): string {
+  return String(s ?? "").replace(
+    /[&<>"']/g,
+    (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c] ?? c,
+  );
+}
+
+function photoTimestamp(item: PublicPhotoItem): number {
+  const ts = item.taken_at ?? item.modified_unix ?? 0;
+  return typeof ts === "number" && Number.isFinite(ts) && ts > 0 ? ts : 0;
+}
+
+export function getPhotoMonthKey(item: PublicPhotoItem): string {
+  const ts = photoTimestamp(item);
+  if (!ts) return "undated";
+  const d = new Date(ts * 1000);
+  if (Number.isNaN(d.getTime())) return "undated";
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, "0");
+  return `${y}-${m}`;
+}
+
+function formatMonthMeta(ym: string): { label: string; shortLabel: string; year: string; monthNum: string } {
+  if (ym === "undated") {
+    return { label: "未标注日期", shortLabel: "未标注", year: "", monthNum: "—" };
+  }
+  const m = /^(\d{4})-(\d{2})$/.exec(ym);
+  if (!m) return { label: ym, shortLabel: ym, year: "", monthNum: "" };
+  const monthInt = parseInt(m[2], 10);
+  return {
+    label: `${m[1]} 年 ${monthInt} 月`,
+    shortLabel: ym,
+    year: m[1],
+    monthNum: m[2],
+  };
+}
+
+function computeDateSpan(items: readonly PublicPhotoItem[]): string {
+  const dates = items
+    .map((p) => photoTimestamp(p))
+    .filter((t) => t > 0)
+    .sort((a, b) => a - b);
+  if (!dates.length) return "";
+  const first = formatTakenDate(dates[0]);
+  const last = formatTakenDate(dates[dates.length - 1]);
+  return first && last && first !== last ? `${first} – ${last}` : first;
+}
+
+function buildMonthAlbums(items: readonly PublicPhotoItem[]): MonthAlbum[] {
+  const map = new Map<string, PublicPhotoItem[]>();
   for (const it of items) {
-    const ch = it.chapter || "未分类";
-    const arr = groupMap.get(ch);
+    const ym = getPhotoMonthKey(it);
+    const arr = map.get(ym);
     if (arr) arr.push(it);
-    else groupMap.set(ch, [it]);
+    else map.set(ym, [it]);
   }
-  const chapters = Array.from(groupMap.entries());
-  const rawDistricts = chapters.map(([title, chItems], index) => {
-    const { tiles, innerW, innerH } = packDistrictTiles(chItems, index);
-    const dates = chItems
-      .map((p) => p.taken_at ?? p.modified_unix)
-      .filter((t): t is number => typeof t === "number" && t > 0)
-      .sort((a, b) => a - b);
-    const firstDate = dates.length ? formatTakenDate(dates[0]) : "";
-    const lastDate = dates.length ? formatTakenDate(dates[dates.length - 1]) : "";
-    const dateSpan =
-      firstDate && lastDate && firstDate !== lastDate
-        ? `${firstDate} – ${lastDate}`
-        : firstDate;
+  const keys = Array.from(map.keys()).sort((a, b) => {
+    if (a === "undated") return 1;
+    if (b === "undated") return -1;
+    return b.localeCompare(a);
+  });
+  return keys.map((ym) => {
+    const list = map.get(ym)!;
+    const meta = formatMonthMeta(ym);
+    const coverItem = list.find((p) => p.featured) ?? list[0];
+    const chapters = Array.from(new Set(list.map((p) => p.chapter).filter(Boolean)));
+    const subtitle =
+      chapters.length > 0
+        ? chapters.slice(0, 3).join(" · ")
+        : list
+            .slice(0, 2)
+            .map((p) => photoDisplayTitle(p))
+            .join(" · ");
     return {
-      id: `ch-${index}-${title}`,
-      index,
-      title,
-      dateSpan,
-      items: chItems,
-      w: innerW + DIST_PAD * 2,
-      h: innerH + DIST_HEADER_H + DIST_PAD * 2,
-      innerW,
-      innerH,
-      tiles,
+      ym,
+      ...meta,
+      count: list.length,
+      dateSpan: computeDateSpan(list),
+      subtitle,
+      coverItem,
+      items: list,
     };
   });
-
-  // Arrange districts in a balanced 2D city grid separated by generous streets
-  const distCols =
-    rawDistricts.length <= 1 ? 1 : rawDistricts.length <= 4 ? 2 : Math.ceil(Math.sqrt(rawDistricts.length * 1.25));
-  const colWidths = Array(distCols).fill(0);
-  const rowHeights = Array(Math.ceil(rawDistricts.length / distCols)).fill(0);
-
-  rawDistricts.forEach((d, i) => {
-    const col = i % distCols;
-    const row = Math.floor(i / distCols);
-    colWidths[col] = Math.max(colWidths[col], d.w);
-    rowHeights[row] = Math.max(rowHeights[row], d.h);
-  });
-
-  const colOffsets: number[] = [];
-  let cx = WORLD_MARGIN;
-  for (let c = 0; c < distCols; c++) {
-    colOffsets.push(cx);
-    cx += colWidths[c] + STREET_GAP;
-  }
-
-  const rowOffsets: number[] = [];
-  let cy = WORLD_MARGIN + 52; // extra room for top floating bar
-  for (let r = 0; r < rowHeights.length; r++) {
-    rowOffsets.push(cy);
-    cy += rowHeights[r] + STREET_GAP;
-  }
-
-  const districts: DistrictLayout[] = rawDistricts.map((d, i) => {
-    const col = i % distCols;
-    const row = Math.floor(i / distCols);
-    return {
-      ...d,
-      x: colOffsets[col],
-      y: rowOffsets[row],
-    };
-  });
-
-  const width = Math.max(cx - STREET_GAP + WORLD_MARGIN, 1100);
-  const height = Math.max(cy - STREET_GAP + WORLD_MARGIN, 760);
-  return { districts, width, height };
 }
 
-/**
- * Computes in-place yielding layout inside ONE district while keeping its outer (innerW x innerH)
- * 100% locked — sibling cards smoothly glide into surrounding free zones with zero overlap.
- */
-function computeYieldedTiles(
-  district: DistrictLayout,
-  expandedRel: string,
-): Map<string, { x: number; y: number; w: number; h: number; expanded: boolean }> {
-  const map = new Map<string, { x: number; y: number; w: number; h: number; expanded: boolean }>();
-  const target = district.tiles.find((t) => t.item.rel === expandedRel);
-  if (!target) {
-    district.tiles.forEach((t) => map.set(t.item.rel, { x: t.x, y: t.y, w: t.w, h: t.h, expanded: false }));
-    return map;
-  }
-
-  const { innerW, innerH } = district;
-  const siblings = district.tiles.filter((t) => t.item.rel !== expandedRel);
-  const gap = 10;
-
-  // Target expanded reading card size — generous while reserving side/vertical yielding lanes for siblings
-  const reserveSide = siblings.length > 0 ? Math.min(180, Math.round(innerW * 0.24)) : 0;
-  const expW = Math.min(Math.max(540, innerW - reserveSide - gap), innerW);
-  const expH = Math.min(Math.max(410, Math.round(innerH * 0.86)), innerH);
-
-  // Anchor near original card center so it feels genuinely in-place
-  const origCx = target.x + target.w / 2;
-  const origCy = target.y + target.h / 2;
-  const expX = Math.max(0, Math.min(innerW - expW, Math.round(origCx - expW / 2)));
-  const expY = Math.max(0, Math.min(innerH - expH, Math.round(origCy - expH / 2)));
-
-  map.set(expandedRel, { x: expX, y: expY, w: expW, h: expH, expanded: true });
-
-  if (siblings.length === 0) return map;
-
-  // Build non-overlapping yielding bands around the expanded card inside the locked inner box
-  type Band = { id: string; x: number; y: number; w: number; h: number; cx: number; cy: number; area: number };
-  const bands: Band[] = [];
-  const leftW = expX - gap;
-  const rightW = innerW - (expX + expW) - gap;
-  const topH = expY - gap;
-  const bottomH = innerH - (expY + expH) - gap;
-
-  if (leftW >= 84) {
-    bands.push({ id: "left", x: 0, y: 0, w: leftW, h: innerH, cx: leftW / 2, cy: innerH / 2, area: leftW * innerH });
-  }
-  if (rightW >= 84) {
-    const rx = expX + expW + gap;
-    bands.push({ id: "right", x: rx, y: 0, w: rightW, h: innerH, cx: rx + rightW / 2, cy: innerH / 2, area: rightW * innerH });
-  }
-  // Top & bottom span strictly between left/right bands so bands never overlap each other
-  const midX = leftW >= 84 ? expX : 0;
-  const midW = innerW - (leftW >= 84 ? expX : 0) - (rightW >= 84 ? rightW + gap : 0);
-  if (topH >= 74 && midW >= 120) {
-    bands.push({ id: "top", x: midX, y: 0, w: midW, h: topH, cx: midX + midW / 2, cy: topH / 2, area: midW * topH });
-  }
-  if (bottomH >= 74 && midW >= 120) {
-    const by = expY + expH + gap;
-    bands.push({ id: "bottom", x: midX, y: by, w: midW, h: bottomH, cx: midX + midW / 2, cy: by + bottomH / 2, area: midW * bottomH });
-  }
-
-  // Fallback: if expanded card filled nearly everything, carve a right rail
-  if (bands.length === 0) {
-    const railW = Math.min(148, Math.floor(innerW * 0.24));
-    const adjustedExpW = innerW - railW - gap;
-    map.set(expandedRel, { x: 0, y: expY, w: adjustedExpW, h: expH, expanded: true });
-    bands.push({
-      id: "right",
-      x: adjustedExpW + gap,
-      y: 0,
-      w: railW,
-      h: innerH,
-      cx: adjustedExpW + gap + railW / 2,
-      cy: innerH / 2,
-      area: railW * innerH,
-    });
-  }
-
-  // Assign each sibling to the nearest band weighted slightly by band area capacity
-  const buckets = new Map<string, TileRect[]>();
-  bands.forEach((b) => buckets.set(b.id, []));
-  const totalArea = bands.reduce((s, b) => s + b.area, 0) || 1;
-
-  for (const sib of siblings) {
-    const scx = sib.x + sib.w / 2;
-    const scy = sib.y + sib.h / 2;
-    let best = bands[0];
-    let bestScore = Infinity;
-    for (const b of bands) {
-      const dist = Math.hypot(scx - b.cx, scy - b.cy);
-      const load = buckets.get(b.id)!.length;
-      const share = Math.max(1, Math.round((b.area / totalArea) * siblings.length));
-      const penalty = load >= share ? (load - share + 1) * 260 : 0;
-      const score = dist + penalty;
-      if (score < bestScore) {
-        bestScore = score;
-        best = b;
-      }
-    }
-    buckets.get(best.id)!.push(sib);
-  }
-
-  // Pack siblings neatly inside each band (maintaining original spatial order)
-  for (const b of bands) {
-    const list = buckets.get(b.id)!;
-    if (list.length === 0) continue;
-    const isHorizontal = b.w > b.h * 1.15;
-    list.sort((a, c) => (isHorizontal ? a.x - c.x : a.y - c.y));
-
-    const g = 8;
-    // Choose grid columns/rows inside band so cards stay balanced
-    let cols = 1;
-    let rows = list.length;
-    if (isHorizontal) {
-      rows = b.h >= 190 && list.length >= 4 ? 2 : 1;
-      cols = Math.ceil(list.length / rows);
-    } else {
-      cols = b.w >= 230 && list.length >= 4 ? 2 : 1;
-      rows = Math.ceil(list.length / cols);
-    }
-    const cellW = Math.max(48, (b.w - g * (cols - 1)) / cols);
-    const cellH = Math.max(48, (b.h - g * (rows - 1)) / rows);
-
-    list.forEach((sib, idx) => {
-      const c = idx % cols;
-      const r = Math.floor(idx / cols);
-      map.set(sib.item.rel, {
-        x: Math.round(b.x + c * (cellW + g)),
-        y: Math.round(b.y + r * (cellH + g)),
-        w: Math.round(cellW),
-        h: Math.round(cellH),
-        expanded: false,
-      });
-    });
-  }
-
-  return map;
+function parseInitialMonthParam(): string {
+  if (typeof window === "undefined") return "";
+  const raw = new URLSearchParams(window.location.search).get("month")?.trim() ?? "";
+  if (raw === "undated" || /^\d{4}-\d{2}$/.test(raw)) return raw;
+  return "";
 }
 
-// ---- Responsive Mobile Hook ----
+function syncMonthUrlParam(month: string) {
+  if (typeof window === "undefined") return;
+  try {
+    const u = new URL(window.location.href);
+    if (month) u.searchParams.set("month", month);
+    else u.searchParams.delete("month");
+    const next = u.pathname + (u.search ? u.search : "") + u.hash;
+    if (next !== window.location.pathname + window.location.search + window.location.hash) {
+      window.history.replaceState(null, "", next);
+    }
+  } catch {
+    // ignore
+  }
+}
 
-function useIsMobile(bp = 640): boolean {
+function resolveInitialTilt(isMobile: boolean): number {
+  if (isMobile || typeof window === "undefined") return BRAVAIS_TILT_DEG.flat;
+  const m = /[?&]tilt=(-?10|0)\b/.exec(window.location.search || "");
+  if (m) return Number(m[1]) === -10 ? BRAVAIS_TILT_DEG.tilted : BRAVAIS_TILT_DEG.flat;
+  try {
+    const saved = sessionStorage.getItem(TILT_STORAGE_KEY);
+    if (saved === "-10") return BRAVAIS_TILT_DEG.tilted;
+    if (saved === "0") return BRAVAIS_TILT_DEG.flat;
+  } catch {
+    // ignore
+  }
+  return BRAVAIS_TILT_DEG.flat;
+}
+
+function clearWindowSelection() {
+  if (typeof window === "undefined" || typeof window.getSelection !== "function") return;
+  try {
+    const sel = window.getSelection();
+    if (sel && sel.rangeCount > 0) sel.removeAllRanges();
+  } catch {
+    // ignore
+  }
+}
+
+function isEditableTarget(el: EventTarget | null): boolean {
+  const node = el && (el as Node).nodeType === 3 ? (el as Node).parentElement : (el as HTMLElement | null);
+  if (!node || !node.closest) return false;
+  return Boolean(node.closest('input, textarea, select, [contenteditable=""], [contenteditable="true"]'));
+}
+
+function isSelectableTarget(el: EventTarget | null): boolean {
+  const node = el && (el as Node).nodeType === 3 ? (el as Node).parentElement : (el as HTMLElement | null);
+  if (!node || !node.closest) return false;
+  if (isEditableTarget(node)) return true;
+  return Boolean(node.closest(".dh-wall-selectable"));
+}
+
+function syncSegThumb(segEl: Element | null, activeSel: string, instant: boolean, reduced: boolean) {
+  if (!segEl) return;
+  let thumb = segEl.querySelector<HTMLSpanElement>(":scope > .dd-seg-thumb");
+  if (!thumb) {
+    thumb = document.createElement("span");
+    thumb.className = "dd-seg-thumb";
+    thumb.setAttribute("aria-hidden", "true");
+    segEl.insertBefore(thumb, segEl.firstChild);
+  }
+  const activeBtn = segEl.querySelector<HTMLElement>(activeSel);
+  if (!activeBtn || !activeBtn.offsetWidth) {
+    thumb.style.opacity = "0";
+    return;
+  }
+  const left = activeBtn.offsetLeft;
+  const width = activeBtn.offsetWidth;
+  const snap = instant || !segEl.classList.contains("dd-seg-ready") || reduced;
+  if (snap) thumb.classList.add("dd-thumb-snap");
+  thumb.style.opacity = "1";
+  thumb.style.width = `${width}px`;
+  thumb.style.transform = `translate3d(${left}px, 0, 0)`;
+  if (!segEl.classList.contains("dd-seg-ready")) segEl.classList.add("dd-seg-ready");
+  if (snap) {
+    requestAnimationFrame(() => {
+      if (thumb && thumb.isConnected) thumb.classList.remove("dd-thumb-snap");
+    });
+  }
+}
+
+function useIsMobile(query = MOBILE_BP): boolean {
   const [mobile, setMobile] = useState(() =>
-    typeof window !== "undefined" ? window.matchMedia(`(max-width: ${bp}px)`).matches : false,
+    typeof window !== "undefined" ? window.matchMedia(query).matches : false,
   );
   useEffect(() => {
-    const mq = window.matchMedia(`(max-width: ${bp}px)`);
+    const mq = window.matchMedia(query);
     const sync = () => setMobile(mq.matches);
     sync();
     mq.addEventListener("change", sync);
     return () => mq.removeEventListener("change", sync);
-  }, [bp]);
+  }, [query]);
   return mobile;
 }
 
-// ---- Component ----
+function computeCellPx(w: number, h: number): number {
+  return clamp(Math.round(Math.min(w / 13.2, h / 8.3)), 76, 110);
+}
+
+// ---- Main SpatialWall (`拼接墙`) Component ----
 
 export function SpatialWall({
   gallery,
   guestToken,
   editMode,
+  isSearchFiltered,
   focusRequest,
   onOpenInDeck,
   onOpenLightbox,
@@ -432,6 +336,7 @@ export function SpatialWall({
   gallery: PublicGalleryDetail;
   guestToken: string | null;
   editMode: boolean;
+  isSearchFiltered?: boolean;
   focusRequest?: { rel: string; seq: number } | null;
   onOpenInDeck: (rel: string) => void;
   onOpenLightbox: (rel: string) => void;
@@ -439,501 +344,2185 @@ export function SpatialWall({
   onFindSimilar?: (item: PublicPhotoItem) => void;
   onSearchTag?: (tag: string) => void;
 }) {
-  const isMobile = useIsMobile(640);
+  const isMobile = useIsMobile(MOBILE_BP);
   const reducedMotion = useReducedMotion();
+  const reducedRef = useRef(reducedMotion);
+  reducedRef.current = reducedMotion;
+
   const needsAdminAuth = gallery.can_edit && (gallery.visibility !== "public" || gallery.items.some((i) => i.hidden));
 
-  const world = useMemo(() => buildWorldLayout(gallery.items), [gallery.items]);
-  const [expandedRel, setExpandedRel] = useState<string | null>(null);
+  // ---- High-level view controls ----
+  const [grouping, setGrouping] = useState<WallGrouping>("continuous");
+  const [selectedMonth, setSelectedMonth] = useState<string>(() => parseInitialMonthParam());
+  const [sortOrder, setSortOrder] = useState<WallSortOrder>(() =>
+    gallery.sort_order === "taken_asc" ? "asc" : "desc",
+  );
+  const [userSorted, setUserSorted] = useState(false);
+  const [tiltTarget, setTiltTarget] = useState<number>(() => resolveInitialTilt(isMobile));
+  const [announcement, setAnnouncement] = useState("");
+
+  // Expanded card state (desktop portal + mobile drawer)
+  const [expandedPortal, setExpandedPortal] = useState<ExpandedPortalState | null>(null);
+  const [mobileExpandedRel, setMobileExpandedRel] = useState<string | null>(null);
   const [inlineEditRel, setInlineEditRel] = useState<string | null>(null);
-  const [overview, setOverview] = useState(false);
-  const [activeChapterIdx, setActiveChapterIdx] = useState(0);
-  const [isDragging, setIsDragging] = useState(false);
+  const [focusBadge, setFocusBadge] = useState<FocusBadgeState | null>(null);
 
-  // Clear expanded item if it vanished (e.g. hidden while include_hidden off)
-  useEffect(() => {
-    if (expandedRel && !gallery.items.some((it) => it.rel === expandedRel)) {
-      setExpandedRel(null);
-    }
-  }, [gallery.items, expandedRel]);
+  // Sync month filter with URL `?month=YYYY-MM`
+  const handleSelectMonth = useCallback((nextMonth: string) => {
+    setSelectedMonth(nextMonth);
+    syncMonthUrlParam(nextMonth);
+  }, []);
 
-  // Sync inline editor automatically when admin toggles edit mode on an already-expanded card
+  const handleToggleMonthPill = useCallback(
+    (ym: string) => {
+      const next = ym === selectedMonth ? "" : ym;
+      handleSelectMonth(next);
+      if (next && grouping === "months") {
+        setGrouping("continuous");
+      }
+    },
+    [selectedMonth, grouping, handleSelectMonth],
+  );
+
+  const handleEnterMonthCover = useCallback(
+    (ym: string) => {
+      handleSelectMonth(ym);
+      setGrouping("continuous");
+    },
+    [handleSelectMonth],
+  );
+
+  const handleSetGrouping = useCallback((next: WallGrouping) => {
+    setGrouping(next);
+  }, []);
+
+  const handleSetSort = useCallback((next: WallSortOrder) => {
+    setSortOrder(next);
+    setUserSorted(true);
+  }, []);
+
+  // Reset inline edit toggle when admin exits edit mode
   useEffect(() => {
     if (!editMode) setInlineEditRel(null);
   }, [editMode]);
 
-  // ---- Desktop 2D Roaming Camera (rAF + bounded rubber-band + 2D viewport culling) ----
-  const viewportRef = useRef<HTMLDivElement>(null);
-  const worldElRef = useRef<HTMLDivElement>(null);
+  // Body global selection lock while wall is mounted
+  useEffect(() => {
+    document.body.classList.add("dh-folia-wall-active");
+    const onDocSelectStart = (e: Event) => {
+      if (!isSelectableTarget(e.target)) e.preventDefault();
+    };
+    document.addEventListener("selectstart", onDocSelectStart);
+    return () => {
+      document.body.classList.remove("dh-folia-wall-active");
+      document.removeEventListener("selectstart", onDocSelectStart);
+    };
+  }, []);
 
-  const cam = useRef({
-    x: 0,
-    y: 0,
-    scale: 1,
-    tx: 0,
-    ty: 0,
-    tScale: 1,
-    vx: 0,
-    vy: 0,
-    dragging: false,
-    moved: false,
-    startX: 0,
-    startY: 0,
-    lastX: 0,
-    lastY: 0,
-    lastT: 0,
-    inited: false,
+  // ---- Derived Photo Lists & Month Albums ----
+  const monthAlbums = useMemo(() => buildMonthAlbums(gallery.items), [gallery.items]);
+
+  const sortedItems = useMemo(() => {
+    if (!userSorted) return gallery.items;
+    return gallery.items.slice().sort((a, b) => {
+      const ta = photoTimestamp(a);
+      const tb = photoTimestamp(b);
+      if (ta !== tb) return sortOrder === "asc" ? ta - tb : tb - ta;
+      return a.rel.localeCompare(b.rel);
+    });
+  }, [gallery.items, userSorted, sortOrder]);
+
+  const filteredPhotos = useMemo(() => {
+    if (!selectedMonth) return sortedItems;
+    return sortedItems.filter((p) => getPhotoMonthKey(p) === selectedMonth);
+  }, [sortedItems, selectedMonth]);
+
+  const activeEntries = useMemo<WallEntry[]>(() => {
+    if (grouping === "months") {
+      return monthAlbums.map((album) => ({ kind: "month", id: `month-${album.ym}`, album }));
+    }
+    return filteredPhotos.map((photo) => ({ kind: "photo", id: photo.rel, photo }));
+  }, [grouping, monthAlbums, filteredPhotos]);
+
+  const photoByRel = useMemo(() => {
+    const m = new Map<string, PublicPhotoItem>();
+    for (const it of gallery.items) m.set(it.rel, it);
+    return m;
+  }, [gallery.items]);
+
+  const isNarrowFiltered = Boolean(selectedMonth) || Boolean(isSearchFiltered);
+
+  // Structural signature: only changes when layout/membership/order actually changes (NOT on in-place metadata edits!)
+  const structuralSig = useMemo(() => {
+    const narrowFlag = isNarrowFiltered ? "1" : "0";
+    return `${gallery.slug}|${grouping}|${selectedMonth}|${narrowFlag}|${activeEntries.map((e) => e.id).join("\u001f")}`;
+  }, [gallery.slug, grouping, selectedMonth, isNarrowFiltered, activeEntries]);
+
+  // Clear mobile expanded item if it vanished
+  useEffect(() => {
+    if (mobileExpandedRel && !photoByRel.has(mobileExpandedRel)) {
+      setMobileExpandedRel(null);
+    }
+  }, [photoByRel, mobileExpandedRel]);
+
+  // ---- DOM Refs for Imperative 60fps Folia Engine ----
+  const rootRef = useRef<HTMLDivElement>(null);
+  const vpRef = useRef<HTMLDivElement>(null);
+  const ghostLayerRef = useRef<HTMLDivElement>(null);
+  const stageWrapRef = useRef<HTMLDivElement>(null);
+  const worldLeftRef = useRef<HTMLDivElement>(null);
+  const worldRightRef = useRef<HTMLDivElement>(null);
+  const headersLeftRef = useRef<HTMLDivElement>(null);
+  const headersRightRef = useRef<HTMLDivElement>(null);
+  const cardsLeftRef = useRef<HTMLDivElement>(null);
+  const cardsRightRef = useRef<HTMLDivElement>(null);
+  const seamTrackRef = useRef<HTMLDivElement>(null);
+  const seamRef = useRef<HTMLElement>(null);
+  const seamInnerRef = useRef<HTMLDivElement>(null);
+  const seamTabRef = useRef<HTMLButtonElement>(null);
+  const dockRef = useRef<HTMLDivElement>(null);
+  const emptyRef = useRef<HTMLDivElement>(null);
+
+  // Latest React callbacks/props stored in refs so rAF & DOM handlers never go stale
+  const latestRef = useRef({
+    gallery,
+    guestToken,
+    needsAdminAuth,
+    grouping,
+    selectedMonth,
+    sortOrder,
+    isNarrowFiltered,
+    activeEntries,
+    onOpenLightbox,
+    onEnterMonthCover: handleEnterMonthCover,
+    onSelectMonth: handleSelectMonth,
+    onSetGrouping: handleSetGrouping,
+  });
+  latestRef.current = {
+    gallery,
+    guestToken,
+    needsAdminAuth,
+    grouping,
+    selectedMonth,
+    sortOrder,
+    isNarrowFiltered,
+    activeEntries,
+    onOpenLightbox,
+    onEnterMonthCover: handleEnterMonthCover,
+    onSelectMonth: handleSelectMonth,
+    onSetGrouping: handleSetGrouping,
+  };
+
+  // ---- Imperative Folia Engine State (Zero React re-renders during drag/scroll/spring) ----
+  const engineRef = useRef<{
+    mounted: boolean;
+    layout: FoliaLayout<WallEntry> | null;
+    cam: { x: number; y: number; vx: number; vy: number };
+    camGoal: Point2D | null;
+    expandedCamGoal: Point2D | null;
+    vw: number;
+    vh: number;
+    cellPx: number;
+    cachedSafeInsets: { top: number; bottom: number };
+    expandedKey: string | null;
+    expandedRel: string | null;
+    kbKey: string | null;
+    rafId: number;
+    lastTs: number;
+    tiltDeg: number;
+    tiltTargetDeg: number;
+    tiltAnim: { from: number; to: number; start: number; dur: number } | null;
+    seamAnchorX: number | null;
+    seamUserCollapsed: boolean;
+    seamOpenW: number;
+    seamOpenAnim: { from: number; to: number; start: number; dur: number } | null;
+    lastSeamState: SeamStateSnapshot;
+    lastFocusSig: string;
+    drag: {
+      id: number;
+      button: number;
+      startX: number;
+      startY: number;
+      lastX: number;
+      lastY: number;
+      lastT: number;
+      moved: boolean;
+      captured: boolean;
+    } | null;
+    suppressClickUntil: number;
+    mountedCards: Map<string, CardRecord>;
+    mountedHeaders: Map<string, HTMLDivElement>;
+    transitionGhostTimer: number;
+    transitionEnterTimer: number;
+    transitionDepthTimer: number;
+    lastBuiltWasMonth: boolean;
+    lastBuiltCount: number;
+    lastStructuralSig: string;
+  }>({
+    mounted: false,
+    layout: null,
+    cam: { x: 0, y: 0, vx: 0, vy: 0 },
+    camGoal: null,
+    expandedCamGoal: null,
+    vw: 1280,
+    vh: 720,
+    cellPx: 100,
+    cachedSafeInsets: { top: 68, bottom: 72 },
+    expandedKey: null,
+    expandedRel: null,
+    kbKey: null,
+    rafId: 0,
+    lastTs: 0,
+    tiltDeg: resolveInitialTilt(isMobile),
+    tiltTargetDeg: resolveInitialTilt(isMobile),
+    tiltAnim: null,
+    seamAnchorX: null,
+    seamUserCollapsed: false,
+    seamOpenW: SEAM_OPEN_W,
+    seamOpenAnim: null,
+    lastSeamState: {
+      visible: false,
+      collapsed: false,
+      userCollapsed: false,
+      screenX: 0,
+      width: 0,
+      side: "left",
+      anchorX: null,
+      tabVisible: false,
+    },
+    lastFocusSig: "",
+    drag: null,
+    suppressClickUntil: 0,
+    mountedCards: new Map(),
+    mountedHeaders: new Map(),
+    transitionGhostTimer: 0,
+    transitionEnterTimer: 0,
+    transitionDepthTimer: 0,
+    lastBuiltWasMonth: false,
+    lastBuiltCount: -1,
+    lastStructuralSig: "",
   });
 
-  // Visible viewport bounds in world coordinates for 2D culling
-  const [cullRect, setCullRect] = useState({ minX: -400, minY: -400, maxX: 2400, maxY: 1600 });
-  const lastCull = useRef({ x: 0, y: 0, scale: 1 });
+  // ---- Imperative Engine Methods ----
+  const engineApiRef = useRef<{
+    setTilt: (deg: number, persist?: boolean) => void;
+    setSeamCollapsed: (collapsed: boolean) => void;
+    recallSeam: () => void;
+    goHome: () => void;
+    expandCard: (key: string) => void;
+    collapseExpanded: () => void;
+    focusPhotoByRel: (rel: string) => boolean;
+    handleSeamFocusClick: () => void;
+    rebuildLayout: (resetCam: boolean, opts?: { animate?: boolean }) => void;
+    updateItemsInPlace: (items: PublicPhotoItem[]) => void;
+  } | null>(null);
 
-  const getBounds = useCallback(
-    (scale: number) => {
-      const el = viewportRef.current;
-      const vw = el?.clientWidth || window.innerWidth;
-      const vh = el?.clientHeight || window.innerHeight;
-      const sw = world.width * scale;
-      const sh = world.height * scale;
-      let minX: number, maxX: number, minY: number, maxY: number;
-      if (sw <= vw) {
-        minX = maxX = (vw - sw) / 2;
-      } else {
-        minX = vw - sw;
-        maxX = 0;
-      }
-      if (sh <= vh) {
-        minY = maxY = Math.max(40, (vh - sh) / 2);
-      } else {
-        minY = vh - sh;
-        maxY = 0;
-      }
-      return { minX, maxX, minY, maxY, vw, vh };
-    },
-    [world.width, world.height],
-  );
+  // Sync sliding segmented thumbs across Dock, Seam Pillar, Tilt Pill, and Mobile Bar
+  const syncAllThumbs = useCallback((instant = false) => {
+    const root = rootRef.current;
+    if (!root) return;
+    const rm = reducedRef.current;
+    root.querySelectorAll(".fw-seg").forEach((seg) => syncSegThumb(seg, 'button[aria-checked="true"]', instant, rm));
+    root.querySelectorAll(".fw-tilt-seg").forEach((seg) => syncSegThumb(seg, 'button[aria-pressed="true"]', instant, rm));
+    root.querySelectorAll(".fw-seam-tilt").forEach((seg) => syncSegThumb(seg, 'button[aria-pressed="true"]', instant, rm));
+  }, []);
 
-  const clampTarget = useCallback(
-    (x: number, y: number, scale: number) => {
-      const b = getBounds(scale);
-      return {
-        x: Math.max(b.minX, Math.min(b.maxX, x)),
-        y: Math.max(b.minY, Math.min(b.maxY, y)),
-      };
-    },
-    [getBounds],
-  );
+  useLayoutEffect(() => {
+    syncAllThumbs(false);
+  }, [grouping, tiltTarget, isMobile, syncAllThumbs]);
 
-  // Reset camera initialization only when switching gallery or viewport mode
   useEffect(() => {
-    cam.current.inited = false;
-  }, [gallery.slug, isMobile]);
-
-  // Center on first district on initial load; preserve camera position across in-place edits
-  useEffect(() => {
-    if (isMobile) return;
-    const el = viewportRef.current;
-    if (!el || world.districts.length === 0) return;
-    const vw = el.clientWidth || window.innerWidth;
-    const vh = el.clientHeight || window.innerHeight;
-    if (!cam.current.inited) {
-      const first = world.districts[0];
-      const desiredX = vw / 2 - (first.x + first.w / 2);
-      const desiredY = Math.max(76, vh / 2 - (first.y + first.h / 2) + 20);
-      const clamped = clampTarget(desiredX, desiredY, 1);
-      cam.current.x = cam.current.tx = clamped.x;
-      cam.current.y = cam.current.ty = clamped.y;
-      cam.current.scale = cam.current.tScale = 1;
-      cam.current.inited = true;
-      if (worldElRef.current) {
-        worldElRef.current.style.transform = `translate3d(${clamped.x}px, ${clamped.y}px, 0) scale(1)`;
-      }
-      setCullRect({
-        minX: -clamped.x - 360,
-        minY: -clamped.y - 360,
-        maxX: -clamped.x + vw + 360,
-        maxY: -clamped.y + vh + 360,
-      });
-    } else {
-      const clamped = clampTarget(cam.current.tx, cam.current.ty, cam.current.tScale);
-      cam.current.tx = clamped.x;
-      cam.current.ty = clamped.y;
+    if (document.fonts && document.fonts.ready) {
+      document.fonts.ready.then(() => syncAllThumbs(true));
     }
-  }, [isMobile, world, clampTarget]);
+  }, [syncAllThumbs]);
 
-  // Main rAF physics loop (zero React re-renders during smooth pan/zoom)
+  // ---- Mount Desktop Folia Engine ----
   useEffect(() => {
-    if (isMobile) return;
-    let raf = 0;
-    const tick = () => {
-      const c = cam.current;
-      const el = worldElRef.current;
-      const vp = viewportRef.current;
-      if (el && vp) {
-        if (!c.dragging) {
-          // Gentle inertia when not reduced-motion
-          if (!reducedMotion && (Math.abs(c.vx) > 0.15 || Math.abs(c.vy) > 0.15)) {
-            c.tx += c.vx * 16;
-            c.ty += c.vy * 16;
-            c.vx *= 0.90;
-            c.vy *= 0.90;
-          } else {
-            c.vx = 0;
-            c.vy = 0;
-          }
-          // Soft spring back into world bounds
-          const cl = clampTarget(c.tx, c.ty, c.tScale);
-          c.tx += (cl.x - c.tx) * (reducedMotion ? 1 : 0.22);
-          c.ty += (cl.y - c.ty) * (reducedMotion ? 1 : 0.22);
-        }
+    if (isMobile) {
+      const eng = engineRef.current;
+      eng.mounted = false;
+      eng.expandedKey = null;
+      eng.expandedRel = null;
+      if (eng.rafId) {
+        cancelAnimationFrame(eng.rafId);
+        eng.rafId = 0;
+      }
+      setExpandedPortal(null);
+      return;
+    }
 
-        const ease = reducedMotion ? 1 : c.dragging ? 0.55 : 0.18;
-        c.x += (c.tx - c.x) * ease;
-        c.y += (c.ty - c.y) * ease;
-        c.scale += (c.tScale - c.scale) * ease;
+    const eng = engineRef.current;
+    const vpEl = vpRef.current;
+    const ghostLayerEl = ghostLayerRef.current;
+    const stageWrapEl = stageWrapRef.current;
+    const worldLeftEl = worldLeftRef.current;
+    const worldRightEl = worldRightRef.current;
+    const headersLeftEl = headersLeftRef.current;
+    const headersRightEl = headersRightRef.current;
+    const cardsLeftEl = cardsLeftRef.current;
+    const cardsRightEl = cardsRightRef.current;
+    if (
+      !vpEl ||
+      !ghostLayerEl ||
+      !stageWrapEl ||
+      !worldLeftEl ||
+      !worldRightEl ||
+      !headersLeftEl ||
+      !headersRightEl ||
+      !cardsLeftEl ||
+      !cardsRightEl
+    ) {
+      return;
+    }
 
-        el.style.transform = `translate3d(${c.x.toFixed(2)}px, ${c.y.toFixed(2)}px, 0) scale(${c.scale.toFixed(4)})`;
+    eng.mounted = true;
+    eng.tiltTargetDeg = resolveInitialTilt(false);
+    eng.tiltDeg = eng.tiltTargetDeg;
+    eng.tiltAnim = null;
+    setTiltTarget(eng.tiltTargetDeg);
 
-        // Update 2D viewport culling only when camera moved meaningfully
-        if (
-          Math.abs(c.x - lastCull.current.x) > 120 ||
-          Math.abs(c.y - lastCull.current.y) > 120 ||
-          Math.abs(c.scale - lastCull.current.scale) > 0.08
-        ) {
-          lastCull.current = { x: c.x, y: c.y, scale: c.scale };
-          const vw = vp.clientWidth;
-          const vh = vp.clientHeight;
-          const pad = 420 / Math.max(0.25, c.scale);
-          setCullRect({
-            minX: -c.x / c.scale - pad,
-            minY: -c.y / c.scale - pad,
-            maxX: (vw - c.x) / c.scale + pad,
-            maxY: (vh - c.y) / c.scale + pad,
-          });
-          // Track nearest chapter to viewport center
-          const vcx = (vw / 2 - c.x) / c.scale;
-          const vcy = (vh / 2 - c.y) / c.scale;
-          let nearest = 0;
-          let bestD = Infinity;
-          world.districts.forEach((d, idx) => {
-            const dist = Math.hypot(d.x + d.w / 2 - vcx, d.y + d.h / 2 - vcy);
-            if (dist < bestD) {
-              bestD = dist;
-              nearest = idx;
-            }
-          });
-          setActiveChapterIdx(nearest);
+    const announce = (msg: string) => setAnnouncement(msg);
+
+    const getSafeInsets = () => {
+      let top = 66;
+      let bottom = 72;
+      const vr = vpEl.getBoundingClientRect();
+      if (vr.height <= 0) return { top, bottom };
+
+      const topBar = document.querySelector<HTMLElement>(".dh-gal-topbar");
+      if (topBar) {
+        const tr = topBar.getBoundingClientRect();
+        if (tr.height > 0) top = Math.max(top, Math.round(tr.bottom - vr.top + 14));
+      }
+      const filterBar = document.querySelector<HTMLElement>("[data-gallery-search-bar], [data-similar-deck-bar]");
+      if (filterBar) {
+        const fr = filterBar.getBoundingClientRect();
+        if (fr.height > 0) top = Math.max(top, Math.round(fr.bottom - vr.top + 12));
+      }
+      const dock = dockRef.current;
+      if (dock && !dock.hidden) {
+        const dr = dock.getBoundingClientRect();
+        if (dr.width > 0 && dr.height > 0 && dr.top < vr.bottom) {
+          bottom = Math.max(bottom, Math.round(vr.bottom - dr.top + 14));
         }
       }
-      raf = requestAnimationFrame(tick);
+      return { top, bottom };
     };
-    raf = requestAnimationFrame(tick);
-    return () => cancelAnimationFrame(raf);
-  }, [isMobile, reducedMotion, clampTarget, world.districts]);
 
-  const flyToWorldPoint = useCallback(
-    (wx: number, wy: number, nextScale = 1) => {
-      const vp = viewportRef.current;
-      if (!vp) return;
-      const vw = vp.clientWidth;
-      const vh = vp.clientHeight;
-      const desiredX = vw / 2 - wx * nextScale;
-      const desiredY = vh / 2 - wy * nextScale + 18;
-      const cl = clampTarget(desiredX, desiredY, nextScale);
-      cam.current.vx = 0;
-      cam.current.vy = 0;
-      cam.current.tScale = nextScale;
-      cam.current.tx = cl.x;
-      cam.current.ty = cl.y;
-      setOverview(nextScale <= 0.45);
-    },
-    [clampTarget],
-  );
-
-  const flyToDistrict = useCallback(
-    (idx: number) => {
-      const d = world.districts[idx];
-      if (!d) return;
-      setActiveChapterIdx(idx);
-      flyToWorldPoint(d.x + d.w / 2, d.y + d.h / 2, 1);
-    },
-    [world.districts, flyToWorldPoint],
-  );
-
-  const toggleOverview = useCallback(() => {
-    if (overview) {
-      flyToDistrict(activeChapterIdx);
-    } else {
-      setExpandedRel(null);
-      const vp = viewportRef.current;
-      const vw = vp?.clientWidth || window.innerWidth;
-      const vh = vp?.clientHeight || window.innerHeight;
-      const fitScale = Math.min((vw - 80) / world.width, (vh - 140) / world.height);
-      const targetScale = Math.max(0.25, Math.min(0.45, Math.min(fitScale, 0.25 * 1.45)));
-      // Keep exact 25% feel (0.25 for large walls, or fit scale capped at 0.36 for small test walls so it's clearly zoomed-out)
-      const scale = world.width > 2400 || world.height > 1600 ? 0.25 : Math.min(0.35, Math.max(0.25, targetScale));
-      flyToWorldPoint(world.width / 2, world.height / 2, scale);
-    }
-  }, [overview, activeChapterIdx, flyToDistrict, flyToWorldPoint, world.width, world.height]);
-
-  // Expand a tile in-place and smoothly center camera on it
-  const expandPhoto = useCallback(
-    (rel: string) => {
-      setExpandedRel(rel);
-      if (isMobile) return;
-      const d = world.districts.find((dist) => dist.items.some((i) => i.rel === rel));
-      if (!d) return;
-      const yielded = computeYieldedTiles(d, rel);
-      const rect = yielded.get(rel);
-      if (rect) {
-        const wx = d.x + DIST_PAD + rect.x + rect.w / 2;
-        const wy = d.y + DIST_HEADER_H + DIST_PAD + rect.y + rect.h / 2;
-        flyToWorldPoint(wx, wy, 1);
+    const refreshSafeInsets = () => {
+      eng.cachedSafeInsets = getSafeInsets();
+      if (seamRef.current) {
+        seamRef.current.style.setProperty("--fw-seam-top-pad", `${eng.cachedSafeInsets.top}px`);
+        seamRef.current.style.setProperty("--fw-seam-dock-pad", `${eng.cachedSafeInsets.bottom}px`);
       }
-    },
-    [isMobile, world.districts, flyToWorldPoint],
-  );
+      return eng.cachedSafeInsets;
+    };
 
-  // External focus jump (e.g. clicking a photo inside SimilarPanel)
-  const lastFocusSeqRef = useRef(0);
-  useEffect(() => {
-    if (!focusRequest || focusRequest.seq <= lastFocusSeqRef.current) return;
-    if (!gallery.items.some((it) => it.rel === focusRequest.rel)) return;
-    lastFocusSeqRef.current = focusRequest.seq;
-    expandPhoto(focusRequest.rel);
-  }, [focusRequest, gallery.items, expandPhoto]);
+    const getClampOpts = () => {
+      const opts: { seamWidth: number; expandedRect?: { x: number; y: number; w: number; h: number }; targetCam?: Point2D } = {
+        seamWidth: !eng.seamUserCollapsed ? SEAM_OPEN_W : 0,
+      };
+      if (eng.expandedKey) {
+        const rec = eng.mountedCards.get(eng.expandedKey);
+        if (rec) opts.expandedRect = { x: rec.tx, y: rec.ty, w: rec.tw, h: rec.th };
+        if (eng.expandedCamGoal) opts.targetCam = eng.expandedCamGoal;
+      }
+      return opts;
+    };
 
-  // Keyboard navigation: Esc collapses, Arrows step between photos
-  useEffect(() => {
-    if (!expandedRel) return;
-    const onKey = (e: KeyboardEvent) => {
-      if (document.querySelector("[data-gallery-lightbox], [data-similar-panel], [data-gallery-search-panel]")) return;
-      const t = e.target as HTMLElement | null;
-      const inField = Boolean(t?.closest("input, textarea, select, [contenteditable='true']"));
-      if (e.key === "Escape") {
-        e.preventDefault();
-        setExpandedRel(null);
-        setInlineEditRel(null);
+    const computeRestCamera = (): Point2D => {
+      if (!eng.layout) return { x: 0, y: 0 };
+      let rx = eng.layout.initialCamera.x;
+      const ry = eng.layout.initialCamera.y;
+      if (!eng.seamUserCollapsed && eng.seamAnchorX != null && eng.layout.mode !== "continuous") {
+        const minScreenX = SEAM_OPEN_W * 0.5 + BRAVAIS_SEAM.edgeMargin + 6;
+        const curScreenX = eng.vw * 0.5 + (eng.seamAnchorX - rx);
+        if (curScreenX < minScreenX && eng.seamAnchorX <= 0) {
+          rx = eng.seamAnchorX + eng.vw * 0.5 - minScreenX;
+        }
+      }
+      return { x: rx, y: ry };
+    };
+
+    const applyCardRect = (rec: CardRecord) => {
+      rec.el.style.transform = `translate3d(${rec.sx.x.toFixed(2)}px, ${rec.sy.x.toFixed(2)}px, 0)`;
+      rec.el.style.width = `${Math.max(24, rec.sw.x).toFixed(2)}px`;
+      rec.el.style.height = `${Math.max(24, rec.sh.x).toFixed(2)}px`;
+    };
+
+    const renderCardRestingContent = (el: HTMLElement, entry: WallEntry) => {
+      const { guestToken: gt, needsAdminAuth: na } = latestRef.current;
+      if (entry.kind === "month") {
+        const album = entry.album;
+        const coverSrc = withGalleryImgAuth(album.coverItem.thumb_sm_url, {
+          guestToken: gt,
+          needsAdminAuth: na || album.coverItem.hidden,
+        });
+        const displayTitle = album.year ? `${album.year} · ${album.monthNum}` : album.label;
+        const stage = el.querySelector<HTMLElement>(".fw-stage");
+        if (stage) {
+          stage.innerHTML =
+            (coverSrc
+              ? `<img class="fw-poster" src="${escHtml(coverSrc)}" alt="${escHtml(album.label)}" draggable="false" decoding="async">`
+              : `<div class="fw-date-cover"><span class="fw-date-cover-ym">${escHtml(album.year || "ARCHIVE")}</span><strong class="fw-date-cover-day">${escHtml(album.monthNum)}</strong></div>`) +
+            `<div class="fw-date-badges">` +
+            `<span class="fw-date-issue">${escHtml(album.label)}</span>` +
+            `<span class="fw-date-count">${album.count} 帧</span>` +
+            `</div>` +
+            `<div class="fw-date-info">` +
+            `<div class="fw-date-row">` +
+            `<span class="fw-date-ymd">${escHtml(album.dateSpan || album.shortLabel)}</span>` +
+            `<span class="fw-date-cta" aria-hidden="true">查看当月拼接墙 →</span>` +
+            `</div>` +
+            `<strong class="fw-date-title">${escHtml(displayTitle)}</strong>` +
+            (album.subtitle ? `<p class="fw-date-sub">${escHtml(album.subtitle)}</p>` : "") +
+            `</div>`;
+        }
+        el.setAttribute("aria-label", `${album.label}，共 ${album.count} 帧，点击查看当月拼接墙`);
         return;
       }
-      if (inField) return;
-      const idx = gallery.items.findIndex((i) => i.rel === expandedRel);
-      if (idx < 0) return;
-      if (e.key === "ArrowRight" || e.key === "ArrowDown") {
-        e.preventDefault();
-        const next = gallery.items[(idx + 1) % gallery.items.length];
-        if (next) expandPhoto(next.rel);
-      } else if (e.key === "ArrowLeft" || e.key === "ArrowUp") {
-        e.preventDefault();
-        const prev = gallery.items[(idx - 1 + gallery.items.length) % gallery.items.length];
-        if (prev) expandPhoto(prev.rel);
+
+      const photo = entry.photo;
+      const title = photoDisplayTitle(photo);
+      const dateStr = formatTakenDate(photo.taken_at ?? photo.modified_unix);
+      const smSrc = withGalleryImgAuth(photo.thumb_sm_url, {
+        guestToken: gt,
+        needsAdminAuth: na || photo.hidden,
+      });
+      el.style.background = photo.dominant_color ?? "var(--fw-card)";
+      el.setAttribute("aria-label", title);
+
+      const stage = el.querySelector<HTMLElement>(".fw-stage");
+      if (stage) {
+        const existingImg = stage.querySelector<HTMLImageElement>("img.fw-poster");
+        if (!existingImg || existingImg.getAttribute("src") !== smSrc) {
+          stage.innerHTML = `<img class="fw-poster" src="${escHtml(smSrc)}" alt="${escHtml(title)}" draggable="false" decoding="async">`;
+        } else {
+          existingImg.alt = title;
+        }
+        let badges = stage.querySelector<HTMLElement>(".fw-card-badges");
+        if (photo.featured || photo.hidden) {
+          if (!badges) {
+            badges = document.createElement("div");
+            badges.className = "fw-card-badges";
+            stage.appendChild(badges);
+          }
+          badges.innerHTML =
+            (photo.featured ? `<span class="fw-badge-star" title="精选作品">★</span>` : "") +
+            (photo.hidden ? `<span class="fw-badge-hidden">已隐藏</span>` : "");
+        } else if (badges) {
+          badges.remove();
+        }
+      }
+
+      const cap = el.querySelector<HTMLElement>(".fw-cap");
+      if (cap) {
+        const dotColor = photo.dominant_color || "var(--fw-accent)";
+        cap.innerHTML =
+          `<i class="fw-cap-dot" style="--fw-dot:${escHtml(dotColor)}" aria-hidden="true"></i>` +
+          `<span class="fw-cap-title">${escHtml(title)}</span>` +
+          (dateStr ? `<span class="fw-cap-date">${escHtml(dateStr.slice(5))}</span>` : "");
       }
     };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [expandedRel, gallery.items, expandPhoto]);
 
-  // Desktop mouse drag (left + middle button) & wheel pan/zoom
-  useEffect(() => {
-    if (isMobile) return;
-    const vp = viewportRef.current;
-    if (!vp) return;
+    const makeCardEl = (key: string, entry: WallEntry): { el: HTMLElement; portalHost: HTMLDivElement | null } => {
+      const el = document.createElement("article");
+      el.dataset.key = key;
+      el.setAttribute("tabindex", "-1");
+
+      if (entry.kind === "month") {
+        el.className = "fw-card fw-date-card";
+        el.dataset.monthCard = entry.album.ym;
+        el.setAttribute("role", "button");
+        el.innerHTML = `<div class="fw-stage fw-date-stage"></div>`;
+        renderCardRestingContent(el, entry);
+        return { el, portalHost: null };
+      }
+
+      el.className = "fw-card";
+      el.dataset.wallCard = entry.photo.rel;
+      el.dataset.expanded = "false";
+      el.setAttribute("aria-expanded", "false");
+
+      // Place portal host FIRST so when expanded, `el.querySelector('img')` resolves the upgraded lg image
+      const portalHost = document.createElement("div");
+      portalHost.className = "fw-exp-portal";
+      el.appendChild(portalHost);
+
+      const stage = document.createElement("div");
+      stage.className = "fw-stage";
+      el.appendChild(stage);
+
+      const cap = document.createElement("div");
+      cap.className = "fw-cap";
+      el.appendChild(cap);
+
+      renderCardRestingContent(el, entry);
+      return { el, portalHost };
+    };
+
+    const cleanupTransitions = () => {
+      window.clearTimeout(eng.transitionGhostTimer);
+      eng.transitionGhostTimer = 0;
+      window.clearTimeout(eng.transitionEnterTimer);
+      eng.transitionEnterTimer = 0;
+      window.clearTimeout(eng.transitionDepthTimer);
+      eng.transitionDepthTimer = 0;
+      ghostLayerEl.classList.remove("fw-depth-out");
+      ghostLayerEl.innerHTML = "";
+      stageWrapEl.classList.remove("fw-depth-in");
+      emptyRef.current?.classList.remove("fw-depth-in");
+      for (const rec of eng.mountedCards.values()) {
+        rec.el.classList.remove("fw-entering", "fw-flipping");
+        rec.el.style.removeProperty("--fw-enter-delay");
+      }
+    };
+
+    const clearMountedNodes = () => {
+      cleanupTransitions();
+      for (const rec of eng.mountedCards.values()) rec.el.remove();
+      eng.mountedCards.clear();
+      for (const hel of eng.mountedHeaders.values()) hel.remove();
+      eng.mountedHeaders.clear();
+    };
+
+    const reassignSeamAnchor = (nextAnchorX: number | null) => {
+      if (nextAnchorX === eng.seamAnchorX) return;
+      eng.seamAnchorX = nextAnchorX;
+      if (!eng.mounted) return;
+      for (const rec of eng.mountedCards.values()) {
+        const nextSide: "left" | "right" =
+          eng.seamAnchorX != null && rec.tx + rec.tw * 0.5 < eng.seamAnchorX ? "left" : "right";
+        if (rec.side !== nextSide) {
+          rec.side = nextSide;
+          (nextSide === "left" ? cardsLeftEl : cardsRightEl).appendChild(rec.el);
+        }
+      }
+      if (eng.layout && eng.layout.districts.length) {
+        for (const h of eng.layout.districts) {
+          const hel = eng.mountedHeaders.get(h.key);
+          if (!hel) continue;
+          const nextSide: "left" | "right" =
+            eng.seamAnchorX != null && h.x + h.width * 0.5 < eng.seamAnchorX ? "left" : "right";
+          const targetParent = nextSide === "left" ? headersLeftEl : headersRightEl;
+          if (hel.parentNode !== targetParent) targetParent.appendChild(hel);
+        }
+      }
+    };
+
+    const computeSeamTiltShiftY = (seamGeo: { visible: boolean; screenX: number }, tilt: { deg: number; pivotX: number }) => {
+      if (Math.abs(tilt.deg) < 0.01 || !seamGeo.visible) return 0;
+      const rad = (tilt.deg * Math.PI) / 180;
+      const raw = -(seamGeo.screenX - tilt.pivotX) * Math.tan(rad);
+      const maxShift = Math.max(0, eng.vh * 0.36);
+      return Math.round(clamp(raw, -maxShift, maxShift));
+    };
+
+    interface FlipContext {
+      prevById: Map<string, { itemId: string; ux: number; uy: number; uw: number; uh: number; el: HTMLElement; used: boolean }[]>;
+      prevVisibleCards: { itemId: string; ux: number; uy: number; uw: number; uh: number; el: HTMLElement; used: boolean }[];
+      flippedCount: number;
+      enteredCount: number;
+    }
+
+    const syncViewport = (snapSprings: boolean, flipContext?: FlipContext | null) => {
+      const layout = eng.layout;
+      if (!layout || !eng.mounted) return;
+
+      const activeSeamW = eng.seamAnchorX != null ? eng.seamOpenW : 0;
+      const seamGeo =
+        eng.seamAnchorX != null
+          ? getSeamGeometry({
+              anchorX: eng.seamAnchorX,
+              cameraX: eng.cam.x,
+              openWidth: activeSeamW,
+              vw: eng.vw,
+              edge: BRAVAIS_SEAM.edgeMargin,
+            })
+          : { screenX: eng.vw * 0.5, width: 0, visible: false, collapsed: false, side: "left" as const };
+      const offsets = getSeamSplitOffsets(seamGeo.width, layout.gapPx);
+      const tilt = { deg: eng.tiltDeg, pivotX: eng.vw * 0.5, pivotY: eng.vh * 0.5 };
+      const reach = getTiltReach(eng.vw, eng.vh, tilt);
+      const basePad = Math.max(220, eng.cellPx * 2.1);
+      const splitPad = Math.abs(offsets.right) + 48;
+      const overscan = {
+        left: basePad + reach.left + splitPad,
+        right: basePad + reach.right + splitPad,
+        top: basePad + reach.top,
+        bottom: basePad + reach.bottom,
+      };
+
+      const { cards, headers } = layout.queryViewport(eng.cam, eng.vw, eng.vh, overscan, eng.expandedKey, [6, 6]);
+      const keepKeys = new Set<string>();
+
+      // Sync chapter district headers (grouped mode)
+      const keepHeaders = new Set<string>();
+      for (const h of headers) {
+        keepHeaders.add(h.key);
+        let hel = eng.mountedHeaders.get(h.key);
+        if (!hel) {
+          hel = document.createElement("div");
+          hel.className = "fw-dist-head";
+          hel.dataset.wallDistrict = h.key;
+          const idxNum = String(layout.districts.findIndex((d) => d.key === h.key) + 1).padStart(2, "0");
+          hel.innerHTML =
+            `<div class="fw-dist-head-left">` +
+            `<span class="fw-dist-idx">${idxNum}</span>` +
+            `<h2 class="fw-dist-title">${escHtml(h.label)}</h2>` +
+            (h.subLabel ? `<span class="fw-dist-sub">${escHtml(h.subLabel)}</span>` : "") +
+            `</div>` +
+            `<span class="fw-dist-n">${h.count} 帧</span>`;
+          const hSide: "left" | "right" = eng.seamAnchorX != null && h.x + h.width * 0.5 < eng.seamAnchorX ? "left" : "right";
+          (hSide === "left" ? headersLeftEl : headersRightEl).appendChild(hel);
+          eng.mountedHeaders.set(h.key, hel);
+        }
+        hel.style.transform = `translate3d(${Math.round(h.x)}px, ${Math.round(h.y)}px, 0)`;
+        hel.style.width = `${Math.round(h.width)}px`;
+      }
+      for (const [k, hel] of [...eng.mountedHeaders.entries()]) {
+        if (!keepHeaders.has(k)) {
+          hel.remove();
+          eng.mountedHeaders.delete(k);
+        }
+      }
+
+      // Sync virtualized cards into worldLeft / worldRight
+      const baseX = eng.vw * 0.5 - eng.cam.x;
+      const baseY = eng.vh * 0.5 - eng.cam.y;
+      const rad = (eng.tiltDeg * Math.PI) / 180;
+      const absCos = Math.abs(Math.cos(rad));
+      const absSin = Math.abs(Math.sin(rad));
+      const screenCenterX = eng.vw * 0.5;
+      const screenCenterY = eng.vh * 0.5;
+      const maxCenterDist = Math.hypot(eng.vw * 0.5, eng.vh * 0.5) || 1;
+      const safeTop = eng.cachedSafeInsets.top;
+      const safeBottom = eng.cachedSafeInsets.bottom;
+
+      // Order cards so those strictly inside the visible safe viewport mount first (great for a11y & querySelector)
+      const enriched = cards.map((c) => {
+        const existing = eng.mountedCards.get(c.key);
+        const side: "left" | "right" = existing
+          ? existing.side
+          : eng.seamAnchorX != null && c.x + c.w * 0.5 < eng.seamAnchorX
+            ? "left"
+            : "right";
+        const splitX = side === "left" ? offsets.left : offsets.right;
+        const targetUx = baseX + splitX + c.x;
+        const targetUy = baseY + c.y;
+        const ucx = targetUx + c.w * 0.5;
+        const ucy = targetUy + c.h * 0.5;
+        const sp = Math.abs(eng.tiltDeg) >= 0.001 ? rotateAround(ucx, ucy, tilt, eng.tiltDeg) : { x: ucx, y: ucy };
+        const halfW = (c.w * absCos + c.h * absSin) * 0.5;
+        const halfH = (c.w * absSin + c.h * absCos) * 0.5;
+        const inViewport = sp.x + halfW > 0 && sp.x - halfW < eng.vw && sp.y + halfH > 0 && sp.y - halfH < eng.vh;
+        const inSafeCenter =
+          sp.x > 60 && sp.x < eng.vw - 60 && sp.y > safeTop + 20 && sp.y < eng.vh - safeBottom - 20;
+        const dist = Math.hypot(sp.x - screenCenterX, sp.y - screenCenterY);
+        return { c, side, splitX, targetUx, targetUy, sp, inViewport, inSafeCenter, dist };
+      });
+      enriched.sort((a, b) => {
+        if (a.inSafeCenter !== b.inSafeCenter) return a.inSafeCenter ? -1 : 1;
+        if (a.inViewport !== b.inViewport) return a.inViewport ? -1 : 1;
+        return a.dist - b.dist;
+      });
+
+      let nearestRec: CardRecord | null = null;
+      let nearestDist = Infinity;
+
+      for (const item of enriched) {
+        const { c, side, splitX, targetUx, targetUy, sp, inViewport, dist } = item;
+        keepKeys.add(c.key);
+        let rec = eng.mountedCards.get(c.key);
+        if (rec && rec.entry.id !== c.item.id) {
+          rec.el.remove();
+          eng.mountedCards.delete(c.key);
+          rec = undefined;
+        }
+
+        if (!rec) {
+          const { el, portalHost } = makeCardEl(c.key, c.item);
+          (side === "left" ? cardsLeftEl : cardsRightEl).appendChild(el);
+          let startX = c.x;
+          let startY = c.y;
+          let startW = c.w;
+          let startH = c.h;
+
+          if (flipContext && inViewport) {
+            const listPrev = flipContext.prevById.get(c.item.id);
+            let bestPrev: FlipContext["prevVisibleCards"][number] | null = null;
+            let bestD = Infinity;
+            if (listPrev) {
+              for (const p of listPrev) {
+                if (p.used) continue;
+                const d = Math.hypot(p.ux - targetUx, p.uy - targetUy);
+                if (d < bestD) {
+                  bestD = d;
+                  bestPrev = p;
+                }
+              }
+            }
+            if (bestPrev) {
+              bestPrev.used = true;
+              startX = bestPrev.ux - (baseX + splitX);
+              startY = bestPrev.uy - baseY;
+              startW = bestPrev.uw;
+              startH = bestPrev.uh;
+              const moved =
+                Math.hypot(startX - c.x, startY - c.y) > 1 ||
+                Math.abs(startW - c.w) > 1 ||
+                Math.abs(startH - c.h) > 1;
+              if (moved) {
+                el.classList.add("fw-flipping");
+                flipContext.flippedCount++;
+              }
+            } else {
+              const delayMs = Math.round(clamp(dist / maxCenterDist, 0, 1) * 140);
+              el.style.setProperty("--fw-enter-delay", `${delayMs}ms`);
+              el.classList.add("fw-entering");
+              flipContext.enteredCount++;
+            }
+          }
+
+          rec = {
+            key: c.key,
+            blockKey: c.blockKey,
+            slot: c.slot,
+            side,
+            entry: c.item,
+            el,
+            portalHost,
+            sx: { x: startX, v: 0 },
+            sy: { x: startY, v: 0 },
+            sw: { x: startW, v: 0 },
+            sh: { x: startH, v: 0 },
+            tx: c.x,
+            ty: c.y,
+            tw: c.w,
+            th: c.h,
+            expanded: false,
+            area: c.area,
+          };
+          eng.mountedCards.set(c.key, rec);
+          applyCardRect(rec);
+        } else {
+          rec.tx = c.x;
+          rec.ty = c.y;
+          rec.tw = c.w;
+          rec.th = c.h;
+          rec.area = c.area;
+          if (snapSprings || reducedRef.current) {
+            rec.sx.x = c.x;
+            rec.sx.v = 0;
+            rec.sy.x = c.y;
+            rec.sy.v = 0;
+            rec.sw.x = c.w;
+            rec.sw.v = 0;
+            rec.sh.x = c.h;
+            rec.sh.v = 0;
+            applyCardRect(rec);
+          }
+        }
+
+        if (rec.expanded !== c.expanded) {
+          rec.expanded = c.expanded;
+          rec.el.classList.toggle("fw-expanded", c.expanded);
+          rec.el.dataset.expanded = c.expanded ? "true" : "false";
+          rec.el.setAttribute("aria-expanded", c.expanded ? "true" : "false");
+        }
+        rec.el.classList.toggle("fw-kb-focus", c.key === eng.kbKey);
+
+        if (inViewport && dist < nearestDist) {
+          nearestDist = dist;
+          nearestRec = rec;
+        }
+      }
+
+      // Unmount cards that left overscan (keep expanded card mounted if active)
+      for (const [k, rec] of [...eng.mountedCards.entries()]) {
+        if (!keepKeys.has(k) && k !== eng.expandedKey) {
+          rec.el.remove();
+          eng.mountedCards.delete(k);
+        }
+      }
+
+      // Apply transforms to twin world halves
+      const leftT = `translate3d(${(baseX + offsets.left).toFixed(2)}px, ${baseY.toFixed(2)}px, 0)`;
+      const rightT = `translate3d(${(baseX + offsets.right).toFixed(2)}px, ${baseY.toFixed(2)}px, 0)`;
+      worldLeftEl.style.transform = withTilt(leftT, tilt);
+      worldRightEl.style.transform = withTilt(rightT, tilt);
+
+      // Update Middle Seam Pillar & Edge Recall Tab directly via refs
+      const hasItems = latestRef.current.activeEntries.length > 0;
+      const showSeam = hasItems && seamGeo.visible;
+      const showTab =
+        hasItems && eng.seamAnchorX != null && (eng.seamUserCollapsed || seamGeo.collapsed || seamGeo.width < 18);
+
+      const seamTrackEl = seamTrackRef.current;
+      const seamEl = seamRef.current;
+      const seamInnerEl = seamInnerRef.current;
+      if (seamTrackEl && seamEl) {
+        const st = seamTransforms(
+          { seam: { x: seamGeo.screenX, width: seamGeo.width }, tilt },
+          { tiltSettled: !eng.tiltAnim, devicePixelRatio: window.devicePixelRatio || 1 },
+        );
+        seamTrackEl.style.transform = st.track;
+        seamEl.style.transform = st.seam;
+        seamEl.style.width = `${seamGeo.width.toFixed(2)}px`;
+        seamEl.style.visibility = showSeam ? "visible" : "hidden";
+        seamEl.classList.toggle("fw-seam-tilted", Math.abs(eng.tiltDeg) >= 0.01);
+        if (seamInnerEl) {
+          const contentOp = eng.seamOpenW > 1 ? clamp((seamGeo.width / SEAM_OPEN_W - 0.35) / 0.65, 0, 1) : 0;
+          seamInnerEl.style.opacity = contentOp.toFixed(3);
+          const insets = seamTiltInsets(SEAM_OPEN_W, eng.vh, eng.tiltDeg);
+          seamEl.style.setProperty("--fw-seam-inset-top", `${Math.round(insets.top)}px`);
+          seamEl.style.setProperty("--fw-seam-inset-bottom", `${Math.round(insets.bottom)}px`);
+          const shiftY = computeSeamTiltShiftY(seamGeo, tilt);
+          seamEl.style.setProperty("--fw-seam-tilt-shift-y", `${shiftY}px`);
+        }
+      }
+
+      const seamTabEl = seamTabRef.current;
+      if (seamTabEl) {
+        seamTabEl.hidden = !showTab;
+        seamTabEl.dataset.side = seamGeo.side;
+        seamTabEl.textContent = eng.seamUserCollapsed ? "展开中柱" : "召回中柱";
+      }
+
+      eng.lastSeamState = {
+        visible: showSeam,
+        collapsed: seamGeo.collapsed,
+        userCollapsed: eng.seamUserCollapsed,
+        screenX: Math.round(seamGeo.screenX),
+        width: Math.round(seamGeo.width),
+        side: seamGeo.side,
+        anchorX: eng.seamAnchorX,
+        tabVisible: showTab,
+      };
+
+      // Update center focus shortcut badge in seam pillar only when target actually changes
+      const focusTarget = (eng.expandedKey && eng.mountedCards.get(eng.expandedKey)) || nearestRec;
+      if (!focusTarget) {
+        if (eng.lastFocusSig !== "") {
+          eng.lastFocusSig = "";
+          setFocusBadge(null);
+        }
+      } else {
+        const sig = `${focusTarget.key}|${focusTarget.entry.id}`;
+        if (sig !== eng.lastFocusSig) {
+          eng.lastFocusSig = sig;
+          if (focusTarget.entry.kind === "month") {
+            setFocusBadge({
+              key: focusTarget.key,
+              kind: "month",
+              title: focusTarget.entry.album.label,
+              dotColor: focusTarget.entry.album.coverItem.dominant_color || "var(--fw-accent)",
+              ym: focusTarget.entry.album.ym,
+            });
+          } else {
+            setFocusBadge({
+              key: focusTarget.key,
+              kind: "photo",
+              title: photoDisplayTitle(focusTarget.entry.photo),
+              dotColor: focusTarget.entry.photo.dominant_color || "var(--fw-accent)",
+            });
+          }
+        }
+      }
+    };
+
+    const kick = () => {
+      if (eng.rafId || !eng.mounted) return;
+      eng.lastTs = 0;
+      eng.rafId = requestAnimationFrame(frame);
+    };
+
+    const frame = (ts: number) => {
+      eng.rafId = 0;
+      if (!eng.mounted) return;
+      const dt = eng.lastTs ? Math.min((ts - eng.lastTs) / 1000, 0.05) : 1 / 60;
+      eng.lastTs = ts;
+      let dirty = false;
+      let camMoved = false;
+
+      // 0. Smooth -10deg / 0deg tilt & seam open/collapse animations
+      if (eng.tiltAnim) {
+        const p = clamp((ts - eng.tiltAnim.start) / eng.tiltAnim.dur, 0, 1);
+        if (p >= 1 || reducedRef.current) {
+          eng.tiltDeg = eng.tiltAnim.to;
+          eng.tiltAnim = null;
+        } else {
+          eng.tiltDeg = eng.tiltAnim.from + (eng.tiltAnim.to - eng.tiltAnim.from) * TILT_EASE(p);
+          dirty = true;
+        }
+        camMoved = true;
+      }
+      if (eng.seamOpenAnim) {
+        const p = clamp((ts - eng.seamOpenAnim.start) / eng.seamOpenAnim.dur, 0, 1);
+        if (p >= 1 || reducedRef.current) {
+          eng.seamOpenW = eng.seamOpenAnim.to;
+          eng.seamOpenAnim = null;
+        } else {
+          eng.seamOpenW = eng.seamOpenAnim.from + (eng.seamOpenAnim.to - eng.seamOpenAnim.from) * TILT_EASE(p);
+          dirty = true;
+        }
+        camMoved = true;
+      }
+
+      // 1. Camera goal easing or inertial coasting
+      if (eng.camGoal) {
+        const dx = eng.camGoal.x - eng.cam.x;
+        const dy = eng.camGoal.y - eng.cam.y;
+        if (Math.hypot(dx, dy) < 0.6 || reducedRef.current) {
+          eng.cam.x = eng.camGoal.x;
+          eng.cam.y = eng.camGoal.y;
+          eng.camGoal = null;
+        } else {
+          const t = 1 - Math.exp(-10 * dt);
+          eng.cam.x += dx * t;
+          eng.cam.y += dy * t;
+          dirty = true;
+        }
+        camMoved = true;
+      } else if (!eng.drag && (Math.abs(eng.cam.vx) > 0.02 || Math.abs(eng.cam.vy) > 0.02)) {
+        if (reducedRef.current) {
+          eng.cam.vx = 0;
+          eng.cam.vy = 0;
+        } else {
+          eng.cam.x += eng.cam.vx * (dt * 1000);
+          eng.cam.y += eng.cam.vy * (dt * 1000);
+          const decay = Math.pow(0.91, dt * 60);
+          eng.cam.vx *= decay;
+          eng.cam.vy *= decay;
+          if (Math.hypot(eng.cam.vx, eng.cam.vy) < 0.04) {
+            eng.cam.vx = 0;
+            eng.cam.vy = 0;
+          } else {
+            dirty = true;
+          }
+          camMoved = true;
+        }
+      }
+
+      // 2. Soft rubber-band bounce for finite / grouped layouts
+      if (eng.layout && eng.layout.bounds && !eng.drag) {
+        const cl = clampCamera(eng.cam, eng.layout.bounds, eng.vw, eng.vh, getClampOpts());
+        if (cl.clampedX || cl.clampedY) {
+          if (reducedRef.current) {
+            eng.cam.x = cl.x;
+            eng.cam.y = cl.y;
+            eng.cam.vx = 0;
+            eng.cam.vy = 0;
+          } else {
+            const pull = 1 - Math.exp(-14 * dt);
+            eng.cam.x += (cl.x - eng.cam.x) * pull;
+            eng.cam.y += (cl.y - eng.cam.y) * pull;
+            eng.cam.vx *= 0.72;
+            eng.cam.vy *= 0.72;
+            if (Math.hypot(cl.x - eng.cam.x, cl.y - eng.cam.y) > 0.5) dirty = true;
+            else {
+              eng.cam.x = cl.x;
+              eng.cam.y = cl.y;
+            }
+          }
+          camMoved = true;
+        }
+      }
+
+      if (camMoved) syncViewport(false);
+
+      // 3. Per-card critically damped spring animation (stiffness=300, damping=34, mass=1)
+      let anySpringActive = false;
+      for (const rec of eng.mountedCards.values()) {
+        const need =
+          Math.abs(rec.sx.x - rec.tx) > 0.01 ||
+          Math.abs(rec.sy.x - rec.ty) > 0.01 ||
+          Math.abs(rec.sw.x - rec.tw) > 0.01 ||
+          Math.abs(rec.sh.x - rec.th) > 0.01 ||
+          Math.abs(rec.sx.v) > 0.05 ||
+          Math.abs(rec.sy.v) > 0.05 ||
+          Math.abs(rec.sw.v) > 0.05 ||
+          Math.abs(rec.sh.v) > 0.05;
+        if (!need) {
+          if (rec.el.classList.contains("fw-flipping")) rec.el.classList.remove("fw-flipping");
+          continue;
+        }
+        if (reducedRef.current) {
+          rec.sx.x = rec.tx;
+          rec.sx.v = 0;
+          rec.sy.x = rec.ty;
+          rec.sy.v = 0;
+          rec.sw.x = rec.tw;
+          rec.sw.v = 0;
+          rec.sh.x = rec.th;
+          rec.sh.v = 0;
+          rec.el.classList.remove("fw-flipping");
+        } else {
+          const settled = stepRectSpring(
+            { x: rec.sx, y: rec.sy, w: rec.sw, h: rec.sh },
+            { x: rec.tx, y: rec.ty, w: rec.tw, h: rec.th },
+            dt,
+            SPRING_DEFAULT,
+          );
+          const nearFlipDone =
+            !settled &&
+            rec.el.classList.contains("fw-flipping") &&
+            Math.hypot(rec.sx.x - rec.tx, rec.sy.x - rec.ty) < 0.6 &&
+            Math.abs(rec.sw.x - rec.tw) < 0.6 &&
+            Math.abs(rec.sh.x - rec.th) < 0.6 &&
+            Math.hypot(rec.sx.v, rec.sy.v) < 10;
+          if (nearFlipDone) {
+            rec.sx.x = rec.tx;
+            rec.sx.v = 0;
+            rec.sy.x = rec.ty;
+            rec.sy.v = 0;
+            rec.sw.x = rec.tw;
+            rec.sw.v = 0;
+            rec.sh.x = rec.th;
+            rec.sh.v = 0;
+            rec.el.classList.remove("fw-flipping");
+          } else if (!settled) {
+            anySpringActive = true;
+          } else {
+            rec.el.classList.remove("fw-flipping");
+          }
+        }
+        applyCardRect(rec);
+      }
+
+      if (dirty || anySpringActive) {
+        eng.rafId = requestAnimationFrame(frame);
+      }
+    };
+
+    const bringCardIntoSafeArea = (rec: CardRecord, overrideTiltDeg?: number) => {
+      const insets = refreshSafeInsets();
+      const goal = computeExpandedCamera({
+        cardRect: { x: rec.tx, y: rec.ty, w: rec.tw, h: rec.th },
+        side: rec.side,
+        vw: eng.vw,
+        vh: eng.vh,
+        safeTop: insets.top,
+        safeBottom: insets.bottom,
+        seam: {
+          enabled: !eng.seamUserCollapsed && eng.seamAnchorX != null,
+          anchorX: eng.seamAnchorX,
+          openWidth: eng.seamUserCollapsed ? 0 : SEAM_OPEN_W,
+          gapPx: eng.layout ? eng.layout.gapPx : 12,
+          edge: BRAVAIS_SEAM.edgeMargin,
+        },
+        tiltDeg: overrideTiltDeg ?? eng.tiltTargetDeg,
+        bounds: eng.layout ? eng.layout.bounds : null,
+      });
+      eng.expandedCamGoal = { x: goal.x, y: goal.y };
+      if (Math.hypot(goal.x - eng.cam.x, goal.y - eng.cam.y) > 0.5) {
+        if (reducedRef.current) {
+          eng.cam.x = goal.x;
+          eng.cam.y = goal.y;
+          eng.cam.vx = 0;
+          eng.cam.vy = 0;
+          eng.camGoal = null;
+          syncViewport(true);
+        } else {
+          eng.camGoal = { x: goal.x, y: goal.y };
+        }
+      }
+    };
+
+    const expandCard = (key: string) => {
+      if (!eng.mounted || eng.expandedKey === key) return;
+      const rec = eng.mountedCards.get(key);
+      if (!rec || rec.entry.kind !== "photo" || !rec.portalHost) return;
+      clearWindowSelection();
+      eng.expandedKey = key;
+      eng.expandedRel = rec.entry.photo.rel;
+      eng.kbKey = key;
+      rootRef.current?.classList.add("fw-has-expanded");
+      setExpandedPortal({ key, rel: rec.entry.photo.rel, hostEl: rec.portalHost });
+      syncViewport(false);
+      const updated = eng.mountedCards.get(key);
+      if (updated) bringCardIntoSafeArea(updated);
+      announce(`已展开 ${photoDisplayTitle(rec.entry.photo)}`);
+      kick();
+    };
+
+    const collapseExpanded = () => {
+      if (!eng.expandedKey) return;
+      eng.expandedKey = null;
+      eng.expandedRel = null;
+      eng.expandedCamGoal = null;
+      rootRef.current?.classList.remove("fw-has-expanded");
+      setExpandedPortal(null);
+      setInlineEditRel(null);
+      syncViewport(false);
+      announce("已收起照片卡片");
+      kick();
+    };
+
+    const setTilt = (deg: number, persist = true) => {
+      const next = Number(deg) < -5 ? BRAVAIS_TILT_DEG.tilted : BRAVAIS_TILT_DEG.flat;
+      if (persist) {
+        try {
+          sessionStorage.setItem(TILT_STORAGE_KEY, String(next));
+        } catch {
+          // ignore
+        }
+      }
+      eng.tiltTargetDeg = next;
+      setTiltTarget(next);
+      if (reducedRef.current || Math.abs(eng.tiltDeg - next) < 0.01) {
+        eng.tiltDeg = next;
+        eng.tiltAnim = null;
+      } else {
+        eng.tiltAnim = { from: eng.tiltDeg, to: next, start: performance.now(), dur: TILT_DUR_MS };
+      }
+      if (eng.expandedKey) {
+        const rec = eng.mountedCards.get(eng.expandedKey);
+        if (rec) bringCardIntoSafeArea(rec, next);
+      }
+      syncViewport(false);
+      kick();
+      announce(next === 0 ? "已切换至 0° 水平视角" : "已切换至 -10° 倾斜视角");
+    };
+
+    const setSeamCollapsed = (collapsed: boolean) => {
+      const next = Boolean(collapsed);
+      if (eng.seamUserCollapsed === next) return;
+      eng.seamUserCollapsed = next;
+      const targetW = next ? 0 : SEAM_OPEN_W;
+      if (reducedRef.current || Math.abs(eng.seamOpenW - targetW) < 0.5) {
+        eng.seamOpenW = targetW;
+        eng.seamOpenAnim = null;
+      } else {
+        eng.seamOpenAnim = { from: eng.seamOpenW, to: targetW, start: performance.now(), dur: SEAM_ANIM_MS };
+      }
+      if (eng.expandedKey) {
+        const rec = eng.mountedCards.get(eng.expandedKey);
+        if (rec) bringCardIntoSafeArea(rec);
+      }
+      syncViewport(false);
+      kick();
+      announce(next ? "已收起中间导览柱" : "已展开中间导览柱");
+    };
+
+    const recallSeam = () => {
+      if (!eng.layout) return;
+      const prevVisibleW = Math.max(0, eng.lastSeamState.width || 0);
+      const recalled = computeInPlaceSeamRecall({
+        camX: eng.cam.x,
+        camY: eng.cam.y,
+        vw: eng.vw,
+        blockPxW: eng.layout.blockPxW,
+        blockGapPx: eng.layout.blockGapPx,
+        openWidth: SEAM_OPEN_W,
+        edge: BRAVAIS_SEAM.edgeMargin,
+        mode: eng.layout.mode,
+        seamCandidates: eng.layout.seamCandidates,
+      });
+      eng.seamUserCollapsed = false;
+      reassignSeamAnchor(recalled.anchorX);
+
+      const goal = { x: recalled.camX, y: recalled.camY };
+      if (eng.expandedKey) eng.expandedCamGoal = { ...goal };
+      eng.cam.vx = 0;
+      eng.cam.vy = 0;
+
+      if (reducedRef.current) {
+        eng.seamOpenW = SEAM_OPEN_W;
+        eng.seamOpenAnim = null;
+        eng.cam.x = goal.x;
+        eng.cam.y = goal.y;
+        eng.camGoal = null;
+        syncViewport(true);
+      } else {
+        if (prevVisibleW < SEAM_OPEN_W - 1) {
+          eng.seamOpenW = prevVisibleW;
+          eng.seamOpenAnim = { from: prevVisibleW, to: SEAM_OPEN_W, start: performance.now(), dur: SEAM_ANIM_MS };
+        } else {
+          eng.seamOpenW = SEAM_OPEN_W;
+          eng.seamOpenAnim = null;
+        }
+        eng.camGoal = Math.hypot(goal.x - eng.cam.x, goal.y - eng.cam.y) > 0.5 ? goal : null;
+        syncViewport(false);
+        kick();
+      }
+      announce("已在当前位置呼出中间导览柱");
+    };
+
+    const goHome = () => {
+      if (!eng.layout) return;
+      const prevVisibleW = Math.max(0, eng.lastSeamState.width || 0);
+      const initialAnchor = eng.layout.seamAnchorX ?? null;
+      eng.seamUserCollapsed = false;
+      if (eng.expandedKey) collapseExpanded();
+      reassignSeamAnchor(initialAnchor);
+      const rest = computeRestCamera();
+      eng.cam.vx = 0;
+      eng.cam.vy = 0;
+      if (reducedRef.current) {
+        eng.seamOpenW = SEAM_OPEN_W;
+        eng.seamOpenAnim = null;
+        eng.cam.x = rest.x;
+        eng.cam.y = rest.y;
+        eng.camGoal = null;
+        syncViewport(true);
+      } else {
+        if (prevVisibleW < SEAM_OPEN_W - 1) {
+          eng.seamOpenW = prevVisibleW;
+          eng.seamOpenAnim = { from: prevVisibleW, to: SEAM_OPEN_W, start: performance.now(), dur: SEAM_ANIM_MS };
+        } else {
+          eng.seamOpenW = SEAM_OPEN_W;
+          eng.seamOpenAnim = null;
+        }
+        eng.camGoal = { x: rest.x, y: rest.y };
+        syncViewport(false);
+        kick();
+      }
+      announce("已归位");
+    };
+
+    const rebuildLayout = (resetCam: boolean, opts?: { animate?: boolean }) => {
+      if (!eng.mounted) return;
+      const wantAnimate = opts?.animate !== false && Boolean(eng.layout) && !reducedRef.current;
+      const prevWasMonth = eng.lastBuiltWasMonth;
+      const prevCount = eng.lastBuiltCount;
+      const prevTilt = { deg: eng.tiltDeg, pivotX: eng.vw * 0.5, pivotY: eng.vh * 0.5 };
+      const prevVisibleCards: FlipContext["prevVisibleCards"] = [];
+
+      cleanupTransitions();
+
+      if (wantAnimate && eng.layout) {
+        const prevSeamW = eng.seamAnchorX != null ? eng.seamOpenW : 0;
+        const prevSeamGeo =
+          eng.seamAnchorX != null
+            ? getSeamGeometry({
+                anchorX: eng.seamAnchorX,
+                cameraX: eng.cam.x,
+                openWidth: prevSeamW,
+                vw: eng.vw,
+                edge: BRAVAIS_SEAM.edgeMargin,
+              })
+            : { screenX: eng.vw * 0.5, width: 0, visible: false, collapsed: false, side: "left" as const };
+        const prevOffsets = getSeamSplitOffsets(prevSeamGeo.width, eng.layout.gapPx);
+        const prevBaseX = eng.vw * 0.5 - eng.cam.x;
+        const prevBaseY = eng.vh * 0.5 - eng.cam.y;
+        const rad = (eng.tiltDeg * Math.PI) / 180;
+        const absCos = Math.abs(Math.cos(rad));
+        const absSin = Math.abs(Math.sin(rad));
+
+        for (const rec of eng.mountedCards.values()) {
+          const splitX = rec.side === "left" ? prevOffsets.left : prevOffsets.right;
+          const ux = prevBaseX + splitX + rec.sx.x;
+          const uy = prevBaseY + rec.sy.x;
+          const uw = rec.sw.x;
+          const uh = rec.sh.x;
+          const ucx = ux + uw * 0.5;
+          const ucy = uy + uh * 0.5;
+          const sp = Math.abs(eng.tiltDeg) >= 0.001 ? rotateAround(ucx, ucy, prevTilt, eng.tiltDeg) : { x: ucx, y: ucy };
+          const halfW = (uw * absCos + uh * absSin) * 0.5;
+          const halfH = (uw * absSin + uh * absCos) * 0.5;
+          const pad = 80;
+          if (sp.x + halfW > -pad && sp.x - halfW < eng.vw + pad && sp.y + halfH > -pad && sp.y - halfH < eng.vh + pad) {
+            prevVisibleCards.push({ itemId: rec.entry.id, ux, uy, uw, uh, el: rec.el, used: false });
+          }
+        }
+      }
+
+      const r = vpEl.getBoundingClientRect();
+      if (r.width > 80 && r.height > 80) {
+        eng.vw = r.width;
+        eng.vh = r.height;
+      }
+      refreshSafeInsets();
+      eng.cellPx = computeCellPx(eng.vw, eng.vh);
+
+      const { grouping: curGrouping, activeEntries: list, isNarrowFiltered: narrow } = latestRef.current;
+      const monthMode = curGrouping === "months";
+      const nextCount = list.length;
+      const isCrossMorph = wantAnimate && (prevWasMonth !== monthMode || prevCount === 0 || nextCount === 0);
+
+      eng.layout = createFoliaLayout<WallEntry>(list, {
+        mode: monthMode ? "continuous" : curGrouping,
+        minInfiniteItems: monthMode || narrow ? 24 : 6,
+        cellPx: eng.cellPx,
+        gapPx: 12,
+        getGroup: (entry) => (entry.kind === "photo" ? entry.photo.chapter || "未分类" : entry.album.label),
+        getGroupMeta: (groupKey, groupItems) => {
+          const photos = groupItems.filter((e): e is Extract<WallEntry, { kind: "photo" }> => e.kind === "photo").map((e) => e.photo);
+          return { label: groupKey, subLabel: computeDateSpan(photos) };
+        },
+      });
+      eng.lastBuiltWasMonth = monthMode;
+      eng.lastBuiltCount = nextCount;
+      eng.seamAnchorX = eng.layout.seamAnchorX ?? null;
+
+      if (resetCam || !eng.layout.infinite) {
+        const rest = computeRestCamera();
+        eng.cam.x = rest.x;
+        eng.cam.y = rest.y;
+        eng.cam.vx = 0;
+        eng.cam.vy = 0;
+        eng.camGoal = null;
+        eng.expandedCamGoal = null;
+      }
+      if (resetCam || wantAnimate) {
+        eng.expandedKey = null;
+        eng.expandedRel = null;
+        eng.expandedCamGoal = null;
+        eng.kbKey = null;
+        rootRef.current?.classList.remove("fw-has-expanded");
+        setExpandedPortal(null);
+      }
+
+      let flipContext: FlipContext | null = null;
+      if (wantAnimate && !isCrossMorph && prevVisibleCards.length > 0) {
+        const prevById = new Map<string, FlipContext["prevVisibleCards"]>();
+        for (const p of prevVisibleCards) {
+          const arr = prevById.get(p.itemId);
+          if (arr) arr.push(p);
+          else prevById.set(p.itemId, [p]);
+        }
+        flipContext = { prevById, prevVisibleCards, flippedCount: 0, enteredCount: 0 };
+      }
+
+      const ghostTiltTransform =
+        Math.abs(prevTilt.deg) >= 0.001 ? `rotate(${Number(prevTilt.deg).toFixed(4)}deg)` : "none";
+
+      if (wantAnimate && isCrossMorph && prevVisibleCards.length > 0) {
+        ghostLayerEl.style.transform = ghostTiltTransform;
+        const cap = Math.min(prevVisibleCards.length, 28);
+        for (let i = 0; i < cap; i++) {
+          const p = prevVisibleCards[i];
+          p.el.classList.remove("fw-expanded", "fw-kb-focus", "fw-entering", "fw-flipping");
+          p.el.classList.add("fw-ghost");
+          p.el.style.transform = `translate3d(${p.ux.toFixed(2)}px, ${p.uy.toFixed(2)}px, 0)`;
+          p.el.style.width = `${Math.max(24, p.uw).toFixed(2)}px`;
+          p.el.style.height = `${Math.max(24, p.uh).toFixed(2)}px`;
+          ghostLayerEl.appendChild(p.el);
+        }
+        for (const rec of eng.mountedCards.values()) {
+          if (rec.el.parentNode !== ghostLayerEl) rec.el.remove();
+        }
+        eng.mountedCards.clear();
+        for (const hel of eng.mountedHeaders.values()) hel.remove();
+        eng.mountedHeaders.clear();
+      } else if (wantAnimate && flipContext) {
+        for (const rec of eng.mountedCards.values()) rec.el.remove();
+        eng.mountedCards.clear();
+        for (const hel of eng.mountedHeaders.values()) hel.remove();
+        eng.mountedHeaders.clear();
+      } else if (resetCam) {
+        clearMountedNodes();
+      }
+
+      syncViewport(!wantAnimate, flipContext);
+
+      if (wantAnimate) {
+        if (isCrossMorph) {
+          if (ghostLayerEl.children.length > 0) {
+            ghostLayerEl.classList.add("fw-depth-out");
+            eng.transitionGhostTimer = window.setTimeout(() => {
+              eng.transitionGhostTimer = 0;
+              ghostLayerEl.classList.remove("fw-depth-out");
+              ghostLayerEl.innerHTML = "";
+            }, 155);
+          }
+          const targetIn = nextCount === 0 ? emptyRef.current : stageWrapEl;
+          if (targetIn) {
+            targetIn.classList.add("fw-depth-in");
+            eng.transitionDepthTimer = window.setTimeout(() => {
+              eng.transitionDepthTimer = 0;
+              stageWrapEl.classList.remove("fw-depth-in");
+              emptyRef.current?.classList.remove("fw-depth-in");
+            }, 300);
+          }
+        } else if (flipContext) {
+          let exitCount = 0;
+          ghostLayerEl.style.transform = ghostTiltTransform;
+          for (const p of flipContext.prevVisibleCards) {
+            if (p.used || exitCount >= 24) continue;
+            p.el.classList.remove("fw-expanded", "fw-kb-focus", "fw-entering", "fw-flipping");
+            p.el.classList.add("fw-ghost", "fw-exiting");
+            p.el.style.transform = `translate3d(${p.ux.toFixed(2)}px, ${p.uy.toFixed(2)}px, 0)`;
+            p.el.style.width = `${Math.max(24, p.uw).toFixed(2)}px`;
+            p.el.style.height = `${Math.max(24, p.uh).toFixed(2)}px`;
+            ghostLayerEl.appendChild(p.el);
+            exitCount++;
+          }
+          if (exitCount > 0) {
+            eng.transitionGhostTimer = window.setTimeout(() => {
+              eng.transitionGhostTimer = 0;
+              ghostLayerEl.innerHTML = "";
+            }, 195);
+          }
+          if (flipContext.enteredCount > 0) {
+            eng.transitionEnterTimer = window.setTimeout(() => {
+              eng.transitionEnterTimer = 0;
+              for (const rec of eng.mountedCards.values()) {
+                rec.el.classList.remove("fw-entering");
+                rec.el.style.removeProperty("--fw-enter-delay");
+              }
+            }, 390);
+          }
+        }
+      }
+
+      kick();
+    };
+
+    const updateItemsInPlace = (items: PublicPhotoItem[]) => {
+      const byRel = new Map(items.map((p) => [p.rel, p]));
+      for (const rec of eng.mountedCards.values()) {
+        if (rec.entry.kind === "photo") {
+          const fresh = byRel.get(rec.entry.photo.rel);
+          if (fresh && fresh !== rec.entry.photo) {
+            rec.entry = { kind: "photo", id: fresh.rel, photo: fresh };
+            renderCardRestingContent(rec.el, rec.entry);
+          }
+        }
+      }
+      // Keep layout's internal items array updated as well
+      if (eng.layout) {
+        eng.layout.items = eng.layout.items.map((e) => {
+          if (e.kind === "photo") {
+            const fresh = byRel.get(e.photo.rel);
+            return fresh ? { kind: "photo", id: fresh.rel, photo: fresh } : e;
+          }
+          return e;
+        });
+      }
+    };
+
+    const focusPhotoByRel = (rel: string): boolean => {
+      if (!eng.mounted || !eng.layout) return false;
+      // 1. Prefer the first mounted card in DOM order (matches `document.querySelector('[data-wall-card="..."]')`)
+      const firstDomEl = vpEl.querySelector<HTMLElement>(`[data-wall-card="${CSS.escape(rel)}"]`);
+      if (firstDomEl && firstDomEl.dataset.key && eng.mountedCards.has(firstDomEl.dataset.key)) {
+        expandCard(firstDomEl.dataset.key);
+        return true;
+      }
+
+      // 2. Otherwise locate its block in layout, move camera there, mount it, then expand
+      const idx = eng.layout.items.findIndex((e) => e.kind === "photo" && e.photo.rel === rel);
+      if (idx < 0) return false;
+
+      if (eng.layout.mode === "continuous") {
+        const targetBlockIdx = Math.floor(idx / CARDS_PER_BLOCK);
+        // Find (bx, by) with spiralIndex(bx, by) === targetBlockIdx
+        let foundBx = 0;
+        let foundBy = 0;
+        const maxRing = Math.ceil(Math.sqrt(targetBlockIdx + 1)) + 1;
+        outer: for (let by = -maxRing; by <= maxRing; by++) {
+          for (let bx = -maxRing; bx <= maxRing; bx++) {
+            if (spiralIndex(bx, by) === targetBlockIdx) {
+              foundBx = bx;
+              foundBy = by;
+              break outer;
+            }
+          }
+        }
+        eng.cam.x = foundBx * eng.layout.blockPxW + BLOCK_W * eng.layout.cellPx * 0.5;
+        eng.cam.y = foundBy * eng.layout.blockPxH + BLOCK_H * eng.layout.cellPx * 0.5;
+        eng.cam.vx = 0;
+        eng.cam.vy = 0;
+        eng.camGoal = null;
+        syncViewport(true);
+        const key = `c:${foundBx},${foundBy}:${idx % CARDS_PER_BLOCK}`;
+        if (eng.mountedCards.has(key)) {
+          expandCard(key);
+          return true;
+        }
+      } else if (eng.layout.mode === "grouped") {
+        const targetItem = eng.layout.items[idx];
+        const chKey = targetItem.kind === "photo" ? targetItem.photo.chapter || "未分类" : "";
+        const dist = eng.layout.districts.find((d) => d.key === chKey);
+        if (dist) {
+          eng.cam.x = dist.centerX;
+          eng.cam.y = dist.centerY;
+          eng.cam.vx = 0;
+          eng.cam.vy = 0;
+          eng.camGoal = null;
+          syncViewport(true);
+        }
+      } else {
+        const blkIdx = Math.floor(idx / CARDS_PER_BLOCK);
+        eng.cam.x = blkIdx * eng.layout.blockPxW + BLOCK_W * eng.layout.cellPx * 0.5;
+        eng.cam.y = BLOCK_H * eng.layout.cellPx * 0.5;
+        eng.cam.vx = 0;
+        eng.cam.vy = 0;
+        eng.camGoal = null;
+        syncViewport(true);
+      }
+
+      const afterEl = vpEl.querySelector<HTMLElement>(`[data-wall-card="${CSS.escape(rel)}"]`);
+      if (afterEl && afterEl.dataset.key && eng.mountedCards.has(afterEl.dataset.key)) {
+        expandCard(afterEl.dataset.key);
+        return true;
+      }
+      return false;
+    };
+
+    const handleSeamFocusClick = () => {
+      const targetKey = eng.lastFocusSig.split("|")[0];
+      const rec = targetKey ? eng.mountedCards.get(targetKey) : undefined;
+      if (!rec) return;
+      if (rec.entry.kind === "month") {
+        latestRef.current.onEnterMonthCover(rec.entry.album.ym);
+      } else if (eng.expandedKey === rec.key) {
+        latestRef.current.onOpenLightbox(rec.entry.photo.rel);
+      } else {
+        expandCard(rec.key);
+      }
+    };
+
+    engineApiRef.current = {
+      setTilt,
+      setSeamCollapsed,
+      recallSeam,
+      goHome,
+      expandCard,
+      collapseExpanded,
+      focusPhotoByRel,
+      handleSeamFocusClick,
+      rebuildLayout,
+      updateItemsInPlace,
+    };
+
+    // ---- Pointer, Wheel & Keyboard Handlers ----
+    const onSelectStart = (e: Event) => {
+      if (!isSelectableTarget(e.target)) e.preventDefault();
+    };
+
+    const onPointerDown = (e: PointerEvent) => {
+      if (!eng.mounted) return;
+      if (e.button !== 0 && e.button !== 1) return;
+      const t = e.target as HTMLElement | null;
+      if (t?.closest(".fw-dock, .fw-empty, .fw-bar, .fw-seam, .fw-seam-tab, .fw-tilt-pill")) return;
+      if (e.button === 0 && t?.closest(".dh-wall-selectable, button, a, input, textarea, select")) return;
+      if (!isEditableTarget(t)) clearWindowSelection();
+      if (e.button === 1) e.preventDefault();
+      eng.camGoal = null;
+      eng.cam.vx = 0;
+      eng.cam.vy = 0;
+      eng.drag = {
+        id: e.pointerId,
+        button: e.button,
+        startX: e.clientX,
+        startY: e.clientY,
+        lastX: e.clientX,
+        lastY: e.clientY,
+        lastT: performance.now(),
+        moved: false,
+        captured: false,
+      };
+    };
 
     const onMouseDown = (e: MouseEvent) => {
-      // Allow left (0) and middle (1) mouse drag; suppress browser middle-click auto-scroll icon!
-      if (e.button !== 0 && e.button !== 1) return;
-      const target = e.target as HTMLElement | null;
-      if (e.button === 0 && target?.closest(".dh-wall-selectable, input, textarea, select, button, a, [data-wall-hud]")) {
-        return;
+      if (eng.mounted && e.button === 1 && !(e.target as HTMLElement | null)?.closest(".fw-dock")) {
+        e.preventDefault();
       }
-      if (e.button === 1) e.preventDefault();
-
-      const c = cam.current;
-      c.dragging = true;
-      c.moved = false;
-      c.startX = c.lastX = e.clientX;
-      c.startY = c.lastY = e.clientY;
-      c.lastT = performance.now();
-      c.vx = 0;
-      c.vy = 0;
-      setIsDragging(true);
-    };
-
-    const onMouseMove = (e: MouseEvent) => {
-      const c = cam.current;
-      if (!c.dragging) return;
-      const dx = e.clientX - c.lastX;
-      const dy = e.clientY - c.lastY;
-      if (!c.moved && Math.hypot(e.clientX - c.startX, e.clientY - c.startY) > 6) {
-        c.moved = true;
-      }
-      const now = performance.now();
-      const dt = Math.max(1, now - c.lastT);
-      c.lastX = e.clientX;
-      c.lastY = e.clientY;
-      c.lastT = now;
-
-      // Rubber-band edge resistance when dragging past world bounds
-      const b = getBounds(c.tScale);
-      const rx = c.tx + dx < b.minX || c.tx + dx > b.maxX ? dx * 0.32 : dx;
-      const ry = c.ty + dy < b.minY || c.ty + dy > b.maxY ? dy * 0.32 : dy;
-      c.tx += rx;
-      c.ty += ry;
-      c.vx = rx / dt;
-      c.vy = ry / dt;
-    };
-
-    const onMouseUp = () => {
-      if (!cam.current.dragging) return;
-      cam.current.dragging = false;
-      setIsDragging(false);
     };
 
     const onAuxClick = (e: MouseEvent) => {
-      if (e.button === 1) e.preventDefault();
+      if (eng.mounted && e.button === 1) e.preventDefault();
+    };
+
+    const onPointerMove = (e: PointerEvent) => {
+      const drag = eng.drag;
+      if (!drag || e.pointerId !== drag.id) return;
+      const dxTotal = e.clientX - drag.startX;
+      const dyTotal = e.clientY - drag.startY;
+      if (!drag.moved) {
+        if (Math.hypot(dxTotal, dyTotal) < DRAG_THRESHOLD) return;
+        drag.moved = true;
+        clearWindowSelection();
+        vpEl.classList.add("fw-dragging");
+        if (!drag.captured) {
+          try {
+            vpEl.setPointerCapture(e.pointerId);
+            drag.captured = true;
+          } catch {
+            // ignore
+          }
+        }
+      }
+      const rawDx = e.clientX - drag.lastX;
+      const rawDy = e.clientY - drag.lastY;
+      const wDelta = rotateScreenDelta(rawDx, rawDy, eng.tiltDeg);
+      const now = performance.now();
+      const dt = Math.max(4, now - drag.lastT);
+      let scale = 1;
+      if (eng.layout && eng.layout.bounds) {
+        const cl = clampCamera(eng.cam, eng.layout.bounds, eng.vw, eng.vh, getClampOpts());
+        if (cl.clampedX || cl.clampedY) scale = 0.35;
+      }
+      eng.cam.x -= wDelta.x * scale;
+      eng.cam.y -= wDelta.y * scale;
+      const ivx = (-wDelta.x * scale) / dt;
+      const ivy = (-wDelta.y * scale) / dt;
+      eng.cam.vx = eng.cam.vx * 0.65 + ivx * 0.35;
+      eng.cam.vy = eng.cam.vy * 0.65 + ivy * 0.35;
+      drag.lastX = e.clientX;
+      drag.lastY = e.clientY;
+      drag.lastT = now;
+      syncViewport(false);
+    };
+
+    const endDrag = (e: PointerEvent) => {
+      const drag = eng.drag;
+      if (!drag || e.pointerId !== drag.id) return;
+      const wasMoved = drag.moved;
+      if (drag.captured) {
+        try {
+          vpEl.releasePointerCapture(drag.id);
+        } catch {
+          // ignore
+        }
+      }
+      eng.drag = null;
+      vpEl.classList.remove("fw-dragging");
+      if (wasMoved) {
+        clearWindowSelection();
+        eng.suppressClickUntil = performance.now() + 180;
+        if (reducedRef.current) {
+          eng.cam.vx = 0;
+          eng.cam.vy = 0;
+        } else {
+          kick();
+        }
+      }
     };
 
     const onWheel = (e: WheelEvent) => {
-      const target = e.target as HTMLElement | null;
-      // Allow scrolling inside expanded narrative/edit box if it actually overflows
-      const scrollable = target?.closest("[data-wall-scroll]") as HTMLElement | null;
-      if (scrollable && scrollable.scrollHeight > scrollable.clientHeight + 2) {
+      if (!eng.mounted) return;
+      const t = e.target as HTMLElement | null;
+      if (t?.closest(".fw-dock, .fw-tilt-pill, .fw-seam")) return;
+      if (document.querySelector("[data-gallery-lightbox], [data-similar-panel], [data-gallery-search-panel]")) return;
+      // Allow native scrolling inside expanded narrative / edit pane when it overflows
+      const scrollable = t?.closest<HTMLElement>("[data-wall-scroll]");
+      if (scrollable && scrollable.scrollHeight > scrollable.clientHeight + 2) return;
+
+      e.preventDefault();
+      eng.camGoal = null;
+      const mult = e.deltaMode === 1 ? 28 : e.deltaMode === 2 ? eng.vh * 0.8 : 1;
+      const rawDx = (e.deltaX || 0) * mult;
+      const rawDy = (e.deltaY || 0) * mult;
+      const wDelta = rotateScreenDelta(rawDx, rawDy, eng.tiltDeg);
+      let scale = 1;
+      if (eng.layout && eng.layout.bounds) {
+        const cl = clampCamera(eng.cam, eng.layout.bounds, eng.vw, eng.vh, getClampOpts());
+        if (cl.clampedX || cl.clampedY) scale = 0.4;
+      }
+      eng.cam.x += wDelta.x * scale;
+      eng.cam.y += wDelta.y * scale;
+      if (!reducedRef.current) {
+        eng.cam.vx = clamp(eng.cam.vx * 0.5 + wDelta.x * scale * 0.012, -2.5, 2.5);
+        eng.cam.vy = clamp(eng.cam.vy * 0.5 + wDelta.y * scale * 0.012, -2.5, 2.5);
+      }
+      syncViewport(false);
+      kick();
+    };
+
+    const onStageClick = (e: MouseEvent) => {
+      if (!eng.mounted) return;
+      if (performance.now() < eng.suppressClickUntil) return;
+      const t = e.target as HTMLElement | null;
+      if (t?.closest(".fw-dock, .fw-seam, .fw-seam-tab, .fw-tilt-pill, .fw-empty")) return;
+      if (t?.closest(".fw-bar, .fw-exp-narrative, a, button, input, textarea, select")) return;
+
+      const cardEl = t?.closest<HTMLElement>(".fw-card");
+      if (!cardEl) {
+        collapseExpanded();
         return;
       }
-      e.preventDefault();
-      const c = cam.current;
-      c.vx = 0;
-      c.vy = 0;
+      const key = cardEl.dataset.key;
+      if (!key) return;
+      const rec = eng.mountedCards.get(key);
+      if (!rec) return;
+      if (rec.entry.kind === "month") {
+        latestRef.current.onEnterMonthCover(rec.entry.album.ym);
+        return;
+      }
+      if (eng.expandedKey === key) return;
+      expandCard(key);
+    };
 
-      if (e.ctrlKey || e.metaKey) {
-        const rect = vp.getBoundingClientRect();
-        const px = e.clientX - rect.left;
-        const py = e.clientY - rect.top;
-        const factor = Math.exp(-e.deltaY * 0.004);
-        const nextScale = Math.max(0.25, Math.min(1.15, c.tScale * factor));
-        const ratio = nextScale / c.tScale;
-        c.tx = px - (px - c.tx) * ratio;
-        c.ty = py - (py - c.ty) * ratio;
-        c.tScale = nextScale;
-        setOverview(nextScale <= 0.45);
-      } else {
-        const cl = clampTarget(c.tx - e.deltaX, c.ty - e.deltaY, c.tScale);
-        c.tx = cl.x;
-        c.ty = cl.y;
+    const findDirectionalNeighbor = (dir: "left" | "right" | "up" | "down"): CardRecord | null => {
+      const list = [...eng.mountedCards.values()];
+      if (!list.length) return null;
+      const cur = eng.kbKey ? eng.mountedCards.get(eng.kbKey) : null;
+      if (!cur) {
+        let best: CardRecord | null = null;
+        let bestD = Infinity;
+        for (const r of list) {
+          const d = Math.hypot(r.tx + r.tw * 0.5 - eng.cam.x, r.ty + r.th * 0.5 - eng.cam.y);
+          if (d < bestD) {
+            bestD = d;
+            best = r;
+          }
+        }
+        return best;
+      }
+      const cx = cur.tx + cur.tw * 0.5;
+      const cy = cur.ty + cur.th * 0.5;
+      const sVx = dir === "left" ? -1 : dir === "right" ? 1 : 0;
+      const sVy = dir === "up" ? -1 : dir === "down" ? 1 : 0;
+      const wv = rotateScreenDelta(sVx, sVy, eng.tiltDeg);
+      let best: CardRecord | null = null;
+      let bestScore = Infinity;
+      for (const r of list) {
+        if (r.key === cur.key) continue;
+        const dx = r.tx + r.tw * 0.5 - cx;
+        const dy = r.ty + r.th * 0.5 - cy;
+        const along = dx * wv.x + dy * wv.y;
+        if (along <= 16) continue;
+        const perp = Math.abs(dx * wv.y - dy * wv.x);
+        const score = along + perp * 2.2;
+        if (score < bestScore) {
+          bestScore = score;
+          best = r;
+        }
+      }
+      return best || cur;
+    };
+
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (!eng.mounted) return;
+      if (document.querySelector("[data-gallery-lightbox], [data-similar-panel], [data-gallery-search-panel]")) return;
+      if (e.altKey || e.metaKey || e.ctrlKey) return;
+      const t = e.target as HTMLElement | null;
+      if (t?.closest('input, textarea, select, [contenteditable=""], [contenteditable="true"]')) return;
+
+      if (e.key === "Escape") {
+        if (eng.expandedKey) {
+          e.preventDefault();
+          collapseExpanded();
+        }
+        return;
+      }
+      if (e.key === "0") {
+        e.preventDefault();
+        goHome();
+        return;
+      }
+      if (e.key === "ArrowLeft" || e.key === "ArrowRight" || e.key === "ArrowUp" || e.key === "ArrowDown") {
+        e.preventDefault();
+        const dir =
+          e.key === "ArrowLeft" ? "left" : e.key === "ArrowRight" ? "right" : e.key === "ArrowUp" ? "up" : "down";
+        const next = findDirectionalNeighbor(dir);
+        if (!next) return;
+        eng.kbKey = next.key;
+        syncViewport(false);
+        if (eng.expandedKey && eng.expandedKey !== next.key && next.entry.kind === "photo") {
+          expandCard(next.key);
+        } else {
+          const targetX = next.tx + next.tw * 0.5;
+          const targetY = next.ty + next.th * 0.5;
+          if (reducedRef.current) {
+            eng.cam.x = targetX;
+            eng.cam.y = targetY;
+            syncViewport(true);
+          } else {
+            eng.camGoal = { x: targetX, y: targetY };
+            kick();
+          }
+        }
+        return;
+      }
+      if (e.key === "Enter") {
+        if (t && t !== document.body && t !== vpEl && !t.closest(".fw-card")) return;
+        e.preventDefault();
+        if (eng.expandedKey) {
+          const rec = eng.mountedCards.get(eng.expandedKey);
+          if (rec && rec.entry.kind === "photo") {
+            latestRef.current.onOpenLightbox(rec.entry.photo.rel);
+          }
+          return;
+        }
+        const target = (eng.kbKey && eng.mountedCards.get(eng.kbKey)) || findDirectionalNeighbor("right");
+        if (!target) return;
+        if (target.entry.kind === "month") {
+          latestRef.current.onEnterMonthCover(target.entry.album.ym);
+        } else {
+          expandCard(target.key);
+        }
       }
     };
 
-    vp.addEventListener("mousedown", onMouseDown);
-    vp.addEventListener("auxclick", onAuxClick);
-    vp.addEventListener("wheel", onWheel, { passive: false });
-    window.addEventListener("mousemove", onMouseMove);
-    window.addEventListener("mouseup", onMouseUp);
-    return () => {
-      vp.removeEventListener("mousedown", onMouseDown);
-      vp.removeEventListener("auxclick", onAuxClick);
-      vp.removeEventListener("wheel", onWheel);
-      window.removeEventListener("mousemove", onMouseMove);
-      window.removeEventListener("mouseup", onMouseUp);
+    const onResize = () => {
+      if (!eng.mounted) return;
+      syncAllThumbs(true);
+      const r = vpEl.getBoundingClientRect();
+      if (r.width < 80 || r.height < 80) return;
+      const nextCell = computeCellPx(r.width, r.height);
+      eng.vw = r.width;
+      eng.vh = r.height;
+      refreshSafeInsets();
+      if (Math.abs(nextCell - eng.cellPx) >= 4) {
+        rebuildLayout(false, { animate: false });
+      } else {
+        syncViewport(true);
+      }
+      if (eng.expandedKey) {
+        const rec = eng.mountedCards.get(eng.expandedKey);
+        if (rec) bringCardIntoSafeArea(rec);
+      }
     };
-  }, [isMobile, getBounds, clampTarget]);
 
-  // ---- Mobile (<=640px): Vertical Chaptered Editorial Collage + Bottom Drawer ----
+    vpEl.addEventListener("selectstart", onSelectStart);
+    vpEl.addEventListener("pointerdown", onPointerDown);
+    vpEl.addEventListener("mousedown", onMouseDown);
+    vpEl.addEventListener("auxclick", onAuxClick);
+    vpEl.addEventListener("pointermove", onPointerMove);
+    vpEl.addEventListener("pointerup", endDrag);
+    vpEl.addEventListener("pointercancel", endDrag);
+    vpEl.addEventListener("wheel", onWheel, { passive: false });
+    vpEl.addEventListener("click", onStageClick);
+    document.addEventListener("keydown", onKeyDown);
+    window.addEventListener("resize", onResize, { passive: true });
+    const resizeObs = typeof ResizeObserver === "function" ? new ResizeObserver(onResize) : null;
+    resizeObs?.observe(vpEl);
+
+    // Expose read-only diagnostic hook for E2E verification
+    (window as unknown as Record<string, unknown>).__dhFoliaWallDebug = () => {
+      const { grouping: g, selectedMonth: m, sortOrder: s, activeEntries: entries } = latestRef.current;
+      return {
+        mounted: eng.mounted,
+        grouping: g,
+        selectedMonth: m,
+        sortOrder: s,
+        layoutMode: eng.layout?.mode ?? null,
+        infinite: Boolean(eng.layout?.infinite),
+        itemCount: entries.length,
+        mountedCards: eng.mountedCards.size,
+        expandedKey: eng.expandedKey,
+        expandedRel: eng.expandedRel,
+        cellPx: eng.cellPx,
+        blockPxW: eng.layout?.blockPxW ?? 0,
+        blockPxH: eng.layout?.blockPxH ?? 0,
+        tiltDeg: Math.round(eng.tiltDeg * 100) / 100,
+        tiltTargetDeg: eng.tiltTargetDeg,
+        seam: { ...eng.lastSeamState },
+        camera: { x: Math.round(eng.cam.x), y: Math.round(eng.cam.y) },
+        safeInsets: { ...eng.cachedSafeInsets },
+      };
+    };
+
+    // Initial build
+    eng.lastStructuralSig = "";
+    rebuildLayout(true, { animate: false });
+    requestAnimationFrame(() => {
+      if (eng.mounted) {
+        onResize();
+        syncAllThumbs(true);
+      }
+    });
+
+    return () => {
+      eng.mounted = false;
+      engineApiRef.current = null;
+      if (eng.rafId) {
+        cancelAnimationFrame(eng.rafId);
+        eng.rafId = 0;
+      }
+      vpEl.removeEventListener("selectstart", onSelectStart);
+      vpEl.removeEventListener("pointerdown", onPointerDown);
+      vpEl.removeEventListener("mousedown", onMouseDown);
+      vpEl.removeEventListener("auxclick", onAuxClick);
+      vpEl.removeEventListener("pointermove", onPointerMove);
+      vpEl.removeEventListener("pointerup", endDrag);
+      vpEl.removeEventListener("pointercancel", endDrag);
+      vpEl.removeEventListener("wheel", onWheel);
+      vpEl.removeEventListener("click", onStageClick);
+      document.removeEventListener("keydown", onKeyDown);
+      window.removeEventListener("resize", onResize);
+      resizeObs?.disconnect();
+      clearMountedNodes();
+      delete (window as unknown as Record<string, unknown>).__dhFoliaWallDebug;
+    };
+  }, [isMobile, syncAllThumbs]);
+
+  // Trigger animated FLIP/depth rebuild ONLY when structural signature changes (layout/filter/sort/gallery changed)
+  useEffect(() => {
+    if (isMobile) return;
+    const eng = engineRef.current;
+    if (!eng.mounted || !engineApiRef.current) return;
+    if (eng.lastStructuralSig === "") {
+      eng.lastStructuralSig = structuralSig;
+      return;
+    }
+    if (eng.lastStructuralSig !== structuralSig) {
+      eng.lastStructuralSig = structuralSig;
+      engineApiRef.current.rebuildLayout(true, { animate: true });
+    }
+  }, [isMobile, structuralSig]);
+
+  // Live metadata updates (in-place admin edit / AI caption) WITHOUT resetting camera or collapsing expanded card!
+  useEffect(() => {
+    if (isMobile) return;
+    engineApiRef.current?.updateItemsInPlace(gallery.items);
+  }, [isMobile, gallery.items]);
+
+  // External focusRequest (e.g. clicking a hit inside SimilarPanel)
+  const lastFocusSeqRef = useRef(0);
+  const pendingFocusRelRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (!focusRequest || focusRequest.seq <= lastFocusSeqRef.current) return;
+    if (!photoByRel.has(focusRequest.rel)) return;
+    lastFocusSeqRef.current = focusRequest.seq;
+
+    // If current month filter or monthly cover mode hides target photo, clear/switch first
+    const targetPhoto = photoByRel.get(focusRequest.rel)!;
+    const needsClearMonth = Boolean(selectedMonth && getPhotoMonthKey(targetPhoto) !== selectedMonth);
+    const needsExitMonthMode = grouping === "months";
+
+    if (needsClearMonth) {
+      handleSelectMonth("");
+    }
+    if (needsExitMonthMode) {
+      setGrouping("continuous");
+    }
+
+    if (isMobile) {
+      setMobileExpandedRel(focusRequest.rel);
+      return;
+    }
+
+    if (needsClearMonth || needsExitMonthMode) {
+      pendingFocusRelRef.current = focusRequest.rel;
+    } else {
+      engineApiRef.current?.focusPhotoByRel(focusRequest.rel);
+    }
+  }, [focusRequest, photoByRel, selectedMonth, grouping, isMobile, handleSelectMonth]);
+
+  // Fulfill deferred focusRequest after month filter/mode state settles and layout rebuilds
+  useEffect(() => {
+    const rel = pendingFocusRelRef.current;
+    if (!rel || isMobile) return;
+    if (grouping === "months") return;
+    const targetPhoto = photoByRel.get(rel);
+    if (!targetPhoto) {
+      pendingFocusRelRef.current = null;
+      return;
+    }
+    if (selectedMonth && getPhotoMonthKey(targetPhoto) !== selectedMonth) return;
+    pendingFocusRelRef.current = null;
+    requestAnimationFrame(() => {
+      engineApiRef.current?.focusPhotoByRel(rel);
+    });
+  }, [grouping, selectedMonth, structuralSig, isMobile, photoByRel]);
+
+  // ---- Mobile (<= 760px): 2-Column Staggered Vertical Stream + Bottom Drawer ----
   if (isMobile) {
-    const activeItem = expandedRel ? gallery.items.find((i) => i.rel === expandedRel) ?? null : null;
+    const activeMobileItem = mobileExpandedRel ? photoByRel.get(mobileExpandedRel) ?? null : null;
+    const groupedChapters =
+      grouping === "grouped"
+        ? Array.from(
+            filteredPhotos.reduce((acc, p) => {
+              const ch = p.chapter || "未分类";
+              const arr = acc.get(ch);
+              if (arr) arr.push(p);
+              else acc.set(ch, [p]);
+              return acc;
+            }, new Map<string, PublicPhotoItem[]>()),
+          )
+        : [];
+
     return (
-      <div data-spatial-wall="mobile" className="min-h-dvh px-3.5 pt-24 pb-16">
-        {world.districts.length > 1 && (
-          <div className="mb-5 flex gap-1.5 overflow-x-auto pb-1">
-            {world.districts.map((d, i) => (
-              <a
-                key={d.id}
-                href={`#wall-m-${i}`}
-                onClick={(e) => {
-                  e.preventDefault();
-                  document.getElementById(`wall-m-${i}`)?.scrollIntoView({ behavior: reducedMotion ? "auto" : "smooth" });
-                }}
-                className="shrink-0 rounded-full border px-3 py-1 text-xs font-medium"
-                style={{
-                  background: "var(--gal-surface)",
-                  borderColor: "var(--gal-border)",
-                  color: "var(--gal-ink-2)",
-                }}
-              >
-                {String(i + 1).padStart(2, "0")} · {d.title}
-              </a>
-            ))}
+      <div ref={rootRef} data-spatial-wall="mobile" className="fw-root fw-mobile">
+        <div className="fw-mobile-wrap">
+          {/* Compact Layout Switcher + Scrollable Month Filter Capsules */}
+          <div className="fw-mobile-bar" role="region" aria-label="拼接墙排布与月份筛选">
+            <div className="fw-mobile-bar-row">
+              <div className="fw-seg" role="radiogroup" aria-label="排布方式">
+                <button
+                  type="button"
+                  role="radio"
+                  data-fw-mode="continuous"
+                  aria-checked={grouping === "continuous"}
+                  onClick={() => handleSetGrouping("continuous")}
+                >
+                  按时间
+                </button>
+                <button
+                  type="button"
+                  role="radio"
+                  data-fw-mode="months"
+                  aria-checked={grouping === "months"}
+                  onClick={() => handleSetGrouping("months")}
+                >
+                  按月份
+                </button>
+                <button
+                  type="button"
+                  role="radio"
+                  data-fw-mode="grouped"
+                  aria-checked={grouping === "grouped"}
+                  onClick={() => handleSetGrouping("grouped")}
+                >
+                  按章节
+                </button>
+              </div>
+              {selectedMonth && (
+                <button
+                  type="button"
+                  data-wall-clear-month
+                  onClick={() => handleSelectMonth("")}
+                  className="fw-reset-btn"
+                  style={{ padding: "6px 10px", fontSize: "11px" }}
+                >
+                  全部 ×
+                </button>
+              )}
+            </div>
+
+            {monthAlbums.length > 0 && (
+              <div className="fw-months" role="group" aria-label="按月筛选">
+                <button
+                  type="button"
+                  data-month-pill=""
+                  aria-pressed={selectedMonth === ""}
+                  onClick={() => handleSelectMonth("")}
+                >
+                  全部
+                  <span className="fw-mcnt">{gallery.items.length}</span>
+                </button>
+                {monthAlbums.map((m) => (
+                  <button
+                    key={m.ym}
+                    type="button"
+                    data-month-pill={m.ym}
+                    aria-pressed={selectedMonth === m.ym}
+                    onClick={() => handleToggleMonthPill(m.ym)}
+                  >
+                    {m.shortLabel}
+                    <span className="fw-mcnt">{m.count}</span>
+                  </button>
+                ))}
+              </div>
+            )}
           </div>
-        )}
 
-        <div className="space-y-10">
-          {world.districts.map((d, idx) => (
-            <section key={d.id} id={`wall-m-${idx}`} data-wall-district={d.title} className="space-y-3">
-              <header className="flex items-baseline justify-between gap-2 border-b pb-2" style={{ borderColor: "var(--gal-border)" }}>
-                <div className="min-w-0">
-                  <span className="dh-gal-mono text-[11px] tracking-wider" style={{ color: "var(--gal-accent)" }}>
-                    CHAPTER {String(idx + 1).padStart(2, "0")}
-                  </span>
-                  <h2 className="dh-gal-serif truncate text-xl font-medium">{d.title}</h2>
-                </div>
-                <span className="dh-gal-mono shrink-0 text-[11px]" style={{ color: "var(--gal-ink-3)" }}>
-                  {d.items.length} 张{d.dateSpan ? ` · ${d.dateSpan}` : ""}
+          {/* 2-Column Staggered Collage Stream */}
+          <div className="fw-mgrid">
+            {activeEntries.length === 0 ? (
+              <div className="fw-mempty">
+                <span>
+                  {selectedMonth
+                    ? `「${formatMonthMeta(selectedMonth).label}」下暂无匹配照片。`
+                    : "暂无可展示的照片。"}
                 </span>
-              </header>
-
-              <div className="grid grid-cols-2 gap-2.5">
-                {d.items.map((item, i) => {
-                  const wide = item.featured || i % 5 === 0;
-                  const smSrc = withGalleryImgAuth(item.thumb_sm_url, {
-                    guestToken,
-                    needsAdminAuth: needsAdminAuth || item.hidden,
-                  });
-                  return (
-                    <button
-                      key={item.rel}
-                      type="button"
-                      data-wall-card={item.rel}
-                      onClick={() => setExpandedRel(item.rel)}
-                      className={`group relative overflow-hidden rounded-xl border text-left ${wide ? "col-span-2 aspect-[16/10]" : "aspect-[4/5]"}`}
-                      style={{
-                        background: item.dominant_color ?? "var(--gal-surface-2)",
-                        borderColor: "var(--gal-border)",
-                      }}
-                    >
+                {selectedMonth && (
+                  <button
+                    type="button"
+                    data-wall-clear-month
+                    className="fw-reset-btn"
+                    onClick={() => handleSelectMonth("")}
+                  >
+                    清空月份筛选
+                  </button>
+                )}
+              </div>
+            ) : grouping === "months" ? (
+              monthAlbums.map((album, idx) => {
+                const smSrc = withGalleryImgAuth(album.coverItem.thumb_sm_url, {
+                  guestToken,
+                  needsAdminAuth: needsAdminAuth || album.coverItem.hidden,
+                });
+                const wide = idx === 0;
+                return (
+                  <button
+                    key={album.ym}
+                    type="button"
+                    data-month-card={album.ym}
+                    onClick={() => handleEnterMonthCover(album.ym)}
+                    className={`fw-mcard fw-date-mcard${wide ? " fw-mcard-wide" : ""}`}
+                  >
+                    <div className="fw-mmedia">
+                      <img src={smSrc} alt={album.label} loading="lazy" decoding="async" className="fw-mposter" />
+                      <div className="fw-date-badges">
+                        <span className="fw-date-issue">{album.label}</span>
+                        <span className="fw-date-count">{album.count} 帧</span>
+                      </div>
+                    </div>
+                    <div className="fw-mmeta">
+                      <span className="fw-mdate">{album.dateSpan || album.shortLabel}</span>
+                      <strong className="fw-mtitle">{album.subtitle || album.label}</strong>
+                      <span className="fw-date-mcta">查看当月拼接墙 →</span>
+                    </div>
+                  </button>
+                );
+              })
+            ) : grouping === "grouped" ? (
+              groupedChapters.map(([chTitle, chPhotos], chIdx) => (
+                <MobileChapterSection
+                  key={chTitle}
+                  index={chIdx}
+                  title={chTitle}
+                  photos={chPhotos}
+                  guestToken={guestToken}
+                  needsAdminAuth={needsAdminAuth}
+                  onSelect={(rel) => setMobileExpandedRel(rel)}
+                />
+              ))
+            ) : (
+              filteredPhotos.map((item, idx) => {
+                const wide = item.featured || (idx > 0 && idx % 7 === 0);
+                const smSrc = withGalleryImgAuth(item.thumb_sm_url, {
+                  guestToken,
+                  needsAdminAuth: needsAdminAuth || item.hidden,
+                });
+                return (
+                  <button
+                    key={item.rel}
+                    type="button"
+                    data-wall-card={item.rel}
+                    onClick={() => setMobileExpandedRel(item.rel)}
+                    className={`fw-mcard${wide ? " fw-mcard-wide" : ""}`}
+                  >
+                    <div className="fw-mmedia" style={{ background: item.dominant_color ?? "var(--fw-bg-alt)" }}>
                       <img
                         src={smSrc}
                         alt={photoDisplayTitle(item)}
                         loading="lazy"
-                        className="size-full object-cover"
+                        decoding="async"
+                        className="fw-mposter"
                       />
-                      <div className="pointer-events-none absolute inset-x-0 bottom-0 bg-gradient-to-t from-black/70 via-black/25 to-transparent px-3 pt-8 pb-2.5 text-white">
-                        <p className="truncate text-[13px] font-medium">{photoDisplayTitle(item)}</p>
-                        {item.location_label && (
-                          <p className="truncate text-[11px] text-white/75">{item.location_label}</p>
-                        )}
-                      </div>
-                      {item.hidden && (
-                        <span className="absolute top-2 left-2 rounded-full bg-black/70 px-2 py-0.5 text-[10px] text-white">
-                          已隐藏
-                        </span>
+                      {(item.featured || item.hidden) && (
+                        <div className="fw-card-badges">
+                          {item.featured && (
+                            <span className="fw-badge-star" title="精选作品">
+                              ★
+                            </span>
+                          )}
+                          {item.hidden && <span className="fw-badge-hidden">已隐藏</span>}
+                        </div>
                       )}
-                    </button>
-                  );
-                })}
-              </div>
-            </section>
-          ))}
+                    </div>
+                    <div className="fw-mmeta">
+                      <strong className="fw-mtitle">{photoDisplayTitle(item)}</strong>
+                      <span className="fw-mdate">
+                        {[formatTakenDate(item.taken_at ?? item.modified_unix), item.location_label]
+                          .filter(Boolean)
+                          .join(" · ") || item.chapter}
+                      </span>
+                    </div>
+                  </button>
+                );
+              })
+            )}
+          </div>
         </div>
 
         {/* Mobile Bottom Narrative Drawer */}
-        {activeItem && (
+        {activeMobileItem && (
           <div
             role="dialog"
             aria-modal="true"
-            aria-label={photoDisplayTitle(activeItem)}
+            aria-label={photoDisplayTitle(activeMobileItem)}
             data-wall-mobile-drawer
             className="fixed inset-0 z-[70] flex flex-col justify-end bg-black/55 backdrop-blur-xs"
-            onClick={() => (setExpandedRel(null), setInlineEditRel(null))}
+            onClick={() => (setMobileExpandedRel(null), setInlineEditRel(null))}
           >
             <div
               className="max-h-[86dvh] overflow-y-auto rounded-t-3xl border-t p-4 pb-8"
@@ -943,39 +2532,43 @@ export function SpatialWall({
               }}
               onClick={(e) => e.stopPropagation()}
             >
-              <div className="mx-auto mb-3 h-1 w-10 rounded-full" style={{ background: "var(--gal-border-strong)" }} />
+              <div
+                className="mx-auto mb-3 h-1 w-10 rounded-full"
+                style={{ background: "var(--gal-border-strong)" }}
+              />
               <div className="relative mb-3.5 overflow-hidden rounded-2xl bg-black/10">
                 <img
-                  src={withGalleryImgAuth(activeItem.thumb_lg_url, {
+                  src={withGalleryImgAuth(activeMobileItem.thumb_lg_url, {
                     guestToken,
-                    needsAdminAuth: needsAdminAuth || activeItem.hidden,
+                    needsAdminAuth: needsAdminAuth || activeMobileItem.hidden,
                   })}
-                  alt={photoDisplayTitle(activeItem)}
+                  alt={photoDisplayTitle(activeMobileItem)}
                   className="max-h-[42dvh] w-full object-contain"
                 />
                 <button
                   type="button"
                   aria-label="关闭抽屉"
-                  onClick={() => (setExpandedRel(null), setInlineEditRel(null))}
+                  onClick={() => (setMobileExpandedRel(null), setInlineEditRel(null))}
                   className="absolute top-2.5 right-2.5 inline-flex size-8 items-center justify-center rounded-full bg-black/55 text-white"
                 >
                   <X className="size-4" />
                 </button>
               </div>
 
-              <ExpandedNarrativeBody
+              <MobileNarrativeBody
                 gallery={gallery}
-                item={activeItem}
+                item={activeMobileItem}
                 guestToken={guestToken}
-                needsAdminAuth={needsAdminAuth || activeItem.hidden}
-                editOpen={gallery.can_edit && (editMode || inlineEditRel === activeItem.rel)}
-                onToggleEdit={() => setInlineEditRel((cur) => (cur === activeItem.rel ? null : activeItem.rel))}
-                onOpenInDeck={() => onOpenInDeck(activeItem.rel)}
-                onOpenLightbox={() => onOpenLightbox(activeItem.rel)}
-                onFindSimilar={onFindSimilar ? () => onFindSimilar(activeItem) : undefined}
+                needsAdminAuth={needsAdminAuth || activeMobileItem.hidden}
+                editOpen={gallery.can_edit && (editMode || inlineEditRel === activeMobileItem.rel)}
+                onToggleEdit={() =>
+                  setInlineEditRel((cur) => (cur === activeMobileItem.rel ? null : activeMobileItem.rel))
+                }
+                onOpenInDeck={() => onOpenInDeck(activeMobileItem.rel)}
+                onOpenLightbox={() => onOpenLightbox(activeMobileItem.rel)}
+                onFindSimilar={onFindSimilar ? () => onFindSimilar(activeMobileItem) : undefined}
                 onSearchTag={onSearchTag}
                 onPhotoUpdated={onPhotoUpdated}
-                compact
               />
             </div>
           </div>
@@ -984,316 +2577,394 @@ export function SpatialWall({
     );
   }
 
-  // ---- Desktop 2D Spatial Roaming Wall ----
+  // ---- Desktop Folia 2D Infinite Splicing Wall ----
+  const expandedItem = expandedPortal ? photoByRel.get(expandedPortal.rel) ?? null : null;
+
   return (
     <div
-      ref={viewportRef}
+      ref={rootRef}
       data-spatial-wall="desktop"
-      data-dragging={isDragging ? "true" : "false"}
-      data-overview={overview ? "true" : "false"}
-      className="dh-wall-viewport"
-      onClick={() => {
-        if (!cam.current.moved && expandedRel) {
-          setExpandedRel(null);
-          setInlineEditRel(null);
-        }
-      }}
+      data-grouping={grouping}
+      data-tilt={String(tiltTarget)}
+      data-month-filter={selectedMonth}
+      className={`fw-root${Math.abs(tiltTarget) >= 0.01 ? " fw-tilted" : ""}`}
     >
-      {/* 2D Roaming World */}
-      <div ref={worldElRef} className="dh-wall-world" style={{ width: world.width, height: world.height }}>
-        {world.districts.map((dist) => {
-          // 2D Viewport Culling at district level
-          const distVisible =
-            dist.x + dist.w >= cullRect.minX &&
-            dist.x <= cullRect.maxX &&
-            dist.y + dist.h >= cullRect.minY &&
-            dist.y <= cullRect.maxY;
+      {/* Interactive 2D Viewport */}
+      <div
+        ref={vpRef}
+        className="fw-vp"
+        tabIndex={0}
+        role="region"
+        aria-label="摄影作品无限漫游拼接墙，支持左键或中键拖拽、滚轮平移、方向键导航"
+      >
+        {/* Ghost layer for FLIP exit & cross-morphology depth transitions */}
+        <div ref={ghostLayerRef} className="fw-ghost-layer" aria-hidden="true" />
 
-          const hasExpanded = expandedRel !== null && dist.items.some((i) => i.rel === expandedRel);
-          const layoutMap = hasExpanded && expandedRel ? computeYieldedTiles(dist, expandedRel) : null;
+        {/* Twin world halves separated by the 132px middle seam pillar */}
+        <div ref={stageWrapRef} className="fw-stage-wrap">
+          {/* Right world first in DOM order so block (0,0) center-screen cards appear first */}
+          <div ref={worldRightRef} className="fw-world fw-world-right">
+            <div ref={headersRightRef} className="fw-headers" />
+            <div ref={cardsRightRef} className="fw-cards" />
+          </div>
+          <div ref={worldLeftRef} className="fw-world fw-world-left">
+            <div ref={headersLeftRef} className="fw-headers" />
+            <div ref={cardsLeftRef} className="fw-cards" />
+          </div>
+        </div>
 
-          return (
-            <section
-              key={dist.id}
-              data-wall-district={dist.title}
-              data-district-locked-w={dist.w}
-              data-district-locked-h={dist.h}
-              className="dh-wall-district"
-              style={{
-                left: dist.x,
-                top: dist.y,
-                width: dist.w,
-                height: dist.h,
-                padding: DIST_PAD,
-              }}
-              onClick={(e) => {
-                if (overview && !cam.current.moved) {
-                  e.stopPropagation();
-                  flyToDistrict(dist.index);
-                }
-              }}
-            >
-              {/* Chapter Street Placard */}
-              <header
-                className="flex items-end justify-between gap-4 pb-3"
-                style={{ height: DIST_HEADER_H }}
-              >
-                <div className="min-w-0">
-                  <div className="flex items-center gap-2">
-                    <span className="dh-gal-mono text-[11px] font-medium tracking-[0.14em]" style={{ color: "var(--gal-accent)" }}>
-                      {String(dist.index + 1).padStart(2, "0")}
-                    </span>
-                    <span className="h-px w-6" style={{ background: "var(--gal-border-strong)" }} />
-                    {dist.dateSpan && (
-                      <span className="dh-gal-mono text-[11px]" style={{ color: "var(--gal-ink-3)" }}>
-                        {dist.dateSpan}
-                      </span>
-                    )}
-                  </div>
-                  <h2 className="dh-gal-serif mt-0.5 truncate text-[22px] leading-tight font-medium tracking-tight">
-                    {dist.title}
-                  </h2>
-                </div>
-                <span className="dh-gal-mono shrink-0 rounded-full border px-2.5 py-0.5 text-[11px]" style={{ borderColor: "var(--gal-border)", color: "var(--gal-ink-3)" }}>
-                  {dist.items.length} 帧
-                </span>
-              </header>
-
-              {/* Inner Locked Collage Canvas */}
-              <div className="relative" style={{ width: dist.innerW, height: dist.innerH }}>
-                {distVisible &&
-                  dist.tiles.map((tile) => {
-                    const pos = layoutMap?.get(tile.item.rel) ?? {
-                      x: tile.x,
-                      y: tile.y,
-                      w: tile.w,
-                      h: tile.h,
-                      expanded: false,
-                    };
-                    const isExp = pos.expanded;
-
-                    // Fine-grained 2D culling for individual tiles
-                    const tileAbsX = dist.x + DIST_PAD + pos.x;
-                    const tileAbsY = dist.y + DIST_HEADER_H + DIST_PAD + pos.y;
-                    const tileVisible =
-                      isExp ||
-                      (tileAbsX + pos.w >= cullRect.minX &&
-                        tileAbsX <= cullRect.maxX &&
-                        tileAbsY + pos.h >= cullRect.minY &&
-                        tileAbsY <= cullRect.maxY);
-
-                    if (!tileVisible) return null;
-
-                    const imgAuthOpts = {
-                      guestToken,
-                      needsAdminAuth: needsAdminAuth || tile.item.hidden,
-                    };
-                    const imgSrc = withGalleryImgAuth(
-                      isExp ? tile.item.thumb_lg_url : tile.item.thumb_sm_url,
-                      imgAuthOpts,
-                    );
-                    const title = photoDisplayTitle(tile.item);
-
-                    return (
-                      <article
-                        key={tile.item.rel}
-                        data-wall-card={tile.item.rel}
-                        data-expanded={isExp ? "true" : "false"}
-                        className="dh-wall-tile"
-                        style={{
-                          transform: `translate3d(${pos.x}px, ${pos.y}px, 0)`,
-                          width: pos.w,
-                          height: pos.h,
-                          background: isExp
-                            ? "var(--gal-surface)"
-                            : tile.item.dominant_color ?? "var(--gal-surface-2)",
-                          opacity: hasExpanded && !isExp ? 0.88 : 1,
-                        }}
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          if (cam.current.moved) return;
-                          if (overview) {
-                            flyToDistrict(dist.index);
-                            return;
-                          }
-                          if (!isExp) {
-                            expandPhoto(tile.item.rel);
-                          }
-                        }}
-                      >
-                        {!isExp ? (
-                          <div className="group relative size-full cursor-pointer">
-                            <img
-                              src={imgSrc}
-                              alt={title}
-                              decoding="async"
-                              className="dh-wall-tile-img"
-                            />
-                            {/* Subtle corner indicators */}
-                            <div className="pointer-events-none absolute top-2 left-2 flex items-center gap-1">
-                              {tile.item.featured && (
-                                <span
-                                  className="inline-flex size-5 items-center justify-center rounded-full bg-black/55 text-[#f6c85f] backdrop-blur-xs"
-                                  title="精选作品"
-                                >
-                                  <Star className="size-3" fill="currentColor" />
-                                </span>
-                              )}
-                              {tile.item.hidden && (
-                                <span className="inline-flex items-center gap-1 rounded-full bg-black/70 px-2 py-0.5 text-[10px] text-white">
-                                  <EyeOff className="size-2.5" /> 隐藏
-                                </span>
-                              )}
-                            </div>
-                            {/* Hover caption veil */}
-                            {pos.w >= 110 && pos.h >= 100 && (
-                              <div className="pointer-events-none absolute inset-x-0 bottom-0 bg-gradient-to-t from-black/72 via-black/25 to-transparent px-3 pt-8 pb-2.5 text-white opacity-0 transition-opacity duration-200 group-hover:opacity-100">
-                                <p className="truncate text-[13px] font-medium leading-snug">{title}</p>
-                                {(tile.item.location_label || tile.item.taken_at) && (
-                                  <p className="dh-gal-mono truncate text-[10.5px] text-white/75">
-                                    {[formatTakenDate(tile.item.taken_at), tile.item.location_label]
-                                      .filter(Boolean)
-                                      .join(" · ")}
-                                  </p>
-                                )}
-                              </div>
-                            )}
-                          </div>
-                        ) : (
-                          /* In-place Expanded Editorial Reading Card */
-                          <div className="flex size-full flex-row overflow-hidden">
-                            {/* Left: High-res Photo */}
-                            <div
-                              className="relative flex w-[54%] shrink-0 items-center justify-center overflow-hidden"
-                              style={{ background: "var(--gal-bg-alt)" }}
-                            >
-                              <img
-                                src={imgSrc}
-                                alt={title}
-                                className="size-full object-contain"
-                              />
-                              <button
-                                type="button"
-                                aria-label="全屏查看大图"
-                                title="全屏查看大图"
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  onOpenLightbox(tile.item.rel);
-                                }}
-                                className="absolute right-2.5 bottom-2.5 inline-flex size-8 items-center justify-center rounded-full bg-black/55 text-white backdrop-blur-xs transition hover:bg-black/80"
-                              >
-                                <ZoomIn className="size-4" />
-                              </button>
-                            </div>
-
-                            {/* Right: Selectable Narrative + EXIF + Actions + Inline Edit */}
-                            <div
-                              data-wall-scroll
-                              className="dh-wall-selectable flex min-w-0 flex-1 flex-col overflow-y-auto p-4"
-                              onMouseDown={(e) => e.stopPropagation()}
-                            >
-                              <div className="mb-2 flex items-start justify-between gap-2">
-                                <span className="dh-gal-mono text-[10.5px] tracking-wider" style={{ color: "var(--gal-accent)" }}>
-                                  {dist.title}
-                                </span>
-                                <button
-                                  type="button"
-                                  aria-label="收起卡片"
-                                  data-wall-collapse
-                                  onClick={(e) => {
-                                    e.stopPropagation();
-                                    setExpandedRel(null);
-                                    setInlineEditRel(null);
-                                  }}
-                                  className="inline-flex size-7 shrink-0 items-center justify-center rounded-full transition hover:bg-black/10"
-                                  style={{ color: "var(--gal-ink-2)" }}
-                                >
-                                  <X className="size-4" />
-                                </button>
-                              </div>
-
-                              <ExpandedNarrativeBody
-                                gallery={gallery}
-                                item={tile.item}
-                                guestToken={guestToken}
-                                needsAdminAuth={needsAdminAuth || tile.item.hidden}
-                                editOpen={gallery.can_edit && (editMode || inlineEditRel === tile.item.rel)}
-                                onToggleEdit={() =>
-                                  setInlineEditRel((cur) => (cur === tile.item.rel ? null : tile.item.rel))
-                                }
-                                onOpenInDeck={() => onOpenInDeck(tile.item.rel)}
-                                onOpenLightbox={() => onOpenLightbox(tile.item.rel)}
-                                onFindSimilar={onFindSimilar ? () => onFindSimilar(tile.item) : undefined}
-                                onSearchTag={onSearchTag}
-                                onPhotoUpdated={onPhotoUpdated}
-                                compact
-                              />
-                            </div>
-                          </div>
-                        )}
-                      </article>
-                    );
-                  })}
+        {/* Middle Seam Pillar (132px) */}
+        <div ref={seamTrackRef} className="fw-seam-track">
+          <aside
+            ref={seamRef}
+            className="fw-seam"
+            data-fw-seam
+            aria-label="拼接墙导览柱"
+            style={{ visibility: "hidden" }}
+          >
+            <div ref={seamInnerRef} className="fw-seam-inner" style={{ width: `${SEAM_OPEN_W}px` }}>
+              <div className="fw-seam-brand">
+                <i className="fw-seam-dot" aria-hidden="true" />
+                <span className="fw-seam-folio">GALLERY</span>
+                <span className="fw-seam-page">拼接墙</span>
               </div>
-            </section>
-          );
-        })}
+
+              <div className="fw-seam-sec">
+                <span className="fw-seam-label">视角</span>
+                <div className="fw-seam-tilt" role="group" aria-label="倾斜视角">
+                  <button
+                    type="button"
+                    data-fw-tilt="0"
+                    aria-pressed={tiltTarget === 0}
+                    title="水平视角（0°）"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      engineApiRef.current?.setTilt(0, true);
+                    }}
+                  >
+                    0°
+                  </button>
+                  <button
+                    type="button"
+                    data-fw-tilt="-10"
+                    aria-pressed={tiltTarget === -10}
+                    title="斜切视角（-10°）"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      engineApiRef.current?.setTilt(-10, true);
+                    }}
+                  >
+                    -10°
+                  </button>
+                </div>
+              </div>
+
+              <div className="fw-seam-sec">
+                <span className="fw-seam-label">排布</span>
+                <div className="fw-seam-gbtns" role="radiogroup" aria-label="排布方式">
+                  <button
+                    type="button"
+                    role="radio"
+                    data-fw-seam-mode="continuous"
+                    aria-checked={grouping === "continuous"}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      handleSetGrouping("continuous");
+                    }}
+                  >
+                    按时间
+                  </button>
+                  <button
+                    type="button"
+                    role="radio"
+                    data-fw-seam-mode="months"
+                    aria-checked={grouping === "months"}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      handleSetGrouping("months");
+                    }}
+                  >
+                    按月份
+                  </button>
+                  <button
+                    type="button"
+                    role="radio"
+                    data-fw-seam-mode="grouped"
+                    aria-checked={grouping === "grouped"}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      handleSetGrouping("grouped");
+                    }}
+                  >
+                    按章节
+                  </button>
+                </div>
+              </div>
+
+              <div className="fw-seam-sec">
+                <span className="fw-seam-label">顺序</span>
+                <div className="fw-seam-sort" role="group" aria-label="时间排序">
+                  <button
+                    type="button"
+                    data-fw-sort="desc"
+                    aria-pressed={sortOrder === "desc"}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      handleSetSort("desc");
+                    }}
+                  >
+                    最新
+                  </button>
+                  <button
+                    type="button"
+                    data-fw-sort="asc"
+                    aria-pressed={sortOrder === "asc"}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      handleSetSort("asc");
+                    }}
+                  >
+                    最早
+                  </button>
+                </div>
+              </div>
+
+              <button
+                type="button"
+                className="fw-seam-btn"
+                data-fw-home
+                title="回到默认居中位置（快捷键 0）"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  engineApiRef.current?.goHome();
+                }}
+              >
+                归位
+              </button>
+
+              <div className="fw-seam-spacer" />
+
+              <button
+                type="button"
+                className="fw-seam-focus"
+                data-fw-seam-focus
+                hidden={!focusBadge}
+                title={focusBadge?.kind === "month" ? "查看当月拼接墙" : "展开/查看当前焦点照片"}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  engineApiRef.current?.handleSeamFocusClick();
+                }}
+              >
+                <i
+                  className="fw-seam-fdot"
+                  style={{ background: focusBadge?.dotColor ?? "var(--fw-accent)" }}
+                  aria-hidden="true"
+                />
+                <span className="fw-seam-ftitle">{focusBadge?.title ?? ""}</span>
+                <span className="fw-seam-fexp" aria-hidden="true">
+                  {focusBadge?.kind === "month" ? "→" : "⤢"}
+                </span>
+              </button>
+
+              <button
+                type="button"
+                className="fw-seam-btn fw-seam-collapse"
+                data-fw-collapse
+                title="收起导览柱释放画布"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  engineApiRef.current?.setSeamCollapsed(true);
+                }}
+              >
+                收起
+              </button>
+            </div>
+          </aside>
+        </div>
+
+        {/* Edge vertical ear tab for in-place seam recall */}
+        <button
+          ref={seamTabRef}
+          type="button"
+          className="fw-seam-tab"
+          data-fw-seam-tab
+          data-side="left"
+          hidden
+          aria-label="召回中间导览柱"
+          onClick={(e) => {
+            e.stopPropagation();
+            engineApiRef.current?.recallSeam();
+          }}
+        >
+          召回中柱
+        </button>
+
+        {/* Empty filter state (e.g. search + month filter intersection empty) */}
+        <div ref={emptyRef} className="fw-empty" hidden={activeEntries.length > 0}>
+          <div className="fw-empty-card">
+            <p className="m-0 text-sm">
+              {selectedMonth
+                ? `「${formatMonthMeta(selectedMonth).label}」中暂无匹配的照片。`
+                : "暂无可展示的照片。"}
+            </p>
+            {selectedMonth && (
+              <button
+                type="button"
+                data-wall-clear-month
+                className="fw-reset-btn"
+                onClick={() => handleSelectMonth("")}
+              >
+                清空月份筛选
+              </button>
+            )}
+          </div>
+        </div>
       </div>
 
-      {/* Bottom Floating HUD: Chapter Quick-Fly Capsules + 25% Overview Toggle */}
+      {/* Bottom-Center Floating Dock: Layout Segmented Control + Scrollable Month Filter Capsules */}
       <div
-        data-wall-hud
-        className="pointer-events-none fixed inset-x-0 bottom-5 z-30 flex items-center justify-center px-4"
+        ref={dockRef}
+        className="fw-dock"
+        data-fw-dock
+        role="region"
+        aria-label="拼接墙排布与月份筛选"
         onMouseDown={(e) => e.stopPropagation()}
         onClick={(e) => e.stopPropagation()}
       >
-        <div className="dh-gal-topbar pointer-events-auto flex max-w-full items-center gap-1.5 rounded-full px-2 py-1.5">
-          <div className="flex max-w-[60vw] items-center gap-1 overflow-x-auto px-1">
-            {world.districts.map((d, idx) => (
-              <button
-                key={d.id}
-                type="button"
-                data-chapter-jump={d.title}
-                data-active={!overview && activeChapterIdx === idx ? "true" : "false"}
-                onClick={() => flyToDistrict(idx)}
-                className="dh-gal-pill-btn shrink-0 rounded-full px-3 py-1 text-xs font-medium"
-              >
-                <span className="dh-gal-mono mr-1 opacity-60">{String(idx + 1).padStart(2, "0")}</span>
-                {d.title}
-              </button>
-            ))}
-          </div>
-
-          <span className="h-4 w-px shrink-0" style={{ background: "var(--gal-border-strong)" }} />
-
+        <div className="fw-seg" role="radiogroup" aria-label="排布方式">
           <button
             type="button"
-            data-wall-overview-btn
-            aria-pressed={overview}
-            onClick={toggleOverview}
-            className="dh-gal-pill-btn inline-flex shrink-0 items-center gap-1.5 rounded-full px-3 py-1 text-xs font-medium"
-            data-active={overview ? "true" : "false"}
+            role="radio"
+            data-fw-mode="continuous"
+            aria-checked={grouping === "continuous"}
+            onClick={() => handleSetGrouping("continuous")}
           >
-            {overview ? <Maximize2 className="size-3.5" /> : <Minimize2 className="size-3.5" />}
-            {overview ? "回到漫游" : "总览 25%"}
+            按时间
           </button>
-
-          <span
-            className="hidden items-center gap-1 pr-2 text-[11px] xl:inline-flex"
-            style={{ color: "var(--gal-ink-3)" }}
+          <button
+            type="button"
+            role="radio"
+            data-fw-mode="months"
+            aria-checked={grouping === "months"}
+            onClick={() => handleSetGrouping("months")}
           >
-            <Compass className="size-3" />
-            左/中键拖拽或滚轮漫游
-          </span>
+            按月份
+          </button>
+          <button
+            type="button"
+            role="radio"
+            data-fw-mode="grouped"
+            aria-checked={grouping === "grouped"}
+            onClick={() => handleSetGrouping("grouped")}
+          >
+            按章节
+          </button>
         </div>
+
+        {monthAlbums.length > 0 && (
+          <>
+            <span className="fw-dock-sep" aria-hidden="true" />
+            <div className="fw-months" role="group" aria-label="按月筛选照片">
+              <button
+                type="button"
+                data-month-pill=""
+                aria-pressed={selectedMonth === ""}
+                onClick={() => handleSelectMonth("")}
+              >
+                全部
+                <span className="fw-mcnt">{gallery.items.length}</span>
+              </button>
+              {monthAlbums.map((m) => (
+                <button
+                  key={m.ym}
+                  type="button"
+                  data-month-pill={m.ym}
+                  aria-pressed={selectedMonth === m.ym}
+                  onClick={() => handleToggleMonthPill(m.ym)}
+                >
+                  {m.shortLabel}
+                  <span className="fw-mcnt">{m.count}</span>
+                </button>
+              ))}
+            </div>
+          </>
+        )}
       </div>
+
+      {/* Bottom-Right Quick Tilt & Home Capsule */}
+      <div
+        className="fw-tilt-pill"
+        data-fw-tilt-pill
+        role="region"
+        aria-label="视角快捷控制"
+        onMouseDown={(e) => e.stopPropagation()}
+        onClick={(e) => e.stopPropagation()}
+      >
+        <div className="fw-tilt-seg" role="group" aria-label="倾斜视角">
+          <button
+            type="button"
+            data-fw-tilt="0"
+            aria-pressed={tiltTarget === 0}
+            title="水平视角（0°）"
+            onClick={() => engineApiRef.current?.setTilt(0, true)}
+          >
+            0°
+          </button>
+          <button
+            type="button"
+            data-fw-tilt="-10"
+            aria-pressed={tiltTarget === -10}
+            title="斜切视角（-10°）"
+            onClick={() => engineApiRef.current?.setTilt(-10, true)}
+          >
+            -10°
+          </button>
+        </div>
+        <button
+          type="button"
+          className="fw-tilt-home"
+          data-fw-home
+          title="回到默认居中位置"
+          onClick={() => engineApiRef.current?.goHome()}
+        >
+          归位
+        </button>
+      </div>
+
+      {/* Live region announcer for accessibility */}
+      <div className="fw-sr-only" aria-live="polite">
+        {announcement}
+      </div>
+
+      {/* Portal: Rich 6x6 In-Place Expanded Photo Reading & Admin Editing Card */}
+      {expandedPortal &&
+        expandedItem &&
+        createPortal(
+          <ExpandedFoliaCard
+            gallery={gallery}
+            item={expandedItem}
+            guestToken={guestToken}
+            needsAdminAuth={needsAdminAuth || expandedItem.hidden}
+            editOpen={gallery.can_edit && (editMode || inlineEditRel === expandedItem.rel)}
+            onToggleEdit={() =>
+              setInlineEditRel((cur) => (cur === expandedItem.rel ? null : expandedItem.rel))
+            }
+            onOpenInDeck={() => onOpenInDeck(expandedItem.rel)}
+            onOpenLightbox={() => onOpenLightbox(expandedItem.rel)}
+            onFindSimilar={onFindSimilar ? () => onFindSimilar(expandedItem) : undefined}
+            onSearchTag={onSearchTag}
+            onPhotoUpdated={onPhotoUpdated}
+            onCollapse={() => engineApiRef.current?.collapseExpanded()}
+          />,
+          expandedPortal.hostEl,
+        )}
     </div>
   );
 }
 
-// ---- Shared Expanded Card Narrative Body (used by Desktop in-place card & Mobile bottom drawer) ----
+// ---- Expanded 6x6 In-Place Reading & Editing Card (rendered via Portal into `.fw-exp-portal`) ----
 
-function ExpandedNarrativeBody({
+function ExpandedFoliaCard({
   gallery,
   item,
   guestToken,
@@ -1305,7 +2976,7 @@ function ExpandedNarrativeBody({
   onFindSimilar,
   onSearchTag,
   onPhotoUpdated,
-  compact,
+  onCollapse,
 }: {
   gallery: PublicGalleryDetail;
   item: PublicPhotoItem;
@@ -1318,7 +2989,323 @@ function ExpandedNarrativeBody({
   onFindSimilar?: () => void;
   onSearchTag?: (tag: string) => void;
   onPhotoUpdated: (updated: PublicPhotoItem, setAsCover?: boolean) => void;
-  compact?: boolean;
+  onCollapse: () => void;
+}) {
+  const title = photoDisplayTitle(item);
+  const dateStr = formatTakenDate(item.taken_at ?? item.modified_unix);
+  const exifTokens = gallery.show_exif ? formatExifTokens(item.exif) : [];
+  const lgSrc = withGalleryImgAuth(item.thumb_lg_url, { guestToken, needsAdminAuth });
+  const origSrc =
+    (gallery.allow_download || gallery.can_edit) && item.original_url
+      ? withGalleryImgAuth(item.original_url, { guestToken, needsAdminAuth })
+      : null;
+
+  return (
+    <>
+      {/* Top Compact Action Bar (`.fw-bar`) */}
+      <header
+        className="fw-bar"
+        onPointerDown={(e) => e.stopPropagation()}
+        onMouseDown={(e) => e.stopPropagation()}
+        onClick={(e) => e.stopPropagation()}
+      >
+        <div className="fw-bar-meta">
+          <strong className="fw-btitle" title={title}>
+            {title}
+          </strong>
+          {dateStr && <span className="fw-bdate">{dateStr}</span>}
+          {item.location_label && (
+            <span className="fw-bloc" title={item.location_label}>
+              {item.location_label}
+            </span>
+          )}
+        </div>
+
+        <div className="fw-bar-acts">
+          {onFindSimilar && (
+            <button
+              type="button"
+              data-wall-similar-btn
+              title="查找视觉/语义相似照片"
+              aria-label="找相似"
+              onClick={onFindSimilar}
+              className="fw-act fw-act-accent"
+            >
+              <Sparkles className="size-3.5" />
+              <span>找相似</span>
+            </button>
+          )}
+
+          <button
+            type="button"
+            data-open-in-deck
+            title="切入相纸叠卡翻阅"
+            aria-label="切入相纸叠卡"
+            onClick={onOpenInDeck}
+            className="fw-act"
+          >
+            <Layers className="size-3.5" />
+            <span>叠卡</span>
+          </button>
+
+          <button
+            type="button"
+            data-wall-lightbox-btn
+            title="全屏灯箱查看大图"
+            aria-label="全屏灯箱"
+            onClick={onOpenLightbox}
+            className="fw-act fw-act-icon"
+          >
+            <Maximize2 className="size-3.5" />
+          </button>
+
+          {origSrc && (
+            <a
+              href={origSrc}
+              download={item.name}
+              data-download-original
+              title="下载原图"
+              aria-label="下载原图"
+              className="fw-act fw-act-icon"
+            >
+              <Download className="size-3.5" />
+            </a>
+          )}
+
+          {gallery.can_edit && gallery.id != null && (
+            <button
+              type="button"
+              data-wall-edit-btn
+              data-active={editOpen ? "true" : "false"}
+              title={editOpen ? "收起编辑" : "原地编辑说明"}
+              aria-label="编辑说明"
+              onClick={onToggleEdit}
+              className="fw-act fw-act-icon"
+            >
+              <Pencil className="size-3.5" />
+            </button>
+          )}
+
+          <button
+            type="button"
+            data-wall-collapse
+            title="收起（Esc）"
+            aria-label="收起卡片"
+            onClick={onCollapse}
+            className="fw-act fw-act-icon"
+          >
+            <X className="size-3.5" />
+          </button>
+        </div>
+      </header>
+
+      {/* Main 6x6 Showcase + Scrollable Narrative / Edit Sheet */}
+      <div className={`fw-exp-body${editOpen ? " fw-exp-editing" : ""}`}>
+        <div className="fw-exp-media">
+          <img
+            src={lgSrc}
+            alt={title}
+            className="fw-exp-img"
+            onClick={(e) => {
+              e.stopPropagation();
+              onOpenLightbox();
+            }}
+          />
+          {item.featured && (
+            <span
+              className="fw-badge-star"
+              title="精选作品"
+              style={{ position: "absolute", top: 10, left: 10 }}
+            >
+              ★
+            </span>
+          )}
+        </div>
+
+        <div
+          data-wall-scroll
+          className="fw-exp-narrative dh-wall-selectable"
+          onPointerDown={(e) => e.stopPropagation()}
+          onMouseDown={(e) => e.stopPropagation()}
+          onClick={(e) => e.stopPropagation()}
+        >
+          <div className="fw-exp-meta-row">
+            {item.chapter && (
+              <span className="dh-gal-mono text-[10.5px] tracking-wider" style={{ color: "var(--gal-accent)" }}>
+                {item.chapter}
+              </span>
+            )}
+            {item.location_label && (
+              <span className="inline-flex items-center gap-0.5">
+                <MapPin className="size-3" />
+                {item.location_label}
+              </span>
+            )}
+            {item.caption_source === "user" && (
+              <span
+                data-caption-source="user"
+                className="rounded-full px-2 py-0.5 text-[10px] font-medium"
+                style={{ background: "var(--gal-accent-soft)", color: "var(--gal-accent)" }}
+              >
+                手写说明
+              </span>
+            )}
+            {item.caption_source === "ai" && (
+              <span
+                data-caption-source="ai"
+                className="inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10px]"
+                style={{ borderColor: "var(--gal-border-strong)", color: "var(--gal-ink-2)" }}
+              >
+                <Sparkles className="size-2.5" style={{ color: "var(--gal-accent)" }} />
+                AI 解读
+              </span>
+            )}
+            {item.hidden && (
+              <span className="inline-flex items-center gap-1 rounded-full bg-black/65 px-2 py-0.5 text-[10px] text-white">
+                <EyeOff className="size-2.5" /> 已隐藏
+              </span>
+            )}
+          </div>
+
+          {item.caption ? (
+            <p className="fw-exp-caption">{item.caption}</p>
+          ) : (
+            <p className="m-0 text-[12px] italic" style={{ color: "var(--gal-ink-3)" }}>
+              {gallery.can_edit ? "暂无图像说明，点击右上角编辑按钮记录这一刻的故事。" : "静默帧 · 无附加文字说明"}
+            </p>
+          )}
+
+          {item.ai_tags && item.ai_tags.length > 0 && (
+            <div className="flex flex-wrap items-center gap-1.5" data-ai-tags-row>
+              {item.ai_tags.map((tag) => (
+                <button
+                  key={tag}
+                  type="button"
+                  data-ai-tag={tag}
+                  onClick={() => onSearchTag?.(tag)}
+                  className="dh-gal-ai-tag rounded-full px-2 py-0.5 text-[11px] font-medium"
+                  title={`搜索「${tag}」`}
+                >
+                  #{tag}
+                </button>
+              ))}
+            </div>
+          )}
+
+          {exifTokens.length > 0 && (
+            <div className="fw-exp-exif">
+              {exifTokens.map((tok, i) => (
+                <span key={i}>{tok}</span>
+              ))}
+            </div>
+          )}
+
+          {editOpen && gallery.can_edit && gallery.id != null && (
+            <PhotoEditPanel
+              galleryId={gallery.id}
+              item={item}
+              isCover={gallery.cover_path === item.rel}
+              aiVisionConfigured={gallery.search_capabilities?.ai_vision_configured}
+              onUpdated={onPhotoUpdated}
+              compact
+            />
+          )}
+        </div>
+      </div>
+    </>
+  );
+}
+
+// ---- Mobile Helpers ----
+
+function MobileChapterSection({
+  index,
+  title,
+  photos,
+  guestToken,
+  needsAdminAuth,
+  onSelect,
+}: {
+  index: number;
+  title: string;
+  photos: PublicPhotoItem[];
+  guestToken: string | null;
+  needsAdminAuth: boolean;
+  onSelect: (rel: string) => void;
+}) {
+  return (
+    <>
+      <div className="fw-mhead" data-wall-district={title}>
+        <span className="fw-mhead-title">
+          <span className="dh-gal-mono mr-1.5 text-[11px]" style={{ color: "var(--gal-accent)" }}>
+            {String(index + 1).padStart(2, "0")}
+          </span>
+          {title}
+        </span>
+        <span className="fw-mhead-cnt">{photos.length} 帧</span>
+      </div>
+      {photos.map((item, i) => {
+        const wide = item.featured || (i === 0 && photos.length >= 3);
+        const smSrc = withGalleryImgAuth(item.thumb_sm_url, {
+          guestToken,
+          needsAdminAuth: needsAdminAuth || item.hidden,
+        });
+        return (
+          <button
+            key={item.rel}
+            type="button"
+            data-wall-card={item.rel}
+            onClick={() => onSelect(item.rel)}
+            className={`fw-mcard${wide ? " fw-mcard-wide" : ""}`}
+          >
+            <div className="fw-mmedia" style={{ background: item.dominant_color ?? "var(--fw-bg-alt)" }}>
+              <img
+                src={smSrc}
+                alt={photoDisplayTitle(item)}
+                loading="lazy"
+                decoding="async"
+                className="fw-mposter"
+              />
+            </div>
+            <div className="fw-mmeta">
+              <strong className="fw-mtitle">{photoDisplayTitle(item)}</strong>
+              <span className="fw-mdate">
+                {[formatTakenDate(item.taken_at ?? item.modified_unix), item.location_label]
+                  .filter(Boolean)
+                  .join(" · ")}
+              </span>
+            </div>
+          </button>
+        );
+      })}
+    </>
+  );
+}
+
+function MobileNarrativeBody({
+  gallery,
+  item,
+  guestToken,
+  needsAdminAuth,
+  editOpen,
+  onToggleEdit,
+  onOpenInDeck,
+  onOpenLightbox,
+  onFindSimilar,
+  onSearchTag,
+  onPhotoUpdated,
+}: {
+  gallery: PublicGalleryDetail;
+  item: PublicPhotoItem;
+  guestToken: string | null;
+  needsAdminAuth: boolean;
+  editOpen: boolean;
+  onToggleEdit: () => void;
+  onOpenInDeck: () => void;
+  onOpenLightbox: () => void;
+  onFindSimilar?: () => void;
+  onSearchTag?: (tag: string) => void;
+  onPhotoUpdated: (updated: PublicPhotoItem, setAsCover?: boolean) => void;
 }) {
   const title = photoDisplayTitle(item);
   const dateStr = formatTakenDate(item.taken_at ?? item.modified_unix);
@@ -1329,7 +3316,7 @@ function ExpandedNarrativeBody({
       : null;
 
   return (
-    <div className="flex flex-1 flex-col gap-3">
+    <div className="dh-wall-selectable flex flex-col gap-3">
       <div>
         <div className="flex flex-wrap items-center gap-1.5 text-[11.5px]" style={{ color: "var(--gal-ink-3)" }}>
           {dateStr && <span className="dh-gal-mono">{dateStr}</span>}
@@ -1337,6 +3324,12 @@ function ExpandedNarrativeBody({
             <span className="inline-flex items-center gap-0.5">
               <MapPin className="size-3" />
               {item.location_label}
+            </span>
+          )}
+          {item.featured && (
+            <span className="inline-flex items-center gap-0.5 text-[#c88a12]">
+              <Star className="size-3" fill="currentColor" />
+              精选
             </span>
           )}
           {item.caption_source === "user" && (
@@ -1359,7 +3352,6 @@ function ExpandedNarrativeBody({
             </span>
           )}
         </div>
-
         <h3 className="dh-gal-serif mt-1 text-[20px] leading-snug font-medium tracking-tight">{title}</h3>
       </div>
 
@@ -1380,12 +3372,8 @@ function ExpandedNarrativeBody({
               key={tag}
               type="button"
               data-ai-tag={tag}
-              onClick={(e) => {
-                e.stopPropagation();
-                onSearchTag?.(tag);
-              }}
+              onClick={() => onSearchTag?.(tag)}
               className="dh-gal-ai-tag rounded-full px-2 py-0.5 text-[11px] font-medium"
-              title={`搜索「${tag}」`}
             >
               #{tag}
             </button>
@@ -1394,31 +3382,20 @@ function ExpandedNarrativeBody({
       )}
 
       {exifTokens.length > 0 && (
-        <div
-          className="dh-gal-mono flex flex-wrap gap-x-2 gap-y-1 rounded-lg border px-2.5 py-1.5 text-[11px]"
-          style={{
-            background: "var(--gal-bg-alt)",
-            borderColor: "var(--gal-border)",
-            color: "var(--gal-ink-2)",
-          }}
-        >
+        <div className="fw-exp-exif">
           {exifTokens.map((tok, i) => (
             <span key={i}>{tok}</span>
           ))}
         </div>
       )}
 
-      {/* Action Buttons */}
-      <div className="mt-auto flex flex-wrap items-center gap-1.5 pt-2">
+      <div className="flex flex-wrap items-center gap-1.5 pt-1">
         <button
           type="button"
           data-open-in-deck
           onClick={onOpenInDeck}
           className="inline-flex h-8 items-center gap-1.5 rounded-full px-3 text-xs font-medium transition"
-          style={{
-            background: "var(--gal-btn-dark-bg)",
-            color: "var(--gal-btn-dark-fg)",
-          }}
+          style={{ background: "var(--gal-btn-dark-bg)", color: "var(--gal-btn-dark-fg)" }}
         >
           <Layers className="size-3.5" />
           切入相纸叠卡
@@ -1428,11 +3405,8 @@ function ExpandedNarrativeBody({
           <button
             type="button"
             data-wall-similar-btn
-            onClick={(e) => {
-              e.stopPropagation();
-              onFindSimilar();
-            }}
-            className="inline-flex h-8 items-center gap-1 rounded-full border px-2.5 text-xs font-medium transition hover:opacity-85"
+            onClick={onFindSimilar}
+            className="inline-flex h-8 items-center gap-1 rounded-full border px-2.5 text-xs font-medium transition"
             style={{
               borderColor: "var(--gal-accent)",
               background: "var(--gal-accent-soft)",
@@ -1448,10 +3422,7 @@ function ExpandedNarrativeBody({
           type="button"
           onClick={onOpenLightbox}
           className="inline-flex h-8 items-center gap-1 rounded-full border px-2.5 text-xs font-medium transition"
-          style={{
-            borderColor: "var(--gal-border-strong)",
-            color: "var(--gal-ink-2)",
-          }}
+          style={{ borderColor: "var(--gal-border-strong)", color: "var(--gal-ink-2)" }}
         >
           <ZoomIn className="size-3.5" />
           大图
@@ -1463,10 +3434,7 @@ function ExpandedNarrativeBody({
             download={item.name}
             data-download-original
             className="inline-flex h-8 items-center gap-1 rounded-full border px-2.5 text-xs font-medium transition"
-            style={{
-              borderColor: "var(--gal-border-strong)",
-              color: "var(--gal-ink-2)",
-            }}
+            style={{ borderColor: "var(--gal-border-strong)", color: "var(--gal-ink-2)" }}
           >
             <Download className="size-3.5" />
             原图
@@ -1498,7 +3466,7 @@ function ExpandedNarrativeBody({
           isCover={gallery.cover_path === item.rel}
           aiVisionConfigured={gallery.search_capabilities?.ai_vision_configured}
           onUpdated={onPhotoUpdated}
-          compact={compact}
+          compact
         />
       )}
     </div>
