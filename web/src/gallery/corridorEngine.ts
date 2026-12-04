@@ -5,6 +5,14 @@
  *   - Inner column radius: 12.2 m
  *   - Corridor width: 5.8 m, wall height: 6.2 m
  *   - Zero external 3D framework dependencies; explicit GPU resource tracking & disposal.
+ *
+ * Stage 7 (RHEA-349) Virtual Sliding Ring & Bounded LRU Texture Cache:
+ *   - Albums <= 18 photos: stable single-ring layout (zero regression).
+ *   - Albums > 18 photos (298 / 1000+): seamless Virtual Sliding Ring (18 outer + 18 inner slots)
+ *     that dynamically rebinds backside slots (occluded behind the 12.2m inner column & fog)
+ *     as `cam.th` advances continuously across 0..N-1 with wrap-around.
+ *   - Bounded LRU caches for photo textures (max 48) and plaque textures (max 48) with strict
+ *     `gl.deleteTexture()` eviction and zero memory/context leaks.
  */
 
 import {
@@ -23,6 +31,14 @@ export const PY = 1.95;
 export const WALK_D = 0.14;
 export const WALK_POSE = { r: 15.6, yaw: -0.3, y: 1.92, pitch: -0.12 } as const;
 
+export const SINGLE_RING_MAX = 18;
+export const VIRTUAL_OUTER_SLOTS = 18;
+export const VIRTUAL_INNER_SLOTS = 18;
+export const MAX_PHOTO_TEX_LRU = 48;
+export const MAX_PLAQUE_TEX_LRU = 48;
+const PREFETCH_AHEAD = 6;
+const PREFETCH_BEHIND = 4;
+
 export interface CorridorCamera {
   th: number;
   r: number;
@@ -34,8 +50,11 @@ export interface CorridorCamera {
 export interface CorridorSlot {
   id: string;
   wall: "out" | "in";
+  ringIndex: number;
   angle: number;
-  photoIndex: number; // index inside active room items
+  virtualIndex: number;
+  virtualAngle: number;
+  photoIndex: number; // index inside active photoList (0..N-1)
   photo: PublicPhotoItem;
   photoW: number;
   photoH: number;
@@ -57,20 +76,37 @@ export interface ProjectedRect {
 
 export interface CorridorEngineStats {
   kind: "webgl" | "fallback2d";
+  virtualMode: boolean;
+  totalPhotos: number;
+  cursorIndex: number;
   texturesCreated: number;
   texturesActive: number;
+  photoTexturesActive: number;
+  plaqueTexturesActive: number;
+  texturesEvicted: number;
   buffersActive: number;
   disposed: boolean;
 }
 
+export interface SlotTargetResult {
+  slot: CorridorSlot;
+  targetTh: number;
+  teleport: boolean;
+}
+
 export interface CorridorEngine {
   readonly kind: "webgl" | "fallback2d";
+  readonly virtualMode: boolean;
   readonly slots: CorridorSlot[];
   readonly stepAngle: number;
+  readonly photoStepAngle: number;
   resize(): void;
   setTheme(theme: GalleryThemeMode): void;
   updatePhotoMeta(photoIndex: number, photo: PublicPhotoItem): void;
   upgradePhotoToLarge(photoIndex: number): void;
+  syncToCamera(camTh: number): number;
+  findOrPrepareSlotForPhoto(photoIndex: number, currentCamTh: number): SlotTargetResult | null;
+  computeWalkTargetForPhoto(photoIndex: number, currentCamTh: number): { targetTh: number; teleport: boolean };
   render(cam: CorridorCamera, tSec: number, floatY: number): void;
   pick(clientX: number, clientY: number): CorridorSlot | null;
   projectRect(slot: CorridorSlot): ProjectedRect;
@@ -89,6 +125,18 @@ export function getGlobalCorridorWebGLHealth() {
     totalCreated: _totalWebGLCreated,
     totalDisposed: _totalWebGLDisposed,
   };
+}
+
+function posMod(n: number, m: number): number {
+  if (m <= 0) return 0;
+  return ((n % m) + m) % m;
+}
+
+function shortAngle(from: number, to: number): number {
+  let d = (to - from) % (Math.PI * 2);
+  if (d > Math.PI) d -= Math.PI * 2;
+  if (d < -Math.PI) d += Math.PI * 2;
+  return from + d;
 }
 
 // ---- Theme Palettes ----
@@ -244,17 +292,112 @@ function computeFrameMetrics(photo: PublicPhotoItem): {
   return { photoW, photoH, frameW, frameH, focusDist };
 }
 
-export function buildRingSlots(photos: PublicPhotoItem[]): { slots: CorridorSlot[]; stepAngle: number } {
-  const n = photos.length;
-  if (n === 0) return { slots: [], stepAngle: (Math.PI * 2) / 24 };
+function createSlotAt(
+  wall: "out" | "in",
+  ringIndex: number,
+  angle: number,
+  virtualIndex: number,
+  virtualAngle: number,
+  photoIndex: number,
+  photo: PublicPhotoItem,
+): CorridorSlot {
+  const m = computeFrameMetrics(photo);
+  // Inward clearance on outer concave wall so even widest landscape frames & shadows never clip cylinder
+  const rad = wall === "out" ? R_OUT - 0.075 : R_IN + 0.035;
+  const cx = Math.cos(angle) * rad;
+  const cz = Math.sin(angle) * rad;
+  const fwd: [number, number, number] =
+    wall === "out" ? [-Math.cos(angle), 0, -Math.sin(angle)] : [Math.cos(angle), 0, Math.sin(angle)];
+  const up: [number, number, number] = [0, 1, 0];
+  // right = up x fwd (verified viewer-right on both outer & inner curved walls)
+  const right: [number, number, number] = [
+    up[1] * fwd[2] - up[2] * fwd[1],
+    up[2] * fwd[0] - up[0] * fwd[2],
+    up[0] * fwd[1] - up[1] * fwd[0],
+  ];
 
-  // Generous spacing (>= 4.1m arc) around 113m outer wall & 76.6m inner wall,
-  // while keeping seamless cycles for any photo count 1..18.
+  return {
+    id: `${wall}-${ringIndex}-${virtualIndex}-${photo.rel}`,
+    wall,
+    ringIndex,
+    angle,
+    virtualIndex,
+    virtualAngle,
+    photoIndex,
+    photo,
+    ...m,
+    center: [cx, PY, cz],
+    right,
+    up,
+    fwd,
+  };
+}
+
+function rebindSlotInPlace(
+  slot: CorridorSlot,
+  virtualIndex: number,
+  virtualAngle: number,
+  photoIndex: number,
+  photo: PublicPhotoItem,
+): void {
+  const m = computeFrameMetrics(photo);
+  slot.id = `${slot.wall}-${slot.ringIndex}-${virtualIndex}-${photo.rel}`;
+  slot.virtualIndex = virtualIndex;
+  slot.virtualAngle = virtualAngle;
+  slot.photoIndex = photoIndex;
+  slot.photo = photo;
+  slot.photoW = m.photoW;
+  slot.photoH = m.photoH;
+  slot.frameW = m.frameW;
+  slot.frameH = m.frameH;
+  slot.focusDist = m.focusDist;
+}
+
+export function buildRingSlots(photos: PublicPhotoItem[]): {
+  slots: CorridorSlot[];
+  stepAngle: number;
+  photoStepAngle: number;
+  virtualMode: boolean;
+} {
+  const n = photos.length;
+  if (n === 0) {
+    const stepAngle = (Math.PI * 2) / 24;
+    return { slots: [], stepAngle, photoStepAngle: stepAngle, virtualMode: false };
+  }
+
+  // Virtual Sliding Ring for >18 photos: 18 outer + 18 inner slots interleaved sequentially
+  if (n > SINGLE_RING_MAX) {
+    const stepAngle = (Math.PI * 2) / VIRTUAL_OUTER_SLOTS;
+    const photoStepAngle = stepAngle / 2;
+    const slots: CorridorSlot[] = [];
+
+    // Initial window centered near cam.th = WALK_D (vBase = 0, targetV = 2)
+    const targetV = 2;
+    for (let s = 0; s < VIRTUAL_OUTER_SLOTS; s++) {
+      const lap = Math.round((targetV / 2 - s) / VIRTUAL_OUTER_SLOTS);
+      const v = 2 * (s + VIRTUAL_OUTER_SLOTS * lap);
+      const angle = -s * stepAngle;
+      const virtualAngle = -v * photoStepAngle;
+      const pIdx = posMod(v, n);
+      slots.push(createSlotAt("out", s, angle, v, virtualAngle, pIdx, photos[pIdx]));
+    }
+    for (let k = 0; k < VIRTUAL_INNER_SLOTS; k++) {
+      const lap = Math.round(((targetV - 1) / 2 - k) / VIRTUAL_INNER_SLOTS);
+      const v = 2 * (k + VIRTUAL_INNER_SLOTS * lap) + 1;
+      const angle = -(k + 0.5) * stepAngle;
+      const virtualAngle = -v * photoStepAngle;
+      const pIdx = posMod(v, n);
+      slots.push(createSlotAt("in", k, angle, v, virtualAngle, pIdx, photos[pIdx]));
+    }
+    return { slots, stepAngle, photoStepAngle, virtualMode: true };
+  }
+
+  // Static Single Ring (<= 18 photos): generous spacing around 113m outer wall & 76.6m inner wall
   let outerCount: number;
   if (n >= 13) {
-    outerCount = n; // 13..18 unique works spaced cleanly around the 113m outer curve
+    outerCount = n;
   } else if (n >= 10) {
-    outerCount = n * 2; // 20..24 slots (2 full seamless cycles)
+    outerCount = n * 2;
   } else {
     const cycles = Math.max(2, Math.round(22 / n));
     outerCount = Math.min(27, cycles * n);
@@ -268,50 +411,249 @@ export function buildRingSlots(photos: PublicPhotoItem[]): { slots: CorridorSlot
     innerCount = Math.min(18, Math.max(12, cycles * n));
   }
 
+  const stepAngle = (Math.PI * 2) / outerCount;
   const slots: CorridorSlot[] = [];
-  const makeSlot = (wall: "out" | "in", angle: number, photoIndex: number, idx: number): CorridorSlot => {
-    const photo = photos[photoIndex];
-    const m = computeFrameMetrics(photo);
-    // Inward clearance on outer concave wall so even widest landscape frames & shadows never clip cylinder
-    const rad = wall === "out" ? R_OUT - 0.075 : R_IN + 0.035;
-    const cx = Math.cos(angle) * rad;
-    const cz = Math.sin(angle) * rad;
-    const fwd: [number, number, number] =
-      wall === "out" ? [-Math.cos(angle), 0, -Math.sin(angle)] : [Math.cos(angle), 0, Math.sin(angle)];
-    const up: [number, number, number] = [0, 1, 0];
-    // right = up x fwd (verified viewer-right on both outer & inner curved walls)
-    const right: [number, number, number] = [
-      up[1] * fwd[2] - up[2] * fwd[1],
-      up[2] * fwd[0] - up[0] * fwd[2],
-      up[0] * fwd[1] - up[1] * fwd[0],
-    ];
-
-    return {
-      id: `${wall}-${idx}-${photo.rel}`,
-      wall,
-      angle,
-      photoIndex,
-      photo,
-      ...m,
-      center: [cx, PY, cz],
-      right,
-      up,
-      fwd,
-    };
-  };
 
   for (let s = 0; s < outerCount; s++) {
-    const angle = (s * Math.PI * 2) / outerCount;
-    slots.push(makeSlot("out", angle, s % n, s));
+    const angle = -s * stepAngle;
+    const pIdx = s % n;
+    slots.push(createSlotAt("out", s, angle, s, angle, pIdx, photos[pIdx]));
   }
 
   const innerOffset = Math.floor(n / 2);
+  const innerStep = (Math.PI * 2) / innerCount;
   for (let k = 0; k < innerCount; k++) {
-    const angle = ((k + 0.5) * Math.PI * 2) / innerCount;
-    slots.push(makeSlot("in", angle, (k + innerOffset) % n, k));
+    const angle = -(k + 0.5) * innerStep;
+    const pIdx = (k + innerOffset) % n;
+    slots.push(createSlotAt("in", k, angle, k, angle, pIdx, photos[pIdx]));
   }
 
-  return { slots, stepAngle: (Math.PI * 2) / outerCount };
+  return { slots, stepAngle, photoStepAngle: stepAngle, virtualMode: false };
+}
+
+// ---- Shared Virtual Sliding Window Controller (used by both WebGL & 2D Fallback) ----
+
+interface WindowSyncController {
+  readonly virtualMode: boolean;
+  readonly slots: CorridorSlot[];
+  readonly stepAngle: number;
+  readonly photoStepAngle: number;
+  getCursorIndex(): number;
+  getActivePhotoSet(): Set<number>;
+  getDesiredPhotoOrder(camTh: number): number[];
+  sync(camTh: number, onSlotRebound?: (slotIdx: number, slot: CorridorSlot) => void): number;
+  findOrPrepareSlotForPhoto(
+    photoIndex: number,
+    currentCamTh: number,
+    onSlotRebound?: (slotIdx: number, slot: CorridorSlot) => void,
+  ): SlotTargetResult | null;
+  computeWalkTargetForPhoto(photoIndex: number, currentCamTh: number): { targetTh: number; teleport: boolean };
+}
+
+function createWindowSyncController(photoList: PublicPhotoItem[]): WindowSyncController {
+  const built = buildRingSlots(photoList);
+  const { slots, stepAngle, photoStepAngle, virtualMode } = built;
+  let lastVBase: number | null = null;
+  let cursorIndex = 0;
+
+  function computeCursor(camTh: number): number {
+    const n = photoList.length;
+    if (n === 0) return 0;
+    const v = Math.round((WALK_D - camTh) / photoStepAngle);
+    return posMod(v, n);
+  }
+
+  function getActivePhotoSet(): Set<number> {
+    const set = new Set<number>();
+    for (let i = 0; i < slots.length; i++) {
+      set.add(slots[i].photoIndex);
+    }
+    return set;
+  }
+
+  function getDesiredPhotoOrder(camTh: number): number[] {
+    const n = photoList.length;
+    if (n === 0) return [];
+    if (!virtualMode) {
+      // Static ring <= 18: order by angular distance from camera so front slots load first
+      const ordered = slots
+        .map((s) => ({
+          idx: s.photoIndex,
+          dist: Math.abs(shortAngle(camTh, s.angle) - camTh),
+        }))
+        .sort((a, b) => a.dist - b.dist);
+      const seen = new Set<number>();
+      const out: number[] = [];
+      for (const item of ordered) {
+        if (!seen.has(item.idx)) {
+          seen.add(item.idx);
+          out.push(item.idx);
+        }
+      }
+      for (let i = 0; i < n; i++) {
+        if (!seen.has(i)) out.push(i);
+      }
+      return out;
+    }
+
+    // Virtual sliding ring: active slots sorted by closeness to camera, then prefetch ahead & behind
+    const vBase = Math.round(-camTh / photoStepAngle);
+    const targetV = vBase + 2;
+    const seen = new Set<number>();
+    const out: number[] = [];
+
+    const activeSorted = slots
+      .map((s) => ({ idx: s.photoIndex, dist: Math.abs(s.virtualIndex - targetV) }))
+      .sort((a, b) => a.dist - b.dist);
+    for (const item of activeSorted) {
+      if (!seen.has(item.idx)) {
+        seen.add(item.idx);
+        out.push(item.idx);
+      }
+    }
+
+    // Prefetch ahead (upcoming slots beyond the current forward half-ring)
+    for (let step = 1; step <= PREFETCH_AHEAD; step++) {
+      const pIdx = posMod(targetV + VIRTUAL_OUTER_SLOTS + step, n);
+      if (!seen.has(pIdx)) {
+        seen.add(pIdx);
+        out.push(pIdx);
+      }
+    }
+    // Prefetch behind (for reverse strolling)
+    for (let step = 1; step <= PREFETCH_BEHIND; step++) {
+      const pIdx = posMod(targetV - VIRTUAL_OUTER_SLOTS - step, n);
+      if (!seen.has(pIdx)) {
+        seen.add(pIdx);
+        out.push(pIdx);
+      }
+    }
+    return out;
+  }
+
+  function sync(camTh: number, onSlotRebound?: (slotIdx: number, slot: CorridorSlot) => void): number {
+    const n = photoList.length;
+    cursorIndex = computeCursor(camTh);
+    if (!virtualMode || n === 0) return cursorIndex;
+
+    const vBase = Math.round(-camTh / photoStepAngle);
+    if (vBase === lastVBase) return cursorIndex;
+    lastVBase = vBase;
+
+    // Bias +2 half-steps forward into camera gaze so the rebind seam stays strictly behind the camera (~160°-180°)
+    const targetV = vBase + 2;
+
+    for (let s = 0; s < VIRTUAL_OUTER_SLOTS; s++) {
+      const lap = Math.round((targetV / 2 - s) / VIRTUAL_OUTER_SLOTS);
+      const newV = 2 * (s + VIRTUAL_OUTER_SLOTS * lap);
+      const slot = slots[s];
+      if (slot.virtualIndex !== newV) {
+        const pIdx = posMod(newV, n);
+        rebindSlotInPlace(slot, newV, -newV * photoStepAngle, pIdx, photoList[pIdx]);
+        onSlotRebound?.(s, slot);
+      }
+    }
+
+    for (let k = 0; k < VIRTUAL_INNER_SLOTS; k++) {
+      const lap = Math.round(((targetV - 1) / 2 - k) / VIRTUAL_INNER_SLOTS);
+      const newV = 2 * (k + VIRTUAL_INNER_SLOTS * lap) + 1;
+      const slotIdx = VIRTUAL_OUTER_SLOTS + k;
+      const slot = slots[slotIdx];
+      if (slot.virtualIndex !== newV) {
+        const pIdx = posMod(newV, n);
+        rebindSlotInPlace(slot, newV, -newV * photoStepAngle, pIdx, photoList[pIdx]);
+        onSlotRebound?.(slotIdx, slot);
+      }
+    }
+
+    return cursorIndex;
+  }
+
+  function nearestVirtualIndexForPhoto(photoIndex: number, currentCamTh: number): number {
+    const n = photoList.length;
+    const vBase = Math.round((WALK_D - currentCamTh) / photoStepAngle);
+    return Math.round((vBase - photoIndex) / n) * n + photoIndex;
+  }
+
+  function findOrPrepareSlotForPhoto(
+    photoIndex: number,
+    currentCamTh: number,
+    onSlotRebound?: (slotIdx: number, slot: CorridorSlot) => void,
+  ): SlotTargetResult | null {
+    const n = photoList.length;
+    if (n === 0 || photoIndex < 0 || photoIndex >= n) return null;
+
+    if (!virtualMode) {
+      const candidates = slots.filter((s) => s.photoIndex === photoIndex);
+      if (candidates.length === 0) return null;
+      candidates.sort(
+        (a, b) =>
+          Math.abs(shortAngle(currentCamTh, a.angle) - currentCamTh) -
+          Math.abs(shortAngle(currentCamTh, b.angle) - currentCamTh),
+      );
+      const chosen = candidates[0];
+      return {
+        slot: chosen,
+        targetTh: shortAngle(currentCamTh, chosen.angle),
+        teleport: false,
+      };
+    }
+
+    // Check if target photo is already mounted near the camera
+    const nearby = slots.filter(
+      (s) => s.photoIndex === photoIndex && Math.abs(s.virtualAngle - currentCamTh) <= Math.PI * 0.92,
+    );
+    if (nearby.length > 0) {
+      nearby.sort((a, b) => Math.abs(a.virtualAngle - currentCamTh) - Math.abs(b.virtualAngle - currentCamTh));
+      const chosen = nearby[0];
+      return {
+        slot: chosen,
+        targetTh: chosen.virtualAngle,
+        teleport: false,
+      };
+    }
+
+    // Target photo is outside the current visible ring: position sliding window at vTarget
+    const vTarget = nearestVirtualIndexForPhoto(photoIndex, currentCamTh);
+    const targetTh = -vTarget * photoStepAngle;
+    lastVBase = null;
+    sync(targetTh, onSlotRebound);
+    const chosen = slots.find((s) => s.virtualIndex === vTarget) ?? slots.find((s) => s.photoIndex === photoIndex);
+    if (!chosen) return null;
+    return {
+      slot: chosen,
+      targetTh: chosen.virtualAngle,
+      teleport: Math.abs(chosen.virtualAngle - currentCamTh) > Math.PI * 1.15,
+    };
+  }
+
+  function computeWalkTargetForPhoto(photoIndex: number, currentCamTh: number): { targetTh: number; teleport: boolean } {
+    const n = photoList.length;
+    if (n === 0) return { targetTh: WALK_D, teleport: false };
+    const safeIdx = posMod(photoIndex, n);
+    if (!virtualMode) {
+      const candidates = slots.filter((s) => s.wall === "out" && s.photoIndex === safeIdx);
+      const baseAngle = candidates.length > 0 ? candidates[0].angle : -safeIdx * stepAngle;
+      return { targetTh: shortAngle(currentCamTh, baseAngle + WALK_D), teleport: false };
+    }
+    const vTarget = nearestVirtualIndexForPhoto(safeIdx, currentCamTh);
+    const targetTh = -vTarget * photoStepAngle + WALK_D;
+    const teleport = Math.abs(targetTh - currentCamTh) > Math.PI * 1.25;
+    return { targetTh, teleport };
+  }
+
+  return {
+    virtualMode,
+    slots,
+    stepAngle,
+    photoStepAngle,
+    getCursorIndex: () => cursorIndex,
+    getActivePhotoSet,
+    getDesiredPhotoOrder,
+    sync,
+    findOrPrepareSlotForPhoto,
+    computeWalkTargetForPhoto,
+  };
 }
 
 // ---- Minimal 4x4 Column-Major Matrix Math (Zero Dependencies) ----
@@ -532,7 +874,6 @@ function makePlaqueCanvas(photo: PublicPhotoItem, palette: ThemePalette): HTMLCa
   g.fillStyle = palette.plaqueTitle;
   g.font = '600 44px "Songti SC","Noto Serif SC",Georgia,serif';
   g.textBaseline = "alphabetic";
-  // Truncate long title gracefully
   let drawTitle = title;
   while (drawTitle.length > 2 && g.measureText(drawTitle).width > 474) {
     drawTitle = drawTitle.slice(0, -2) + "…";
@@ -559,7 +900,6 @@ function softPlaceholderRgb(photo: PublicPhotoItem, theme: GalleryThemeMode): [n
   const rgb = hexToRgbTuple(photo.dominant_color);
   const base: [number, number, number] = theme === "dark" ? [42, 38, 34] : [235, 224, 206];
   if (!rgb) return [base[0] / 255, base[1] / 255, base[2] / 255];
-  // Gently mix photo dominant color into archival paper base so placeholders feel cohesive
   const mix = theme === "dark" ? 0.34 : 0.28;
   return [
     (base[0] * (1 - mix) + rgb[0] * mix) / 255,
@@ -582,13 +922,11 @@ function buildCylinderMesh(radius: number, height: number, segs: number, inward:
     const a = u * Math.PI * 2;
     const x = Math.cos(a) * radius;
     const z = Math.sin(a) * radius;
-    // top vertex (v = 0)
     verts[vi++] = x;
     verts[vi++] = height;
     verts[vi++] = z;
     verts[vi++] = u;
     verts[vi++] = 0;
-    // bottom vertex (v = 1)
     verts[vi++] = x;
     verts[vi++] = 0;
     verts[vi++] = z;
@@ -631,7 +969,6 @@ function buildAnnulusMesh(rIn: number, rOut: number, y: number, segs: number, fa
     const a = (i / segs) * Math.PI * 2;
     const ca = Math.cos(a);
     const sa = Math.sin(a);
-    // inner ring vertex
     const ix = ca * rIn;
     const iz = sa * rIn;
     verts[vi++] = ix;
@@ -639,7 +976,6 @@ function buildAnnulusMesh(rIn: number, rOut: number, y: number, segs: number, fa
     verts[vi++] = iz;
     verts[vi++] = (ix / rOut) * 0.5 + 0.5;
     verts[vi++] = (iz / rOut) * 0.5 + 0.5;
-    // outer ring vertex
     const ox = ca * rOut;
     const oz = sa * rOut;
     verts[vi++] = ox;
@@ -673,44 +1009,48 @@ function buildAnnulusMesh(rIn: number, rOut: number, y: number, segs: number, fa
   return { verts, indices };
 }
 
+const HALO_SEGS = 6;
+const HALO_VERTS_PER_SLOT = (HALO_SEGS + 1) * 2;
+const HALO_FLOATS_PER_SLOT = HALO_VERTS_PER_SLOT * 5;
+
+function writeCurvedHaloSlotVerts(s: CorridorSlot, out: Float32Array, offset: number): void {
+  const rad = s.wall === "out" ? R_OUT - 0.015 : R_IN + 0.015;
+  const arcW = Math.min(s.frameW * 2.15, s.wall === "in" ? 3.9 : 5.4);
+  const halfAng = (arcW * 0.5) / rad;
+  const halfH = s.frameH * 0.92;
+  const yTop = PY + 0.06 + halfH;
+  const yBot = PY + 0.06 - halfH;
+
+  let vi = offset;
+  for (let i = 0; i <= HALO_SEGS; i++) {
+    const u = i / HALO_SEGS;
+    const a = s.angle + (u - 0.5) * 2 * halfAng;
+    const x = Math.cos(a) * rad;
+    const z = Math.sin(a) * rad;
+    out[vi++] = x;
+    out[vi++] = yTop;
+    out[vi++] = z;
+    out[vi++] = u;
+    out[vi++] = 0;
+
+    out[vi++] = x;
+    out[vi++] = yBot;
+    out[vi++] = z;
+    out[vi++] = u;
+    out[vi++] = 1;
+  }
+}
+
 function buildCurvedHalosMesh(slots: CorridorSlot[]): { verts: Float32Array; indices: Uint16Array } {
-  const segs = 6;
-  const vertsPerSlot = (segs + 1) * 2;
-  const idxPerSlot = segs * 6;
-  const verts = new Float32Array(slots.length * vertsPerSlot * 5);
+  const idxPerSlot = HALO_SEGS * 6;
+  const verts = new Float32Array(slots.length * HALO_FLOATS_PER_SLOT);
   const indices = new Uint16Array(slots.length * idxPerSlot);
-  let vi = 0;
   let ii = 0;
 
   for (let sIdx = 0; sIdx < slots.length; sIdx++) {
-    const s = slots[sIdx];
-    const baseVertex = sIdx * vertsPerSlot;
-    const rad = s.wall === "out" ? R_OUT - 0.015 : R_IN + 0.015;
-    const arcW = s.frameW * 2.15;
-    const halfAng = (arcW * 0.5) / rad;
-    const halfH = s.frameH * 0.92;
-    const yTop = PY + 0.06 + halfH;
-    const yBot = PY + 0.06 - halfH;
-
-    for (let i = 0; i <= segs; i++) {
-      const u = i / segs;
-      const a = s.angle + (u - 0.5) * 2 * halfAng;
-      const x = Math.cos(a) * rad;
-      const z = Math.sin(a) * rad;
-      verts[vi++] = x;
-      verts[vi++] = yTop;
-      verts[vi++] = z;
-      verts[vi++] = u;
-      verts[vi++] = 0;
-
-      verts[vi++] = x;
-      verts[vi++] = yBot;
-      verts[vi++] = z;
-      verts[vi++] = u;
-      verts[vi++] = 1;
-    }
-
-    for (let i = 0; i < segs; i++) {
+    writeCurvedHaloSlotVerts(slots[sIdx], verts, sIdx * HALO_FLOATS_PER_SLOT);
+    const baseVertex = sIdx * HALO_VERTS_PER_SLOT;
+    for (let i = 0; i < HALO_SEGS; i++) {
       const a = baseVertex + i * 2;
       const b = a + 1;
       const c = a + 2;
@@ -727,7 +1067,6 @@ function buildCurvedHalosMesh(slots: CorridorSlot[]): { verts: Float32Array; ind
 }
 
 function buildUnitQuadMesh(): { verts: Float32Array; indices: Uint16Array } {
-  // Centered unit quad on XY plane facing +Z, UV (0,0) top-left -> (1,1) bottom-right
   const verts = new Float32Array([
     -0.5, 0.5, 0, 0, 0,
     0.5, 0.5, 0, 1, 0,
@@ -739,7 +1078,6 @@ function buildUnitQuadMesh(): { verts: Float32Array; indices: Uint16Array } {
 }
 
 function buildFrameSidesMesh(): { verts: Float32Array; indices: Uint16Array } {
-  // 4 side bevel quads of a unit box spanning x:[-0.5,0.5], y:[-0.5,0.5], z:[0,1]
   const verts = new Float32Array([
     // Right (+X)
     0.5, 0.5, 1, 0, 0, 0.5, 0.5, 0, 1, 0, 0.5, -0.5, 0, 1, 1, 0.5, -0.5, 1, 0, 1,
@@ -844,6 +1182,43 @@ function rayHitsInnerCylinderCloserThan(
   return hy >= -0.05 && hy <= H_WALL + 0.05;
 }
 
+// ---- Slot Transform Matrix Computation ----
+
+interface SlotMatrices {
+  shadow: Float32Array;
+  frameSides: Float32Array;
+  frameFront: Float32Array;
+  mat: Float32Array;
+  photo: Float32Array;
+  plaque: Float32Array;
+}
+
+function buildSlotMatrices(s: CorridorSlot): SlotMatrices {
+  const offset = (dr: number, du: number, df: number): [number, number, number] => [
+    s.center[0] + s.right[0] * dr + s.up[0] * du + s.fwd[0] * df,
+    s.center[1] + s.right[1] * dr + s.up[1] * du + s.fwd[1] * df,
+    s.center[2] + s.right[2] * dr + s.up[2] * du + s.fwd[2] * df,
+  ];
+  const plaqueW = 0.98;
+  const plaqueH = plaqueW * (256 / 512);
+  return {
+    shadow: makeBasisMatrix(offset(0.055, -0.065, 0.014), s.right, s.up, s.fwd, s.frameW * 1.18, s.frameH * 1.14, 1),
+    frameSides: makeBasisMatrix(offset(0, 0, 0.02), s.right, s.up, s.fwd, s.frameW, s.frameH, 0.058),
+    frameFront: makeBasisMatrix(offset(0, 0, 0.078), s.right, s.up, s.fwd, s.frameW, s.frameH, 1),
+    mat: makeBasisMatrix(offset(0, 0, 0.081), s.right, s.up, s.fwd, s.frameW - 0.09, s.frameH - 0.09, 1),
+    photo: makeBasisMatrix(offset(0, 0, 0.084), s.right, s.up, s.fwd, s.photoW, s.photoH, 1),
+    plaque: makeBasisMatrix(
+      offset(-s.frameW * 0.5 + plaqueW * 0.48, -s.frameH * 0.5 - 0.3, 0.022),
+      s.right,
+      s.up,
+      s.fwd,
+      plaqueW,
+      plaqueH,
+      1,
+    ),
+  };
+}
+
 // ---- Native WebGL1 Engine Implementation ----
 
 export interface CorridorEngineOptions {
@@ -861,12 +1236,10 @@ interface GPUMesh {
   count: number;
 }
 
-interface PhotoTexSlot {
+interface PhotoTexLruEntry {
   tex: WebGLTexture;
-  loadedAt: number; // performance.now() when loaded, 0 if placeholder only
-  tier: "none" | "sm" | "lg";
-  upgrading: boolean;
-  failed: boolean;
+  loadedAt: number;
+  tier: "sm" | "lg";
   placeholder: [number, number, number];
 }
 
@@ -911,11 +1284,13 @@ function createWebGLEngine(opts: CorridorEngineOptions): CorridorEngine {
   let theme: GalleryThemeMode = opts.theme;
   let palette = getPalette(theme);
   const photoList = photos.slice();
-  const { slots, stepAngle } = buildRingSlots(photoList);
+  const win = createWindowSyncController(photoList);
+  const { slots, stepAngle, photoStepAngle, virtualMode } = win;
 
   const trackedTextures = new Set<WebGLTexture>();
   const trackedBuffers = new Set<WebGLBuffer>();
   let texturesCreated = 0;
+  let texturesEvicted = 0;
 
   const anisoExt =
     gl.getExtension("EXT_texture_filter_anisotropic") ||
@@ -957,13 +1332,13 @@ function createWebGLEngine(opts: CorridorEngineOptions): CorridorEngine {
   const uFogNear = gl.getUniformLocation(prog, "uFogNear");
   const uFogFar = gl.getUniformLocation(prog, "uFogFar");
 
-  function uploadMesh(data: { verts: Float32Array; indices: Uint16Array }): GPUMesh {
+  function uploadMesh(data: { verts: Float32Array; indices: Uint16Array }, dynamic = false): GPUMesh {
     const vbo = gl!.createBuffer()!;
     const ibo = gl!.createBuffer()!;
     trackedBuffers.add(vbo);
     trackedBuffers.add(ibo);
     gl!.bindBuffer(gl!.ARRAY_BUFFER, vbo);
-    gl!.bufferData(gl!.ARRAY_BUFFER, data.verts, gl!.STATIC_DRAW);
+    gl!.bufferData(gl!.ARRAY_BUFFER, data.verts, dynamic ? gl!.DYNAMIC_DRAW : gl!.STATIC_DRAW);
     gl!.bindBuffer(gl!.ELEMENT_ARRAY_BUFFER, ibo);
     gl!.bufferData(gl!.ELEMENT_ARRAY_BUFFER, data.indices, gl!.STATIC_DRAW);
     return { vbo, ibo, count: data.indices.length };
@@ -1010,8 +1385,15 @@ function createWebGLEngine(opts: CorridorEngineOptions): CorridorEngine {
     return tex;
   }
 
+  function deleteTrackedTexture(tex: WebGLTexture) {
+    if (!disposed && !gl!.isContextLost()) {
+      gl!.deleteTexture(tex);
+    }
+    trackedTextures.delete(tex);
+  }
+
   function replaceTexCanvas(tex: WebGLTexture, source: HTMLCanvasElement, mipmap = false) {
-    if (disposed) return;
+    if (disposed || gl!.isContextLost()) return;
     gl!.bindTexture(gl!.TEXTURE_2D, tex);
     gl!.texImage2D(gl!.TEXTURE_2D, 0, gl!.RGBA, gl!.RGBA, gl!.UNSIGNED_BYTE, source);
     if (mipmap) {
@@ -1023,136 +1405,199 @@ function createWebGLEngine(opts: CorridorEngineOptions): CorridorEngine {
     }
   }
 
-  // Static architectural geometry
+  // Static architectural geometry (curved halos use DYNAMIC_DRAW so rebound slots update in-place via bufferSubData)
   const outerWallMesh = uploadMesh(buildCylinderMesh(R_OUT, H_WALL, 128, true));
   const innerWallMesh = uploadMesh(buildCylinderMesh(R_IN, H_WALL, 96, false));
   const floorMesh = uploadMesh(buildAnnulusMesh(R_IN - 0.1, R_OUT + 0.1, 0, 128, true));
   const ceilingMesh = uploadMesh(buildAnnulusMesh(R_IN - 0.1, R_OUT + 0.1, H_WALL, 128, false));
-  const curvedHalosMesh = uploadMesh(buildCurvedHalosMesh(slots));
+  const curvedHalosMesh = uploadMesh(buildCurvedHalosMesh(slots), virtualMode);
   const quadMesh = uploadMesh(buildUnitQuadMesh());
   const frameSidesMesh = uploadMesh(buildFrameSidesMesh());
+  const haloSlotScratch = new Float32Array(HALO_FLOATS_PER_SLOT);
 
-  // Theme-reactive architectural & effect textures
+  // Theme-reactive architectural & effect textures (5 static textures)
   const outerWallTex = createTexFromSource(makeVerticalGradientCanvas(palette.outerStops));
   const innerWallTex = createTexFromSource(makeVerticalGradientCanvas(palette.innerStops));
   const floorTex = createTexFromSource(makeFloorRadialCanvas(palette.floorStops));
   const haloTex = createTexFromSource(makeRadialSoftCanvas(palette.haloInner, palette.haloOuter, 0.34));
   const shadowTex = createTexFromSource(makeRadialSoftCanvas(palette.shadowInner, palette.shadowOuter, 0.24));
 
-  // Per-unique-photo textures (shared across repeated slots so GPU memory stays bounded to <= 18 textures)
-  const photoTexSlots: PhotoTexSlot[] = photoList.map((p) => {
-    const ph = softPlaceholderRgb(p, theme);
-    const seed = new Uint8Array([
-      Math.round(ph[0] * 255),
-      Math.round(ph[1] * 255),
-      Math.round(ph[2] * 255),
-      255,
-    ]);
-    return {
-      tex: createTexFromSource(seed, { width: 1, height: 1 }),
-      loadedAt: 0,
-      tier: "none",
-      upgrading: false,
-      failed: false,
-      placeholder: ph,
-    };
-  });
-
-  const plaqueTexs: WebGLTexture[] = photoList.map((p) =>
-    createTexFromSource(makePlaqueCanvas(p, palette), { mipmap: true }),
-  );
+  // Bounded LRU texture caches (max 48 photos + max 48 plaques)
+  const photoTexLru = new Map<number, PhotoTexLruEntry>();
+  const plaqueTexLru = new Map<number, WebGLTexture>();
+  const inFlightLoads = new Map<number, { tier: "sm" | "lg"; img: HTMLImageElement }>();
+  const failedSmLoads = new Set<number>();
+  let desiredPhotoSet = new Set<number>();
 
   // Reusable power-of-two offscreen canvas for mipmapped crisp oblique textures
   const uploadCanvas = document.createElement("canvas");
   const uploadCtx = uploadCanvas.getContext("2d")!;
-  const activeImages = new Set<HTMLImageElement>();
+
+  function touchPhotoLru(idx: number, entry: PhotoTexLruEntry) {
+    photoTexLru.delete(idx);
+    photoTexLru.set(idx, entry);
+  }
+
+  function touchPlaqueLru(idx: number, tex: WebGLTexture) {
+    plaqueTexLru.delete(idx);
+    plaqueTexLru.set(idx, tex);
+  }
+
+  function evictPhotoLruIfNeeded() {
+    if (photoTexLru.size <= MAX_PHOTO_TEX_LRU) return;
+    const active = win.getActivePhotoSet();
+    for (const [k, entry] of photoTexLru) {
+      if (photoTexLru.size <= MAX_PHOTO_TEX_LRU) break;
+      if (active.has(k)) continue;
+      deleteTrackedTexture(entry.tex);
+      photoTexLru.delete(k);
+      texturesEvicted += 1;
+    }
+    // Fallback safety if active set ever exceeded cap (impossible with 36 slots < 48 cap, but defensive)
+    for (const [k, entry] of photoTexLru) {
+      if (photoTexLru.size <= MAX_PHOTO_TEX_LRU) break;
+      deleteTrackedTexture(entry.tex);
+      photoTexLru.delete(k);
+      texturesEvicted += 1;
+    }
+  }
+
+  function evictPlaqueLruIfNeeded() {
+    if (plaqueTexLru.size <= MAX_PLAQUE_TEX_LRU) return;
+    const active = win.getActivePhotoSet();
+    for (const [k, tex] of plaqueTexLru) {
+      if (plaqueTexLru.size <= MAX_PLAQUE_TEX_LRU) break;
+      if (active.has(k)) continue;
+      deleteTrackedTexture(tex);
+      plaqueTexLru.delete(k);
+      texturesEvicted += 1;
+    }
+    for (const [k, tex] of plaqueTexLru) {
+      if (plaqueTexLru.size <= MAX_PLAQUE_TEX_LRU) break;
+      deleteTrackedTexture(tex);
+      plaqueTexLru.delete(k);
+      texturesEvicted += 1;
+    }
+  }
+
+  function getOrCreatePlaqueTex(photoIndex: number): WebGLTexture | null {
+    const photo = photoList[photoIndex];
+    if (!photo || disposed || gl!.isContextLost()) return null;
+    const existing = plaqueTexLru.get(photoIndex);
+    if (existing) {
+      touchPlaqueLru(photoIndex, existing);
+      return existing;
+    }
+    const tex = createTexFromSource(makePlaqueCanvas(photo, palette), { mipmap: true });
+    plaqueTexLru.set(photoIndex, tex);
+    evictPlaqueLruIfNeeded();
+    return tex;
+  }
 
   function loadPhotoTexture(idx: number, tier: "sm" | "lg") {
-    const entry = photoTexSlots[idx];
     const photo = photoList[idx];
-    if (!entry || !photo || disposed) return;
-    if (tier === "sm" && entry.tier !== "none") return;
-    if (tier === "lg" && (entry.tier === "lg" || entry.upgrading)) return;
+    if (!photo || disposed || gl!.isContextLost()) return;
+
+    const cached = photoTexLru.get(idx);
+    if (tier === "sm") {
+      if (cached || failedSmLoads.has(idx)) return;
+      if (inFlightLoads.has(idx)) return;
+    } else {
+      if (cached?.tier === "lg") {
+        touchPhotoLru(idx, cached);
+        return;
+      }
+      const existingReq = inFlightLoads.get(idx);
+      if (existingReq?.tier === "lg") return;
+      if (existingReq) {
+        existingReq.img.onload = null;
+        existingReq.img.onerror = null;
+        existingReq.img.src = "";
+        inFlightLoads.delete(idx);
+      }
+    }
 
     const rawUrl = tier === "lg" ? photo.thumb_lg_url || photo.thumb_sm_url : photo.thumb_sm_url;
     const url = resolveUrl(rawUrl);
     if (!url) return;
 
-    if (tier === "lg") entry.upgrading = true;
-
     const img = new Image();
     img.crossOrigin = "anonymous";
     img.decoding = "async";
-    activeImages.add(img);
+    inFlightLoads.set(idx, { tier, img });
 
     img.onload = () => {
-      activeImages.delete(img);
-      if (disposed) return;
-      // Render into POT canvas (512 for sm, 1024 for lg) so WebGL1 mipmaps + anisotropy work cleanly!
+      const curReq = inFlightLoads.get(idx);
+      if (curReq?.img === img) inFlightLoads.delete(idx);
+      if (disposed || gl!.isContextLost()) return;
+
+      // Drop stale `sm` loads if camera moved far away before download completed
+      if (tier === "sm" && virtualMode && !desiredPhotoSet.has(idx)) {
+        return;
+      }
+
+      // Render into POT canvas (512 for sm, 1024 for lg) so WebGL1 mipmaps + anisotropy work cleanly
       const dim = tier === "lg" ? 1024 : 512;
       uploadCanvas.width = dim;
       uploadCanvas.height = dim;
       uploadCtx.clearRect(0, 0, dim, dim);
       uploadCtx.drawImage(img, 0, 0, dim, dim);
-      replaceTexCanvas(entry.tex, uploadCanvas, true);
-      if (entry.tier === "none") {
-        entry.loadedAt = performance.now();
+
+      const existing = photoTexLru.get(idx);
+      if (existing) {
+        if (tier === "sm" && existing.tier === "lg") {
+          touchPhotoLru(idx, existing);
+          return;
+        }
+        replaceTexCanvas(existing.tex, uploadCanvas, true);
+        existing.tier = tier;
+        touchPhotoLru(idx, existing);
+      } else {
+        const tex = createTexFromSource(uploadCanvas, { mipmap: true });
+        photoTexLru.set(idx, {
+          tex,
+          loadedAt: performance.now(),
+          tier,
+          placeholder: softPlaceholderRgb(photo, theme),
+        });
+        evictPhotoLruIfNeeded();
       }
-      entry.tier = tier;
-      entry.upgrading = false;
-      entry.failed = false;
+      failedSmLoads.delete(idx);
     };
 
     img.onerror = () => {
-      activeImages.delete(img);
+      const curReq = inFlightLoads.get(idx);
+      if (curReq?.img === img) inFlightLoads.delete(idx);
       if (disposed) return;
-      entry.upgrading = false;
-      if (entry.tier === "none") entry.failed = true;
+      if (tier === "sm") failedSmLoads.add(idx);
     };
 
     img.src = url;
   }
 
-  // Kick off lightweight `thumb_sm_url` loads for the ring
-  for (let i = 0; i < photoList.length; i++) {
-    loadPhotoTexture(i, "sm");
+  function scheduleWindowLoads(camTh: number) {
+    const order = win.getDesiredPhotoOrder(camTh);
+    desiredPhotoSet = new Set(order);
+    for (let i = 0; i < order.length; i++) {
+      loadPhotoTexture(order[i], "sm");
+    }
   }
 
-  // Precompute static model matrices per slot to avoid per-frame allocations
-  interface SlotMatrices {
-    shadow: Float32Array;
-    frameSides: Float32Array;
-    frameFront: Float32Array;
-    mat: Float32Array;
-    photo: Float32Array;
-    plaque: Float32Array;
+  // Precompute slot matrices (updated per-slot only on rebind)
+  const slotMatrices: SlotMatrices[] = slots.map((s) => buildSlotMatrices(s));
+
+  function handleSlotRebound(slotIdx: number, slot: CorridorSlot) {
+    slotMatrices[slotIdx] = buildSlotMatrices(slot);
+    if (!disposed && !gl!.isContextLost() && curvedHalosMesh.count > 0) {
+      writeCurvedHaloSlotVerts(slot, haloSlotScratch, 0);
+      gl!.bindBuffer(gl!.ARRAY_BUFFER, curvedHalosMesh.vbo);
+      gl!.bufferSubData(gl!.ARRAY_BUFFER, slotIdx * HALO_FLOATS_PER_SLOT * 4, haloSlotScratch);
+    }
   }
 
-  const slotMatrices: SlotMatrices[] = slots.map((s) => {
-    const offset = (dr: number, du: number, df: number): [number, number, number] => [
-      s.center[0] + s.right[0] * dr + s.up[0] * du + s.fwd[0] * df,
-      s.center[1] + s.right[1] * dr + s.up[1] * du + s.fwd[1] * df,
-      s.center[2] + s.right[2] * dr + s.up[2] * du + s.fwd[2] * df,
-    ];
-    const plaqueW = 0.98;
-    const plaqueH = plaqueW * (256 / 512);
-    return {
-      shadow: makeBasisMatrix(offset(0.055, -0.065, 0.014), s.right, s.up, s.fwd, s.frameW * 1.18, s.frameH * 1.14, 1),
-      frameSides: makeBasisMatrix(offset(0, 0, 0.02), s.right, s.up, s.fwd, s.frameW, s.frameH, 0.058),
-      frameFront: makeBasisMatrix(offset(0, 0, 0.078), s.right, s.up, s.fwd, s.frameW, s.frameH, 1),
-      mat: makeBasisMatrix(offset(0, 0, 0.081), s.right, s.up, s.fwd, s.frameW - 0.09, s.frameH - 0.09, 1),
-      photo: makeBasisMatrix(offset(0, 0, 0.084), s.right, s.up, s.fwd, s.photoW, s.photoH, 1),
-      plaque: makeBasisMatrix(
-        offset(-s.frameW * 0.5 + plaqueW * 0.48, -s.frameH * 0.5 - 0.3, 0.022),
-        s.right,
-        s.up,
-        s.fwd,
-        plaqueW,
-        plaqueH,
-        1,
-      ),
-    };
-  });
+  // Initial sync & prioritized `sm` loads around initial WALK_D pose
+  win.sync(WALK_D, handleSlotRebound);
+  scheduleWindowLoads(WALK_D);
 
   const identity = mat4Identity();
   let viewProj = mat4Identity();
@@ -1182,9 +1627,11 @@ function createWebGLEngine(opts: CorridorEngineOptions): CorridorEngine {
     replaceTexCanvas(floorTex, makeFloorRadialCanvas(palette.floorStops));
     replaceTexCanvas(haloTex, makeRadialSoftCanvas(palette.haloInner, palette.haloOuter, 0.34));
     replaceTexCanvas(shadowTex, makeRadialSoftCanvas(palette.shadowInner, palette.shadowOuter, 0.24));
-    for (let i = 0; i < photoList.length; i++) {
-      photoTexSlots[i].placeholder = softPlaceholderRgb(photoList[i], theme);
-      replaceTexCanvas(plaqueTexs[i], makePlaqueCanvas(photoList[i], palette), true);
+    for (const [idx, entry] of photoTexLru) {
+      if (photoList[idx]) entry.placeholder = softPlaceholderRgb(photoList[idx], theme);
+    }
+    for (const [idx, tex] of plaqueTexLru) {
+      if (photoList[idx]) replaceTexCanvas(tex, makePlaqueCanvas(photoList[idx], palette), true);
     }
   }
 
@@ -1194,7 +1641,38 @@ function createWebGLEngine(opts: CorridorEngineOptions): CorridorEngine {
     for (const s of slots) {
       if (s.photoIndex === photoIndex) s.photo = photo;
     }
-    replaceTexCanvas(plaqueTexs[photoIndex], makePlaqueCanvas(photo, palette), true);
+    const existingPlaque = plaqueTexLru.get(photoIndex);
+    if (existingPlaque) {
+      replaceTexCanvas(existingPlaque, makePlaqueCanvas(photo, palette), true);
+    }
+  }
+
+  function syncToCamera(camTh: number): number {
+    let anyRebound = false;
+    const cursor = win.sync(camTh, (slotIdx, slot) => {
+      anyRebound = true;
+      handleSlotRebound(slotIdx, slot);
+    });
+    if (anyRebound) {
+      scheduleWindowLoads(camTh);
+      evictPhotoLruIfNeeded();
+      evictPlaqueLruIfNeeded();
+    }
+    return cursor;
+  }
+
+  function findOrPrepareSlotForPhoto(photoIndex: number, currentCamTh: number): SlotTargetResult | null {
+    let anyRebound = false;
+    const res = win.findOrPrepareSlotForPhoto(photoIndex, currentCamTh, (slotIdx, slot) => {
+      anyRebound = true;
+      handleSlotRebound(slotIdx, slot);
+    });
+    if (res && anyRebound) {
+      scheduleWindowLoads(res.targetTh);
+      evictPhotoLruIfNeeded();
+      evictPlaqueLruIfNeeded();
+    }
+    return res;
   }
 
   function bindMesh(m: GPUMesh) {
@@ -1240,6 +1718,7 @@ function createWebGLEngine(opts: CorridorEngineOptions): CorridorEngine {
 
   function render(cam: CorridorCamera, _tSec: number, floatY: number) {
     if (disposed || gl!.isContextLost()) return;
+    syncToCamera(cam.th);
     const now = performance.now();
 
     const cx = cam.r * Math.cos(cam.th);
@@ -1299,12 +1778,19 @@ function createWebGLEngine(opts: CorridorEngineOptions): CorridorEngine {
 
     bindMesh(quadMesh);
     for (let i = 0; i < slots.length; i++) {
+      const sl = slots[i];
       const m = slotMatrices[i];
       drawMesh(quadMesh, m.frameFront, null, [ff[0], ff[1], ff[2], 1]);
       drawMesh(quadMesh, m.mat, null, [mc[0], mc[1], mc[2], 1]);
-      const entry = photoTexSlots[slots[i].photoIndex];
-      const fade = entry.loadedAt > 0 ? Math.min(1, (now - entry.loadedAt) / 280) : 0;
-      drawMesh(quadMesh, m.photo, entry.tex, white, entry.placeholder, fade);
+      const entry = photoTexLru.get(sl.photoIndex);
+      if (entry) {
+        touchPhotoLru(sl.photoIndex, entry);
+        const fade = Math.min(1, (now - entry.loadedAt) / 280);
+        drawMesh(quadMesh, m.photo, entry.tex, white, entry.placeholder, fade);
+      } else {
+        const ph = softPlaceholderRgb(sl.photo, theme);
+        drawMesh(quadMesh, m.photo, null, [ph[0], ph[1], ph[2], 1]);
+      }
     }
 
     // 3. Transparent wall halos (curved flush against cylinder), contact shadows, and wall plaques
@@ -1319,9 +1805,13 @@ function createWebGLEngine(opts: CorridorEngineOptions): CorridorEngine {
 
     bindMesh(quadMesh);
     for (let i = 0; i < slots.length; i++) {
+      const sl = slots[i];
       const m = slotMatrices[i];
       drawMesh(quadMesh, m.shadow, shadowTex, white);
-      drawMesh(quadMesh, m.plaque, plaqueTexs[slots[i].photoIndex], white);
+      const pTex = getOrCreatePlaqueTex(sl.photoIndex);
+      if (pTex) {
+        drawMesh(quadMesh, m.plaque, pTex, white);
+      }
     }
 
     gl!.depthMask(true);
@@ -1355,7 +1845,6 @@ function createWebGLEngine(opts: CorridorEngineOptions): CorridorEngine {
 
     for (const s of slots) {
       const denom = rd[0] * s.fwd[0] + rd[1] * s.fwd[1] + rd[2] * s.fwd[2];
-      // Require ray to hit front face of painting
       if (denom >= -0.06) continue;
       const ox = s.center[0] + s.fwd[0] * 0.084 - ro[0];
       const oy = s.center[1] + s.fwd[1] * 0.084 - ro[1];
@@ -1427,18 +1916,19 @@ function createWebGLEngine(opts: CorridorEngineOptions): CorridorEngine {
     disposed = true;
     canvas.removeEventListener("webglcontextlost", handleContextLost);
 
-    for (const img of activeImages) {
+    for (const { img } of inFlightLoads.values()) {
       img.onload = null;
       img.onerror = null;
       img.src = "";
     }
-    activeImages.clear();
+    inFlightLoads.clear();
+    photoTexLru.clear();
+    plaqueTexLru.clear();
 
     if (!gl!.isContextLost()) {
       for (const tex of trackedTextures) gl!.deleteTexture(tex);
       for (const buf of trackedBuffers) gl!.deleteBuffer(buf);
       gl!.deleteProgram(prog);
-      // Explicitly release browser WebGL context slot so repeated view switches never exhaust context limits
       gl!.getExtension("WEBGL_lose_context")?.loseContext();
     }
     trackedTextures.clear();
@@ -1450,22 +1940,33 @@ function createWebGLEngine(opts: CorridorEngineOptions): CorridorEngine {
 
   return {
     kind: "webgl",
+    virtualMode,
     slots,
     stepAngle,
+    photoStepAngle,
     resize,
     setTheme,
     updatePhotoMeta,
     upgradePhotoToLarge(photoIndex: number) {
       loadPhotoTexture(photoIndex, "lg");
     },
+    syncToCamera,
+    findOrPrepareSlotForPhoto,
+    computeWalkTargetForPhoto: win.computeWalkTargetForPhoto,
     render,
     pick,
     projectRect,
     getStats(): CorridorEngineStats {
       return {
         kind: "webgl",
+        virtualMode,
+        totalPhotos: photoList.length,
+        cursorIndex: win.getCursorIndex(),
         texturesCreated,
         texturesActive: trackedTextures.size,
+        photoTexturesActive: photoTexLru.size,
+        plaqueTexturesActive: plaqueTexLru.size,
+        texturesEvicted,
         buffersActive: trackedBuffers.size,
         disposed,
       };
@@ -1474,7 +1975,7 @@ function createWebGLEngine(opts: CorridorEngineOptions): CorridorEngine {
   };
 }
 
-// ---- 2D Canvas Curved Corridor Graceful Fallback Engine ----
+// ---- 2D Canvas Curved Corridor Graceful Fallback Engine (supports full virtual sliding ring) ----
 
 function createFallback2DEngine(opts: CorridorEngineOptions): CorridorEngine {
   const { container, photos, resolveUrl } = opts;
@@ -1488,32 +1989,59 @@ function createFallback2DEngine(opts: CorridorEngineOptions): CorridorEngine {
   let theme: GalleryThemeMode = opts.theme;
   let palette = getPalette(theme);
   const photoList = photos.slice();
-  const { slots, stepAngle } = buildRingSlots(photoList);
+  const win = createWindowSyncController(photoList);
+  const { slots, stepAngle, photoStepAngle, virtualMode } = win;
 
-  const imgCache: Array<{ img: HTMLImageElement | null; ready: boolean; tier: "none" | "sm" | "lg" }> = photoList.map(
-    () => ({ img: null, ready: false, tier: "none" }),
-  );
+  const imgLru = new Map<number, { img: HTMLImageElement; tier: "sm" | "lg" }>();
+  const inFlight = new Map<number, { tier: "sm" | "lg"; img: HTMLImageElement }>();
+  let desiredSet = new Set<number>();
+
+  function evictImgLruIfNeeded() {
+    if (imgLru.size <= MAX_PHOTO_TEX_LRU) return;
+    const active = win.getActivePhotoSet();
+    for (const [k] of imgLru) {
+      if (imgLru.size <= MAX_PHOTO_TEX_LRU) break;
+      if (active.has(k)) continue;
+      imgLru.delete(k);
+    }
+  }
 
   function loadImg(idx: number, tier: "sm" | "lg") {
-    const entry = imgCache[idx];
     const p = photoList[idx];
-    if (!entry || !p || disposed) return;
-    if (tier === "sm" && entry.tier !== "none") return;
-    if (tier === "lg" && entry.tier === "lg") return;
+    if (!p || disposed) return;
+    const cached = imgLru.get(idx);
+    if (tier === "sm" && (cached || inFlight.has(idx))) return;
+    if (tier === "lg" && (cached?.tier === "lg" || inFlight.get(idx)?.tier === "lg")) return;
+
     const url = resolveUrl(tier === "lg" ? p.thumb_lg_url || p.thumb_sm_url : p.thumb_sm_url);
     if (!url) return;
     const img = new Image();
     img.crossOrigin = "anonymous";
+    inFlight.set(idx, { tier, img });
     img.onload = () => {
+      if (inFlight.get(idx)?.img === img) inFlight.delete(idx);
       if (disposed) return;
-      entry.img = img;
-      entry.ready = true;
-      entry.tier = tier;
+      if (tier === "sm" && virtualMode && !desiredSet.has(idx)) return;
+      imgLru.delete(idx);
+      imgLru.set(idx, { img, tier });
+      evictImgLruIfNeeded();
+    };
+    img.onerror = () => {
+      if (inFlight.get(idx)?.img === img) inFlight.delete(idx);
     };
     img.src = url;
   }
 
-  for (let i = 0; i < photoList.length; i++) loadImg(i, "sm");
+  function scheduleLoads(camTh: number) {
+    const order = win.getDesiredPhotoOrder(camTh);
+    desiredSet = new Set(order);
+    for (let i = 0; i < order.length; i++) {
+      loadImg(order[i], "sm");
+    }
+  }
+
+  win.sync(WALK_D);
+  scheduleLoads(WALK_D);
 
   let drawn: Array<{ slot: CorridorSlot; left: number; top: number; width: number; height: number }> = [];
 
@@ -1528,8 +2056,33 @@ function createFallback2DEngine(opts: CorridorEngineOptions): CorridorEngine {
   }
   resize();
 
+  function syncToCamera(camTh: number): number {
+    let rebound = false;
+    const cursor = win.sync(camTh, () => {
+      rebound = true;
+    });
+    if (rebound) {
+      scheduleLoads(camTh);
+      evictImgLruIfNeeded();
+    }
+    return cursor;
+  }
+
+  function findOrPrepareSlotForPhoto(photoIndex: number, currentCamTh: number): SlotTargetResult | null {
+    let rebound = false;
+    const res = win.findOrPrepareSlotForPhoto(photoIndex, currentCamTh, () => {
+      rebound = true;
+    });
+    if (res && rebound) {
+      scheduleLoads(res.targetTh);
+      evictImgLruIfNeeded();
+    }
+    return res;
+  }
+
   function render(cam: CorridorCamera, _tSec: number, floatY: number) {
     if (disposed) return;
+    syncToCamera(cam.th);
     const W = container.clientWidth || 640;
     const H = container.clientHeight || 400;
 
@@ -1575,18 +2128,15 @@ function createFallback2DEngine(opts: CorridorEngineOptions): CorridorEngine {
 
       g.save();
       g.globalAlpha = alpha;
-      // Shadow
       g.fillStyle = palette.fallbackShadow;
       g.fillRect(sx - pw / 2 - pad + 5, sy - ph / 2 - pad + 6, pw + pad * 2, ph + pad * 2);
-      // Outer wood/bronze frame
       g.fillStyle = palette.fallbackFrame;
       g.fillRect(sx - pw / 2 - pad - 3, sy - ph / 2 - pad - 3, pw + (pad + 3) * 2, ph + (pad + 3) * 2);
-      // Archival mat
       g.fillStyle = palette.fallbackMat;
       g.fillRect(sx - pw / 2 - pad, sy - ph / 2 - pad, pw + pad * 2, ph + pad * 2);
 
-      const entry = imgCache[it.sl.photoIndex];
-      if (entry?.ready && entry.img) {
+      const entry = imgLru.get(it.sl.photoIndex);
+      if (entry?.img) {
         g.drawImage(entry.img, sx - pw / 2, sy - ph / 2, pw, ph);
       } else {
         const phRgb = softPlaceholderRgb(it.sl.photo, theme);
@@ -1607,8 +2157,10 @@ function createFallback2DEngine(opts: CorridorEngineOptions): CorridorEngine {
 
   return {
     kind: "fallback2d",
+    virtualMode,
     slots,
     stepAngle,
+    photoStepAngle,
     resize,
     setTheme(next: GalleryThemeMode) {
       theme = next;
@@ -1624,6 +2176,9 @@ function createFallback2DEngine(opts: CorridorEngineOptions): CorridorEngine {
     upgradePhotoToLarge(photoIndex: number) {
       loadImg(photoIndex, "lg");
     },
+    syncToCamera,
+    findOrPrepareSlotForPhoto,
+    computeWalkTargetForPhoto: win.computeWalkTargetForPhoto,
     render,
     pick(clientX: number, clientY: number) {
       const rect = container.getBoundingClientRect();
@@ -1647,8 +2202,14 @@ function createFallback2DEngine(opts: CorridorEngineOptions): CorridorEngine {
     getStats(): CorridorEngineStats {
       return {
         kind: "fallback2d",
+        virtualMode,
+        totalPhotos: photoList.length,
+        cursorIndex: win.getCursorIndex(),
         texturesCreated: 0,
         texturesActive: 0,
+        photoTexturesActive: imgLru.size,
+        plaqueTexturesActive: 0,
+        texturesEvicted: 0,
         buffersActive: 0,
         disposed,
       };
@@ -1656,13 +2217,13 @@ function createFallback2DEngine(opts: CorridorEngineOptions): CorridorEngine {
     dispose() {
       if (disposed) return;
       disposed = true;
-      for (const entry of imgCache) {
-        if (entry.img) {
-          entry.img.onload = null;
-          entry.img.src = "";
-          entry.img = null;
-        }
+      for (const { img } of inFlight.values()) {
+        img.onload = null;
+        img.onerror = null;
+        img.src = "";
       }
+      inFlight.clear();
+      imgLru.clear();
       canvas.remove();
     },
   };
