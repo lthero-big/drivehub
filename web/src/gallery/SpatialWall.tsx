@@ -3,6 +3,7 @@ import { createPortal } from "react-dom";
 import {
   Download,
   EyeOff,
+  Frame,
   Layers,
   MapPin,
   Maximize2,
@@ -50,6 +51,14 @@ import {
   type PublicPhotoItem,
 } from "../lib/gallery";
 import { PhotoEditPanel } from "./PhotoEditPanel";
+import {
+  getWatermarkFrameMetrics,
+  PhotoWatermarkFrame,
+  useWatermarkStyle,
+  WATERMARK_STYLE_LABELS,
+  WATERMARK_STYLE_SHORT,
+  type WatermarkFrameStyle,
+} from "./PhotoWatermarkFrame";
 
 // ---- Constants & Helpers ----
 
@@ -60,6 +69,183 @@ const TILT_DUR_MS = 480;
 const SEAM_ANIM_MS = 320;
 const SEAM_OPEN_W = BRAVAIS_SEAM.width;
 const TILT_EASE = cubicBezier(0.45, 0, 0.2, 1);
+const MAX_CARD_POOL_SIZE = 24;
+const EXPANDED_BAR_H = 42;
+
+interface AdaptiveExpandedSpec {
+  layout: "split" | "stacked" | "pure";
+  cardW: number;
+  cardH: number;
+  frameW: number;
+  frameH: number;
+  imgW: number;
+  imgH: number;
+  sideW: number;
+  narrativeH: number;
+  compactFrame: boolean;
+  compactBar: boolean;
+  aspect: number;
+}
+
+interface PooledPhotoCard {
+  rel: string;
+  el: HTMLElement;
+  portalHost: HTMLDivElement;
+  stage: HTMLDivElement;
+  img: HTMLImageElement;
+  cap: HTMLDivElement;
+}
+
+/**
+ * Compute exact aspect-ratio adaptive expanded card dimensions inside the viewport safe zone.
+ * Eliminates wasted side whitespace on 9:16 / 2:3 vertical portraits while giving landscapes
+ * and squares generous museum-scale presence strictly within [safeTop, safeBottom].
+ */
+function computeAdaptiveExpandedSpec(params: {
+  photo: PublicPhotoItem;
+  aspectOverride?: number | null;
+  vw: number;
+  vh: number;
+  safeTop: number;
+  safeBottom: number;
+  tiltDeg: number;
+  editOpen: boolean;
+  frameStyle: WatermarkFrameStyle;
+}): AdaptiveExpandedSpec {
+  const { photo, aspectOverride, vw, vh, safeTop, safeBottom, tiltDeg, editOpen, frameStyle } = params;
+  const rawAspect =
+    aspectOverride && aspectOverride > 0
+      ? aspectOverride
+      : photo.width && photo.height && photo.width > 0 && photo.height > 0
+        ? photo.width / photo.height
+        : 1.33;
+  const aspect = clamp(rawAspect, 0.42, 2.6);
+
+  const isPortrait = aspect < 0.85;
+  const isLandscape = aspect > 1.2;
+  const hasContent = Boolean(photo.caption?.trim()) || Boolean(photo.ai_tags && photo.ai_tags.length > 0);
+
+  let layout: "split" | "stacked" | "pure";
+  if (editOpen) {
+    layout = "split";
+  } else if (hasContent) {
+    layout = isLandscape ? "stacked" : "split";
+  } else {
+    layout = "pure";
+  }
+
+  const availH = Math.max(380, vh - safeTop - safeBottom - 10);
+  const availW = Math.max(360, vw - 48);
+
+  const sideW =
+    layout === "split"
+      ? editOpen
+        ? Math.min(332, Math.max(276, Math.round(availW * 0.3)))
+        : Math.min(292, Math.max(256, Math.round(availW * 0.24)))
+      : 0;
+  const narrativeH = layout === "stacked" ? 86 : 0;
+
+  // Determine compact frame styling for narrow portraits so EXIF footer never widens the 9:16 stage
+  const prelimCompact = isPortrait && aspect < 0.78;
+  let metrics = getWatermarkFrameMetrics(frameStyle, prelimCompact);
+
+  let targetMaxH: number;
+  let maxPhotoColW: number;
+  if (isPortrait) {
+    targetMaxH = Math.min(availH - 4, Math.max(Math.round(availH * 0.89), Math.min(availH - 4, 680)), 736);
+    maxPhotoColW =
+      layout === "split"
+        ? Math.min(availW - sideW, Math.round(availW * 0.58))
+        : Math.min(Math.round(availW * 0.72), 660);
+  } else if (isLandscape) {
+    targetMaxH =
+      layout === "stacked"
+        ? Math.min(availH - 4, 738)
+        : Math.min(availH - 6, Math.round(availH * 0.9), 720);
+    const totalMaxW =
+      layout === "split"
+        ? Math.min(Math.round(availW * 0.88), 1180)
+        : Math.min(Math.round(availW * 0.76), 1060);
+    maxPhotoColW = Math.max(320, totalMaxW - sideW);
+  } else {
+    // Square (0.85 <= aspect <= 1.2)
+    targetMaxH = Math.min(availH - 6, Math.round(availH * 0.88), 720);
+    maxPhotoColW =
+      layout === "split"
+        ? Math.min(availW - sideW, Math.round(availW * 0.64))
+        : Math.min(Math.round(availW * 0.72), 740);
+  }
+
+  let availImgH = Math.max(200, targetMaxH - EXPANDED_BAR_H - narrativeH - metrics.padTop - metrics.barH);
+  let availImgW = Math.max(200, maxPhotoColW - metrics.padSide * 2);
+
+  let imgW: number;
+  let imgH: number;
+  if (availImgW / availImgH > aspect) {
+    imgH = availImgH;
+    imgW = imgH * aspect;
+  } else {
+    imgW = availImgW;
+    imgH = imgW / aspect;
+  }
+
+  // Refine compact watermark mode based on actual rendered image width
+  const compactFrame = prelimCompact || imgW < 410;
+  if (compactFrame !== prelimCompact) {
+    metrics = getWatermarkFrameMetrics(frameStyle, compactFrame);
+    availImgH = Math.max(200, targetMaxH - EXPANDED_BAR_H - narrativeH - metrics.padTop - metrics.barH);
+    availImgW = Math.max(200, maxPhotoColW - metrics.padSide * 2);
+    if (availImgW / availImgH > aspect) {
+      imgH = availImgH;
+      imgW = imgH * aspect;
+    } else {
+      imgW = availImgW;
+      imgH = imgW / aspect;
+    }
+  }
+
+  // Ensure even a rotated -10deg expanded card stays cleanly inside [safeTop, safeBottom]
+  const absTilt = Math.abs(tiltDeg);
+  if (absTilt >= 0.5) {
+    const rad = (absTilt * Math.PI) / 180;
+    const sinA = Math.sin(rad);
+    const cosA = Math.cos(rad);
+    const testW = imgW + metrics.padSide * 2 + sideW;
+    const testH = EXPANDED_BAR_H + imgH + metrics.padTop + metrics.barH + narrativeH;
+    const rotH = testW * sinA + testH * cosA;
+    const rotW = testW * cosA + testH * sinA;
+    if (rotH > availH || rotW > availW) {
+      const shrink = Math.min((availH - 4) / rotH, (availW - 8) / rotW);
+      if (shrink > 0.45 && shrink < 1) {
+        imgW *= shrink;
+        imgH *= shrink;
+      }
+    }
+  }
+
+  const finalImgW = Math.max(180, Math.round(imgW));
+  const finalImgH = Math.max(160, Math.round(imgH));
+  const frameW = finalImgW + metrics.padSide * 2;
+  const frameH = finalImgH + metrics.padTop + metrics.barH;
+  // +2px accounts for `.fw-card` 1px border on each side so inner frame borders stay pixel-symmetric
+  const cardW = (layout === "split" ? frameW + sideW : Math.max(frameW, isPortrait ? 310 : 420)) + 2;
+  const cardH = EXPANDED_BAR_H + frameH + narrativeH + 2;
+
+  return {
+    layout,
+    cardW,
+    cardH,
+    frameW,
+    frameH,
+    imgW: finalImgW,
+    imgH: finalImgH,
+    sideW,
+    narrativeH,
+    compactFrame,
+    compactBar: cardW < 510,
+    aspect,
+  };
+}
 
 type WallGrouping = "continuous" | "months" | "grouped";
 type WallSortOrder = "desc" | "asc";
@@ -363,9 +549,12 @@ export function SpatialWall({
 
   // Expanded card state (desktop portal + mobile drawer)
   const [expandedPortal, setExpandedPortal] = useState<ExpandedPortalState | null>(null);
+  const [expandedSpec, setExpandedSpec] = useState<AdaptiveExpandedSpec | null>(null);
   const [mobileExpandedRel, setMobileExpandedRel] = useState<string | null>(null);
   const [inlineEditRel, setInlineEditRel] = useState<string | null>(null);
   const [focusBadge, setFocusBadge] = useState<FocusBadgeState | null>(null);
+  const [watermarkStyle, , cycleWatermarkStyle] = useWatermarkStyle();
+  const measuredAspectRef = useRef<Map<string, number>>(new Map());
 
   // Sync month filter with URL `?month=YYYY-MM`
   const handleSelectMonth = useCallback((nextMonth: string) => {
@@ -488,6 +677,9 @@ export function SpatialWall({
     gallery,
     guestToken,
     needsAdminAuth,
+    editMode,
+    inlineEditRel,
+    watermarkStyle,
     grouping,
     selectedMonth,
     sortOrder,
@@ -502,6 +694,9 @@ export function SpatialWall({
     gallery,
     guestToken,
     needsAdminAuth,
+    editMode,
+    inlineEditRel,
+    watermarkStyle,
     grouping,
     selectedMonth,
     sortOrder,
@@ -526,6 +721,7 @@ export function SpatialWall({
     cachedSafeInsets: { top: number; bottom: number };
     expandedKey: string | null;
     expandedRel: string | null;
+    expandedSpec: AdaptiveExpandedSpec | null;
     kbKey: string | null;
     rafId: number;
     lastTs: number;
@@ -552,6 +748,20 @@ export function SpatialWall({
     suppressClickUntil: number;
     mountedCards: Map<string, CardRecord>;
     mountedHeaders: Map<string, HTMLDivElement>;
+    photoPoolByRel: Map<string, PooledPhotoCard>;
+    hasTopologySynced: boolean;
+    lastTopoSig: string;
+    lastTopoCamX: number;
+    lastTopoCamY: number;
+    lastTopoTiltDeg: number;
+    lastTopoSeamW: number;
+    perfStats: {
+      panFastPathHits: number;
+      topologySyncs: number;
+      poolRecycled: number;
+      poolExactHits: number;
+      domCreated: number;
+    };
     transitionGhostTimer: number;
     transitionEnterTimer: number;
     transitionDepthTimer: number;
@@ -570,6 +780,7 @@ export function SpatialWall({
     cachedSafeInsets: { top: 68, bottom: 72 },
     expandedKey: null,
     expandedRel: null,
+    expandedSpec: null,
     kbKey: null,
     rafId: 0,
     lastTs: 0,
@@ -595,6 +806,20 @@ export function SpatialWall({
     suppressClickUntil: 0,
     mountedCards: new Map(),
     mountedHeaders: new Map(),
+    photoPoolByRel: new Map(),
+    hasTopologySynced: false,
+    lastTopoSig: "",
+    lastTopoCamX: 0,
+    lastTopoCamY: 0,
+    lastTopoTiltDeg: 0,
+    lastTopoSeamW: 0,
+    perfStats: {
+      panFastPathHits: 0,
+      topologySyncs: 0,
+      poolRecycled: 0,
+      poolExactHits: 0,
+      domCreated: 0,
+    },
     transitionGhostTimer: 0,
     transitionEnterTimer: 0,
     transitionDepthTimer: 0,
@@ -615,6 +840,7 @@ export function SpatialWall({
     handleSeamFocusClick: () => void;
     rebuildLayout: (resetCam: boolean, opts?: { animate?: boolean }) => void;
     updateItemsInPlace: (items: PublicPhotoItem[]) => void;
+    refreshExpandedGeometry: () => void;
   } | null>(null);
 
   // Sync sliding segmented thumbs across Dock, Seam Pillar, Tilt Pill, and Mobile Bar
@@ -751,7 +977,32 @@ export function SpatialWall({
       rec.el.style.height = `${Math.max(24, rec.sh.x).toFixed(2)}px`;
     };
 
-    const renderCardRestingContent = (el: HTMLElement, entry: WallEntry) => {
+    const wirePosterLoad = (img: HTMLImageElement) => {
+      if (img.complete && img.naturalWidth > 0) {
+        img.classList.add("fw-poster-loaded");
+        return;
+      }
+      img.classList.remove("fw-poster-loaded");
+      const mark = () => {
+        img.classList.add("fw-poster-loaded");
+      };
+      img.onload = mark;
+      img.onerror = mark;
+    };
+
+    const applyPosterPriority = (img: HTMLImageElement | null, inViewport: boolean) => {
+      if (!img) return;
+      const desiredPriority = inViewport ? "high" : "low";
+      if (img.getAttribute("fetchpriority") !== desiredPriority) {
+        img.setAttribute("fetchpriority", desiredPriority);
+      }
+      const desiredLoading = inViewport ? "eager" : "lazy";
+      if (img.getAttribute("loading") !== desiredLoading) {
+        img.setAttribute("loading", desiredLoading);
+      }
+    };
+
+    const renderCardRestingContent = (el: HTMLElement, entry: WallEntry, inViewport = true) => {
       const { guestToken: gt, needsAdminAuth: na } = latestRef.current;
       if (entry.kind === "month") {
         const album = entry.album;
@@ -762,9 +1013,10 @@ export function SpatialWall({
         const displayTitle = album.year ? `${album.year} · ${album.monthNum}` : album.label;
         const stage = el.querySelector<HTMLElement>(".fw-stage");
         if (stage) {
+          stage.style.background = album.coverItem.dominant_color ?? "var(--fw-bg-alt)";
           stage.innerHTML =
             (coverSrc
-              ? `<img class="fw-poster" src="${escHtml(coverSrc)}" alt="${escHtml(album.label)}" draggable="false" decoding="async">`
+              ? `<img class="fw-poster" src="${escHtml(coverSrc)}" alt="${escHtml(album.label)}" draggable="false" decoding="async" fetchpriority="${inViewport ? "high" : "low"}" loading="${inViewport ? "eager" : "lazy"}">`
               : `<div class="fw-date-cover"><span class="fw-date-cover-ym">${escHtml(album.year || "ARCHIVE")}</span><strong class="fw-date-cover-day">${escHtml(album.monthNum)}</strong></div>`) +
             `<div class="fw-date-badges">` +
             `<span class="fw-date-issue">${escHtml(album.label)}</span>` +
@@ -778,6 +1030,8 @@ export function SpatialWall({
             `<strong class="fw-date-title">${escHtml(displayTitle)}</strong>` +
             (album.subtitle ? `<p class="fw-date-sub">${escHtml(album.subtitle)}</p>` : "") +
             `</div>`;
+          const posterImg = stage.querySelector<HTMLImageElement>("img.fw-poster");
+          if (posterImg) wirePosterLoad(posterImg);
         }
         el.setAttribute("aria-label", `${album.label}，共 ${album.count} 帧，点击查看当月拼接墙`);
         return;
@@ -790,17 +1044,31 @@ export function SpatialWall({
         guestToken: gt,
         needsAdminAuth: na || photo.hidden,
       });
-      el.style.background = photo.dominant_color ?? "var(--fw-card)";
+      const domColor = photo.dominant_color ?? "var(--fw-card)";
+      el.style.background = domColor;
       el.setAttribute("aria-label", title);
 
       const stage = el.querySelector<HTMLElement>(".fw-stage");
       if (stage) {
-        const existingImg = stage.querySelector<HTMLImageElement>("img.fw-poster");
-        if (!existingImg || existingImg.getAttribute("src") !== smSrc) {
-          stage.innerHTML = `<img class="fw-poster" src="${escHtml(smSrc)}" alt="${escHtml(title)}" draggable="false" decoding="async">`;
-        } else {
-          existingImg.alt = title;
+        stage.style.background = photo.dominant_color ?? "var(--fw-bg-alt)";
+        let posterImg = stage.querySelector<HTMLImageElement>("img.fw-poster");
+        if (!posterImg) {
+          posterImg = document.createElement("img");
+          posterImg.className = "fw-poster";
+          posterImg.draggable = false;
+          posterImg.decoding = "async";
+          stage.insertBefore(posterImg, stage.firstChild);
         }
+        applyPosterPriority(posterImg, inViewport);
+        posterImg.alt = title;
+        if (posterImg.getAttribute("src") !== smSrc) {
+          posterImg.classList.remove("fw-poster-loaded");
+          posterImg.setAttribute("src", smSrc);
+          wirePosterLoad(posterImg);
+        } else {
+          wirePosterLoad(posterImg);
+        }
+
         let badges = stage.querySelector<HTMLElement>(".fw-card-badges");
         if (photo.featured || photo.hidden) {
           if (!badges) {
@@ -826,7 +1094,44 @@ export function SpatialWall({
       }
     };
 
-    const makeCardEl = (key: string, entry: WallEntry): { el: HTMLElement; portalHost: HTMLDivElement | null } => {
+    const makeCardEl = (
+      key: string,
+      entry: WallEntry,
+      inViewport = true,
+    ): { el: HTMLElement; portalHost: HTMLDivElement | null } => {
+      if (entry.kind === "photo") {
+        // 1. Check bounded DOM node pool (exact rel match avoids src change & re-decode completely)
+        const exact = eng.photoPoolByRel.get(entry.photo.rel);
+        if (exact) {
+          eng.photoPoolByRel.delete(entry.photo.rel);
+          eng.perfStats.poolRecycled++;
+          eng.perfStats.poolExactHits++;
+          exact.el.dataset.key = key;
+          exact.el.dataset.wallCard = entry.photo.rel;
+          exact.el.dataset.expanded = "false";
+          exact.el.setAttribute("aria-expanded", "false");
+          exact.el.className = "fw-card";
+          renderCardRestingContent(exact.el, entry, inViewport);
+          return { el: exact.el, portalHost: exact.portalHost };
+        }
+        // 2. Reuse oldest pooled photo card DOM shell to avoid createElement + GC churn
+        const oldestKey = eng.photoPoolByRel.keys().next().value;
+        if (oldestKey !== undefined) {
+          const recycled = eng.photoPoolByRel.get(oldestKey)!;
+          eng.photoPoolByRel.delete(oldestKey);
+          eng.perfStats.poolRecycled++;
+          recycled.rel = entry.photo.rel;
+          recycled.el.dataset.key = key;
+          recycled.el.dataset.wallCard = entry.photo.rel;
+          recycled.el.dataset.expanded = "false";
+          recycled.el.setAttribute("aria-expanded", "false");
+          recycled.el.className = "fw-card";
+          renderCardRestingContent(recycled.el, entry, inViewport);
+          return { el: recycled.el, portalHost: recycled.portalHost };
+        }
+      }
+
+      eng.perfStats.domCreated++;
       const el = document.createElement("article");
       el.dataset.key = key;
       el.setAttribute("tabindex", "-1");
@@ -836,7 +1141,7 @@ export function SpatialWall({
         el.dataset.monthCard = entry.album.ym;
         el.setAttribute("role", "button");
         el.innerHTML = `<div class="fw-stage fw-date-stage"></div>`;
-        renderCardRestingContent(el, entry);
+        renderCardRestingContent(el, entry, inViewport);
         return { el, portalHost: null };
       }
 
@@ -858,8 +1163,38 @@ export function SpatialWall({
       cap.className = "fw-cap";
       el.appendChild(cap);
 
-      renderCardRestingContent(el, entry);
+      renderCardRestingContent(el, entry, inViewport);
       return { el, portalHost };
+    };
+
+    const releaseCardEl = (rec: CardRecord) => {
+      rec.el.remove();
+      if (rec.entry.kind !== "photo" || !rec.portalHost) return;
+      rec.el.classList.remove("fw-expanded", "fw-flipping", "fw-springing", "fw-entering", "fw-kb-focus");
+      rec.el.style.removeProperty("--fw-enter-delay");
+      rec.el.dataset.expanded = "false";
+      rec.el.setAttribute("aria-expanded", "false");
+      const stage = rec.el.querySelector<HTMLDivElement>(".fw-stage");
+      const img = stage?.querySelector<HTMLImageElement>("img.fw-poster");
+      const cap = rec.el.querySelector<HTMLDivElement>(".fw-cap");
+      if (!stage || !img || !cap) return;
+
+      const rel = rec.entry.photo.rel;
+      if (eng.photoPoolByRel.has(rel)) {
+        eng.photoPoolByRel.delete(rel);
+      }
+      if (eng.photoPoolByRel.size >= MAX_CARD_POOL_SIZE) {
+        const oldest = eng.photoPoolByRel.keys().next().value;
+        if (oldest !== undefined) eng.photoPoolByRel.delete(oldest);
+      }
+      eng.photoPoolByRel.set(rel, {
+        rel,
+        el: rec.el,
+        portalHost: rec.portalHost,
+        stage,
+        img,
+        cap,
+      });
     };
 
     const cleanupTransitions = () => {
@@ -885,6 +1220,8 @@ export function SpatialWall({
       eng.mountedCards.clear();
       for (const hel of eng.mountedHeaders.values()) hel.remove();
       eng.mountedHeaders.clear();
+      eng.photoPoolByRel.clear();
+      eng.hasTopologySynced = false;
     };
 
     const reassignSeamAnchor = (nextAnchorX: number | null) => {
@@ -926,233 +1263,18 @@ export function SpatialWall({
       enteredCount: number;
     }
 
-    const syncViewport = (snapSprings: boolean, flipContext?: FlipContext | null) => {
-      const layout = eng.layout;
-      if (!layout || !eng.mounted) return;
-
-      const activeSeamW = eng.seamAnchorX != null ? eng.seamOpenW : 0;
-      const seamGeo =
-        eng.seamAnchorX != null
-          ? getSeamGeometry({
-              anchorX: eng.seamAnchorX,
-              cameraX: eng.cam.x,
-              openWidth: activeSeamW,
-              vw: eng.vw,
-              edge: BRAVAIS_SEAM.edgeMargin,
-            })
-          : { screenX: eng.vw * 0.5, width: 0, visible: false, collapsed: false, side: "left" as const };
-      const offsets = getSeamSplitOffsets(seamGeo.width, layout.gapPx);
-      const tilt = { deg: eng.tiltDeg, pivotX: eng.vw * 0.5, pivotY: eng.vh * 0.5 };
-      const reach = getTiltReach(eng.vw, eng.vh, tilt);
-      const basePad = Math.max(220, eng.cellPx * 2.1);
-      const splitPad = Math.abs(offsets.right) + 48;
-      const overscan = {
-        left: basePad + reach.left + splitPad,
-        right: basePad + reach.right + splitPad,
-        top: basePad + reach.top,
-        bottom: basePad + reach.bottom,
-      };
-
-      const { cards, headers } = layout.queryViewport(eng.cam, eng.vw, eng.vh, overscan, eng.expandedKey, [6, 6]);
-      const keepKeys = new Set<string>();
-
-      // Sync chapter district headers (grouped mode)
-      const keepHeaders = new Set<string>();
-      for (const h of headers) {
-        keepHeaders.add(h.key);
-        let hel = eng.mountedHeaders.get(h.key);
-        if (!hel) {
-          hel = document.createElement("div");
-          hel.className = "fw-dist-head";
-          hel.dataset.wallDistrict = h.key;
-          const idxNum = String(layout.districts.findIndex((d) => d.key === h.key) + 1).padStart(2, "0");
-          hel.innerHTML =
-            `<div class="fw-dist-head-left">` +
-            `<span class="fw-dist-idx">${idxNum}</span>` +
-            `<h2 class="fw-dist-title">${escHtml(h.label)}</h2>` +
-            (h.subLabel ? `<span class="fw-dist-sub">${escHtml(h.subLabel)}</span>` : "") +
-            `</div>` +
-            `<span class="fw-dist-n">${h.count} 帧</span>`;
-          const hSide: "left" | "right" = eng.seamAnchorX != null && h.x + h.width * 0.5 < eng.seamAnchorX ? "left" : "right";
-          (hSide === "left" ? headersLeftEl : headersRightEl).appendChild(hel);
-          eng.mountedHeaders.set(h.key, hel);
-        }
-        hel.style.transform = `translate3d(${Math.round(h.x)}px, ${Math.round(h.y)}px, 0)`;
-        hel.style.width = `${Math.round(h.width)}px`;
-      }
-      for (const [k, hel] of [...eng.mountedHeaders.entries()]) {
-        if (!keepHeaders.has(k)) {
-          hel.remove();
-          eng.mountedHeaders.delete(k);
-        }
-      }
-
-      // Sync virtualized cards into worldLeft / worldRight
+    const applyWorldAndSeamTransforms = (
+      seamGeo: { screenX: number; width: number; visible: boolean; collapsed: boolean; side: "left" | "right" },
+      offsets: { left: number; right: number },
+      tilt: { deg: number; pivotX: number; pivotY: number },
+    ) => {
       const baseX = eng.vw * 0.5 - eng.cam.x;
       const baseY = eng.vh * 0.5 - eng.cam.y;
-      const rad = (eng.tiltDeg * Math.PI) / 180;
-      const absCos = Math.abs(Math.cos(rad));
-      const absSin = Math.abs(Math.sin(rad));
-      const screenCenterX = eng.vw * 0.5;
-      const screenCenterY = eng.vh * 0.5;
-      const maxCenterDist = Math.hypot(eng.vw * 0.5, eng.vh * 0.5) || 1;
-      const safeTop = eng.cachedSafeInsets.top;
-      const safeBottom = eng.cachedSafeInsets.bottom;
-
-      // Order cards so those strictly inside the visible safe viewport mount first (great for a11y & querySelector)
-      const enriched = cards.map((c) => {
-        const existing = eng.mountedCards.get(c.key);
-        const side: "left" | "right" = existing
-          ? existing.side
-          : eng.seamAnchorX != null && c.x + c.w * 0.5 < eng.seamAnchorX
-            ? "left"
-            : "right";
-        const splitX = side === "left" ? offsets.left : offsets.right;
-        const targetUx = baseX + splitX + c.x;
-        const targetUy = baseY + c.y;
-        const ucx = targetUx + c.w * 0.5;
-        const ucy = targetUy + c.h * 0.5;
-        const sp = Math.abs(eng.tiltDeg) >= 0.001 ? rotateAround(ucx, ucy, tilt, eng.tiltDeg) : { x: ucx, y: ucy };
-        const halfW = (c.w * absCos + c.h * absSin) * 0.5;
-        const halfH = (c.w * absSin + c.h * absCos) * 0.5;
-        const inViewport = sp.x + halfW > 0 && sp.x - halfW < eng.vw && sp.y + halfH > 0 && sp.y - halfH < eng.vh;
-        const inSafeCenter =
-          sp.x > 60 && sp.x < eng.vw - 60 && sp.y > safeTop + 20 && sp.y < eng.vh - safeBottom - 20;
-        const dist = Math.hypot(sp.x - screenCenterX, sp.y - screenCenterY);
-        return { c, side, splitX, targetUx, targetUy, sp, inViewport, inSafeCenter, dist };
-      });
-      enriched.sort((a, b) => {
-        if (a.inSafeCenter !== b.inSafeCenter) return a.inSafeCenter ? -1 : 1;
-        if (a.inViewport !== b.inViewport) return a.inViewport ? -1 : 1;
-        return a.dist - b.dist;
-      });
-
-      let nearestRec: CardRecord | null = null;
-      let nearestDist = Infinity;
-
-      for (const item of enriched) {
-        const { c, side, splitX, targetUx, targetUy, sp, inViewport, dist } = item;
-        keepKeys.add(c.key);
-        let rec = eng.mountedCards.get(c.key);
-        if (rec && rec.entry.id !== c.item.id) {
-          rec.el.remove();
-          eng.mountedCards.delete(c.key);
-          rec = undefined;
-        }
-
-        if (!rec) {
-          const { el, portalHost } = makeCardEl(c.key, c.item);
-          (side === "left" ? cardsLeftEl : cardsRightEl).appendChild(el);
-          let startX = c.x;
-          let startY = c.y;
-          let startW = c.w;
-          let startH = c.h;
-
-          if (flipContext && inViewport) {
-            const listPrev = flipContext.prevById.get(c.item.id);
-            let bestPrev: FlipContext["prevVisibleCards"][number] | null = null;
-            let bestD = Infinity;
-            if (listPrev) {
-              for (const p of listPrev) {
-                if (p.used) continue;
-                const d = Math.hypot(p.ux - targetUx, p.uy - targetUy);
-                if (d < bestD) {
-                  bestD = d;
-                  bestPrev = p;
-                }
-              }
-            }
-            if (bestPrev) {
-              bestPrev.used = true;
-              startX = bestPrev.ux - (baseX + splitX);
-              startY = bestPrev.uy - baseY;
-              startW = bestPrev.uw;
-              startH = bestPrev.uh;
-              const moved =
-                Math.hypot(startX - c.x, startY - c.y) > 1 ||
-                Math.abs(startW - c.w) > 1 ||
-                Math.abs(startH - c.h) > 1;
-              if (moved) {
-                el.classList.add("fw-flipping");
-                flipContext.flippedCount++;
-              }
-            } else {
-              const delayMs = Math.round(clamp(dist / maxCenterDist, 0, 1) * 140);
-              el.style.setProperty("--fw-enter-delay", `${delayMs}ms`);
-              el.classList.add("fw-entering");
-              flipContext.enteredCount++;
-            }
-          }
-
-          rec = {
-            key: c.key,
-            blockKey: c.blockKey,
-            slot: c.slot,
-            side,
-            entry: c.item,
-            el,
-            portalHost,
-            sx: { x: startX, v: 0 },
-            sy: { x: startY, v: 0 },
-            sw: { x: startW, v: 0 },
-            sh: { x: startH, v: 0 },
-            tx: c.x,
-            ty: c.y,
-            tw: c.w,
-            th: c.h,
-            expanded: false,
-            area: c.area,
-          };
-          eng.mountedCards.set(c.key, rec);
-          applyCardRect(rec);
-        } else {
-          rec.tx = c.x;
-          rec.ty = c.y;
-          rec.tw = c.w;
-          rec.th = c.h;
-          rec.area = c.area;
-          if (snapSprings || reducedRef.current) {
-            rec.sx.x = c.x;
-            rec.sx.v = 0;
-            rec.sy.x = c.y;
-            rec.sy.v = 0;
-            rec.sw.x = c.w;
-            rec.sw.v = 0;
-            rec.sh.x = c.h;
-            rec.sh.v = 0;
-            applyCardRect(rec);
-          }
-        }
-
-        if (rec.expanded !== c.expanded) {
-          rec.expanded = c.expanded;
-          rec.el.classList.toggle("fw-expanded", c.expanded);
-          rec.el.dataset.expanded = c.expanded ? "true" : "false";
-          rec.el.setAttribute("aria-expanded", c.expanded ? "true" : "false");
-        }
-        rec.el.classList.toggle("fw-kb-focus", c.key === eng.kbKey);
-
-        if (inViewport && dist < nearestDist) {
-          nearestDist = dist;
-          nearestRec = rec;
-        }
-      }
-
-      // Unmount cards that left overscan (keep expanded card mounted if active)
-      for (const [k, rec] of [...eng.mountedCards.entries()]) {
-        if (!keepKeys.has(k) && k !== eng.expandedKey) {
-          rec.el.remove();
-          eng.mountedCards.delete(k);
-        }
-      }
-
-      // Apply transforms to twin world halves
       const leftT = `translate3d(${(baseX + offsets.left).toFixed(2)}px, ${baseY.toFixed(2)}px, 0)`;
       const rightT = `translate3d(${(baseX + offsets.right).toFixed(2)}px, ${baseY.toFixed(2)}px, 0)`;
       worldLeftEl.style.transform = withTilt(leftT, tilt);
       worldRightEl.style.transform = withTilt(rightT, tilt);
 
-      // Update Middle Seam Pillar & Edge Recall Tab directly via refs
       const hasItems = latestRef.current.activeEntries.length > 0;
       const showSeam = hasItems && seamGeo.visible;
       const showTab =
@@ -1199,6 +1321,362 @@ export function SpatialWall({
         anchorX: eng.seamAnchorX,
         tabVisible: showTab,
       };
+    };
+
+    const syncViewport = (snapSprings: boolean, flipContext?: FlipContext | null, forceTopology = false) => {
+      const layout = eng.layout;
+      if (!layout || !eng.mounted) return;
+
+      const activeSeamW = eng.seamAnchorX != null ? eng.seamOpenW : 0;
+      const seamGeo =
+        eng.seamAnchorX != null
+          ? getSeamGeometry({
+              anchorX: eng.seamAnchorX,
+              cameraX: eng.cam.x,
+              openWidth: activeSeamW,
+              vw: eng.vw,
+              edge: BRAVAIS_SEAM.edgeMargin,
+            })
+          : { screenX: eng.vw * 0.5, width: 0, visible: false, collapsed: false, side: "left" as const };
+      const offsets = getSeamSplitOffsets(seamGeo.width, layout.gapPx);
+      const tilt = { deg: eng.tiltDeg, pivotX: eng.vw * 0.5, pivotY: eng.vh * 0.5 };
+
+      // Pure-pan fast path: when camera displacement stays well inside overscan cushion and topology inputs are unchanged,
+      // skip layout.queryViewport(), sorting, and all card iteration — only update twin worlds & seam pillar (< 0.5ms).
+      const { gallery: curGal, editMode: curEditMode, inlineEditRel: curInlineEdit, watermarkStyle: curWmStyle } =
+        latestRef.current;
+      const expandedEditFlag =
+        eng.expandedRel && curGal.can_edit && (curEditMode || curInlineEdit === eng.expandedRel) ? "1" : "0";
+      const topoSig = `${layout.mode}|${layout.items.length}|${eng.expandedKey ?? ""}|${expandedEditFlag}|${curWmStyle}|${eng.kbKey ?? ""}|${Math.round(eng.vw)}x${Math.round(eng.vh)}|${eng.seamAnchorX ?? "n"}`;
+      const topoThreshold = Math.max(72, eng.cellPx * 0.72);
+
+      const canFastPath =
+        !forceTopology &&
+        !snapSprings &&
+        !flipContext &&
+        eng.hasTopologySynced &&
+        eng.lastTopoSig === topoSig &&
+        Math.abs(eng.tiltDeg - eng.lastTopoTiltDeg) < 0.01 &&
+        Math.abs(eng.seamOpenW - eng.lastTopoSeamW) < 0.5 &&
+        Math.hypot(eng.cam.x - eng.lastTopoCamX, eng.cam.y - eng.lastTopoCamY) < topoThreshold;
+
+      if (canFastPath) {
+        eng.perfStats.panFastPathHits++;
+        applyWorldAndSeamTransforms(seamGeo, offsets, tilt);
+        return;
+      }
+
+      eng.perfStats.topologySyncs++;
+      eng.hasTopologySynced = true;
+      eng.lastTopoSig = topoSig;
+      eng.lastTopoCamX = eng.cam.x;
+      eng.lastTopoCamY = eng.cam.y;
+      eng.lastTopoTiltDeg = eng.tiltDeg;
+      eng.lastTopoSeamW = eng.seamOpenW;
+
+      const reach = getTiltReach(eng.vw, eng.vh, tilt);
+      const basePad = Math.max(220, eng.cellPx * 2.1);
+      const splitPad = Math.abs(offsets.right) + 48;
+      const overscan = {
+        left: basePad + reach.left + splitPad,
+        right: basePad + reach.right + splitPad,
+        top: basePad + reach.top,
+        bottom: basePad + reach.bottom,
+      };
+
+      const { cards, headers } = layout.queryViewport(eng.cam, eng.vw, eng.vh, overscan, eng.expandedKey, [6, 6]);
+      const keepKeys = new Set<string>();
+
+      // Sync chapter district headers (grouped mode)
+      const keepHeaders = new Set<string>();
+      for (const h of headers) {
+        keepHeaders.add(h.key);
+        let hel = eng.mountedHeaders.get(h.key);
+        if (!hel) {
+          hel = document.createElement("div");
+          hel.className = "fw-dist-head";
+          hel.dataset.wallDistrict = h.key;
+          const idxNum = String(layout.districts.findIndex((d) => d.key === h.key) + 1).padStart(2, "0");
+          hel.innerHTML =
+            `<div class="fw-dist-head-left">` +
+            `<span class="fw-dist-idx">${idxNum}</span>` +
+            `<h2 class="fw-dist-title">${escHtml(h.label)}</h2>` +
+            (h.subLabel ? `<span class="fw-dist-sub">${escHtml(h.subLabel)}</span>` : "") +
+            `</div>` +
+            `<span class="fw-dist-n">${h.count} 帧</span>`;
+          const hSide: "left" | "right" = eng.seamAnchorX != null && h.x + h.width * 0.5 < eng.seamAnchorX ? "left" : "right";
+          (hSide === "left" ? headersLeftEl : headersRightEl).appendChild(hel);
+          eng.mountedHeaders.set(h.key, hel);
+        }
+        hel.style.transform = `translate3d(${Math.round(h.x)}px, ${Math.round(h.y)}px, 0)`;
+        hel.style.width = `${Math.round(h.width)}px`;
+      }
+      for (const [k, hel] of [...eng.mountedHeaders.entries()]) {
+        if (!keepHeaders.has(k)) {
+          hel.remove();
+          eng.mountedHeaders.delete(k);
+        }
+      }
+
+      // Sync virtualized cards into worldLeft / worldRight (no full-list sort; only sort newly entering cards)
+      const baseX = eng.vw * 0.5 - eng.cam.x;
+      const baseY = eng.vh * 0.5 - eng.cam.y;
+      const rad = (eng.tiltDeg * Math.PI) / 180;
+      const absCos = Math.abs(Math.cos(rad));
+      const absSin = Math.abs(Math.sin(rad));
+      const screenCenterX = eng.vw * 0.5;
+      const screenCenterY = eng.vh * 0.5;
+      const maxCenterDist = Math.hypot(eng.vw * 0.5, eng.vh * 0.5) || 1;
+      const safeTop = eng.cachedSafeInsets.top;
+      const safeBottom = eng.cachedSafeInsets.bottom;
+
+      let nearestRec: CardRecord | null = null;
+      let nearestDist = Infinity;
+      let nextActiveSpec: AdaptiveExpandedSpec | null = null;
+
+      interface PendingNewCard {
+        c: (typeof cards)[number];
+        side: "left" | "right";
+        splitX: number;
+        targetUx: number;
+        targetUy: number;
+        inViewport: boolean;
+        inSafeCenter: boolean;
+        dist: number;
+        tx: number;
+        ty: number;
+        tw: number;
+        th: number;
+      }
+      const pendingNew: PendingNewCard[] = [];
+
+      for (const c of cards) {
+        keepKeys.add(c.key);
+
+        let targetX = c.x;
+        let targetY = c.y;
+        let targetW = c.w;
+        let targetH = c.h;
+
+        // Aspect-ratio adaptive large expansion centered on the card's 6x6 Bravais anchor
+        if (c.expanded && c.item.kind === "photo") {
+          const isEditOpen = Boolean(curGal.can_edit && (curEditMode || curInlineEdit === c.item.photo.rel));
+          const spec = computeAdaptiveExpandedSpec({
+            photo: c.item.photo,
+            aspectOverride: measuredAspectRef.current.get(c.item.photo.rel),
+            vw: eng.vw,
+            vh: eng.vh,
+            safeTop,
+            safeBottom,
+            tiltDeg: eng.tiltTargetDeg,
+            editOpen: isEditOpen,
+            frameStyle: curWmStyle,
+          });
+          nextActiveSpec = spec;
+          targetX = c.x + (c.w - spec.cardW) * 0.5;
+          targetY = c.y + (c.h - spec.cardH) * 0.5;
+          targetW = spec.cardW;
+          targetH = spec.cardH;
+        }
+
+        let rec = eng.mountedCards.get(c.key);
+        if (rec && rec.entry.id !== c.item.id) {
+          releaseCardEl(rec);
+          eng.mountedCards.delete(c.key);
+          rec = undefined;
+        }
+
+        const side: "left" | "right" = rec
+          ? rec.side
+          : eng.seamAnchorX != null && targetX + targetW * 0.5 < eng.seamAnchorX
+            ? "left"
+            : "right";
+        const splitX = side === "left" ? offsets.left : offsets.right;
+        const targetUx = baseX + splitX + targetX;
+        const targetUy = baseY + targetY;
+        const ucx = targetUx + targetW * 0.5;
+        const ucy = targetUy + targetH * 0.5;
+        const sp = Math.abs(eng.tiltDeg) >= 0.001 ? rotateAround(ucx, ucy, tilt, eng.tiltDeg) : { x: ucx, y: ucy };
+        const halfW = (targetW * absCos + targetH * absSin) * 0.5;
+        const halfH = (targetW * absSin + targetH * absCos) * 0.5;
+        const inViewport = sp.x + halfW > 0 && sp.x - halfW < eng.vw && sp.y + halfH > 0 && sp.y - halfH < eng.vh;
+        const dist = Math.hypot(sp.x - screenCenterX, sp.y - screenCenterY);
+
+        if (!rec) {
+          const inSafeCenter =
+            sp.x > 60 && sp.x < eng.vw - 60 && sp.y > safeTop + 20 && sp.y < eng.vh - safeBottom - 20;
+          pendingNew.push({
+            c,
+            side,
+            splitX,
+            targetUx,
+            targetUy,
+            inViewport,
+            inSafeCenter,
+            dist,
+            tx: targetX,
+            ty: targetY,
+            tw: targetW,
+            th: targetH,
+          });
+          continue;
+        }
+
+        rec.tx = targetX;
+        rec.ty = targetY;
+        rec.tw = targetW;
+        rec.th = targetH;
+        rec.area = c.area;
+        if (snapSprings || reducedRef.current) {
+          rec.sx.x = targetX;
+          rec.sx.v = 0;
+          rec.sy.x = targetY;
+          rec.sy.v = 0;
+          rec.sw.x = targetW;
+          rec.sw.v = 0;
+          rec.sh.x = targetH;
+          rec.sh.v = 0;
+          rec.el.classList.remove("fw-springing");
+          applyCardRect(rec);
+        }
+
+        if (rec.expanded !== c.expanded) {
+          rec.expanded = c.expanded;
+          rec.el.classList.toggle("fw-expanded", c.expanded);
+          rec.el.dataset.expanded = c.expanded ? "true" : "false";
+          rec.el.setAttribute("aria-expanded", c.expanded ? "true" : "false");
+        }
+        rec.el.classList.toggle("fw-kb-focus", c.key === eng.kbKey);
+
+        // Upgrade resting image fetch priority as cards enter the visible viewport
+        if (inViewport) {
+          const poster = rec.el.querySelector<HTMLImageElement>(".fw-stage > img.fw-poster");
+          applyPosterPriority(poster, true);
+          if (dist < nearestDist) {
+            nearestDist = dist;
+            nearestRec = rec;
+          }
+        }
+      }
+
+      // Sort ONLY newly mounted nodes by viewport proximity (center-first DOM order & network priority)
+      if (pendingNew.length > 1) {
+        pendingNew.sort((a, b) => {
+          if (a.inSafeCenter !== b.inSafeCenter) return a.inSafeCenter ? -1 : 1;
+          if (a.inViewport !== b.inViewport) return a.inViewport ? -1 : 1;
+          return a.dist - b.dist;
+        });
+      }
+
+      for (const item of pendingNew) {
+        const { c, side, splitX, targetUx, targetUy, inViewport, dist, tx, ty, tw, th } = item;
+        const { el, portalHost } = makeCardEl(c.key, c.item, inViewport);
+        (side === "left" ? cardsLeftEl : cardsRightEl).appendChild(el);
+        let startX = tx;
+        let startY = ty;
+        let startW = tw;
+        let startH = th;
+
+        if (flipContext && inViewport) {
+          const listPrev = flipContext.prevById.get(c.item.id);
+          let bestPrev: FlipContext["prevVisibleCards"][number] | null = null;
+          let bestD = Infinity;
+          if (listPrev) {
+            for (const p of listPrev) {
+              if (p.used) continue;
+              const d = Math.hypot(p.ux - targetUx, p.uy - targetUy);
+              if (d < bestD) {
+                bestD = d;
+                bestPrev = p;
+              }
+            }
+          }
+          if (bestPrev) {
+            bestPrev.used = true;
+            startX = bestPrev.ux - (baseX + splitX);
+            startY = bestPrev.uy - baseY;
+            startW = bestPrev.uw;
+            startH = bestPrev.uh;
+            const moved =
+              Math.hypot(startX - tx, startY - ty) > 1 ||
+              Math.abs(startW - tw) > 1 ||
+              Math.abs(startH - th) > 1;
+            if (moved) {
+              el.classList.add("fw-flipping");
+              flipContext.flippedCount++;
+            }
+          } else {
+            const delayMs = Math.round(clamp(dist / maxCenterDist, 0, 1) * 140);
+            el.style.setProperty("--fw-enter-delay", `${delayMs}ms`);
+            el.classList.add("fw-entering");
+            flipContext.enteredCount++;
+          }
+        }
+
+        const rec: CardRecord = {
+          key: c.key,
+          blockKey: c.blockKey,
+          slot: c.slot,
+          side,
+          entry: c.item,
+          el,
+          portalHost,
+          sx: { x: startX, v: 0 },
+          sy: { x: startY, v: 0 },
+          sw: { x: startW, v: 0 },
+          sh: { x: startH, v: 0 },
+          tx,
+          ty,
+          tw,
+          th,
+          expanded: c.expanded,
+          area: c.area,
+        };
+        if (c.expanded) {
+          el.classList.add("fw-expanded");
+          el.dataset.expanded = "true";
+          el.setAttribute("aria-expanded", "true");
+        }
+        el.classList.toggle("fw-kb-focus", c.key === eng.kbKey);
+        eng.mountedCards.set(c.key, rec);
+        applyCardRect(rec);
+
+        if (inViewport && dist < nearestDist) {
+          nearestDist = dist;
+          nearestRec = rec;
+        }
+      }
+
+      // Sync React expandedSpec only when values actually changed
+      if (nextActiveSpec) {
+        const prev = eng.expandedSpec;
+        const changed =
+          !prev ||
+          prev.layout !== nextActiveSpec.layout ||
+          prev.cardW !== nextActiveSpec.cardW ||
+          prev.cardH !== nextActiveSpec.cardH ||
+          prev.imgW !== nextActiveSpec.imgW ||
+          prev.imgH !== nextActiveSpec.imgH ||
+          prev.compactFrame !== nextActiveSpec.compactFrame ||
+          prev.compactBar !== nextActiveSpec.compactBar;
+        if (changed) {
+          eng.expandedSpec = nextActiveSpec;
+          setExpandedSpec(nextActiveSpec);
+        }
+      } else if (!eng.expandedKey && eng.expandedSpec) {
+        eng.expandedSpec = null;
+        setExpandedSpec(null);
+      }
+
+      // Recycle cards that left overscan into the bounded DOM pool (keep expanded card mounted if active)
+      for (const [k, rec] of [...eng.mountedCards.entries()]) {
+        if (!keepKeys.has(k) && k !== eng.expandedKey) {
+          releaseCardEl(rec);
+          eng.mountedCards.delete(k);
+        }
+      }
+
+      applyWorldAndSeamTransforms(seamGeo, offsets, tilt);
 
       // Update center focus shortcut badge in seam pillar only when target actually changes
       const focusTarget = (eng.expandedKey && eng.mountedCards.get(eng.expandedKey)) || nearestRec;
@@ -1345,6 +1823,7 @@ export function SpatialWall({
           Math.abs(rec.sh.v) > 0.05;
         if (!need) {
           if (rec.el.classList.contains("fw-flipping")) rec.el.classList.remove("fw-flipping");
+          if (rec.el.classList.contains("fw-springing")) rec.el.classList.remove("fw-springing");
           continue;
         }
         if (reducedRef.current) {
@@ -1356,8 +1835,9 @@ export function SpatialWall({
           rec.sw.v = 0;
           rec.sh.x = rec.th;
           rec.sh.v = 0;
-          rec.el.classList.remove("fw-flipping");
+          rec.el.classList.remove("fw-flipping", "fw-springing");
         } else {
+          if (!rec.el.classList.contains("fw-springing")) rec.el.classList.add("fw-springing");
           const settled = stepRectSpring(
             { x: rec.sx, y: rec.sy, w: rec.sw, h: rec.sh },
             { x: rec.tx, y: rec.ty, w: rec.tw, h: rec.th },
@@ -1380,11 +1860,11 @@ export function SpatialWall({
             rec.sw.v = 0;
             rec.sh.x = rec.th;
             rec.sh.v = 0;
-            rec.el.classList.remove("fw-flipping");
+            rec.el.classList.remove("fw-flipping", "fw-springing");
           } else if (!settled) {
             anySpringActive = true;
           } else {
-            rec.el.classList.remove("fw-flipping");
+            rec.el.classList.remove("fw-flipping", "fw-springing");
           }
         }
         applyCardRect(rec);
@@ -1439,7 +1919,7 @@ export function SpatialWall({
       eng.kbKey = key;
       rootRef.current?.classList.add("fw-has-expanded");
       setExpandedPortal({ key, rel: rec.entry.photo.rel, hostEl: rec.portalHost });
-      syncViewport(false);
+      syncViewport(false, null, true);
       const updated = eng.mountedCards.get(key);
       if (updated) bringCardIntoSafeArea(updated);
       announce(`已展开 ${photoDisplayTitle(rec.entry.photo)}`);
@@ -1450,12 +1930,22 @@ export function SpatialWall({
       if (!eng.expandedKey) return;
       eng.expandedKey = null;
       eng.expandedRel = null;
+      eng.expandedSpec = null;
       eng.expandedCamGoal = null;
       rootRef.current?.classList.remove("fw-has-expanded");
       setExpandedPortal(null);
+      setExpandedSpec(null);
       setInlineEditRel(null);
-      syncViewport(false);
+      syncViewport(false, null, true);
       announce("已收起照片卡片");
+      kick();
+    };
+
+    const refreshExpandedGeometry = () => {
+      if (!eng.mounted || !eng.expandedKey) return;
+      syncViewport(false, null, true);
+      const updated = eng.mountedCards.get(eng.expandedKey);
+      if (updated) bringCardIntoSafeArea(updated);
       kick();
     };
 
@@ -1693,8 +2183,11 @@ export function SpatialWall({
         const cap = Math.min(prevVisibleCards.length, 28);
         for (let i = 0; i < cap; i++) {
           const p = prevVisibleCards[i];
-          p.el.classList.remove("fw-expanded", "fw-kb-focus", "fw-entering", "fw-flipping");
+          p.el.classList.remove("fw-expanded", "fw-kb-focus", "fw-entering", "fw-flipping", "fw-springing");
           p.el.classList.add("fw-ghost");
+          delete p.el.dataset.wallCard;
+          delete p.el.dataset.monthCard;
+          delete p.el.dataset.key;
           p.el.style.transform = `translate3d(${p.ux.toFixed(2)}px, ${p.uy.toFixed(2)}px, 0)`;
           p.el.style.width = `${Math.max(24, p.uw).toFixed(2)}px`;
           p.el.style.height = `${Math.max(24, p.uh).toFixed(2)}px`;
@@ -1706,16 +2199,22 @@ export function SpatialWall({
         eng.mountedCards.clear();
         for (const hel of eng.mountedHeaders.values()) hel.remove();
         eng.mountedHeaders.clear();
+        eng.photoPoolByRel.clear();
+        eng.hasTopologySynced = false;
       } else if (wantAnimate && flipContext) {
         for (const rec of eng.mountedCards.values()) rec.el.remove();
         eng.mountedCards.clear();
         for (const hel of eng.mountedHeaders.values()) hel.remove();
         eng.mountedHeaders.clear();
+        eng.photoPoolByRel.clear();
+        eng.hasTopologySynced = false;
       } else if (resetCam) {
         clearMountedNodes();
+      } else {
+        eng.hasTopologySynced = false;
       }
 
-      syncViewport(!wantAnimate, flipContext);
+      syncViewport(!wantAnimate, flipContext, true);
 
       if (wantAnimate) {
         if (isCrossMorph) {
@@ -1741,8 +2240,11 @@ export function SpatialWall({
           ghostLayerEl.style.transform = ghostTiltTransform;
           for (const p of flipContext.prevVisibleCards) {
             if (p.used || exitCount >= 24) continue;
-            p.el.classList.remove("fw-expanded", "fw-kb-focus", "fw-entering", "fw-flipping");
+            p.el.classList.remove("fw-expanded", "fw-kb-focus", "fw-entering", "fw-flipping", "fw-springing");
             p.el.classList.add("fw-ghost", "fw-exiting");
+            delete p.el.dataset.wallCard;
+            delete p.el.dataset.monthCard;
+            delete p.el.dataset.key;
             p.el.style.transform = `translate3d(${p.ux.toFixed(2)}px, ${p.uy.toFixed(2)}px, 0)`;
             p.el.style.width = `${Math.max(24, p.uw).toFixed(2)}px`;
             p.el.style.height = `${Math.max(24, p.uh).toFixed(2)}px`;
@@ -1886,6 +2388,7 @@ export function SpatialWall({
       handleSeamFocusClick,
       rebuildLayout,
       updateItemsInPlace,
+      refreshExpandedGeometry,
     };
 
     // ---- Pointer, Wheel & Keyboard Handlers ----
@@ -2185,18 +2688,23 @@ export function SpatialWall({
 
     // Expose read-only diagnostic hook for E2E verification
     (window as unknown as Record<string, unknown>).__dhFoliaWallDebug = () => {
-      const { grouping: g, selectedMonth: m, sortOrder: s, activeEntries: entries } = latestRef.current;
+      const { grouping: g, selectedMonth: m, sortOrder: s, activeEntries: entries, watermarkStyle: wm } =
+        latestRef.current;
       return {
         mounted: eng.mounted,
         grouping: g,
         selectedMonth: m,
         sortOrder: s,
+        watermarkStyle: wm,
         layoutMode: eng.layout?.mode ?? null,
         infinite: Boolean(eng.layout?.infinite),
         itemCount: entries.length,
         mountedCards: eng.mountedCards.size,
+        poolSize: eng.photoPoolByRel.size,
+        perf: { ...eng.perfStats },
         expandedKey: eng.expandedKey,
         expandedRel: eng.expandedRel,
+        expandedSpec: eng.expandedSpec ? { ...eng.expandedSpec } : null,
         cellPx: eng.cellPx,
         blockPxW: eng.layout?.blockPxW ?? 0,
         blockPxH: eng.layout?.blockPxH ?? 0,
@@ -2261,7 +2769,14 @@ export function SpatialWall({
   useEffect(() => {
     if (isMobile) return;
     engineApiRef.current?.updateItemsInPlace(gallery.items);
+    engineApiRef.current?.refreshExpandedGeometry();
   }, [isMobile, gallery.items]);
+
+  // Smoothly resize expanded card whenever watermark frame style or edit pane opens/closes
+  useEffect(() => {
+    if (isMobile || !expandedPortal) return;
+    engineApiRef.current?.refreshExpandedGeometry();
+  }, [isMobile, expandedPortal, watermarkStyle, editMode, inlineEditRel]);
 
   // External focusRequest (e.g. clicking a hit inside SimilarPanel)
   const lastFocusSeqRef = useRef(0);
@@ -2536,20 +3051,37 @@ export function SpatialWall({
                 className="mx-auto mb-3 h-1 w-10 rounded-full"
                 style={{ background: "var(--gal-border-strong)" }}
               />
-              <div className="relative mb-3.5 overflow-hidden rounded-2xl bg-black/10">
-                <img
+              <div className="relative mb-3.5 flex justify-center overflow-hidden rounded-2xl bg-black/5 p-1">
+                <PhotoWatermarkFrame
+                  item={activeMobileItem}
                   src={withGalleryImgAuth(activeMobileItem.thumb_lg_url, {
                     guestToken,
                     needsAdminAuth: needsAdminAuth || activeMobileItem.hidden,
                   })}
                   alt={photoDisplayTitle(activeMobileItem)}
-                  className="max-h-[42dvh] w-full object-contain"
+                  styleMode={watermarkStyle}
+                  showExif={gallery.show_exif}
+                  galleryTitle={gallery.title}
+                  compact
+                  imgClassName="max-h-[40dvh] w-full object-contain"
+                  className="w-full overflow-hidden rounded-xl"
                 />
+                <button
+                  type="button"
+                  data-wall-frame-toggle
+                  data-frame-style={watermarkStyle}
+                  aria-label={`切换相框风格（当前：${WATERMARK_STYLE_LABELS[watermarkStyle]}）`}
+                  onClick={cycleWatermarkStyle}
+                  className="absolute top-3 left-3 inline-flex h-7 items-center gap-1 rounded-full bg-black/60 px-2.5 text-[11px] font-medium text-white"
+                >
+                  <Frame className="size-3" />
+                  <span>{WATERMARK_STYLE_SHORT[watermarkStyle]}</span>
+                </button>
                 <button
                   type="button"
                   aria-label="关闭抽屉"
                   onClick={() => (setMobileExpandedRel(null), setInlineEditRel(null))}
-                  className="absolute top-2.5 right-2.5 inline-flex size-8 items-center justify-center rounded-full bg-black/55 text-white"
+                  className="absolute top-3 right-3 inline-flex size-7 items-center justify-center rounded-full bg-black/60 text-white"
                 >
                   <X className="size-4" />
                 </button>
@@ -2558,6 +3090,7 @@ export function SpatialWall({
               <MobileNarrativeBody
                 gallery={gallery}
                 item={activeMobileItem}
+                watermarkStyle={watermarkStyle}
                 guestToken={guestToken}
                 needsAdminAuth={needsAdminAuth || activeMobileItem.hidden}
                 editOpen={gallery.can_edit && (editMode || inlineEditRel === activeMobileItem.rel)}
@@ -2936,19 +3469,31 @@ export function SpatialWall({
         {announcement}
       </div>
 
-      {/* Portal: Rich 6x6 In-Place Expanded Photo Reading & Admin Editing Card */}
+      {/* Portal: Aspect-Adaptive Large In-Place Expanded Photo Reading & Admin Editing Card */}
       {expandedPortal &&
         expandedItem &&
         createPortal(
           <ExpandedFoliaCard
             gallery={gallery}
             item={expandedItem}
+            spec={expandedSpec}
+            watermarkStyle={watermarkStyle}
+            onCycleWatermarkStyle={cycleWatermarkStyle}
             guestToken={guestToken}
             needsAdminAuth={needsAdminAuth || expandedItem.hidden}
             editOpen={gallery.can_edit && (editMode || inlineEditRel === expandedItem.rel)}
             onToggleEdit={() =>
               setInlineEditRel((cur) => (cur === expandedItem.rel ? null : expandedItem.rel))
             }
+            onMeasuredAspect={(rel, ratio) => {
+              const prev = measuredAspectRef.current.get(rel);
+              if (!prev || Math.abs(prev - ratio) > 0.03) {
+                measuredAspectRef.current.set(rel, ratio);
+                if (!expandedItem.width || !expandedItem.height) {
+                  engineApiRef.current?.refreshExpandedGeometry();
+                }
+              }
+            }}
             onOpenInDeck={() => onOpenInDeck(expandedItem.rel)}
             onOpenLightbox={() => onOpenLightbox(expandedItem.rel)}
             onFindSimilar={onFindSimilar ? () => onFindSimilar(expandedItem) : undefined}
@@ -2962,15 +3507,19 @@ export function SpatialWall({
   );
 }
 
-// ---- Expanded 6x6 In-Place Reading & Editing Card (rendered via Portal into `.fw-exp-portal`) ----
+// ---- Adaptive Large In-Place Reading & Editing Card (rendered via Portal into `.fw-exp-portal`) ----
 
 function ExpandedFoliaCard({
   gallery,
   item,
+  spec,
+  watermarkStyle,
+  onCycleWatermarkStyle,
   guestToken,
   needsAdminAuth,
   editOpen,
   onToggleEdit,
+  onMeasuredAspect,
   onOpenInDeck,
   onOpenLightbox,
   onFindSimilar,
@@ -2980,10 +3529,14 @@ function ExpandedFoliaCard({
 }: {
   gallery: PublicGalleryDetail;
   item: PublicPhotoItem;
+  spec: AdaptiveExpandedSpec | null;
+  watermarkStyle: WatermarkFrameStyle;
+  onCycleWatermarkStyle: () => void;
   guestToken: string | null;
   needsAdminAuth: boolean;
   editOpen: boolean;
   onToggleEdit: () => void;
+  onMeasuredAspect: (rel: string, ratio: number) => void;
   onOpenInDeck: () => void;
   onOpenLightbox: () => void;
   onFindSimilar?: () => void;
@@ -3000,11 +3553,16 @@ function ExpandedFoliaCard({
       ? withGalleryImgAuth(item.original_url, { guestToken, needsAdminAuth })
       : null;
 
+  const layout = spec?.layout ?? (editOpen ? "split" : item.caption || item.ai_tags?.length ? "stacked" : "pure");
+  const showNarrative = layout !== "pure";
+  const compactBar = Boolean(spec?.compactBar);
+  const compactFrame = Boolean(spec?.compactFrame);
+
   return (
     <>
       {/* Top Compact Action Bar (`.fw-bar`) */}
       <header
-        className="fw-bar"
+        className={`fw-bar${compactBar ? " fw-bar-compact" : ""}`}
         onPointerDown={(e) => e.stopPropagation()}
         onMouseDown={(e) => e.stopPropagation()}
         onClick={(e) => e.stopPropagation()}
@@ -3022,6 +3580,20 @@ function ExpandedFoliaCard({
         </div>
 
         <div className="fw-bar-acts">
+          <button
+            type="button"
+            data-wall-frame-toggle
+            data-frame-style={watermarkStyle}
+            data-active={watermarkStyle !== "none" ? "true" : "false"}
+            title={`切换相机相框风格（当前：${WATERMARK_STYLE_LABELS[watermarkStyle]}）`}
+            aria-label={`相框风格：${WATERMARK_STYLE_LABELS[watermarkStyle]}`}
+            onClick={onCycleWatermarkStyle}
+            className="fw-act"
+          >
+            <Frame className="size-3.5" />
+            <span className="fw-act-label">{WATERMARK_STYLE_SHORT[watermarkStyle]}</span>
+          </button>
+
           {onFindSimilar && (
             <button
               type="button"
@@ -3032,7 +3604,7 @@ function ExpandedFoliaCard({
               className="fw-act fw-act-accent"
             >
               <Sparkles className="size-3.5" />
-              <span>找相似</span>
+              <span className="fw-act-label">找相似</span>
             </button>
           )}
 
@@ -3045,7 +3617,7 @@ function ExpandedFoliaCard({
             className="fw-act"
           >
             <Layers className="size-3.5" />
-            <span>叠卡</span>
+            <span className="fw-act-label">叠卡</span>
           </button>
 
           <button
@@ -3099,118 +3671,140 @@ function ExpandedFoliaCard({
         </div>
       </header>
 
-      {/* Main 6x6 Showcase + Scrollable Narrative / Edit Sheet */}
-      <div className={`fw-exp-body${editOpen ? " fw-exp-editing" : ""}`}>
-        <div className="fw-exp-media">
-          <img
+      {/* Aspect-Adaptive Showcase + Narrative / Edit Column */}
+      <div
+        data-wall-exp-layout={layout}
+        className={`fw-exp-body fw-exp-${layout}${editOpen ? " fw-exp-editing" : ""}`}
+      >
+        <div
+          className="fw-exp-media"
+          style={
+            layout === "split" && spec
+              ? { width: `${spec.frameW}px`, height: `${spec.frameH}px` }
+              : spec
+                ? { height: `${spec.frameH}px` }
+                : undefined
+          }
+        >
+          <PhotoWatermarkFrame
+            item={item}
             src={lgSrc}
             alt={title}
-            className="fw-exp-img"
-            onClick={(e) => {
+            styleMode={watermarkStyle}
+            showExif={gallery.show_exif}
+            galleryTitle={gallery.title}
+            compact={compactFrame}
+            imgWidth={spec?.imgW}
+            imgHeight={spec?.imgH}
+            featuredBadge
+            imgClassName="fw-exp-frame-click"
+            onImageClick={(e) => {
               e.stopPropagation();
               onOpenLightbox();
             }}
+            onImageLoad={(e) => {
+              const img = e.currentTarget;
+              if (img.naturalWidth > 0 && img.naturalHeight > 0) {
+                onMeasuredAspect(item.rel, img.naturalWidth / img.naturalHeight);
+              }
+            }}
           />
-          {item.featured && (
-            <span
-              className="fw-badge-star"
-              title="精选作品"
-              style={{ position: "absolute", top: 10, left: 10 }}
-            >
-              ★
-            </span>
-          )}
         </div>
 
-        <div
-          data-wall-scroll
-          className="fw-exp-narrative dh-wall-selectable"
-          onPointerDown={(e) => e.stopPropagation()}
-          onMouseDown={(e) => e.stopPropagation()}
-          onClick={(e) => e.stopPropagation()}
-        >
-          <div className="fw-exp-meta-row">
-            {item.chapter && (
-              <span className="dh-gal-mono text-[10.5px] tracking-wider" style={{ color: "var(--gal-accent)" }}>
-                {item.chapter}
-              </span>
+        {showNarrative && (
+          <div
+            data-wall-scroll
+            className="fw-exp-narrative dh-wall-selectable"
+            style={layout === "stacked" && spec ? { height: `${spec.narrativeH}px` } : undefined}
+            onPointerDown={(e) => e.stopPropagation()}
+            onMouseDown={(e) => e.stopPropagation()}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="fw-exp-meta-row">
+              {item.chapter && (
+                <span className="dh-gal-mono text-[10.5px] tracking-wider" style={{ color: "var(--gal-accent)" }}>
+                  {item.chapter}
+                </span>
+              )}
+              {item.location_label && (
+                <span className="inline-flex items-center gap-0.5">
+                  <MapPin className="size-3" />
+                  {item.location_label}
+                </span>
+              )}
+              {item.caption_source === "user" && (
+                <span
+                  data-caption-source="user"
+                  className="rounded-full px-2 py-0.5 text-[10px] font-medium"
+                  style={{ background: "var(--gal-accent-soft)", color: "var(--gal-accent)" }}
+                >
+                  手写说明
+                </span>
+              )}
+              {item.caption_source === "ai" && (
+                <span
+                  data-caption-source="ai"
+                  className="inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10px]"
+                  style={{ borderColor: "var(--gal-border-strong)", color: "var(--gal-ink-2)" }}
+                >
+                  <Sparkles className="size-2.5" style={{ color: "var(--gal-accent)" }} />
+                  AI 解读
+                </span>
+              )}
+              {item.hidden && (
+                <span className="inline-flex items-center gap-1 rounded-full bg-black/65 px-2 py-0.5 text-[10px] text-white">
+                  <EyeOff className="size-2.5" /> 已隐藏
+                </span>
+              )}
+            </div>
+
+            {item.caption ? (
+              <p className="fw-exp-caption">{item.caption}</p>
+            ) : (
+              editOpen && (
+                <p className="m-0 text-[12px] italic" style={{ color: "var(--gal-ink-3)" }}>
+                  记录这一刻的光影与故事，或点击下方「AI 写说明」。
+                </p>
+              )
             )}
-            {item.location_label && (
-              <span className="inline-flex items-center gap-0.5">
-                <MapPin className="size-3" />
-                {item.location_label}
-              </span>
+
+            {item.ai_tags && item.ai_tags.length > 0 && (
+              <div className="flex flex-wrap items-center gap-1.5" data-ai-tags-row>
+                {item.ai_tags.map((tag) => (
+                  <button
+                    key={tag}
+                    type="button"
+                    data-ai-tag={tag}
+                    onClick={() => onSearchTag?.(tag)}
+                    className="dh-gal-ai-tag rounded-full px-2 py-0.5 text-[11px] font-medium"
+                    title={`搜索「${tag}」`}
+                  >
+                    #{tag}
+                  </button>
+                ))}
+              </div>
             )}
-            {item.caption_source === "user" && (
-              <span
-                data-caption-source="user"
-                className="rounded-full px-2 py-0.5 text-[10px] font-medium"
-                style={{ background: "var(--gal-accent-soft)", color: "var(--gal-accent)" }}
-              >
-                手写说明
-              </span>
+
+            {watermarkStyle === "none" && exifTokens.length > 0 && (
+              <div className="fw-exp-exif">
+                {exifTokens.map((tok, i) => (
+                  <span key={i}>{tok}</span>
+                ))}
+              </div>
             )}
-            {item.caption_source === "ai" && (
-              <span
-                data-caption-source="ai"
-                className="inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10px]"
-                style={{ borderColor: "var(--gal-border-strong)", color: "var(--gal-ink-2)" }}
-              >
-                <Sparkles className="size-2.5" style={{ color: "var(--gal-accent)" }} />
-                AI 解读
-              </span>
-            )}
-            {item.hidden && (
-              <span className="inline-flex items-center gap-1 rounded-full bg-black/65 px-2 py-0.5 text-[10px] text-white">
-                <EyeOff className="size-2.5" /> 已隐藏
-              </span>
+
+            {editOpen && gallery.can_edit && gallery.id != null && (
+              <PhotoEditPanel
+                galleryId={gallery.id}
+                item={item}
+                isCover={gallery.cover_path === item.rel}
+                aiVisionConfigured={gallery.search_capabilities?.ai_vision_configured}
+                onUpdated={onPhotoUpdated}
+                compact
+              />
             )}
           </div>
-
-          {item.caption ? (
-            <p className="fw-exp-caption">{item.caption}</p>
-          ) : (
-            <p className="m-0 text-[12px] italic" style={{ color: "var(--gal-ink-3)" }}>
-              {gallery.can_edit ? "暂无图像说明，点击右上角编辑按钮记录这一刻的故事。" : "静默帧 · 无附加文字说明"}
-            </p>
-          )}
-
-          {item.ai_tags && item.ai_tags.length > 0 && (
-            <div className="flex flex-wrap items-center gap-1.5" data-ai-tags-row>
-              {item.ai_tags.map((tag) => (
-                <button
-                  key={tag}
-                  type="button"
-                  data-ai-tag={tag}
-                  onClick={() => onSearchTag?.(tag)}
-                  className="dh-gal-ai-tag rounded-full px-2 py-0.5 text-[11px] font-medium"
-                  title={`搜索「${tag}」`}
-                >
-                  #{tag}
-                </button>
-              ))}
-            </div>
-          )}
-
-          {exifTokens.length > 0 && (
-            <div className="fw-exp-exif">
-              {exifTokens.map((tok, i) => (
-                <span key={i}>{tok}</span>
-              ))}
-            </div>
-          )}
-
-          {editOpen && gallery.can_edit && gallery.id != null && (
-            <PhotoEditPanel
-              galleryId={gallery.id}
-              item={item}
-              isCover={gallery.cover_path === item.rel}
-              aiVisionConfigured={gallery.search_capabilities?.ai_vision_configured}
-              onUpdated={onPhotoUpdated}
-              compact
-            />
-          )}
-        </div>
+        )}
       </div>
     </>
   );
@@ -3285,6 +3879,7 @@ function MobileChapterSection({
 function MobileNarrativeBody({
   gallery,
   item,
+  watermarkStyle,
   guestToken,
   needsAdminAuth,
   editOpen,
@@ -3297,6 +3892,7 @@ function MobileNarrativeBody({
 }: {
   gallery: PublicGalleryDetail;
   item: PublicPhotoItem;
+  watermarkStyle: WatermarkFrameStyle;
   guestToken: string | null;
   needsAdminAuth: boolean;
   editOpen: boolean;
@@ -3381,7 +3977,7 @@ function MobileNarrativeBody({
         </div>
       )}
 
-      {exifTokens.length > 0 && (
+      {watermarkStyle === "none" && exifTokens.length > 0 && (
         <div className="fw-exp-exif">
           {exifTokens.map((tok, i) => (
             <span key={i}>{tok}</span>

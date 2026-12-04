@@ -47,6 +47,7 @@ import {
   type ProjectedRect,
 } from "./corridorEngine";
 import { PhotoEditPanel } from "./PhotoEditPanel";
+import { CameraBrandMark, detectCameraBrand } from "./cameraBrands";
 
 // ---- Month Classification & Formatting (matches SpatialWall semantics) ----
 
@@ -1443,22 +1444,34 @@ export function CorridorGallery({
                 </div>
               )}
 
-              {/* EXIF Strip */}
-              {detailExif.length > 0 && (
-                <div
-                  className="rounded-xl border px-3.5 py-2.5"
-                  style={{ borderColor: "var(--cor-ink-15)", background: "var(--cor-band)" }}
-                >
-                  <div className="dh-gal-mono text-[10px] tracking-[0.16em] uppercase" style={{ color: "var(--cor-ink-60)" }}>
-                    EXIF · 拍摄参数
+              {/* EXIF Strip with brand emblem */}
+              {detailExif.length > 0 && (() => {
+                const brand = detectCameraBrand(detailPhoto.exif?.camera_make, detailPhoto.exif?.camera_model);
+                return (
+                  <div
+                    className="rounded-xl border px-3.5 py-2.5"
+                    style={{ borderColor: "var(--cor-ink-15)", background: "var(--cor-band)" }}
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="dh-gal-mono text-[10px] tracking-[0.16em] uppercase" style={{ color: "var(--cor-ink-60)" }}>
+                        EXIF · 拍摄参数
+                      </div>
+                      {brand.id !== "generic" && (
+                        <CameraBrandMark
+                          brand={brand}
+                          height={15}
+                          tone={themeMode === "dark" ? "dark" : "light"}
+                        />
+                      )}
+                    </div>
+                    <div className="dh-gal-mono mt-1.5 flex flex-wrap gap-x-3 gap-y-1 text-xs" style={{ color: "var(--cor-ink)" }}>
+                      {detailExif.map((tok, i) => (
+                        <span key={i}>{tok}</span>
+                      ))}
+                    </div>
                   </div>
-                  <div className="dh-gal-mono mt-1 flex flex-wrap gap-x-3 gap-y-1 text-xs" style={{ color: "var(--cor-ink)" }}>
-                    {detailExif.map((tok, i) => (
-                      <span key={i}>{tok}</span>
-                    ))}
-                  </div>
-                </div>
-              )}
+                );
+              })()}
 
               {/* Action Buttons */}
               <div className="flex flex-wrap items-center gap-2 pt-1">

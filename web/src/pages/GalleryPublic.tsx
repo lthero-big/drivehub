@@ -1082,6 +1082,7 @@ function GalleryExhibit({
           needsAdminAuth={needsAdminAuth}
           allowDownload={detail.allow_download || detail.can_edit}
           showExif={detail.show_exif}
+          galleryTitle={detail.title}
         />
       )}
     </div>

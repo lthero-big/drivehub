@@ -22,6 +22,7 @@ import {
   type PublicPhotoItem,
 } from "../lib/gallery";
 import { PhotoEditPanel } from "./PhotoEditPanel";
+import { CameraBrandMark, detectCameraBrand } from "./cameraBrands";
 
 // Exact ui-21st-photo-deck resting stack angles & spring constants
 const CARD_TILTS = [-2.5, 3, -4, 2] as const;
@@ -685,16 +686,30 @@ export function PhotoDeck({
                 </div>
               )}
 
-              {/* Subtle EXIF Row */}
-              {exifTokens.length > 0 && (
-                <p
-                  data-deck-exif
-                  className="dh-gal-mono pt-1 text-[11.5px] leading-relaxed tracking-wide"
-                  style={{ color: "var(--gal-ink-3)" }}
-                >
-                  {exifTokens.join("  ·  ")}
-                </p>
-              )}
+              {/* Subtle EXIF Row with camera brand emblem */}
+              {exifTokens.length > 0 && (() => {
+                const brand = detectCameraBrand(current.exif?.camera_make, current.exif?.camera_model);
+                return (
+                  <div
+                    data-deck-exif
+                    className="flex flex-wrap items-center gap-2 pt-1"
+                  >
+                    {brand.id !== "generic" && (
+                      <CameraBrandMark
+                        brand={brand}
+                        height={15}
+                        tone={themeMode === "dark" ? "dark" : "light"}
+                      />
+                    )}
+                    <p
+                      className="dh-gal-mono text-[11.5px] leading-relaxed tracking-wide"
+                      style={{ color: "var(--gal-ink-3)" }}
+                    >
+                      {exifTokens.join("  ·  ")}
+                    </p>
+                  </div>
+                );
+              })()}
             </div>
 
             {/* Admin In-Place WYSIWYG Editor inside Left Narrative Column */}

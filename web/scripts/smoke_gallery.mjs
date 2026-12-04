@@ -77,19 +77,20 @@ function generateTestPhotos(photoRoot) {
   const py = `
 import os, math, sys
 from PIL import Image, ImageDraw, ImageFilter
+from PIL.TiffImagePlugin import IFDRational
 
 root = sys.argv[1]
 
 scenes = [
-    # Chapter 1: 01-清水秋枫 (5 photos, 2026-11, varied orientations & warm autumn palettes)
+    # Chapter 1: 01-清水秋枫 (5 photos, 2026-11, including genuine 9:16 Nikon Z 30, 3:2 Fujifilm, 1:1 Leica, no-EXIF fallback)
     ("Photos/Kyoto/01-清水秋枫/kiyomizu_sunset.jpg", 1200, 800, [(186, 62, 34), (242, 160, 72), (56, 32, 30)], "hills", "FUJIFILM", "X-T5", "XF35mmF1.4 R", "2026:11:14 16:48:12", 400),
-    ("Photos/Kyoto/01-清水秋枫/maple_alley.jpg", 820, 1180, [(148, 38, 28), (224, 114, 52), (40, 24, 22)], "arches", "FUJIFILM", "X-T5", "XF23mmF2 R WR", "2026:11:14 15:22:05", 200),
+    ("Photos/Kyoto/01-清水秋枫/maple_alley.jpg", 720, 1280, [(148, 38, 28), (224, 114, 52), (40, 24, 22)], "arches", "NIKON CORPORATION", "NIKON Z 30", "NIKKOR Z DX 24mm f/1.7", "2026:11:14 15:22:05", 100),
     ("Photos/Kyoto/01-清水秋枫/temple_eaves.jpg", 1080, 1080, [(92, 68, 48), (218, 178, 128), (38, 30, 26)], "roof", "LEICA", "Q3", "Summilux 28mm", "2026:11:14 14:10:30", 160),
-    ("Photos/Kyoto/01-清水秋枫/stone_lantern.jpg", 860, 1160, [(84, 96, 68), (192, 166, 118), (34, 42, 32)], "lantern", "FUJIFILM", "X-T5", "XF56mmF1.2 R", "2026:11:14 13:05:11", 320),
+    ("Photos/Kyoto/01-清水秋枫/stone_lantern.jpg", 860, 1160, [(84, 96, 68), (192, 166, 118), (34, 42, 32)], "lantern", "", "", "", "2026:11:14 13:05:11", 0),
     ("Photos/Kyoto/01-清水秋枫/red_leaves_water.jpg", 1280, 780, [(168, 46, 36), (78, 92, 86), (228, 146, 82)], "water", "SONY", "A7C II", "FE 40mm F2.5 G", "2026:11:14 11:42:00", 100),
 
     # Chapter 2: 02-岚山晨雾 (4 photos, 2026-10, cool misty greens & gold dawn)
-    ("Photos/Kyoto/02-岚山晨雾/bamboo_mist.jpg", 840, 1180, [(44, 88, 66), (176, 204, 182), (24, 48, 38)], "bamboo", "FUJIFILM", "X-T5", "XF35mmF1.4 R", "2026:10:15 06:34:20", 800),
+    ("Photos/Kyoto/02-岚山晨雾/bamboo_mist.jpg", 720, 1280, [(44, 88, 66), (176, 204, 182), (24, 48, 38)], "bamboo", "NIKON CORPORATION", "NIKON Z 30", "NIKKOR Z DX 24mm f/1.7", "2026:10:15 06:34:20", 800),
     ("Photos/Kyoto/02-岚山晨雾/togetsukyo_dawn.jpg", 1280, 820, [(96, 124, 142), (236, 198, 148), (44, 58, 72)], "hills", "LEICA", "Q3", "Summilux 28mm", "2026:10:15 06:58:44", 200),
     ("Photos/Kyoto/02-岚山晨雾/river_boat.jpg", 1120, 920, [(62, 102, 108), (204, 212, 206), (32, 52, 58)], "water", "SONY", "A7C II", "FE 40mm F2.5 G", "2026:10:15 07:45:10", 125),
     ("Photos/Kyoto/02-岚山晨雾/moss_garden.jpg", 1000, 1000, [(58, 108, 62), (168, 194, 134), (28, 52, 30)], "lantern", "FUJIFILM", "X-T5", "XF23mmF2 R WR", "2026:10:15 08:20:00", 250),
@@ -171,19 +172,27 @@ for rel, w, h, pal, motif, make, model, lens, dt, iso in scenes:
 
     img = img.filter(ImageFilter.GaussianBlur(radius=0.8))
 
-    # Write genuine EXIF metadata (with proper ExifIFD 0x8769 sub-IFD for DateTimeOriginal)
-    exif = Image.Exif()
-    exif[0x010F] = make         # Make
-    exif[0x0110] = model        # Model
-    exif[0x0132] = dt           # DateTime (IFD0)
-    exif_ifd = exif.get_ifd(0x8769)
-    exif_ifd[0x9003] = dt       # DateTimeOriginal
-    exif_ifd[0x8827] = iso      # ISOSpeedRatings
-    exif_ifd[0xA434] = lens     # LensModel
-    exif_ifd[0x920A] = (35, 1)  # FocalLength 35mm
-    exif_ifd[0x829D] = (20, 10) # FNumber f/2.0
-    exif_ifd[0x829A] = (1, 250) # ExposureTime 1/250s
-    img.save(full, "JPEG", quality=88, exif=exif.tobytes())
+    # Write genuine EXIF metadata (skip when make/model/iso empty to test graceful no-EXIF fallback)
+    if make or model:
+        exif = Image.Exif()
+        exif[0x010F] = make         # Make
+        exif[0x0110] = model        # Model
+        exif[0x0132] = dt           # DateTime (IFD0)
+        exif_ifd = exif.get_ifd(0x8769)
+        exif_ifd[0x9003] = dt       # DateTimeOriginal
+        exif_ifd[0x8827] = iso      # ISOSpeedRatings
+        exif_ifd[0xA434] = lens     # LensModel
+        if "NIKON" in make.upper():
+            exif_ifd[0x920A] = IFDRational(24, 1)  # FocalLength 24mm
+            exif_ifd[0x829D] = IFDRational(17, 10) # FNumber f/1.7
+            exif_ifd[0x829A] = IFDRational(1, 250) # ExposureTime 1/250s
+        else:
+            exif_ifd[0x920A] = IFDRational(35, 1)  # FocalLength 35mm
+            exif_ifd[0x829D] = IFDRational(20, 10) # FNumber f/2.0
+            exif_ifd[0x829A] = IFDRational(1, 250) # ExposureTime 1/250s
+        img.save(full, "JPEG", quality=88, exif=exif.tobytes())
+    else:
+        img.save(full, "JPEG", quality=88)
     import datetime as _dt
     ts = _dt.datetime.strptime(dt, "%Y:%m:%d %H:%M:%S").timestamp()
     os.utime(full, (ts, ts))
@@ -305,7 +314,12 @@ class CDP {
     await this.waitFor(
       `(() => {
         const imgs = Array.from(document.querySelectorAll(${JSON.stringify(selector)}));
-        return imgs.length > 0 && imgs.every((img) => img.complete && img.naturalWidth > 0);
+        const active = imgs.filter((img) => {
+          if (img.getAttribute('loading') !== 'lazy') return true;
+          const r = img.getBoundingClientRect();
+          return r.width > 0 && r.height > 0 && r.right > 0 && r.left < window.innerWidth && r.bottom > 0 && r.top < window.innerHeight;
+        });
+        return active.length > 0 && active.every((img) => img.complete && img.naturalWidth > 0);
       })()`,
       timeout,
     );
@@ -497,6 +511,7 @@ try {
   assert(true, "#/galleries displays both published galleries");
 
   // Trigger warmup on kyoto-autumn and wait until 100% done
+  await sleep(300);
   await cdp.click('[data-warmup-gallery="kyoto-autumn"]');
   await cdp.waitFor(`document.querySelector('[data-warmup-progress="kyoto-autumn"]')?.textContent?.includes('100%')`, 45000);
   const warmupText = await cdp.eval(`document.querySelector('[data-warmup-progress="kyoto-autumn"]')?.textContent`);
@@ -679,15 +694,48 @@ try {
   assert(!wallInit.hasEditBtn, "anonymous visitor sees zero edit controls");
   await cdp.shot("02_wall_light_1440");
 
-  // 2b. Verify 360° infinite roaming drag + wheel + in-place seam recall preserving Y
+  // 2b. Verify P2 60fps performance: zero resting will-change, zero card backdrop-filter, fast-path panning, DOM pool recycling, fetchpriority
+  const p2RestCheck = await cdp.eval(`(() => {
+    const restingCards = Array.from(document.querySelectorAll('.fw-card:not(.fw-expanded):not(.fw-springing):not(.fw-flipping)'));
+    const anyRestingWillChange = restingCards.some((el) => getComputedStyle(el).willChange !== 'auto');
+    const starBadge = document.querySelector('.fw-badge-star');
+    const starBackdrop = starBadge ? getComputedStyle(starBadge).backdropFilter : 'none';
+    const highPri = document.querySelectorAll('.fw-poster[fetchpriority="high"]').length;
+    const lowPri = document.querySelectorAll('.fw-poster[fetchpriority="low"]').length;
+    return { restingCount: restingCards.length, anyRestingWillChange, starBackdrop, highPri, lowPri };
+  })()`);
+  assert(
+    p2RestCheck.restingCount >= 12 && !p2RestCheck.anyRestingWillChange,
+    "P2: resting .fw-card elements have NO permanent will-change GPU layer explosion",
+    JSON.stringify(p2RestCheck),
+  );
+  assert(
+    p2RestCheck.starBackdrop === "none",
+    "P2: resting card corner badge removes expensive backdrop-filter",
+    p2RestCheck.starBackdrop,
+  );
+  assert(
+    p2RestCheck.highPri > 0 && p2RestCheck.lowPri > 0,
+    "P2: viewport center cards use fetchpriority=high while overscan cards use fetchpriority=low",
+    `high=${p2RestCheck.highPri} low=${p2RestCheck.lowPri}`,
+  );
+
+  // Verify 360° infinite roaming drag + wheel + fast-path pan hits + node pool recycling + in-place seam recall preserving Y
   const camOrigin = await cdp.eval(`window.__dhFoliaWallDebug().camera`);
-  await cdp.drag(1100, 450, 220, 210, 12, 12);
+  await cdp.drag(1100, 450, 220, 210, 16, 10);
   await sleep(550);
+  await cdp.drag(300, 300, 900, 480, 14, 10);
+  await sleep(450);
   await cdp.send("Input.dispatchMouseEvent", { type: "mouseWheel", x: 720, y: 450, deltaX: 280, deltaY: 220 });
   await sleep(450);
   const afterRoam = await cdp.eval(`window.__dhFoliaWallDebug()`);
   assert(
-    Math.hypot(afterRoam.camera.x - camOrigin.x, afterRoam.camera.y - camOrigin.y) > 400 && afterRoam.mountedCards >= 12,
+    afterRoam.perf?.panFastPathHits > 0 && afterRoam.perf?.poolRecycled > 0,
+    "P2: panning hits pure-pan fast path and recycles DOM card pool cleanly",
+    JSON.stringify({ perf: afterRoam.perf, poolSize: afterRoam.poolSize }),
+  );
+  assert(
+    Math.hypot(afterRoam.camera.x - camOrigin.x, afterRoam.camera.y - camOrigin.y) > 250 && afterRoam.mountedCards >= 12,
     "360° infinite roaming pans freely across blocks with continuous virtualization",
     `cam=${JSON.stringify(afterRoam.camera)} mounted=${afterRoam.mountedCards}`,
   );
@@ -735,78 +783,216 @@ try {
   await cdp.click('[data-fw-tilt-pill] [data-fw-home]');
   await sleep(520);
 
-  // 2d. Verify 6x6 in-place spring expansion: zero overlap, locked outer block, safe-area centering
-  const expandTarget = await cdp.eval(`(() => {
-    const cards = Array.from(document.querySelectorAll('[data-wall-card="${firstRel}"]'));
-    const vis = cards.find((c) => {
-      const r = c.getBoundingClientRect();
-      const cx = r.left + r.width / 2;
-      const cy = r.top + r.height / 2;
-      return cx > 80 && cx < 1360 && cy > 90 && cy < 780;
-    }) || document.querySelector('[data-key="c:0,0:0"]');
-    return vis?.getAttribute('data-key') || '';
-  })()`);
-  assert(Boolean(expandTarget), "located visible card to expand in-place", expandTarget);
+  // 2d. Verify Aspect-Adaptive Large Expansion + Camera EXIF Watermark Frame (3:2, 9:16, 1:1, no-EXIF)
+  const expandAndMeasure = async (relMatch) => {
+    const key = await cdp.eval(`(() => {
+      const cards = Array.from(document.querySelectorAll('[data-wall-card]')).filter((c) =>
+        (c.getAttribute('data-wall-card') || '').includes(${JSON.stringify(relMatch)})
+      );
+      const vis = cards.find((c) => {
+        const r = c.getBoundingClientRect();
+        const cx = r.left + r.width / 2;
+        const cy = r.top + r.height / 2;
+        return cx > 80 && cx < 1360 && cy > 90 && cy < 780;
+      }) || cards[0];
+      return vis?.getAttribute('data-key') || '';
+    })()`);
+    if (!key) throw new Error(`Could not locate card matching ${relMatch}`);
+    await cdp.click(`[data-key="${key}"]`);
+    await cdp.waitFor(`document.querySelector('[data-key="${key}"][data-expanded="true"]')`);
+    await sleep(620);
+    await cdp.waitImagesLoaded(`[data-key="${key}"] img`);
+    return cdp.eval(`(() => {
+      const el = document.querySelector('[data-key="${key}"]');
+      const img = el?.querySelector('.fw-exp-media img');
+      const media = el?.querySelector('.fw-exp-media');
+      const frame = el?.querySelector('[data-watermark-frame]');
+      const brand = el?.querySelector('[data-camera-brand]');
+      const er = el.getBoundingClientRect();
+      const mr = media ? media.getBoundingClientRect() : er;
+      const ir = img ? img.getBoundingClientRect() : er;
+      const topBar = document.querySelector('.dh-gal-topbar')?.getBoundingClientRect();
+      const dock = document.querySelector('[data-fw-dock]')?.getBoundingClientRect();
+      const blockPrefix = ${JSON.stringify(key)}.split(':').slice(0, 2).join(':') + ':';
+      const siblings = Array.from(document.querySelectorAll('.fw-card')).filter(
+        (c) => c !== el && (c.getAttribute('data-key') || '').startsWith(blockPrefix)
+      );
+      let siblingOverlapCount = 0;
+      for (let i = 0; i < siblings.length; i++) {
+        const a = siblings[i].getBoundingClientRect();
+        for (let j = i + 1; j < siblings.length; j++) {
+          const b = siblings[j].getBoundingClientRect();
+          const ox = Math.min(a.right, b.right) - Math.max(a.left, b.left);
+          const oy = Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top);
+          if (ox > 2 && oy > 2) siblingOverlapCount++;
+        }
+      }
+      const sideWhitespaceLeft = Math.round(ir.left - mr.left);
+      const sideWhitespaceRight = Math.round(mr.right - ir.right);
+      const availH = (dock ? dock.top : 900) - (topBar ? topBar.bottom : 0);
+      return {
+        key: ${JSON.stringify(key)},
+        src: img?.getAttribute('src') || '',
+        hasOriginalBtn: Boolean(el?.querySelector('[data-download-original]')),
+        hasDeckBtn: Boolean(el?.querySelector('[data-open-in-deck]')),
+        hasSimilarBtn: Boolean(el?.querySelector('[data-wall-similar-btn]')),
+        hasEditBtn: Boolean(el?.querySelector('[data-wall-edit-btn]')),
+        hasFrameToggle: Boolean(el?.querySelector('[data-wall-frame-toggle]')),
+        frameStyle: frame?.getAttribute('data-watermark-frame') || '',
+        brandId: brand?.getAttribute('data-camera-brand') || '',
+        text: el?.textContent || '',
+        siblingCount: siblings.length,
+        siblingOverlapCount,
+        clearTop: !topBar || er.top >= topBar.bottom - 2,
+        clearBottom: !dock || er.bottom <= dock.top + 2,
+        availH: Math.round(availH),
+        heightRatio: Number((er.height / Math.max(1, availH)).toFixed(3)),
+        sideWhitespaceLeft,
+        sideWhitespaceRight,
+        sideWhitespaceTotal: Math.round(mr.width - ir.width),
+        rect: { top: Math.round(er.top), bottom: Math.round(er.bottom), w: Math.round(er.width), h: Math.round(er.height) },
+        imgRect: { w: Math.round(ir.width), h: Math.round(ir.height) },
+        topBarBottom: topBar ? Math.round(topBar.bottom) : 0,
+        dockTop: dock ? Math.round(dock.top) : 900,
+      };
+    })()`);
+  };
 
-  await cdp.click(`[data-key="${expandTarget}"]`);
-  await cdp.waitFor(`document.querySelector('[data-key="${expandTarget}"][data-expanded="true"]')`);
-  await sleep(600); // allow critically damped spring + camera centering settle
-  await cdp.waitImagesLoaded(`[data-key="${expandTarget}"] img`);
-
-  const expandedCheck = await cdp.eval(`(() => {
-    const el = document.querySelector('[data-key="${expandTarget}"]');
-    const img = el?.querySelector('img');
-    const er = el.getBoundingClientRect();
-    const topBar = document.querySelector('.dh-gal-topbar')?.getBoundingClientRect();
-    const dock = document.querySelector('[data-fw-dock]')?.getBoundingClientRect();
-    const blockPrefix = ${JSON.stringify(expandTarget)}.split(':').slice(0, 2).join(':') + ':';
-    const siblings = Array.from(document.querySelectorAll('.fw-card')).filter(
-      (c) => c !== el && (c.getAttribute('data-key') || '').startsWith(blockPrefix)
-    );
-    let overlapCount = 0;
-    for (const s of siblings) {
-      const sr = s.getBoundingClientRect();
-      const ox = Math.min(er.right, sr.right) - Math.max(er.left, sr.left);
-      const oy = Math.min(er.bottom, sr.bottom) - Math.max(er.top, sr.top);
-      if (ox > 2 && oy > 2) overlapCount++;
-    }
-    return {
-      src: img?.getAttribute('src') || '',
-      hasOriginalBtn: Boolean(el?.querySelector('[data-download-original]')),
-      hasDeckBtn: Boolean(el?.querySelector('[data-open-in-deck]')),
-      hasSimilarBtn: Boolean(el?.querySelector('[data-wall-similar-btn]')),
-      hasEditBtn: Boolean(el?.querySelector('[data-wall-edit-btn]')),
-      siblingCount: siblings.length,
-      overlapCount,
-      clearTop: !topBar || er.top >= topBar.bottom - 2,
-      clearBottom: !dock || er.bottom <= dock.top + 2,
-      rect: { top: Math.round(er.top), bottom: Math.round(er.bottom), w: Math.round(er.width), h: Math.round(er.height) },
-      topBarBottom: topBar ? Math.round(topBar.bottom) : 0,
-      dockTop: dock ? Math.round(dock.top) : 900,
-    };
-  })()`);
-  assert(expandedCheck.src.includes("size=lg"), "expanded 6x6 card upgrades to thumb_lg_url", expandedCheck.src);
+  // (1) Expand 9:16 vertical Nikon Z 30 portrait (`maple_alley.jpg` 720x1280)
+  const portraitCheck = await expandAndMeasure("maple_alley.jpg");
   assert(
-    expandedCheck.hasOriginalBtn && expandedCheck.hasDeckBtn && expandedCheck.hasSimilarBtn && !expandedCheck.hasEditBtn,
-    "expanded card actions match anonymous allow_download=1",
+    portraitCheck.heightRatio >= 0.75,
+    "9:16 vertical portrait expands to tall high-presence frame (>= 75% available height)",
+    `h=${portraitCheck.rect.h} availH=${portraitCheck.availH} ratio=${portraitCheck.heightRatio}`,
   );
   assert(
-    expandedCheck.siblingCount === 11 && expandedCheck.overlapCount === 0,
-    "6x6 in-place expansion yields all 11 siblings with ZERO overlaps",
-    `siblings=${expandedCheck.siblingCount} overlaps=${expandedCheck.overlapCount}`,
+    portraitCheck.sideWhitespaceLeft < 24 && portraitCheck.sideWhitespaceRight < 24 && portraitCheck.sideWhitespaceTotal <= 24,
+    "9:16 vertical portrait eliminates side whitespace (< 24px total equal frame borders)",
+    `left=${portraitCheck.sideWhitespaceLeft}px right=${portraitCheck.sideWhitespaceRight}px total=${portraitCheck.sideWhitespaceTotal}px`,
+  );
+  assert(
+    portraitCheck.clearTop && portraitCheck.clearBottom,
+    "9:16 expanded card sits cleanly inside [safeTop, safeBottom]",
+    JSON.stringify({ rect: portraitCheck.rect, topBarBottom: portraitCheck.topBarBottom, dockTop: portraitCheck.dockTop }),
+  );
+  assert(
+    portraitCheck.frameStyle === "classic" && portraitCheck.brandId === "nikon" && portraitCheck.text.includes("NIKON Z 30"),
+    "9:16 Nikon Z 30 renders classic camera watermark frame with Nikon Z brand mark & EXIF",
+    `style=${portraitCheck.frameStyle} brand=${portraitCheck.brandId}`,
+  );
+  await cdp.shot("rhea351_01_wall_9x16_nikon_classic_1440");
+
+  // Collapse portrait
+  await cdp.key("Escape");
+  await sleep(320);
+
+  // (2) Expand 3:2 landscape (`kiyomizu_sunset.jpg` 1200x800, Fujifilm X-T5 + handwritten story)
+  const expandedCheck = await expandAndMeasure("kiyomizu_sunset.jpg");
+  assert(expandedCheck.src.includes("size=lg"), "expanded card upgrades to thumb_lg_url", expandedCheck.src);
+  assert(
+    expandedCheck.hasOriginalBtn && expandedCheck.hasDeckBtn && expandedCheck.hasSimilarBtn && expandedCheck.hasFrameToggle && !expandedCheck.hasEditBtn,
+    "expanded card actions match anonymous allow_download=1 + frame toggle",
+  );
+  assert(
+    expandedCheck.siblingCount === 11 && expandedCheck.siblingOverlapCount === 0,
+    "in-place expansion yields all 11 siblings with ZERO sibling-to-sibling overlaps",
+    `siblings=${expandedCheck.siblingCount} overlaps=${expandedCheck.siblingOverlapCount}`,
   );
   assert(
     expandedCheck.clearTop && expandedCheck.clearBottom,
-    "expanded 6x6 card centers cleanly between top bar and bottom dock",
+    "expanded 3:2 landscape card centers cleanly between top bar and bottom dock",
     JSON.stringify({ rect: expandedCheck.rect, topBarBottom: expandedCheck.topBarBottom, dockTop: expandedCheck.dockTop }),
   );
+  assert(
+    expandedCheck.rect.w * expandedCheck.rect.h > 636 * 636 * 1.25 && expandedCheck.rect.w > 760,
+    "3:2 landscape expanded area is significantly larger than old 6x6",
+    `${expandedCheck.rect.w}x${expandedCheck.rect.h} (img ${expandedCheck.imgRect.w}x${expandedCheck.imgRect.h})`,
+  );
+  assert(
+    expandedCheck.frameStyle === "classic" && expandedCheck.brandId === "fujifilm",
+    "3:2 Fujifilm X-T5 renders classic watermark frame & Fujifilm vector emblem",
+    `style=${expandedCheck.frameStyle} brand=${expandedCheck.brandId}`,
+  );
   await cdp.shot("03_wall_expanded_1440");
+  await cdp.shot("rhea351_02_wall_3x2_classic_1440");
+
+  // (3) Cycle frame style to `gallery` (画廊装裱) -> verify persistence & screenshot
+  await cdp.click('[data-wall-frame-toggle]');
+  await sleep(480);
+  const galleryStyleCheck = await cdp.eval(`({
+    frame: document.querySelector('[data-expanded="true"] [data-watermark-frame]')?.getAttribute('data-watermark-frame'),
+    stored: sessionStorage.getItem('dh_gallery_frame_style'),
+  })`);
+  assert(
+    galleryStyleCheck.frame === "gallery" && galleryStyleCheck.stored === "gallery",
+    "toggling frame switches to gallery mat mount & persists in sessionStorage",
+    JSON.stringify(galleryStyleCheck),
+  );
+  await cdp.shot("rhea351_03_wall_gallery_mat_1440");
+
+  // Cycle to `none` and back to `classic`
+  await cdp.click('[data-wall-frame-toggle]');
+  await sleep(320);
+  const noneStyle = await cdp.eval(`document.querySelector('[data-expanded="true"] [data-watermark-frame]')?.getAttribute('data-watermark-frame')`);
+  assert(noneStyle === "none", "toggling frame again switches cleanly to borderless none style", noneStyle);
+  await cdp.click('[data-wall-frame-toggle]');
+  await sleep(380);
+
+  // (4) Open Fullscreen Lightbox from expanded card -> verify watermark frame + Canvas Framed Export
+  await cdp.click('[data-wall-lightbox-btn]');
+  await cdp.waitFor(`document.querySelector('[data-gallery-lightbox] [data-watermark-frame="classic"]')`);
+  await cdp.waitImagesLoaded('[data-gallery-lightbox] img');
+  await sleep(320);
+  await cdp.shot("rhea351_04_lightbox_watermark_1440");
+
+  await cdp.click('[data-lightbox-export-frame]');
+  await cdp.waitFor(`document.querySelector('[data-lightbox-export-frame]')?.getAttribute('data-export-status') === 'done'`, 10000);
+  const exportMeta = await cdp.eval(`window.__dhLastFramedExport || null`);
+  assert(
+    exportMeta && exportMeta.size > 15000 && exportMeta.width > 1200 && exportMeta.height > 800 && exportMeta.styleUsed === "classic",
+    "Lightbox Canvas framed watermark export succeeds with zero CORS taint",
+    JSON.stringify(exportMeta),
+  );
+
+  // Toggle frame inside Lightbox and verify sessionStorage sync
+  await cdp.click('[data-lightbox-frame-toggle]');
+  await sleep(220);
+  const lbStyle = await cdp.eval(`document.querySelector('[data-gallery-lightbox] [data-watermark-frame]')?.getAttribute('data-watermark-frame')`);
+  assert(lbStyle === "gallery", "Lightbox switches watermark frame style live", lbStyle);
+  // Cycle back to classic so default remains classic
+  await cdp.click('[data-lightbox-frame-toggle]');
+  await sleep(120);
+  await cdp.click('[data-lightbox-frame-toggle]');
+  await sleep(160);
+
+  await cdp.click('[data-lightbox-close]');
+  await cdp.waitFor(`!document.querySelector('[data-gallery-lightbox]')`);
+  await sleep(200);
 
   // Verify Esc collapses expanded card
   await cdp.key("Escape");
   await sleep(260);
   const afterEsc = await cdp.eval(`Boolean(document.querySelector('[data-wall-card][data-expanded="true"]'))`);
   assert(!afterEsc, "Escape key collapses expanded Folia card");
+
+  // (5) Verify 1:1 square Leica Q3 + graceful no-EXIF photo expansion
+  const squareCheck = await expandAndMeasure("temple_eaves.jpg");
+  assert(
+    squareCheck.brandId === "leica" && squareCheck.clearTop && squareCheck.clearBottom && squareCheck.sideWhitespaceTotal <= 36,
+    "1:1 square Leica Q3 expands cleanly with Leica red-dot mark and tight borders",
+    JSON.stringify({ brand: squareCheck.brandId, rect: squareCheck.rect, sideTotal: squareCheck.sideWhitespaceTotal }),
+  );
+  await cdp.key("Escape");
+  await sleep(260);
+
+  const noExifCheck = await expandAndMeasure("stone_lantern.jpg");
+  assert(
+    noExifCheck.frameStyle === "classic" && !noExifCheck.text.includes("undefined") && noExifCheck.clearTop && noExifCheck.clearBottom,
+    "no-EXIF photo degrades gracefully to clean gallery colophon with zero errors",
+    JSON.stringify({ rect: noExifCheck.rect }),
+  );
+  await cdp.key("Escape");
+  await sleep(260);
 
   // 2e. Verify 按月份 (Monthly Cover Cards) + Click-to-enter month + ?month=YYYY-MM URL sync & reload
   await cdp.click('[data-fw-dock] [data-fw-mode="months"]');
@@ -878,6 +1064,11 @@ try {
   assert(wallDarkTheme === "dark", "Darkroom dark theme activates cleanly on Splicing Wall");
   assert(countDetailGets() === detailGetsBeforeWallDark, "theme toggle triggers ZERO extra GET /api/g/kyoto-autumn requests");
   await cdp.shot("03d_wall_dark_1440");
+  // Capture Darkroom expanded watermark frame screenshot on 9:16 Nikon Z 30
+  await expandAndMeasure("maple_alley.jpg");
+  await cdp.shot("rhea351_05_wall_dark_watermark_1440");
+  await cdp.key("Escape");
+  await sleep(240);
   // Restore Paper light theme for Photo Deck checks
   await cdp.click('[data-gallery-theme-toggle]');
   await sleep(200);

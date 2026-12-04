@@ -450,8 +450,13 @@ try {
     });
   }
 
-  // Warm up thumbnails so WebGL textures load swiftly in headless Chrome
+  // Warm up thumbnails & EXIF deterministically so WebGL textures and EXIF metadata are ready even on debug server builds
   await fetch(`${baseUrl}/api/galleries/${kyotoGal.id}/warmup`, { method: "POST", headers: authHeaders });
+  for (let i = 0; i < 80; i++) {
+    const st = await (await fetch(`${baseUrl}/api/galleries/${kyotoGal.id}/warmup`, { headers: authHeaders })).json();
+    if (!st.running && st.done >= st.total && st.total > 0) break;
+    await sleep(250);
+  }
 
   // Create 60-photo Multi-Month Large Album with default_view = "corridor" (simulates z30)
   const bigResp = await fetch(`${baseUrl}/api/galleries`, {
