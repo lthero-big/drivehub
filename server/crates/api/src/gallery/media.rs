@@ -8,15 +8,22 @@ use crate::AppState;
 use axum::http::StatusCode;
 use drivehub_storage::Entry;
 use futures::{stream, StreamExt, TryStreamExt};
-use image::{DynamicImage, GenericImageView, ImageFormat};
+use image::{DynamicImage, GenericImageView};
 use std::collections::HashMap;
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use tokio::sync::{watch, Semaphore};
 
 /// Safety limit when reading a single source image into memory for thumbnailing (128 MiB).
 const MAX_IMAGE_BYTES: usize = 128 * 1024 * 1024;
+
+/// Cache algorithm prefix isolating v2 lossy WebP thumbnails from legacy v1 lossless caches.
+pub const THUMB_CACHE_VERSION: &str = "v2:lossy-webp";
+
+/// Default TTL (seconds) for the in-memory gallery photo manifest cache.
+const DEFAULT_MANIFEST_TTL_SECS: u64 = 30;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ThumbSize {
@@ -46,6 +53,25 @@ impl ThumbSize {
             Self::Lg => 1440,
         }
     }
+
+    /// Lossy WebP encoding quality (0.0–100.0).
+    pub fn quality(&self) -> f32 {
+        match self {
+            Self::Sm => 78.0,
+            Self::Lg => 82.0,
+        }
+    }
+}
+
+/// Short 8-char content version fingerprint for immutable thumbnail URLs (`&v=<tag>`).
+/// Incorporates the thumbnail algorithm version, file size, and modification time.
+pub fn thumb_version_tag(size: u64, modified_unix: Option<i64>) -> Option<String> {
+    if modified_unix.is_none() && size == 0 {
+        return None;
+    }
+    let m = modified_unix.unwrap_or(0);
+    let digest = sha256_hex(&format!("{THUMB_CACHE_VERSION}|{size}|{m}"));
+    Some(digest[..8].to_string())
 }
 
 /// Returns true if the filename has a supported static image extension.
@@ -81,13 +107,18 @@ pub struct ExtractedMeta {
 
 type InFlightResult = Result<Vec<u8>, (u16, String)>;
 type InFlightMap = HashMap<String, watch::Receiver<Option<InFlightResult>>>;
+pub type ManifestCacheKey = (i64, String, bool);
+type ManifestCacheMap = HashMap<ManifestCacheKey, (Instant, Arc<Vec<(String, Entry)>>)>;
 
-/// Runtime state for thumbnail caching, concurrency limiting, single-flight dedup, warmups, and AI jobs/caches.
+/// Runtime state for thumbnail caching, concurrency limiting, single-flight dedup,
+/// manifest caching, warmups, and AI jobs/caches.
 pub struct GalleryEngine {
     pub thumbs_dir: PathBuf,
     semaphore: Arc<Semaphore>,
     in_flight: Arc<Mutex<InFlightMap>>,
     warmups: Arc<Mutex<HashMap<i64, WarmupStatus>>>,
+    manifest_cache: Arc<Mutex<ManifestCacheMap>>,
+    manifest_ttl: Duration,
     pub ai: super::ai::AiEngine,
 }
 
@@ -118,16 +149,81 @@ impl GalleryEngine {
             .and_then(|v| v.parse::<usize>().ok())
             .unwrap_or(4)
             .clamp(1, 16);
+        let manifest_ttl_secs = std::env::var("DRIVEHUB_GALLERY_MANIFEST_TTL_SECS")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(DEFAULT_MANIFEST_TTL_SECS);
         Self {
             thumbs_dir,
             semaphore: Arc::new(Semaphore::new(conc)),
             in_flight: Arc::new(Mutex::new(HashMap::new())),
             warmups: Arc::new(Mutex::new(HashMap::new())),
+            manifest_cache: Arc::new(Mutex::new(HashMap::new())),
+            manifest_ttl: Duration::from_secs(manifest_ttl_secs),
             ai: super::ai::AiEngine::new(),
         }
     }
 
-    /// Deterministic cache hash combining normalized real path, size, mtime, and variant.
+    /// Returns a cached gallery photo manifest if present and within TTL.
+    pub fn get_cached_manifest(&self, key: &ManifestCacheKey) -> Option<Arc<Vec<(String, Entry)>>> {
+        if self.manifest_ttl.is_zero() {
+            return None;
+        }
+        let mut cache = self.manifest_cache.lock().unwrap();
+        if let Some((ts, entries)) = cache.get(key) {
+            if ts.elapsed() < self.manifest_ttl {
+                return Some(Arc::clone(entries));
+            }
+            cache.remove(key);
+        }
+        None
+    }
+
+    /// Stores a scanned gallery photo manifest in the short-TTL in-memory cache.
+    pub fn put_cached_manifest(&self, key: ManifestCacheKey, entries: Arc<Vec<(String, Entry)>>) {
+        if self.manifest_ttl.is_zero() {
+            return;
+        }
+        let mut cache = self.manifest_cache.lock().unwrap();
+        if cache.len() >= 64 {
+            let ttl = self.manifest_ttl;
+            cache.retain(|_, (ts, _)| ts.elapsed() < ttl);
+        }
+        cache.insert(key, (Instant::now(), entries));
+    }
+
+    /// Invalidates cached manifests for a specific gallery id.
+    pub fn invalidate_gallery_manifest(&self, gallery_id: i64) {
+        let mut cache = self.manifest_cache.lock().unwrap();
+        cache.retain(|(gid, _, _), _| *gid != gallery_id);
+    }
+
+    /// Invalidates cached manifests whose `root_path` overlaps with `real_path`
+    /// (same path, inside the gallery root, or an ancestor of the gallery root).
+    pub fn invalidate_manifest_for_path(&self, real_path: &str) {
+        let clean = real_path.trim_matches('/');
+        if clean.is_empty() {
+            self.manifest_cache.lock().unwrap().clear();
+            return;
+        }
+        let target = format!("/{clean}");
+        let target_prefix = format!("{target}/");
+        let mut cache = self.manifest_cache.lock().unwrap();
+        cache.retain(|(_, root_path, _), _| {
+            let root = root_path.trim_end_matches('/');
+            let root_prefix = format!("{root}/");
+            !(target == root
+                || target.starts_with(&root_prefix)
+                || root.starts_with(&target_prefix))
+        });
+    }
+
+    /// Invalidates all cached gallery manifests belonging to `mount`.
+    pub fn invalidate_manifest_for_mount(&self, mount: &str) {
+        self.invalidate_manifest_for_path(mount);
+    }
+
+    /// Deterministic cache hash combining algorithm version, normalized real path, size, mtime, and variant.
     pub fn cache_hash(
         real_path: &str,
         size: u64,
@@ -135,7 +231,32 @@ impl GalleryEngine {
         variant: ThumbSize,
     ) -> String {
         let m = modified_unix.unwrap_or(0);
+        sha256_hex(&format!(
+            "{THUMB_CACHE_VERSION}:{real_path}|{size}|{m}|{}",
+            variant.as_str()
+        ))
+    }
+
+    /// Legacy v1 (lossless WebP) cache hash used for opportunistic cleanup after writing v2 cache.
+    fn legacy_v1_cache_hash(
+        real_path: &str,
+        size: u64,
+        modified_unix: Option<i64>,
+        variant: ThumbSize,
+    ) -> String {
+        let m = modified_unix.unwrap_or(0);
         sha256_hex(&format!("{real_path}|{size}|{m}|{}", variant.as_str()))
+    }
+
+    async fn remove_legacy_v1_cache(
+        &self,
+        real_path: &str,
+        size: u64,
+        modified_unix: Option<i64>,
+        variant: ThumbSize,
+    ) {
+        let old_hash = Self::legacy_v1_cache_hash(real_path, size, modified_unix, variant);
+        let _ = tokio::fs::remove_file(self.cache_path(&old_hash)).await;
     }
 
     pub fn cache_path(&self, hash: &str) -> PathBuf {
@@ -288,9 +409,8 @@ impl GalleryEngine {
         }
 
         let raw = read_driver_bytes(mount, driver_rel).await?;
-        let max_edge = variant.max_edge();
         let (webp, meta) =
-            tokio::task::spawn_blocking(move || decode_and_encode_one(&raw, max_edge))
+            tokio::task::spawn_blocking(move || decode_and_encode_one(&raw, variant))
                 .await
                 .map_err(|e| {
                     ApiError(
@@ -301,6 +421,9 @@ impl GalleryEngine {
 
         if let Err(e) = self.write_cache(hash, &webp).await {
             tracing::warn!(path = %real_path, error = %e, "failed to persist thumbnail cache");
+        } else {
+            self.remove_legacy_v1_cache(real_path, entry.size, entry.modified_unix, variant)
+                .await;
         }
         if let Err(e) = upsert_extracted_meta(db, real_path, entry, &meta).await {
             tracing::warn!(path = %real_path, error = %e, "failed to persist photo_meta");
@@ -377,10 +500,26 @@ impl GalleryEngine {
                 })??;
 
         if let Some(b) = encoded.sm {
-            let _ = self.write_cache(&sm_hash, &b).await;
+            if self.write_cache(&sm_hash, &b).await.is_ok() {
+                self.remove_legacy_v1_cache(
+                    real_path,
+                    entry.size,
+                    entry.modified_unix,
+                    ThumbSize::Sm,
+                )
+                .await;
+            }
         }
         if let Some(b) = encoded.lg {
-            let _ = self.write_cache(&lg_hash, &b).await;
+            if self.write_cache(&lg_hash, &b).await.is_ok() {
+                self.remove_legacy_v1_cache(
+                    real_path,
+                    entry.size,
+                    entry.modified_unix,
+                    ThumbSize::Lg,
+                )
+                .await;
+            }
         }
         upsert_extracted_meta(&st.db, real_path, entry, &encoded.meta).await?;
         Ok(())
@@ -415,9 +554,10 @@ impl GalleryEngine {
         }
         let warmups = self.warmups.clone();
         tokio::spawn(async move {
+            st.gallery.invalidate_gallery_manifest(gid);
             let scanned = super::scan_gallery_entries(&st, &g).await;
             let entries = match scanned {
-                Ok(v) => v,
+                Ok(v) => v.as_ref().clone(),
                 Err(e) => {
                     tracing::warn!(gallery_id = gid, error = %e.1, "gallery warmup scan failed");
                     let mut m = warmups.lock().unwrap();
@@ -479,6 +619,7 @@ impl GalleryEngine {
                 .collect::<Vec<()>>()
                 .await;
 
+            st.gallery.invalidate_gallery_manifest(gid);
             let mut m = warmups.lock().unwrap();
             if let Some(s) = m.get_mut(&gid) {
                 s.running = false;
@@ -507,9 +648,9 @@ async fn read_driver_bytes(mount: &Mount, driver_rel: &str) -> ApiResult<Vec<u8>
     Ok(buf)
 }
 
-fn decode_and_encode_one(raw: &[u8], max_edge: u32) -> ApiResult<(Vec<u8>, ExtractedMeta)> {
+fn decode_and_encode_one(raw: &[u8], variant: ThumbSize) -> ApiResult<(Vec<u8>, ExtractedMeta)> {
     let (img, meta) = decode_oriented_and_meta(raw)?;
-    let webp = encode_resized_webp(&img, max_edge)?;
+    let webp = encode_resized_webp(&img, variant)?;
     Ok((webp, meta))
 }
 
@@ -522,12 +663,12 @@ struct EncodedBoth {
 fn decode_and_encode_both(raw: &[u8], need_sm: bool, need_lg: bool) -> ApiResult<EncodedBoth> {
     let (img, meta) = decode_oriented_and_meta(raw)?;
     let sm = if need_sm {
-        Some(encode_resized_webp(&img, ThumbSize::Sm.max_edge())?)
+        Some(encode_resized_webp(&img, ThumbSize::Sm)?)
     } else {
         None
     };
     let lg = if need_lg {
-        Some(encode_resized_webp(&img, ThumbSize::Lg.max_edge())?)
+        Some(encode_resized_webp(&img, ThumbSize::Lg)?)
     } else {
         None
     };
@@ -552,28 +693,31 @@ fn decode_oriented_and_meta(raw: &[u8]) -> ApiResult<(DynamicImage, ExtractedMet
     Ok((img, meta))
 }
 
-fn encode_resized_webp(img: &DynamicImage, max_edge: u32) -> ApiResult<Vec<u8>> {
+fn encode_resized_webp(img: &DynamicImage, variant: ThumbSize) -> ApiResult<Vec<u8>> {
+    let max_edge = variant.max_edge();
+    let quality = variant.quality();
     let (w, h) = img.dimensions();
     let resized = if w <= max_edge && h <= max_edge {
         img.clone()
     } else {
         img.resize(max_edge, max_edge, image::imageops::FilterType::CatmullRom)
     };
-    let enc_img = if resized.color().has_alpha() {
-        DynamicImage::ImageRgba8(resized.to_rgba8())
+    let encoded = if resized.color().has_alpha() {
+        let rgba = resized.to_rgba8();
+        let (rw, rh) = rgba.dimensions();
+        webp::Encoder::from_rgba(rgba.as_raw(), rw, rh).encode(quality)
     } else {
-        DynamicImage::ImageRgb8(resized.to_rgb8())
+        let rgb = resized.to_rgb8();
+        let (rw, rh) = rgb.dimensions();
+        webp::Encoder::from_rgb(rgb.as_raw(), rw, rh).encode(quality)
     };
-    let mut out = Vec::new();
-    enc_img
-        .write_to(&mut Cursor::new(&mut out), ImageFormat::WebP)
-        .map_err(|e| {
-            ApiError(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                format!("webp encode failed: {e}"),
-            )
-        })?;
-    Ok(out)
+    if encoded.is_empty() {
+        return Err(ApiError(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "webp encode failed: empty output".into(),
+        ));
+    }
+    Ok(encoded.to_vec())
 }
 
 fn webp_to_jpeg(webp: &[u8]) -> ApiResult<Vec<u8>> {

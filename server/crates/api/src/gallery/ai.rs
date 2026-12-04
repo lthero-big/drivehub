@@ -1462,11 +1462,12 @@ impl AiEngine {
                 .collect();
 
             let visible_entries: Vec<(String, Entry)> = entries
-                .into_iter()
+                .iter()
                 .filter(|(rel, _)| {
                     let real = format!("{root_trim}/{rel}");
                     !meta_map.get(&real).is_some_and(|(hidden, _)| *hidden)
                 })
+                .cloned()
                 .collect();
             let total = visible_entries.len();
             {
@@ -1627,8 +1628,9 @@ impl AiEngine {
             .collect();
 
             let visible_entries: Vec<(String, Entry)> = entries
-                .into_iter()
+                .iter()
                 .filter(|(rel, _)| !hidden_paths.contains(&format!("{root_trim}/{rel}")))
+                .cloned()
                 .collect();
             let total = visible_entries.len();
             {

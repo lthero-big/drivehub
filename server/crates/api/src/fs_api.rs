@@ -469,6 +469,7 @@ pub async fn upload(
         .write_stream(&rel, Box::pin(stream), &|_| {})
         .await?;
     st.vfs.invalidate(&mount.cfg.name);
+    st.gallery.invalidate_manifest_for_path(&real);
     st.add_usage(&p, n as i64 - exists.map(|e| e.size as i64).unwrap_or(0))
         .await;
     st.audit_ev(
@@ -748,6 +749,7 @@ pub async fn add_mount(
         st.after_change(&name);
     } else {
         st.vfs.invalidate(&name);
+        st.gallery.invalidate_manifest_for_mount(&name);
         let _ = st.search.remove_mount(&name);
     }
     Ok(Json(OkResp {
@@ -767,6 +769,7 @@ pub async fn remove_mount(
     if !st.vfs.remove(&name).await? {
         return Err(ApiError::not_found("no such mount"));
     }
+    st.gallery.invalidate_manifest_for_mount(&name);
     let _ = st.search.remove_mount(&name);
     st.audit(&p, crate::auth::CH_ADMIN, "mount_remove", &name, true, "");
     Ok(Json(OkResp {

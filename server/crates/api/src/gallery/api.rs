@@ -8,7 +8,7 @@ use crate::gallery::ai::{
     self, load_gallery_embedding_paths, load_gallery_embeddings, parse_ai_tags, ResolvedAiConfig,
     ALLOWED_VISION_STYLES,
 };
-use crate::gallery::media::{format_year_month, is_supported_image, ThumbSize};
+use crate::gallery::media::{format_year_month, is_supported_image, thumb_version_tag, ThumbSize};
 use crate::gallery::types::*;
 use crate::gallery::{
     can_manage_gallery, encode_rel_url, issue_guest_token, normalize_real_path,
@@ -46,6 +46,8 @@ pub struct ThumbQuery {
     pub size: Option<String>,
     /// Guest access token (for `password` visibility galleries).
     pub t: Option<String>,
+    /// Optional content version fingerprint enabling immutable caching on public galleries.
+    pub v: Option<String>,
 }
 
 #[derive(Debug, Deserialize, IntoParams, Default)]
@@ -160,18 +162,20 @@ fn validate_enum<'a>(val: &'a str, allowed: &[&str], field: &str) -> ApiResult<&
 fn build_photo_urls(
     slug: &str,
     rel: &str,
+    version_tag: Option<&str>,
     allow_download: bool,
     guest_token: Option<&str>,
 ) -> (String, String, Option<String>) {
     let enc = encode_rel_url(rel);
+    let v_amp = version_tag.map(|v| format!("&v={v}")).unwrap_or_default();
     let t_amp = guest_token
         .map(|t| format!("&t={}", crate::fs_api::pct(t)))
         .unwrap_or_default();
     let t_q = guest_token
         .map(|t| format!("?t={}", crate::fs_api::pct(t)))
         .unwrap_or_default();
-    let sm = format!("/api/g/{slug}/thumb/{enc}?size=sm{t_amp}");
-    let lg = format!("/api/g/{slug}/thumb/{enc}?size=lg{t_amp}");
+    let sm = format!("/api/g/{slug}/thumb/{enc}?size=sm{v_amp}{t_amp}");
+    let lg = format!("/api/g/{slug}/thumb/{enc}?size=lg{v_amp}{t_amp}");
     let orig = allow_download.then(|| format!("/api/g/{slug}/original/{enc}{t_q}"));
     (sm, lg, orig)
 }
@@ -253,8 +257,14 @@ fn build_public_item(
         None
     };
 
-    let (thumb_sm_url, thumb_lg_url, original_url) =
-        build_photo_urls(&g.slug, rel, g.allow_download != 0, guest_token);
+    let version_tag = thumb_version_tag(entry.size, modified_unix);
+    let (thumb_sm_url, thumb_lg_url, original_url) = build_photo_urls(
+        &g.slug,
+        rel,
+        version_tag.as_deref(),
+        g.allow_download != 0,
+        guest_token,
+    );
 
     PublicPhotoItem {
         rel: rel.to_string(),
@@ -315,29 +325,17 @@ fn pick_cover_url(
     g: &GalleryRow,
     items: &[PublicPhotoItem],
     hide_for_password: bool,
-    guest_token: Option<&str>,
 ) -> Option<String> {
     if hide_for_password && g.visibility == "password" {
         return None;
     }
-    let chosen_rel = g
+    let chosen = g
         .cover_path
         .as_deref()
-        .filter(|cp| items.iter().any(|it| it.rel == *cp && !it.hidden))
-        .or_else(|| {
-            items
-                .iter()
-                .find(|it| !it.hidden && it.featured)
-                .map(|it| it.rel.as_str())
-        })
-        .or_else(|| items.iter().find(|it| !it.hidden).map(|it| it.rel.as_str()));
-    chosen_rel.map(|rel| {
-        let enc = encode_rel_url(rel);
-        let t_amp = guest_token
-            .map(|t| format!("&t={}", crate::fs_api::pct(t)))
-            .unwrap_or_default();
-        format!("/api/g/{}/thumb/{enc}?size=sm{t_amp}", g.slug)
-    })
+        .and_then(|cp| items.iter().find(|it| it.rel == cp && !it.hidden))
+        .or_else(|| items.iter().find(|it| !it.hidden && it.featured))
+        .or_else(|| items.iter().find(|it| !it.hidden));
+    chosen.map(|it| it.thumb_sm_url.clone())
 }
 
 async fn collect_items_for_gallery(
@@ -351,7 +349,7 @@ async fn collect_items_for_gallery(
     let meta_map = load_meta_map(st, &g.root_path).await?;
     let root_trim = g.root_path.trim_end_matches('/');
     let mut items = Vec::with_capacity(entries.len());
-    for (rel, entry) in entries {
+    for (rel, entry) in entries.iter() {
         let real = format!("{root_trim}/{rel}");
         let meta = meta_map.get(&real);
         if !include_hidden && meta.is_some_and(|m| m.hidden != 0) {
@@ -360,8 +358,8 @@ async fn collect_items_for_gallery(
         let has_embedding = embed_paths.is_some_and(|set| set.contains(&real));
         items.push(build_public_item(
             g,
-            &rel,
-            &entry,
+            rel,
+            entry,
             meta,
             has_embedding,
             guest_token,
@@ -375,7 +373,7 @@ async fn to_admin_gallery(st: &AppState, g: &GalleryRow) -> AdminGallery {
     let items = collect_items_for_gallery(st, g, false, None, None)
         .await
         .unwrap_or_default();
-    let cover_url = pick_cover_url(g, &items, false, None);
+    let cover_url = pick_cover_url(g, &items, false);
     AdminGallery {
         id: g.id,
         slug: g.slug.clone(),
@@ -564,7 +562,7 @@ pub async fn public_list(State(st): State<AppState>) -> ApiResult<Json<Vec<Publi
         let items = collect_items_for_gallery(&st, &g, false, None, None)
             .await
             .unwrap_or_default();
-        let cover_url = pick_cover_url(&g, &items, true, None);
+        let cover_url = pick_cover_url(&g, &items, true);
         out.push(PublicGallerySummary {
             slug: g.slug,
             title: g.title,
@@ -647,7 +645,7 @@ pub async fn public_get(
         embedded_count,
         ai_vision_configured: ai_cfg.vision_configured(),
     };
-    let cover_url = pick_cover_url(&g, &items, false, guest_tok.as_deref());
+    let cover_url = pick_cover_url(&g, &items, false);
     let cover_path = if can_edit {
         g.cover_path
     } else {
@@ -801,8 +799,13 @@ pub async fn public_thumb(
         variant,
     );
     let etag = crate::gallery::GalleryEngine::etag_for(&hash);
+    let has_version = q.v.as_deref().map(str::trim).is_some_and(|s| !s.is_empty());
     let cache_control = if g.enabled != 0 && g.visibility == "public" && !photo.is_hidden {
-        "public, max-age=86400"
+        if has_version {
+            "public, max-age=31536000, immutable"
+        } else {
+            "public, max-age=86400"
+        }
     } else {
         "private, max-age=86400"
     };
@@ -1054,6 +1057,7 @@ pub async fn admin_create(
     })?;
 
     let id = res.last_insert_rowid();
+    st.gallery.invalidate_gallery_manifest(id);
     st.audit(
         &p,
         CH_GALLERY,
@@ -1221,6 +1225,7 @@ pub async fn admin_patch(
         }
     })?;
 
+    st.gallery.invalidate_gallery_manifest(id);
     st.audit(
         &p,
         CH_GALLERY,
@@ -1251,6 +1256,7 @@ pub async fn admin_delete(
         .bind(id)
         .execute(&st.db)
         .await?;
+    st.gallery.invalidate_gallery_manifest(id);
     st.audit(
         &p,
         CH_GALLERY,

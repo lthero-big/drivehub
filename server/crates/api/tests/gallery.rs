@@ -5,10 +5,11 @@ use axum::body::Body;
 use axum::http::{header, HeaderMap, Request, StatusCode};
 use drivehub_api::auth::LogMailer;
 use drivehub_api::{connect, router, AppState};
+use flate2::read::GzDecoder;
 use http_body_util::BodyExt;
-use image::{DynamicImage, GenericImageView, ImageFormat, Rgb, RgbImage};
+use image::{DynamicImage, GenericImageView, ImageFormat, Rgb, RgbImage, Rgba, RgbaImage};
 use serde_json::{json, Value};
-use std::io::Cursor;
+use std::io::{Cursor, Read};
 use std::sync::Arc;
 use tower::ServiceExt;
 
@@ -1713,4 +1714,786 @@ async fn extensionless_files_ignored_and_hidden_cover_path_redacted() {
         .await
         .json();
     assert_eq!(adm["cover_path"], "cover.png");
+}
+
+/// Builds a realistic textured multi-gradient JPEG (non-solid, simulating camera sensor detail)
+/// with embedded EXIF orientation.
+fn make_textured_jpeg_with_exif(w: u32, h: u32, orientation: u16) -> Vec<u8> {
+    let mut img = RgbImage::new(w, h);
+    let mut state: u64 = 0x9e37_79b9_7f4a_7c15;
+    for y in 0..h {
+        let fy = (y as f32) / (h.max(1) as f32);
+        for x in 0..w {
+            let fx = (x as f32) / (w.max(1) as f32);
+            // Deterministic lightweight LCG sensor noise + multi-frequency scene texture
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            let noise = (((state >> 48) & 0x1F) as i32) - 16;
+            let wave = (((x as f32 * 0.04).sin() + (y as f32 * 0.035).cos()) * 28.0) as i32;
+            let r = ((fx * 210.0) as i32 + wave + noise).clamp(0, 255) as u8;
+            let g =
+                ((fy * 185.0 + (1.0 - fx) * 50.0) as i32 - wave / 2 + noise).clamp(0, 255) as u8;
+            let b =
+                (((1.0 - fy) * 200.0 + fx * 40.0) as i32 + wave / 3 + noise).clamp(0, 255) as u8;
+            img.put_pixel(x, y, Rgb([r, g, b]));
+        }
+    }
+    let mut jpeg = Vec::new();
+    DynamicImage::ImageRgb8(img)
+        .write_to(&mut Cursor::new(&mut jpeg), ImageFormat::Jpeg)
+        .unwrap();
+    let tiff = build_exif_tiff_le(orientation);
+    let mut app1 = Vec::new();
+    app1.extend_from_slice(&[0xFF, 0xE1]);
+    let seg_len = (2 + 6 + tiff.len()) as u16;
+    app1.extend_from_slice(&seg_len.to_be_bytes());
+    app1.extend_from_slice(b"Exif\0\0");
+    app1.extend_from_slice(&tiff);
+
+    let mut out = Vec::with_capacity(jpeg.len() + app1.len());
+    out.extend_from_slice(&jpeg[0..2]);
+    out.extend_from_slice(&app1);
+    out.extend_from_slice(&jpeg[2..]);
+    out
+}
+
+fn make_rgba_alpha_png(w: u32, h: u32) -> Vec<u8> {
+    let mut img = RgbaImage::new(w, h);
+    for y in 0..h {
+        for x in 0..w {
+            let alpha = if x < w / 3 {
+                0
+            } else if x < (2 * w) / 3 {
+                128
+            } else {
+                255
+            };
+            let r = ((x * 255) / w.max(1)) as u8;
+            let g = ((y * 255) / h.max(1)) as u8;
+            img.put_pixel(x, y, Rgba([r, g, 180, alpha]));
+        }
+    }
+    let mut out = Vec::new();
+    DynamicImage::ImageRgba8(img)
+        .write_to(&mut Cursor::new(&mut out), ImageFormat::Png)
+        .unwrap();
+    out
+}
+
+#[tokio::test]
+async fn lossy_webp_compression_ratio_alpha_and_v2_cache_isolation() {
+    let env = Env::new().await;
+    env.mkdir("/local/Lossy").await;
+
+    // 1200x800 textured JPEG with EXIF orientation=6 (rotates to 800x1200 portrait)
+    let raw_jpg = make_textured_jpeg_with_exif(1200, 800, 6);
+    env.upload("/local/Lossy/scene.jpg", raw_jpg.clone()).await;
+    // 600x400 RGBA PNG with transparent, semi-transparent, and opaque bands
+    env.upload("/local/Lossy/overlay.png", make_rgba_alpha_png(600, 400))
+        .await;
+
+    let created = env
+        .call(
+            "POST",
+            "/api/galleries",
+            Some(&env.admin_tok),
+            Some(json!({
+                "slug": "lossy-bench",
+                "title": "Lossy WebP Bench",
+                "root_path": "/local/Lossy"
+            })),
+        )
+        .await;
+    assert_eq!(created.status, StatusCode::OK, "{}", created.text());
+
+    // Pre-seed a dummy legacy v1 cache file to verify v2 isolation and opportunistic cleanup
+    let (mount, rel) = env
+        .st
+        .vfs
+        .resolve_in("local/Lossy/scene.jpg", false)
+        .unwrap();
+    let entry = mount.driver.stat(&rel).await.unwrap();
+    let v1_hash = drivehub_api::auth::sha256_hex(&format!(
+        "/local/Lossy/scene.jpg|{}|{}|sm",
+        entry.size,
+        entry.modified_unix.unwrap_or(0)
+    ));
+    let v2_hash = drivehub_api::gallery::GalleryEngine::cache_hash(
+        "/local/Lossy/scene.jpg",
+        entry.size,
+        entry.modified_unix,
+        drivehub_api::gallery::media::ThumbSize::Sm,
+    );
+    assert_ne!(v1_hash, v2_hash, "v2 cache hash must differ from legacy v1");
+    let v1_path = env.st.gallery.cache_path(&v1_hash);
+    std::fs::create_dir_all(v1_path.parent().unwrap()).unwrap();
+    std::fs::write(&v1_path, b"LEGACY-V1-LOSSLESS-SENTINEL").unwrap();
+
+    // Fetch sm & lg lossy WebP thumbnails
+    let sm_res = env
+        .raw(
+            Request::get("/api/g/lossy-bench/thumb/scene.jpg?size=sm")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(sm_res.status, StatusCode::OK, "{}", sm_res.text());
+    assert_eq!(
+        sm_res.headers.get(header::CONTENT_TYPE).unwrap(),
+        "image/webp"
+    );
+    assert_eq!(&sm_res.body[0..4], b"RIFF");
+    assert_eq!(&sm_res.body[8..12], b"WEBP");
+    assert_ne!(sm_res.body.as_slice(), b"LEGACY-V1-LOSSLESS-SENTINEL");
+
+    // Verify legacy v1 cache was cleaned up and v2 cache exists
+    assert!(
+        !v1_path.exists(),
+        "legacy v1 cache file should be cleaned up after writing v2 cache"
+    );
+    assert!(env.st.gallery.cache_path(&v2_hash).exists());
+
+    // Verify EXIF orientation restored (320x480)
+    let sm_img = image::load_from_memory(&sm_res.body).unwrap();
+    assert_eq!(sm_img.dimensions(), (320, 480));
+
+    // Compare against lossless WebP baseline of the exact same resized frame
+    let mut lossless_sm = Vec::new();
+    let mut src_img = image::load_from_memory(&raw_jpg).unwrap();
+    src_img.apply_orientation(image::metadata::Orientation::Rotate90);
+    let resized_sm = src_img.resize(480, 480, image::imageops::FilterType::CatmullRom);
+    DynamicImage::ImageRgb8(resized_sm.to_rgb8())
+        .write_to(&mut Cursor::new(&mut lossless_sm), ImageFormat::WebP)
+        .unwrap();
+
+    assert!(
+        sm_res.body.len() <= 45 * 1024,
+        "expected sm lossy WebP <= 45 KB, got {} bytes (lossless baseline was {} bytes)",
+        sm_res.body.len(),
+        lossless_sm.len()
+    );
+    assert!(
+        sm_res.body.len() * 4 < lossless_sm.len(),
+        "expected sm lossy WebP ({} B) to be >4x smaller than lossless WebP ({} B)",
+        sm_res.body.len(),
+        lossless_sm.len()
+    );
+
+    // Fetch lg lossy WebP and verify dimensions (800x1200) and strong compression vs lossless
+    let lg_res = env
+        .raw(
+            Request::get("/api/g/lossy-bench/thumb/scene.jpg?size=lg")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(lg_res.status, StatusCode::OK);
+    let lg_img = image::load_from_memory(&lg_res.body).unwrap();
+    assert_eq!(lg_img.dimensions(), (800, 1200));
+
+    let mut lossless_lg = Vec::new();
+    let resized_lg = src_img.resize(1440, 1440, image::imageops::FilterType::CatmullRom);
+    DynamicImage::ImageRgb8(resized_lg.to_rgb8())
+        .write_to(&mut Cursor::new(&mut lossless_lg), ImageFormat::WebP)
+        .unwrap();
+    eprintln!(
+        "Lossy WebP bench (1200x800 textured): sm={} B vs lossless={} B ({:.1}x), lg={} B vs lossless={} B ({:.1}x)",
+        sm_res.body.len(),
+        lossless_sm.len(),
+        lossless_sm.len() as f64 / sm_res.body.len() as f64,
+        lg_res.body.len(),
+        lossless_lg.len(),
+        lossless_lg.len() as f64 / lg_res.body.len() as f64,
+    );
+    assert!(
+        lg_res.body.len() <= 250 * 1024,
+        "expected lg lossy WebP <= 250 KB, got {} bytes (lossless baseline was {} bytes)",
+        lg_res.body.len(),
+        lossless_lg.len()
+    );
+    assert!(
+        lg_res.body.len() * 4 < lossless_lg.len(),
+        "expected lg lossy WebP ({} B) to be >4x smaller than lossless WebP ({} B)",
+        lg_res.body.len(),
+        lossless_lg.len()
+    );
+
+    // Verify RGBA alpha channel is preserved in lossy WebP
+    let alpha_res = env
+        .raw(
+            Request::get("/api/g/lossy-bench/thumb/overlay.png?size=sm")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(alpha_res.status, StatusCode::OK);
+    assert_eq!(
+        alpha_res.headers.get(header::CONTENT_TYPE).unwrap(),
+        "image/webp"
+    );
+    let alpha_img = image::load_from_memory(&alpha_res.body).unwrap();
+    assert!(
+        alpha_img.color().has_alpha(),
+        "alpha channel must be preserved"
+    );
+    assert_eq!(alpha_img.dimensions(), (480, 320));
+    let rgba = alpha_img.to_rgba8();
+    assert!(
+        rgba.get_pixel(10, 160)[3] < 20,
+        "left band should remain transparent, got alpha={}",
+        rgba.get_pixel(10, 160)[3]
+    );
+    assert!(
+        rgba.get_pixel(460, 160)[3] > 235,
+        "right band should remain opaque, got alpha={}",
+        rgba.get_pixel(460, 160)[3]
+    );
+}
+
+#[tokio::test]
+async fn api_response_gzip_and_brotli_compression_skips_media_and_range() {
+    let env = Env::new().await;
+    env.mkdir("/local/Comp").await;
+    for i in 0..12 {
+        env.upload(
+            &format!("/local/Comp/photo_{i:02}.png"),
+            make_png(160, 120, [(i * 17) as u8, 120, 200]),
+        )
+        .await;
+    }
+    let big_text = "DriveHub range & compression verification line.\n".repeat(40);
+    env.upload("/local/Comp/notes.txt", big_text.as_bytes().to_vec())
+        .await;
+
+    let created = env
+        .call(
+            "POST",
+            "/api/galleries",
+            Some(&env.admin_tok),
+            Some(json!({
+                "slug": "comp-gallery",
+                "title": "Compression Gallery",
+                "description": "Verifying gzip and brotli negotiation on gallery JSON APIs",
+                "root_path": "/local/Comp",
+                "allow_download": true
+            })),
+        )
+        .await;
+    assert_eq!(created.status, StatusCode::OK, "{}", created.text());
+
+    // 1. Plain uncompressed baseline
+    let plain = env
+        .raw(
+            Request::get("/api/g/comp-gallery")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(plain.status, StatusCode::OK);
+    assert!(plain.headers.get(header::CONTENT_ENCODING).is_none());
+    let plain_json: Value = serde_json::from_slice(&plain.body).unwrap();
+    assert_eq!(plain_json["photo_count"], 12);
+
+    // 2. Gzip negotiated on GET /api/g/{slug}
+    let gz = env
+        .raw(
+            Request::get("/api/g/comp-gallery")
+                .header(header::ACCEPT_ENCODING, "gzip")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(gz.status, StatusCode::OK);
+    assert_eq!(
+        gz.headers
+            .get(header::CONTENT_ENCODING)
+            .and_then(|v| v.to_str().ok()),
+        Some("gzip")
+    );
+    assert!(
+        gz.body.len() * 2 < plain.body.len(),
+        "expected gzip body ({} B) < 50% of plain JSON ({} B)",
+        gz.body.len(),
+        plain.body.len()
+    );
+    let mut dec = GzDecoder::new(gz.body.as_slice());
+    let mut gunzipped = Vec::new();
+    dec.read_to_end(&mut gunzipped).unwrap();
+    let gz_json: Value = serde_json::from_slice(&gunzipped).unwrap();
+    assert_eq!(gz_json, plain_json);
+
+    // 3. Brotli negotiated on GET /api/g/{slug}
+    let br = env
+        .raw(
+            Request::get("/api/g/comp-gallery")
+                .header(header::ACCEPT_ENCODING, "br")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(br.status, StatusCode::OK);
+    assert_eq!(
+        br.headers
+            .get(header::CONTENT_ENCODING)
+            .and_then(|v| v.to_str().ok()),
+        Some("br")
+    );
+    assert!(
+        br.body.len() * 2 < plain.body.len(),
+        "expected brotli body ({} B) < 50% of plain JSON ({} B)",
+        br.body.len(),
+        plain.body.len()
+    );
+
+    // 4. WebP thumbnail MUST NOT be gzip-wrapped even when Accept-Encoding: gzip, br is sent
+    let thumb = env
+        .raw(
+            Request::get("/api/g/comp-gallery/thumb/photo_00.png?size=sm")
+                .header(header::ACCEPT_ENCODING, "gzip, br")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(thumb.status, StatusCode::OK);
+    assert_eq!(
+        thumb.headers.get(header::CONTENT_TYPE).unwrap(),
+        "image/webp"
+    );
+    assert!(
+        thumb.headers.get(header::CONTENT_ENCODING).is_none(),
+        "image/webp must not be double-compressed"
+    );
+    assert_eq!(
+        thumb
+            .headers
+            .get(header::CONTENT_LENGTH)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.parse::<usize>().ok()),
+        Some(thumb.body.len())
+    );
+
+    // 5. Range download on original image & text file MUST NOT be compressed and preserves Content-Length
+    let orig_range = env
+        .raw(
+            Request::get("/api/g/comp-gallery/original/photo_00.png")
+                .header(header::ACCEPT_ENCODING, "gzip, br")
+                .header(header::RANGE, "bytes=0-31")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(orig_range.status, StatusCode::PARTIAL_CONTENT);
+    assert!(orig_range.headers.get(header::CONTENT_ENCODING).is_none());
+    assert_eq!(orig_range.body.len(), 32);
+    assert_eq!(
+        orig_range.headers.get(header::CONTENT_LENGTH).unwrap(),
+        "32"
+    );
+
+    let txt_range = env
+        .raw(
+            Request::get("/api/fs/download?path=/local/Comp/notes.txt")
+                .header(header::AUTHORIZATION, format!("Bearer {}", env.admin_tok))
+                .header(header::ACCEPT_ENCODING, "gzip, br")
+                .header(header::RANGE, "bytes=0-99")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(txt_range.status, StatusCode::PARTIAL_CONTENT);
+    assert!(
+        txt_range.headers.get(header::CONTENT_ENCODING).is_none(),
+        "Range response on text/plain must never be compressed"
+    );
+    assert_eq!(txt_range.body.as_slice(), &big_text.as_bytes()[0..100]);
+    assert_eq!(
+        txt_range.headers.get(header::CONTENT_LENGTH).unwrap(),
+        "100"
+    );
+}
+
+#[tokio::test]
+async fn thumb_url_fingerprint_and_immutable_cache_isolation() {
+    let env = Env::new().await;
+    env.mkdir("/local/ImmPub").await;
+    env.mkdir("/local/ImmPw").await;
+    env.mkdir("/local/ImmPriv").await;
+    env.upload("/local/ImmPub/a.png", make_png(140, 100, [90, 150, 220]))
+        .await;
+    env.upload("/local/ImmPub/hidden.png", make_png(140, 100, [40, 40, 40]))
+        .await;
+    env.upload("/local/ImmPw/b.png", make_png(140, 100, [200, 120, 60]))
+        .await;
+    env.upload("/local/ImmPriv/c.png", make_png(140, 100, [60, 200, 120]))
+        .await;
+
+    let pub_g = env
+        .call(
+            "POST",
+            "/api/galleries",
+            Some(&env.admin_tok),
+            Some(json!({
+                "slug": "imm-pub",
+                "title": "Immutable Public",
+                "root_path": "/local/ImmPub",
+                "visibility": "public"
+            })),
+        )
+        .await
+        .json();
+    let pub_gid = pub_g["id"].as_i64().unwrap();
+    let _ = env
+        .call(
+            "PATCH",
+            &format!("/api/galleries/{pub_gid}/photo-meta"),
+            Some(&env.admin_tok),
+            Some(json!({"rel": "hidden.png", "hidden": true})),
+        )
+        .await;
+
+    let _ = env
+        .call(
+            "POST",
+            "/api/galleries",
+            Some(&env.admin_tok),
+            Some(json!({
+                "slug": "imm-pw",
+                "title": "Immutable Password",
+                "root_path": "/local/ImmPw",
+                "visibility": "password",
+                "password": "secret-imm-1"
+            })),
+        )
+        .await;
+    let _ = env
+        .call(
+            "POST",
+            "/api/galleries",
+            Some(&env.admin_tok),
+            Some(json!({
+                "slug": "imm-priv",
+                "title": "Immutable Private",
+                "root_path": "/local/ImmPriv",
+                "visibility": "private"
+            })),
+        )
+        .await;
+
+    // 1. Public list & detail URLs include &v=<8hex>
+    let list = env.call("GET", "/api/g", None, None).await.json();
+    let pub_summary = list
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|g| g["slug"] == "imm-pub")
+        .unwrap();
+    let summary_cover = pub_summary["cover_url"].as_str().unwrap();
+    assert!(
+        summary_cover.contains("&v="),
+        "PublicGallerySummary.cover_url must include &v= fingerprint: {summary_cover}"
+    );
+
+    let detail = env.call("GET", "/api/g/imm-pub", None, None).await.json();
+    let item = &detail["items"][0];
+    let sm_url = item["thumb_sm_url"].as_str().unwrap();
+    let lg_url = item["thumb_lg_url"].as_str().unwrap();
+    assert!(sm_url.contains("&v="), "thumb_sm_url missing &v=: {sm_url}");
+    assert!(lg_url.contains("&v="), "thumb_lg_url missing &v=: {lg_url}");
+
+    // 2. Public thumb WITH v= -> public, max-age=31536000, immutable + 304
+    let r_imm = env
+        .raw(Request::get(sm_url).body(Body::empty()).unwrap())
+        .await;
+    assert_eq!(r_imm.status, StatusCode::OK);
+    assert_eq!(
+        r_imm.headers.get(header::CACHE_CONTROL).unwrap(),
+        "public, max-age=31536000, immutable"
+    );
+    let etag = r_imm
+        .headers
+        .get(header::ETAG)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    let r_imm_304 = env
+        .raw(
+            Request::get(sm_url)
+                .header(header::IF_NONE_MATCH, &etag)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(r_imm_304.status, StatusCode::NOT_MODIFIED);
+    assert_eq!(
+        r_imm_304.headers.get(header::CACHE_CONTROL).unwrap(),
+        "public, max-age=31536000, immutable"
+    );
+
+    // 3. Public thumb WITHOUT v= -> public, max-age=86400 (not immutable)
+    let r_nov = env
+        .raw(
+            Request::get("/api/g/imm-pub/thumb/a.png?size=sm")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(r_nov.status, StatusCode::OK);
+    assert_eq!(
+        r_nov.headers.get(header::CACHE_CONTROL).unwrap(),
+        "public, max-age=86400"
+    );
+
+    // 4. Hidden photo in public gallery EVEN WITH v= -> strictly private
+    let r_hidden = env
+        .raw(
+            Request::get("/api/g/imm-pub/thumb/hidden.png?size=sm&v=deadbeef")
+                .header(header::AUTHORIZATION, format!("Bearer {}", env.admin_tok))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(r_hidden.status, StatusCode::OK);
+    let cc_hidden = r_hidden
+        .headers
+        .get(header::CACHE_CONTROL)
+        .unwrap()
+        .to_str()
+        .unwrap();
+    assert_eq!(cc_hidden, "private, max-age=86400");
+    assert!(!cc_hidden.contains("public") && !cc_hidden.contains("immutable"));
+
+    // 5. Password gallery EVEN WITH v= -> strictly private + Vary
+    let unlock = env
+        .call(
+            "POST",
+            "/api/g/imm-pw/unlock",
+            None,
+            Some(json!({"password": "secret-imm-1"})),
+        )
+        .await
+        .json();
+    let tok = unlock["token"].as_str().unwrap();
+    let pw_detail = env
+        .call("GET", &format!("/api/g/imm-pw?t={tok}"), None, None)
+        .await
+        .json();
+    let pw_sm_url = pw_detail["items"][0]["thumb_sm_url"].as_str().unwrap();
+    assert!(pw_sm_url.contains("&v="));
+    let r_pw = env
+        .raw(Request::get(pw_sm_url).body(Body::empty()).unwrap())
+        .await;
+    assert_eq!(r_pw.status, StatusCode::OK);
+    let cc_pw = r_pw
+        .headers
+        .get(header::CACHE_CONTROL)
+        .unwrap()
+        .to_str()
+        .unwrap();
+    assert_eq!(cc_pw, "private, max-age=86400");
+    assert!(!cc_pw.contains("public") && !cc_pw.contains("immutable"));
+    assert_eq!(
+        r_pw.headers.get(header::VARY).unwrap(),
+        "Authorization, x-drivehub-gallery-token"
+    );
+
+    // 6. Private gallery EVEN WITH v= -> strictly private + Vary
+    let r_priv = env
+        .raw(
+            Request::get("/api/g/imm-priv/thumb/c.png?size=sm&v=12345678")
+                .header(header::AUTHORIZATION, format!("Bearer {}", env.admin_tok))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(r_priv.status, StatusCode::OK);
+    let cc_priv = r_priv
+        .headers
+        .get(header::CACHE_CONTROL)
+        .unwrap()
+        .to_str()
+        .unwrap();
+    assert_eq!(cc_priv, "private, max-age=86400");
+    assert!(!cc_priv.contains("public") && !cc_priv.contains("immutable"));
+    assert_eq!(
+        r_priv.headers.get(header::VARY).unwrap(),
+        "Authorization, x-drivehub-gallery-token"
+    );
+}
+
+#[tokio::test]
+async fn concurrent_recursive_scan_manifest_cache_and_invalidation() {
+    let env = Env::new().await;
+    env.mkdir("/local/MultiDir").await;
+    env.upload(
+        "/local/MultiDir/root.png",
+        make_png(100, 100, [100, 100, 100]),
+    )
+    .await;
+    for i in 0..12 {
+        let dir = format!("/local/MultiDir/ch-{i:02}");
+        env.mkdir(&dir).await;
+        env.upload(
+            &format!("{dir}/a.png"),
+            make_png(100, 80, [(i * 20) as u8, 100, 180]),
+        )
+        .await;
+        env.upload(
+            &format!("{dir}/b.png"),
+            make_png(100, 80, [180, (i * 20) as u8, 100]),
+        )
+        .await;
+    }
+    env.mkdir("/local/MultiDir/ch-00/nested").await;
+    env.upload(
+        "/local/MultiDir/ch-00/nested/deep.png",
+        make_png(100, 80, [20, 220, 180]),
+    )
+    .await;
+
+    let created = env
+        .call(
+            "POST",
+            "/api/galleries",
+            Some(&env.admin_tok),
+            Some(json!({
+                "slug": "multi-dir",
+                "title": "Multi Dir",
+                "root_path": "/local/MultiDir",
+                "recursive": true
+            })),
+        )
+        .await;
+    assert_eq!(created.status, StatusCode::OK, "{}", created.text());
+    let gid = created.json()["id"].as_i64().unwrap();
+    // 1 root + 12*2 subdir + 1 deep nested = 26 photos
+    assert_eq!(created.json()["photo_count"], 26);
+
+    // 1. Prime manifest cache via GET /api/g/multi-dir
+    let first = env.call("GET", "/api/g/multi-dir", None, None).await.json();
+    assert_eq!(first["photo_count"], 26);
+
+    // 2. Verify cache hit: drop a file directly on disk bypassing DriveHub API hooks
+    let stealth_path = env._mount_dir.path().join("MultiDir").join("stealth.png");
+    std::fs::write(&stealth_path, make_png(80, 80, [10, 20, 30])).unwrap();
+    let cached = env.call("GET", "/api/g/multi-dir", None, None).await.json();
+    assert_eq!(
+        cached["photo_count"], 26,
+        "manifest cache should serve cached 26 entries within TTL"
+    );
+
+    // 3. Upload via API -> immediately invalidates manifest cache (26 + stealth + uploaded = 28)
+    env.upload(
+        "/local/MultiDir/uploaded.png",
+        make_png(100, 80, [240, 120, 40]),
+    )
+    .await;
+    let after_up = env.call("GET", "/api/g/multi-dir", None, None).await.json();
+    assert_eq!(after_up["photo_count"], 28);
+    assert!(after_up["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|it| it["rel"] == "uploaded.png"));
+
+    // 4. Rename via API -> immediately invalidates manifest cache
+    let ren = env
+        .call(
+            "POST",
+            "/api/fs/rename",
+            Some(&env.admin_tok),
+            Some(json!({"path": "/local/MultiDir/uploaded.png", "new_name": "renamed.png"})),
+        )
+        .await;
+    assert_eq!(ren.status, StatusCode::OK);
+    let after_ren = env.call("GET", "/api/g/multi-dir", None, None).await.json();
+    assert_eq!(after_ren["photo_count"], 28);
+    assert!(after_ren["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|it| it["rel"] == "renamed.png"));
+    assert!(!after_ren["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|it| it["rel"] == "uploaded.png"));
+
+    // 5. Delete via API -> immediately invalidates manifest cache
+    let del = env
+        .call(
+            "POST",
+            "/api/fs/delete",
+            Some(&env.admin_tok),
+            Some(json!({"path": "/local/MultiDir/renamed.png"})),
+        )
+        .await;
+    assert_eq!(del.status, StatusCode::OK);
+    let after_del = env.call("GET", "/api/g/multi-dir", None, None).await.json();
+    assert_eq!(after_del["photo_count"], 27);
+    assert!(!after_del["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|it| it["rel"] == "renamed.png"));
+
+    // 6. PATCH gallery (recursive=false -> only root-level photos, then back to true)
+    let p1 = env
+        .call(
+            "PATCH",
+            &format!("/api/galleries/{gid}"),
+            Some(&env.admin_tok),
+            Some(json!({"recursive": false})),
+        )
+        .await;
+    assert_eq!(p1.status, StatusCode::OK);
+    let non_rec = env.call("GET", "/api/g/multi-dir", None, None).await.json();
+    assert_eq!(non_rec["photo_count"], 2); // root.png + stealth.png
+
+    let p2 = env
+        .call(
+            "PATCH",
+            &format!("/api/galleries/{gid}"),
+            Some(&env.admin_tok),
+            Some(json!({"recursive": true})),
+        )
+        .await;
+    assert_eq!(p2.status, StatusCode::OK);
+    let rec_again = env.call("GET", "/api/g/multi-dir", None, None).await.json();
+    assert_eq!(rec_again["photo_count"], 27);
+
+    // 7. Warmup invalidates manifest cache (pick up a new disk file)
+    let post_warm = env
+        ._mount_dir
+        .path()
+        .join("MultiDir")
+        .join("after_warmup.png");
+    std::fs::write(&post_warm, make_png(80, 80, [50, 90, 130])).unwrap();
+    let w = env
+        .call(
+            "POST",
+            &format!("/api/galleries/{gid}/warmup"),
+            Some(&env.admin_tok),
+            None,
+        )
+        .await;
+    assert_eq!(w.status, StatusCode::OK);
+    for _ in 0..100 {
+        let st = env
+            .call(
+                "GET",
+                &format!("/api/galleries/{gid}/warmup"),
+                Some(&env.admin_tok),
+                None,
+            )
+            .await
+            .json();
+        if !st["running"].as_bool().unwrap_or(true) {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    let after_warm = env.call("GET", "/api/g/multi-dir", None, None).await.json();
+    assert_eq!(after_warm["photo_count"], 28);
 }

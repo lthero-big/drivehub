@@ -37,6 +37,7 @@ use std::path::PathBuf;
 use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Duration;
+use tower_http::compression::{CompressionLayer, Predicate};
 use tower_http::services::{ServeDir, ServeFile};
 use utoipa::{OpenApi, ToSchema};
 
@@ -112,7 +113,13 @@ impl AppState {
         let st2 = st.clone();
         let resumed = st
             .tasks
-            .start(vfs, Arc::new(move |m: String| st2.reindex_later(&m)))
+            .start(
+                vfs,
+                Arc::new(move |m: String| {
+                    st2.gallery.invalidate_manifest_for_mount(&m);
+                    st2.reindex_later(&m);
+                }),
+            )
             .await?;
         if resumed > 0 {
             tracing::info!(resumed, "resumed interrupted tasks");
@@ -146,9 +153,10 @@ impl AppState {
         Ok(st)
     }
 
-    /// Invalidates the listing cache and re-indexes the mount in the background.
+    /// Invalidates the listing & gallery manifest caches and re-indexes the mount in the background.
     pub fn after_change(&self, mount: &str) {
         self.vfs.invalidate(mount);
+        self.gallery.invalidate_manifest_for_mount(mount);
         self.reindex_later(mount);
     }
 
@@ -780,8 +788,80 @@ pub fn router(mut state: AppState, web_dir: Option<PathBuf>) -> Router {
         );
         app = app.layer(middleware::from_fn(static_headers));
     }
-    app.layer(middleware::map_response(server_version_header))
+    app.layer(middleware::from_fn(mark_range_no_compress))
+        .layer(CompressionLayer::new().compress_when(ApiCompressionPredicate))
+        .layer(middleware::map_response(server_version_header))
         .layer(tower_http::trace::TraceLayer::new_for_http())
+}
+
+#[derive(Clone, Copy, Debug)]
+struct SkipCompression;
+
+#[derive(Clone, Copy, Debug)]
+struct ApiCompressionPredicate;
+
+impl Predicate for ApiCompressionPredicate {
+    fn should_compress<B>(&self, response: &axum::http::Response<B>) -> bool
+    where
+        B: axum::body::HttpBody,
+    {
+        use axum::http::header;
+        if response.extensions().get::<SkipCompression>().is_some() {
+            return false;
+        }
+        if response.status() == StatusCode::PARTIAL_CONTENT
+            || response.headers().contains_key(header::CONTENT_RANGE)
+            || response.headers().contains_key(header::CONTENT_ENCODING)
+            || response.headers().contains_key("x-drivehub-transfer")
+        {
+            return false;
+        }
+        if let Some(len) = response
+            .headers()
+            .get(header::CONTENT_LENGTH)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.parse::<u64>().ok())
+        {
+            if len < 32 {
+                return false;
+            }
+        } else if let Some(exact) = response.body().size_hint().exact() {
+            if exact < 32 {
+                return false;
+            }
+        }
+        let Some(ct) = response
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+        else {
+            return false;
+        };
+        let mime = ct.split(';').next().unwrap_or("").trim();
+        if mime.eq_ignore_ascii_case("text/event-stream") {
+            return false;
+        }
+        mime.eq_ignore_ascii_case("application/json")
+            || mime.to_ascii_lowercase().ends_with("+json")
+            || mime.eq_ignore_ascii_case("application/javascript")
+            || mime.eq_ignore_ascii_case("application/x-javascript")
+            || mime.eq_ignore_ascii_case("image/svg+xml")
+            || mime.eq_ignore_ascii_case("application/xml")
+            || mime
+                .get(..5)
+                .is_some_and(|p| p.eq_ignore_ascii_case("text/"))
+    }
+}
+
+/// Marks responses to `Range` requests so `CompressionLayer` never compresses range streams
+/// or drops `Content-Length`.
+async fn mark_range_no_compress(req: Request, next: Next) -> Response {
+    let has_range = req.headers().contains_key(axum::http::header::RANGE);
+    let mut res = next.run(req).await;
+    if has_range {
+        res.extensions_mut().insert(SkipCompression);
+    }
+    res
 }
 
 /// Every response names the running server version so open web pages notice an upgrade.

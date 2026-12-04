@@ -174,6 +174,7 @@ impl Backend for DavSession {
             .await
             .map_err(map_st)?;
         self.st.vfs.invalidate(&m.cfg.name);
+        self.st.gallery.invalidate_manifest_for_path(&real);
         self.st.add_usage(&self.p, n as i64 - old).await;
         if let Ok(e) = m.driver.stat(&rel).await {
             self.st.index_upsert(&m.cfg.name, &e).await;
