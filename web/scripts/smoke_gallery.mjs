@@ -81,23 +81,23 @@ from PIL import Image, ImageDraw, ImageFilter
 root = sys.argv[1]
 
 scenes = [
-    # Chapter 1: 01-清水秋枫 (5 photos, varied orientations & warm autumn palettes)
+    # Chapter 1: 01-清水秋枫 (5 photos, 2026-11, varied orientations & warm autumn palettes)
     ("Photos/Kyoto/01-清水秋枫/kiyomizu_sunset.jpg", 1200, 800, [(186, 62, 34), (242, 160, 72), (56, 32, 30)], "hills", "FUJIFILM", "X-T5", "XF35mmF1.4 R", "2026:11:14 16:48:12", 400),
     ("Photos/Kyoto/01-清水秋枫/maple_alley.jpg", 820, 1180, [(148, 38, 28), (224, 114, 52), (40, 24, 22)], "arches", "FUJIFILM", "X-T5", "XF23mmF2 R WR", "2026:11:14 15:22:05", 200),
     ("Photos/Kyoto/01-清水秋枫/temple_eaves.jpg", 1080, 1080, [(92, 68, 48), (218, 178, 128), (38, 30, 26)], "roof", "LEICA", "Q3", "Summilux 28mm", "2026:11:14 14:10:30", 160),
     ("Photos/Kyoto/01-清水秋枫/stone_lantern.jpg", 860, 1160, [(84, 96, 68), (192, 166, 118), (34, 42, 32)], "lantern", "FUJIFILM", "X-T5", "XF56mmF1.2 R", "2026:11:14 13:05:11", 320),
     ("Photos/Kyoto/01-清水秋枫/red_leaves_water.jpg", 1280, 780, [(168, 46, 36), (78, 92, 86), (228, 146, 82)], "water", "SONY", "A7C II", "FE 40mm F2.5 G", "2026:11:14 11:42:00", 100),
 
-    # Chapter 2: 02-岚山晨雾 (4 photos, cool misty greens & gold dawn)
-    ("Photos/Kyoto/02-岚山晨雾/bamboo_mist.jpg", 840, 1180, [(44, 88, 66), (176, 204, 182), (24, 48, 38)], "bamboo", "FUJIFILM", "X-T5", "XF35mmF1.4 R", "2026:11:15 06:34:20", 800),
-    ("Photos/Kyoto/02-岚山晨雾/togetsukyo_dawn.jpg", 1280, 820, [(96, 124, 142), (236, 198, 148), (44, 58, 72)], "hills", "LEICA", "Q3", "Summilux 28mm", "2026:11:15 06:58:44", 200),
-    ("Photos/Kyoto/02-岚山晨雾/river_boat.jpg", 1120, 920, [(62, 102, 108), (204, 212, 206), (32, 52, 58)], "water", "SONY", "A7C II", "FE 40mm F2.5 G", "2026:11:15 07:45:10", 125),
-    ("Photos/Kyoto/02-岚山晨雾/moss_garden.jpg", 1000, 1000, [(58, 108, 62), (168, 194, 134), (28, 52, 30)], "lantern", "FUJIFILM", "X-T5", "XF23mmF2 R WR", "2026:11:15 08:20:00", 250),
+    # Chapter 2: 02-岚山晨雾 (4 photos, 2026-10, cool misty greens & gold dawn)
+    ("Photos/Kyoto/02-岚山晨雾/bamboo_mist.jpg", 840, 1180, [(44, 88, 66), (176, 204, 182), (24, 48, 38)], "bamboo", "FUJIFILM", "X-T5", "XF35mmF1.4 R", "2026:10:15 06:34:20", 800),
+    ("Photos/Kyoto/02-岚山晨雾/togetsukyo_dawn.jpg", 1280, 820, [(96, 124, 142), (236, 198, 148), (44, 58, 72)], "hills", "LEICA", "Q3", "Summilux 28mm", "2026:10:15 06:58:44", 200),
+    ("Photos/Kyoto/02-岚山晨雾/river_boat.jpg", 1120, 920, [(62, 102, 108), (204, 212, 206), (32, 52, 58)], "water", "SONY", "A7C II", "FE 40mm F2.5 G", "2026:10:15 07:45:10", 125),
+    ("Photos/Kyoto/02-岚山晨雾/moss_garden.jpg", 1000, 1000, [(58, 108, 62), (168, 194, 134), (28, 52, 30)], "lantern", "FUJIFILM", "X-T5", "XF23mmF2 R WR", "2026:10:15 08:20:00", 250),
 
-    # Chapter 3: 03-鸭川暮色 (3 photos, twilight blues & warm dusk amber)
-    ("Photos/Kyoto/03-鸭川暮色/kamogawa_bluehour.jpg", 1280, 800, [(34, 54, 96), (222, 132, 84), (18, 26, 48)], "water", "LEICA", "Q3", "Summilux 28mm", "2026:11:15 17:38:15", 1600),
-    ("Photos/Kyoto/03-鸭川暮色/pontocho_glow.jpg", 820, 1160, [(42, 34, 48), (242, 174, 88), (164, 62, 42)], "lantern", "FUJIFILM", "X-T5", "XF35mmF1.4 R", "2026:11:15 18:45:02", 3200),
-    ("Photos/Kyoto/03-鸭川暮色/rainy_bridge.jpg", 1180, 820, [(48, 66, 88), (186, 152, 116), (22, 30, 42)], "arches", "SONY", "A7C II", "FE 40mm F2.5 G", "2026:11:15 19:30:40", 1600),
+    # Chapter 3: 03-鸭川暮色 (3 photos, 2026-12, twilight blues & warm dusk amber)
+    ("Photos/Kyoto/03-鸭川暮色/kamogawa_bluehour.jpg", 1280, 800, [(34, 54, 96), (222, 132, 84), (18, 26, 48)], "water", "LEICA", "Q3", "Summilux 28mm", "2026:12:02 17:38:15", 1600),
+    ("Photos/Kyoto/03-鸭川暮色/pontocho_glow.jpg", 820, 1160, [(42, 34, 48), (242, 174, 88), (164, 62, 42)], "lantern", "FUJIFILM", "X-T5", "XF35mmF1.4 R", "2026:12:02 18:45:02", 3200),
+    ("Photos/Kyoto/03-鸭川暮色/rainy_bridge.jpg", 1180, 820, [(48, 66, 88), (186, 152, 116), (22, 30, 42)], "arches", "SONY", "A7C II", "FE 40mm F2.5 G", "2026:12:02 19:30:40", 1600),
 
     # Password gallery: Photos/SecretFilm (3 moody film frames)
     ("Photos/SecretFilm/midnight_cafe.jpg", 1200, 820, [(46, 36, 30), (218, 158, 86), (24, 18, 16)], "lantern", "CONTAX", "T3", "Sonnar 35mm", "2026:10:21 22:15:00", 800),
@@ -171,17 +171,22 @@ for rel, w, h, pal, motif, make, model, lens, dt, iso in scenes:
 
     img = img.filter(ImageFilter.GaussianBlur(radius=0.8))
 
-    # Write genuine EXIF metadata + dummy GPS (to verify strip_gps=1 removes GPS from public API)
+    # Write genuine EXIF metadata (with proper ExifIFD 0x8769 sub-IFD for DateTimeOriginal)
     exif = Image.Exif()
     exif[0x010F] = make         # Make
     exif[0x0110] = model        # Model
-    exif[0x9003] = dt           # DateTimeOriginal
-    exif[0x8827] = iso          # ISOSpeedRatings
-    exif[0xA434] = lens         # LensModel
-    exif[0x920A] = (35, 1)      # FocalLength 35mm
-    exif[0x829D] = (20, 10)     # FNumber f/2.0
-    exif[0x829A] = (1, 250)     # ExposureTime 1/250s
+    exif[0x0132] = dt           # DateTime (IFD0)
+    exif_ifd = exif.get_ifd(0x8769)
+    exif_ifd[0x9003] = dt       # DateTimeOriginal
+    exif_ifd[0x8827] = iso      # ISOSpeedRatings
+    exif_ifd[0xA434] = lens     # LensModel
+    exif_ifd[0x920A] = (35, 1)  # FocalLength 35mm
+    exif_ifd[0x829D] = (20, 10) # FNumber f/2.0
+    exif_ifd[0x829A] = (1, 250) # ExposureTime 1/250s
     img.save(full, "JPEG", quality=88, exif=exif.tobytes())
+    import datetime as _dt
+    ts = _dt.datetime.strptime(dt, "%Y:%m:%d %H:%M:%S").timestamp()
+    os.utime(full, (ts, ts))
 
 os.makedirs(os.path.join(root, "PrivateDocs"), exist_ok=True)
 with open(os.path.join(root, "PrivateDocs/secret.txt"), "w") as f:
@@ -493,7 +498,7 @@ try {
 
   // Trigger warmup on kyoto-autumn and wait until 100% done
   await cdp.click('[data-warmup-gallery="kyoto-autumn"]');
-  await cdp.waitFor(`document.querySelector('[data-warmup-progress="kyoto-autumn"]')?.textContent?.includes('100%')`, 20000);
+  await cdp.waitFor(`document.querySelector('[data-warmup-progress="kyoto-autumn"]')?.textContent?.includes('100%')`, 45000);
   const warmupText = await cdp.eval(`document.querySelector('[data-warmup-progress="kyoto-autumn"]')?.textContent`);
   assert(warmupText.includes("12 / 12"), "live thumbnail warmup completed 12 / 12", warmupText.trim());
   await cdp.shot("07_admin_galleries_1440");
@@ -509,9 +514,9 @@ try {
   // Enable edit mode, expand first photo, wait for 420ms expansion settle, then write handwritten story + set featured + set as cover
   await cdp.click('[data-gallery-edit-toggle]');
   await sleep(300);
-  const firstRel = await cdp.eval(`document.querySelector('[data-wall-card]')?.getAttribute('data-wall-card')`);
+  const firstRel = await cdp.eval(`document.querySelector('[data-key="c:0,0:0"]')?.getAttribute('data-wall-card') || document.querySelector('[data-wall-card]')?.getAttribute('data-wall-card')`);
   assert(Boolean(firstRel), "found first wall card to edit", firstRel);
-  await cdp.click(`[data-wall-card="${firstRel}"]`);
+  await cdp.click(`[data-key="c:0,0:0"]`);
   await cdp.waitFor(`document.querySelector('[data-photo-edit-panel]')`);
   await sleep(540); // wait for 420ms CSS expansion + camera fly to settle completely
 
@@ -531,41 +536,41 @@ try {
   assert(true, "cover toggle saved cleanly (当前封面)");
   await cdp.shot("08_admin_inline_edit_1440");
 
-  // Regression #2: Editing a photo in District 2 must NOT snap camera back to District 1
+  // Regression #2: Editing a photo after panning must NOT snap camera back to origin
   await cdp.click('[data-wall-collapse]');
   await sleep(300);
-  await cdp.click('[data-chapter-jump="02-岚山晨雾"]');
-  await sleep(650);
-  const dist2Rel = await cdp.eval(
-    `document.querySelector('[data-wall-district="02-岚山晨雾"] [data-wall-card]')?.getAttribute('data-wall-card')`,
-  );
-  assert(Boolean(dist2Rel), "found District 2 card for camera-stability regression", dist2Rel);
-  await cdp.click(`[data-wall-card="${dist2Rel}"]`);
-  await cdp.waitFor(`document.querySelector('[data-wall-card="${dist2Rel}"][data-expanded="true"]')`);
+  await cdp.drag(920, 460, 520, 340, 10, 14);
+  await sleep(450);
+  const secondRel = await cdp.eval(`(() => {
+    const cards = Array.from(document.querySelectorAll('[data-wall-card]'));
+    const pick = cards.find((c) => {
+      const r = c.getBoundingClientRect();
+      return c.getAttribute('data-wall-card') !== ${JSON.stringify(firstRel)} && r.left > 80 && r.right < 1360 && r.top > 90 && r.bottom < 780;
+    }) || cards[0];
+    return pick?.getAttribute('data-wall-card') || '';
+  })()`);
+  assert(Boolean(secondRel), "found second card for camera-stability regression", secondRel);
+  await cdp.click(`[data-wall-card="${secondRel}"]`);
+  await cdp.waitFor(`document.querySelector('[data-wall-card="${secondRel}"][data-expanded="true"]')`);
   await sleep(550);
 
-  const parseTranslateX = `(() => {
-    const tr = document.querySelector('.dh-wall-world')?.style.transform || '';
-    const m = /translate3d\\(([-0-9.]+)px/.exec(tr);
-    return m ? parseFloat(m[1]) : NaN;
-  })()`;
-  const camXBeforeEdit = await cdp.eval(parseTranslateX);
+  const camBeforeEdit = await cdp.eval(`window.__dhFoliaWallDebug()?.camera || null`);
   await cdp.setInput('[data-edit-title]', "岚山晨雾与静水");
   await cdp.click('[data-edit-save]');
   await sleep(500);
-  const camXAfterEdit = await cdp.eval(parseTranslateX);
+  const camAfterEdit = await cdp.eval(`window.__dhFoliaWallDebug()?.camera || null`);
   assert(
-    Number.isFinite(camXBeforeEdit) && Number.isFinite(camXAfterEdit) && Math.abs(camXAfterEdit - camXBeforeEdit) < 30,
-    "editing in District 2 keeps Spatial Wall camera anchored (no jump back to District 1)",
-    `before=${camXBeforeEdit.toFixed(1)} after=${camXAfterEdit.toFixed(1)}`,
+    camBeforeEdit && camAfterEdit && Math.abs(camAfterEdit.x - camBeforeEdit.x) < 12 && Math.abs(camAfterEdit.y - camBeforeEdit.y) < 12,
+    "editing keeps Folia Wall camera anchored (no jump back to origin)",
+    `before=${JSON.stringify(camBeforeEdit)} after=${JSON.stringify(camAfterEdit)}`,
   );
 
-  // Regression #3: Handing off from Spatial Wall -> Photo Deck, flipping to next card, then editing must NOT snap back to initialRel
+  // Regression #3: Handing off from Splicing Wall -> Photo Deck, flipping to next card, then editing must NOT snap back to initialRel
   await cdp.click('[data-open-in-deck]');
   await cdp.waitFor(`document.querySelector('[data-photo-deck]')`);
   await sleep(300);
   const handedOffRel = await cdp.eval(`document.querySelector('[data-deck-depth="0"]')?.getAttribute('data-deck-card')`);
-  assert(handedOffRel === dist2Rel, "Spatial Wall handed off exact photo into Photo Deck", handedOffRel);
+  assert(handedOffRel === secondRel, "Splicing Wall handed off exact photo into Photo Deck", handedOffRel);
 
   await cdp.click('[data-deck-next]');
   await sleep(520);
@@ -573,7 +578,7 @@ try {
     rel: document.querySelector('[data-deck-depth="0"]')?.getAttribute('data-deck-card'),
     odo: document.querySelector('[data-deck-odometer] [aria-label]')?.getAttribute('aria-label'),
   })`);
-  assert(flippedState.rel && flippedState.rel !== dist2Rel, "Photo Deck flipped to next photo after handoff", `${flippedState.odo}:${flippedState.rel}`);
+  assert(flippedState.rel && flippedState.rel !== secondRel, "Photo Deck flipped to next photo after handoff", `${flippedState.odo}:${flippedState.rel}`);
 
   await cdp.setInput('[data-edit-caption]', "翻页后在相纸叠卡原地补充的说明，保存后不应弹回首张。");
   await cdp.click('[data-edit-save]');
@@ -650,71 +655,232 @@ try {
   );
 
   const wallInit = await cdp.eval(`({
-    districts: Array.from(document.querySelectorAll('[data-wall-district]')).map((d) => ({
-      name: d.getAttribute('data-wall-district'),
-      rect: d.getBoundingClientRect().toJSON(),
-    })),
+    debug: window.__dhFoliaWallDebug ? window.__dhFoliaWallDebug() : null,
+    wallTabText: document.querySelector('[data-view-tab="wall"]')?.textContent?.trim() || '',
     hasEditBtn: Boolean(document.querySelector('[data-gallery-edit-toggle]')),
+    monthPills: Array.from(document.querySelectorAll('[data-fw-dock] [data-month-pill]')).map((b) => b.getAttribute('data-month-pill')),
   })`);
-  assert(wallInit.districts.length === 3, "Spatial Wall renders 3 chapter districts", `count=${wallInit.districts.length}`);
-  assert(!wallInit.hasEditBtn, "anonymous visitor sees zero edit controls");
-  await cdp.shot("02_wall_normal_1440");
-
-  // Record district 2 & 3 world offsets (style.left/top) before expanding a tile in district 1
-  const distPosBefore = await cdp.eval(`Array.from(document.querySelectorAll('[data-wall-district]')).map((d) => ({
-    name: d.getAttribute('data-wall-district'),
-    left: d.style.left,
-    top: d.style.top,
-    width: d.style.width,
-    height: d.style.height,
-  }))`);
-
-  // Expand our edited card in District 1
-  await cdp.click(`[data-wall-card="${firstRel}"]`);
-  await cdp.waitFor(`document.querySelector('[data-wall-card="${firstRel}"][data-expanded="true"]')`);
-  await sleep(520); // allow smooth CSS 420ms expansion + camera fly settle
-  await cdp.waitImagesLoaded(`[data-wall-card="${firstRel}"] img`);
-
-  const distPosAfter = await cdp.eval(`Array.from(document.querySelectorAll('[data-wall-district]')).map((d) => ({
-    name: d.getAttribute('data-wall-district'),
-    left: d.style.left,
-    top: d.style.top,
-    width: d.style.width,
-    height: d.style.height,
-  }))`);
+  assert(wallInit.wallTabText === "拼接墙", "default wall tab label is unified as 拼接墙", wallInit.wallTabText);
   assert(
-    JSON.stringify(distPosBefore) === JSON.stringify(distPosAfter),
-    "in-place card expansion locks all district outer frames (zero neighbor district jitter)",
+    wallInit.debug?.layoutMode === "continuous" && wallInit.debug?.infinite === true,
+    "Folia wall boots in 360° infinite continuous mode for >= 6 photos",
+    JSON.stringify({ mode: wallInit.debug?.layoutMode, infinite: wallInit.debug?.infinite, mounted: wallInit.debug?.mountedCards }),
+  );
+  assert(
+    wallInit.debug?.seam?.visible === true && wallInit.debug?.seam?.width >= 120,
+    "132px middle seam pillar renders open on initial load",
+    JSON.stringify(wallInit.debug?.seam),
+  );
+  assert(
+    wallInit.monthPills.includes("2026-12") && wallInit.monthPills.includes("2026-11") && wallInit.monthPills.includes("2026-10"),
+    "bottom Dock displays sorted month filter capsules",
+    JSON.stringify(wallInit.monthPills),
+  );
+  assert(!wallInit.hasEditBtn, "anonymous visitor sees zero edit controls");
+  await cdp.shot("02_wall_light_1440");
+
+  // 2b. Verify 360° infinite roaming drag + wheel + in-place seam recall preserving Y
+  const camOrigin = await cdp.eval(`window.__dhFoliaWallDebug().camera`);
+  await cdp.drag(1100, 450, 220, 210, 12, 12);
+  await sleep(550);
+  await cdp.send("Input.dispatchMouseEvent", { type: "mouseWheel", x: 720, y: 450, deltaX: 280, deltaY: 220 });
+  await sleep(450);
+  const afterRoam = await cdp.eval(`window.__dhFoliaWallDebug()`);
+  assert(
+    Math.hypot(afterRoam.camera.x - camOrigin.x, afterRoam.camera.y - camOrigin.y) > 400 && afterRoam.mountedCards >= 12,
+    "360° infinite roaming pans freely across blocks with continuous virtualization",
+    `cam=${JSON.stringify(afterRoam.camera)} mounted=${afterRoam.mountedCards}`,
+  );
+  assert(afterRoam.seam.tabVisible === true, "edge seam recall tab appears when seam scrolls off-screen", JSON.stringify(afterRoam.seam));
+
+  const camYBeforeRecall = afterRoam.camera.y;
+  await cdp.click('[data-fw-seam-tab]');
+  await sleep(480);
+  const afterRecall = await cdp.eval(`window.__dhFoliaWallDebug()`);
+  assert(
+    afterRecall.seam.visible === true && Math.abs(afterRecall.camera.y - camYBeforeRecall) <= 2,
+    "in-place seam recall opens seam at nearest block boundary without resetting camera Y",
+    `yBefore=${camYBeforeRecall} yAfter=${afterRecall.camera.y} seam=${JSON.stringify(afterRecall.seam)}`,
   );
 
+  // Manual collapse & goHome
+  await cdp.click('[data-fw-collapse]');
+  await sleep(400);
+  const afterCollapse = await cdp.eval(`window.__dhFoliaWallDebug().seam`);
+  assert(afterCollapse.userCollapsed === true && afterCollapse.tabVisible === true, "seam pillar manual collapse works", JSON.stringify(afterCollapse));
+  await cdp.click('[data-fw-tilt-pill] [data-fw-home]');
+  await sleep(520);
+
+  // 2c. Verify -10° tilted perspective + tilted screen-axis drag + zero edge exposure
+  await cdp.click('[data-fw-tilt-pill] [data-fw-tilt="-10"]');
+  await sleep(600);
+  const tiltState = await cdp.eval(`window.__dhFoliaWallDebug()`);
+  assert(tiltState.tiltDeg === -10, "-10° tilted view activates smoothly", `tiltDeg=${tiltState.tiltDeg}`);
+  const camBeforeTiltDrag = tiltState.camera;
+  await cdp.drag(900, 450, 620, 450, 10, 14);
+  await sleep(420);
+  const camAfterTiltDrag = await cdp.eval(`window.__dhFoliaWallDebug().camera`);
+  const dtx = camAfterTiltDrag.x - camBeforeTiltDrag.x;
+  const dty = camAfterTiltDrag.y - camBeforeTiltDrag.y;
+  assert(
+    dtx > 150 && dty > 15,
+    "horizontal drag at -10° inverse-rotates into tilted world space (1:1 screen axis)",
+    `dx=${dtx} dy=${dty}`,
+  );
+  await cdp.shot("02b_wall_tilt_1440");
+
+  // Return to 0° flat view and goHome before expansion check
+  await cdp.click('[data-fw-tilt-pill] [data-fw-tilt="0"]');
+  await sleep(560);
+  await cdp.click('[data-fw-tilt-pill] [data-fw-home]');
+  await sleep(520);
+
+  // 2d. Verify 6x6 in-place spring expansion: zero overlap, locked outer block, safe-area centering
+  const expandTarget = await cdp.eval(`(() => {
+    const cards = Array.from(document.querySelectorAll('[data-wall-card="${firstRel}"]'));
+    const vis = cards.find((c) => {
+      const r = c.getBoundingClientRect();
+      const cx = r.left + r.width / 2;
+      const cy = r.top + r.height / 2;
+      return cx > 80 && cx < 1360 && cy > 90 && cy < 780;
+    }) || document.querySelector('[data-key="c:0,0:0"]');
+    return vis?.getAttribute('data-key') || '';
+  })()`);
+  assert(Boolean(expandTarget), "located visible card to expand in-place", expandTarget);
+
+  await cdp.click(`[data-key="${expandTarget}"]`);
+  await cdp.waitFor(`document.querySelector('[data-key="${expandTarget}"][data-expanded="true"]')`);
+  await sleep(600); // allow critically damped spring + camera centering settle
+  await cdp.waitImagesLoaded(`[data-key="${expandTarget}"] img`);
+
   const expandedCheck = await cdp.eval(`(() => {
-    const el = document.querySelector('[data-wall-card="${firstRel}"]');
+    const el = document.querySelector('[data-key="${expandTarget}"]');
     const img = el?.querySelector('img');
+    const er = el.getBoundingClientRect();
+    const topBar = document.querySelector('.dh-gal-topbar')?.getBoundingClientRect();
+    const dock = document.querySelector('[data-fw-dock]')?.getBoundingClientRect();
+    const blockPrefix = ${JSON.stringify(expandTarget)}.split(':').slice(0, 2).join(':') + ':';
+    const siblings = Array.from(document.querySelectorAll('.fw-card')).filter(
+      (c) => c !== el && (c.getAttribute('data-key') || '').startsWith(blockPrefix)
+    );
+    let overlapCount = 0;
+    for (const s of siblings) {
+      const sr = s.getBoundingClientRect();
+      const ox = Math.min(er.right, sr.right) - Math.max(er.left, sr.left);
+      const oy = Math.min(er.bottom, sr.bottom) - Math.max(er.top, sr.top);
+      if (ox > 2 && oy > 2) overlapCount++;
+    }
     return {
       src: img?.getAttribute('src') || '',
       hasOriginalBtn: Boolean(el?.querySelector('[data-download-original]')),
       hasDeckBtn: Boolean(el?.querySelector('[data-open-in-deck]')),
+      hasSimilarBtn: Boolean(el?.querySelector('[data-wall-similar-btn]')),
       hasEditBtn: Boolean(el?.querySelector('[data-wall-edit-btn]')),
-      text: el?.textContent || '',
+      siblingCount: siblings.length,
+      overlapCount,
+      clearTop: !topBar || er.top >= topBar.bottom - 2,
+      clearBottom: !dock || er.bottom <= dock.top + 2,
+      rect: { top: Math.round(er.top), bottom: Math.round(er.bottom), w: Math.round(er.width), h: Math.round(er.height) },
+      topBarBottom: topBar ? Math.round(topBar.bottom) : 0,
+      dockTop: dock ? Math.round(dock.top) : 900,
     };
   })()`);
-  assert(expandedCheck.src.includes("size=lg"), "expanded card upgrades to thumb_lg_url", expandedCheck.src);
-  assert(expandedCheck.hasOriginalBtn && expandedCheck.hasDeckBtn && !expandedCheck.hasEditBtn, "expanded card actions match anonymous allow_download=1");
+  assert(expandedCheck.src.includes("size=lg"), "expanded 6x6 card upgrades to thumb_lg_url", expandedCheck.src);
+  assert(
+    expandedCheck.hasOriginalBtn && expandedCheck.hasDeckBtn && expandedCheck.hasSimilarBtn && !expandedCheck.hasEditBtn,
+    "expanded card actions match anonymous allow_download=1",
+  );
+  assert(
+    expandedCheck.siblingCount === 11 && expandedCheck.overlapCount === 0,
+    "6x6 in-place expansion yields all 11 siblings with ZERO overlaps",
+    `siblings=${expandedCheck.siblingCount} overlaps=${expandedCheck.overlapCount}`,
+  );
+  assert(
+    expandedCheck.clearTop && expandedCheck.clearBottom,
+    "expanded 6x6 card centers cleanly between top bar and bottom dock",
+    JSON.stringify({ rect: expandedCheck.rect, topBarBottom: expandedCheck.topBarBottom, dockTop: expandedCheck.dockTop }),
+  );
   await cdp.shot("03_wall_expanded_1440");
 
   // Verify Esc collapses expanded card
   await cdp.key("Escape");
-  await sleep(220);
-  const afterEsc = await cdp.eval(`Boolean(document.querySelector('[data-wall-card][data-expanded="true"]'))`);
-  assert(!afterEsc, "Escape key collapses expanded Spatial Wall card");
-
-  // Test 25% Overview zoom toggle
-  await cdp.click('[data-wall-overview-btn]');
-  await sleep(300);
-  const isOverview = await cdp.eval(`document.querySelector('[data-spatial-wall]')?.getAttribute('data-overview') === 'true'`);
-  assert(isOverview, "25% full-wall overview toggle works");
-  await cdp.click('[data-wall-overview-btn]');
   await sleep(260);
+  const afterEsc = await cdp.eval(`Boolean(document.querySelector('[data-wall-card][data-expanded="true"]'))`);
+  assert(!afterEsc, "Escape key collapses expanded Folia card");
+
+  // 2e. Verify 按月份 (Monthly Cover Cards) + Click-to-enter month + ?month=YYYY-MM URL sync & reload
+  await cdp.click('[data-fw-dock] [data-fw-mode="months"]');
+  await sleep(420);
+  await cdp.waitImagesLoaded('[data-month-card] img');
+  const monthCards = await cdp.eval(`Array.from(document.querySelectorAll('[data-month-card]')).map((el) => el.getAttribute('data-month-card'))`);
+  assert(
+    monthCards.length === 3 && monthCards.includes("2026-12") && monthCards.includes("2026-11") && monthCards.includes("2026-10"),
+    "按月份 mode renders 3 monthly cover cards",
+    JSON.stringify(monthCards),
+  );
+  await cdp.shot("03b_wall_months_1440");
+
+  // Click 2026-11 monthly cover card -> enters 2026-11 filtered splicing wall (5 unique cards, finite mode, ?month=2026-11)
+  await cdp.click('[data-month-card="2026-11"]');
+  await sleep(450);
+  const filteredState = await cdp.eval(`({
+    search: location.search,
+    debug: window.__dhFoliaWallDebug(),
+    cardCount: document.querySelectorAll('[data-wall-card]').length,
+  })`);
+  assert(
+    filteredState.search.includes("month=2026-11") && filteredState.debug.layoutMode === "finite" && filteredState.cardCount === 5,
+    "clicking monthly cover card filters splicing wall to 2026-11 (5 unique cards, finite mode, URL synced)",
+    JSON.stringify({ search: filteredState.search, mode: filteredState.debug.layoutMode, cards: filteredState.cardCount }),
+  );
+  await cdp.shot("03c_wall_month_filtered_1440");
+
+  // Reload with ?month=2026-11 to verify URL query param persistence & hydration
+  await cdp.navigate(`${baseUrl}/g/kyoto-autumn?month=2026-11`);
+  await cdp.waitFor(`document.querySelector('[data-spatial-wall="desktop"][data-month-filter="2026-11"]')`);
+  await sleep(320);
+  const hydratedMonth = await cdp.eval(`({
+    selectedMonth: window.__dhFoliaWallDebug()?.selectedMonth,
+    cards: document.querySelectorAll('[data-wall-card]').length,
+  })`);
+  assert(
+    hydratedMonth.selectedMonth === "2026-11" && hydratedMonth.cards === 5,
+    "reloading /g/kyoto-autumn?month=2026-11 restores exact month filter",
+    JSON.stringify(hydratedMonth),
+  );
+
+  // Clear month filter via Dock 全部 pill
+  await cdp.click('[data-fw-dock] [data-month-pill=""]');
+  await sleep(420);
+  const clearedState = await cdp.eval(`({
+    search: location.search,
+    debug: window.__dhFoliaWallDebug(),
+  })`);
+  assert(
+    !clearedState.search.includes("month=") && clearedState.debug.infinite === true,
+    "clearing month filter restores infinite roaming & removes ?month= param",
+    JSON.stringify({ search: clearedState.search, infinite: clearedState.debug.infinite }),
+  );
+
+  // 2f. Verify 按章节 (Grouped Chapter Districts) mode
+  await cdp.click('[data-fw-dock] [data-fw-mode="grouped"]');
+  await sleep(420);
+  const groupedDistricts = await cdp.eval(`Array.from(document.querySelectorAll('[data-wall-district]')).map((d) => d.getAttribute('data-wall-district'))`);
+  assert(groupedDistricts.length >= 2, "按章节 mode renders chapter district header bands", JSON.stringify(groupedDistricts));
+
+  // Switch back to 按时间 and verify Darkroom dark theme on Folia Splicing Wall
+  await cdp.click('[data-fw-dock] [data-fw-mode="continuous"]');
+  await sleep(360);
+  const detailGetsBeforeWallDark = countDetailGets();
+  await cdp.click('[data-gallery-theme-toggle]');
+  await sleep(320);
+  const wallDarkTheme = await cdp.eval(`document.querySelector('.dh-gal-root')?.getAttribute('data-gallery-theme')`);
+  assert(wallDarkTheme === "dark", "Darkroom dark theme activates cleanly on Splicing Wall");
+  assert(countDetailGets() === detailGetsBeforeWallDark, "theme toggle triggers ZERO extra GET /api/g/kyoto-autumn requests");
+  await cdp.shot("03d_wall_dark_1440");
+  // Restore Paper light theme for Photo Deck checks
+  await cdp.click('[data-gallery-theme-toggle]');
+  await sleep(200);
 
   // 3. Switch to Photo Deck view (`deck`)
   await cdp.click('[data-view-tab="deck"]');

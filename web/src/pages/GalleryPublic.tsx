@@ -250,7 +250,7 @@ function GalleryOverview({
 
       <main className="mx-auto max-w-6xl px-5 pt-4 pb-20 sm:px-10">
         <p className="mb-8 max-w-2xl text-[14.5px] leading-relaxed" style={{ color: "var(--gal-ink-2)" }}>
-          择一帧光影步入展厅。每座画册均支持在空间漫游墙中俯瞰章节脉络、在相纸叠卡中逐张翻阅影像故事，或步入 3D 弯曲版画廊沉浸漫步。
+          择一帧光影步入展厅。每座画册均支持在无限漫游拼接墙中按时间/月份/章节自由穿梭、在相纸叠卡中逐张翻阅影像故事，或步入 3D 弯曲版画廊沉浸漫步。
         </p>
 
         {error && (
@@ -823,7 +823,7 @@ function GalleryExhibit({
               className="dh-gal-pill-btn inline-flex h-7 items-center gap-1 rounded-full px-1.5 text-[11px] font-medium sm:gap-1.5 sm:px-3 sm:text-xs"
             >
               <LayoutGrid className="size-3.5 shrink-0" />
-              <span>漫游墙</span>
+              <span>拼接墙</span>
             </button>
             <button
               type="button"
@@ -1044,6 +1044,7 @@ function GalleryExhibit({
           gallery={activeGallery}
           guestToken={guestToken}
           editMode={editMode}
+          isSearchFiltered={Boolean(searchResult || similarDeck)}
           focusRequest={focusRequest}
           onOpenInDeck={(rel) => switchView("deck", rel)}
           onOpenLightbox={(rel) => setLightboxRel(rel)}

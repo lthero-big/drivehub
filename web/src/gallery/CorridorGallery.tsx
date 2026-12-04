@@ -896,7 +896,7 @@ export function CorridorGallery({
               className="inline-flex h-7 items-center gap-1 rounded-full border px-2.5 text-[11px] font-medium transition hover:opacity-80"
               style={{ borderColor: "var(--gal-border-strong)" }}
             >
-              <LayoutGrid className="size-3" /> 漫游墙
+              <LayoutGrid className="size-3" /> 拼接墙
             </button>
             <button
               type="button"
