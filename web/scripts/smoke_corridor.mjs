@@ -98,7 +98,7 @@ kyoto = [
     ("Photos/Kyoto/03-鸭川暮色/rainy_bridge.jpg", 1180, 820, [(52, 70, 94), (190, 158, 122), (24, 32, 46)], "arches", "SONY", "A7C II", "FE 40mm F2.5 G", "2026:11:15 19:30:40", 1600),
 ]
 
-# 24 photos for Large Album (>18 photos) multi-hall partitioning test
+# 60 photos across 5 monthly sub-directories (simulating z30 multi-month large album > 48 LRU cap)
 big_palettes = [
     [(216, 112, 64), (248, 206, 126), (52, 42, 46)],
     [(54, 104, 146), (206, 224, 238), (24, 42, 66)],
@@ -108,16 +108,26 @@ big_palettes = [
     [(42, 64, 108), (236, 168, 110), (22, 30, 52)],
 ]
 motifs = ["hills", "arches", "water", "lantern", "bamboo", "roof"]
+month_specs = [
+    ("2026-02", "2026:02", 10),
+    ("2026-01", "2026:01", 12),
+    ("2025-11", "2025:11", 14),
+    ("2025-08", "2025:08", 12),
+    ("2024-02", "2024:02", 12),
+]
 big = []
-for i in range(24):
-    ch = "01-春风海屿" if i < 12 else "02-秋日山径"
-    w, h = (900, 1200) if i % 2 == 0 else (1200, 840)
-    pal = big_palettes[i % len(big_palettes)]
-    motif = motifs[i % len(motifs)]
-    big.append((
-        f"Photos/BigExhibit/{ch}/frame_{i+1:02d}.jpg",
-        w, h, pal, motif, "LEICA", "M11", "Summicron 50mm", f"2026:10:{(i%28)+1:02d} 14:20:00", 200
-    ))
+idx_counter = 0
+for folder, ym_exif, count in month_specs:
+    for j in range(count):
+        idx_counter += 1
+        w, h = (600, 800) if idx_counter % 2 == 0 else (800, 560)
+        pal = big_palettes[idx_counter % len(big_palettes)]
+        motif = motifs[idx_counter % len(motifs)]
+        day = max(1, min(28, 28 - j))
+        big.append((
+            f"Photos/BigExhibit/{folder}/frame_{idx_counter:02d}.jpg",
+            w, h, pal, motif, "LEICA", "M11", "Summicron 50mm", f"{ym_exif}:{day:02d} 14:{(j*3)%60:02d}:00", 200
+        ))
 
 def lerp(a, b, t):
     return int(a + (b - a) * t)
@@ -181,13 +191,18 @@ for rel, w, h, pal, motif, make, model, lens, dt, iso in kyoto + big:
     exif = Image.Exif()
     exif[0x010F] = make
     exif[0x0110] = model
-    exif[0x9003] = dt
-    exif[0x8827] = iso
-    exif[0xA434] = lens
-    exif[0x920A] = (35, 1)
-    exif[0x829D] = (20, 10)
-    exif[0x829A] = (1, 250)
+    exif[0x0132] = dt
+    exif_ifd = exif.get_ifd(0x8769)
+    exif_ifd[0x9003] = dt
+    exif_ifd[0x8827] = iso
+    exif_ifd[0xA434] = lens
+    exif_ifd[0x920A] = (35, 1)
+    exif_ifd[0x829D] = (20, 10)
+    exif_ifd[0x829A] = (1, 250)
     img.save(full, "JPEG", quality=86, exif=exif.tobytes())
+    import datetime as _dt
+    ts = _dt.datetime.strptime(dt, "%Y:%m:%d %H:%M:%S").timestamp()
+    os.utime(full, (ts, ts))
 
 print("generated", len(kyoto) + len(big), "photos")
 `;
@@ -438,14 +453,14 @@ try {
   // Warm up thumbnails so WebGL textures load swiftly in headless Chrome
   await fetch(`${baseUrl}/api/galleries/${kyotoGal.id}/warmup`, { method: "POST", headers: authHeaders });
 
-  // Create 24-photo Large Album with default_view = "corridor"
+  // Create 60-photo Multi-Month Large Album with default_view = "corridor" (simulates z30)
   const bigResp = await fetch(`${baseUrl}/api/galleries`, {
     method: "POST",
     headers: authHeaders,
     body: JSON.stringify({
       slug: "big-corridor",
       title: "山海四季 · 弯曲版画展",
-      subtitle: "超过单环容量的多厅分展验证（24 帧）",
+      subtitle: "跨多月全量日期虚拟滑窗环廊验证（60 帧 · 5 个月份目录）",
       root_path: "/local/Photos/BigExhibit",
       default_view: "corridor",
       theme: "light",
@@ -456,10 +471,10 @@ try {
       recursive: true,
     }),
   });
-  assert(bigResp.ok, "created /g/big-corridor (default_view=corridor, 24 photos)");
+  assert(bigResp.ok, "created /g/big-corridor (default_view=corridor, 60 multi-month photos)");
   const bigGal = await bigResp.json();
   await fetch(`${baseUrl}/api/galleries/${bigGal.id}/warmup`, { method: "POST", headers: authHeaders });
-  await sleep(1200);
+  await sleep(1500);
 
   // Launch headless Chrome with SwiftShader WebGL enabled!
   const cdpPort = await getFreePort();
@@ -518,7 +533,7 @@ try {
   await cdp.waitFor(`document.readyState === 'complete'`);
   await cdp.eval(`localStorage.setItem("dh_tokens", ${JSON.stringify(JSON.stringify(adminTokens))})`);
   await cdp.eval(`location.hash = "#/galleries"; location.reload();`);
-  await cdp.waitFor(`document.querySelector('[data-gallery-admin-card="big-corridor"]')`);
+  await cdp.waitFor(`document.querySelector('[data-gallery-admin-card="big-corridor"]')`, 20000);
   await sleep(300);
   await cdp.click('[data-edit-gallery="big-corridor"]');
   await cdp.waitFor(`document.querySelector('[data-gallery-slug-input]')?.value === 'big-corridor'`);
@@ -670,36 +685,181 @@ try {
   await sleep(250);
 
   // =========================================================================
-  // 4. Large Album (>18 photos, 24 frames) default_view="corridor" + Multi-Hall Switcher
+  // 4. Multi-Month Large Album (60 photos, 5 monthly dirs): Default "All Dates"
+  //    Virtual Sliding Ring + >1 Lap Cross-Month Stroll + LRU Eviction + Month Filter/Jump
   // =========================================================================
   await cdp.navigate(`${baseUrl}/g/big-corridor`);
   await cdp.waitFor(`document.querySelector('[data-corridor-stage]')`);
-  await sleep(1500);
+  await sleep(1700);
 
-  const roomInfo = await cdp.eval(`(() => {
+  const bigInit = await cdp.eval(`(() => {
     const st = document.querySelector('[data-corridor-stage]');
-    const tabs = Array.from(document.querySelectorAll('[data-corridor-room-tab]')).map(el => el.textContent.trim());
+    const statusText = document.querySelector('[data-corridor-status]')?.textContent?.trim() || '';
+    const monthTrigger = document.querySelector('[data-corridor-month-trigger]')?.textContent?.trim() || '';
     return {
       activeView: document.querySelector('[data-gallery-exhibit]')?.getAttribute('data-active-view'),
-      roomCount: parseInt(st?.getAttribute('data-corridor-room-count') || '0', 10),
-      roomIdx: parseInt(st?.getAttribute('data-corridor-room-index') || '-1', 10),
+      virtualMode: st?.getAttribute('data-corridor-virtual'),
+      scope: st?.getAttribute('data-corridor-scope'),
+      totalPhotos: parseInt(st?.getAttribute('data-corridor-total-photos') || '0', 10),
+      monthCount: parseInt(st?.getAttribute('data-corridor-month-count') || '0', 10),
+      cursorIndex: parseInt(st?.getAttribute('data-corridor-cursor-index') || '-1', 10),
+      cursorMonth: st?.getAttribute('data-corridor-cursor-month') || '',
       texActive: parseInt(st?.getAttribute('data-webgl-textures-active') || '0', 10),
-      tabs,
+      photoTexActive: parseInt(st?.getAttribute('data-webgl-photo-textures-active') || '0', 10),
+      plaqueTexActive: parseInt(st?.getAttribute('data-webgl-plaque-textures-active') || '0', 10),
+      statusText,
+      monthTrigger,
+      oldRoomSwitcherExists: Boolean(document.querySelector('[data-corridor-room-switcher]')),
     };
   })()`);
-  assert(roomInfo.activeView === "corridor", "default_view=corridor lands directly in 3D corridor");
-  assert(roomInfo.roomCount >= 2 && roomInfo.tabs.length >= 2, "24-photo gallery splits into >=2 exhibition halls", JSON.stringify(roomInfo.tabs));
-  assert(roomInfo.texActive <= 32, "per-ring GPU texture count stays tightly bounded", `texturesActive=${roomInfo.texActive}`);
-  await cdp.shot("05_corridor_rooms_1440");
+  assert(bigInit.activeView === "corridor", "default_view=corridor lands directly in 3D corridor");
+  assert(
+    bigInit.scope === "all" && bigInit.virtualMode === "true" && bigInit.totalPhotos === 60 && bigInit.monthCount === 5,
+    "multi-month 60-photo gallery defaults to All Dates virtual sliding ring (all 60 photos, 5 months)",
+    JSON.stringify(bigInit),
+  );
+  assert(!bigInit.oldRoomSwitcherExists, "legacy multi-hall top room switcher is removed");
+  assert(
+    bigInit.statusText.includes("全部日期") && bigInit.statusText.includes("/ 60 帧"),
+    "bottom status shows All Dates + live month + total 60 frames",
+    bigInit.statusText,
+  );
+  assert(
+    bigInit.photoTexActive <= 48 && bigInit.plaqueTexActive <= 48,
+    "initial virtual ring GPU textures stay within LRU cap (<=48 photos, <=48 plaques)",
+    `photo=${bigInit.photoTexActive}, plaque=${bigInit.plaqueTexActive}, total=${bigInit.texActive}`,
+  );
+  await cdp.shot("05_corridor_all_dates_1440");
 
-  // Switch to Hall 2
-  await cdp.click('[data-corridor-room-tab="1"]');
+  // Continuously scroll > 1.35 full laps (~48+ frames forward) across multiple months!
+  const seenMonths = new Set([bigInit.cursorMonth]);
+  const thStartLap = await cdp.eval(`parseFloat(document.querySelector('[data-corridor-stage]').dataset.corridorCamTh)`);
+  for (let step = 0; step < 18; step++) {
+    await cdp.wheel(720, 450, 340);
+    await sleep(160);
+    const cm = await cdp.eval(`document.querySelector('[data-corridor-stage]')?.getAttribute('data-corridor-cursor-month') || ''`);
+    if (cm) seenMonths.add(cm);
+  }
   await sleep(900);
-  const hall2 = await cdp.eval(`({
-    roomIdx: parseInt(document.querySelector('[data-corridor-stage]')?.getAttribute('data-corridor-room-index') || '-1', 10),
+
+  const afterLap = await cdp.eval(`(() => {
+    const st = document.querySelector('[data-corridor-stage]');
+    return {
+      camTh: parseFloat(st?.getAttribute('data-corridor-cam-th') || 'NaN'),
+      cursorIndex: parseInt(st?.getAttribute('data-corridor-cursor-index') || '-1', 10),
+      cursorMonth: st?.getAttribute('data-corridor-cursor-month') || '',
+      statusText: document.querySelector('[data-corridor-status]')?.textContent?.trim() || '',
+      photoTexActive: parseInt(st?.getAttribute('data-webgl-photo-textures-active') || '0', 10),
+      plaqueTexActive: parseInt(st?.getAttribute('data-webgl-plaque-textures-active') || '0', 10),
+      texturesEvicted: parseInt(st?.getAttribute('data-webgl-textures-evicted') || '0', 10),
+      texActive: parseInt(st?.getAttribute('data-webgl-textures-active') || '0', 10),
+      health: window.__dhCorridorHealth(),
+    };
+  })()`);
+  const deltaTh = Math.abs(afterLap.camTh - thStartLap);
+  assert(
+    deltaTh > Math.PI * 2.0,
+    "strolled continuously > 1 full lap (> 2π rad) through virtual sliding corridor",
+    `deltaTh=${deltaTh.toFixed(2)} rad, cursor=${afterLap.cursorIndex}, status=${afterLap.statusText}`,
+  );
+  assert(
+    seenMonths.size >= 3,
+    "continuous strolling seamlessly traversed >= 3 distinct months",
+    `seenMonths=${Array.from(seenMonths).join(" -> ")}`,
+  );
+  assert(
+    afterLap.photoTexActive <= 48 && afterLap.plaqueTexActive <= 48 && afterLap.texturesEvicted > 0,
+    "LRU cache strictly enforces <=48 cap and actively evicts old WebGL textures via gl.deleteTexture",
+    JSON.stringify({
+      photoTexActive: afterLap.photoTexActive,
+      plaqueTexActive: afterLap.plaqueTexActive,
+      texturesEvicted: afterLap.texturesEvicted,
+      texActive: afterLap.texActive,
+    }),
+  );
+  assert(afterLap.health.activeContexts === 1, "activeContexts stays 1 during >1 lap virtual streaming");
+  await cdp.shot("05b_corridor_stroll_cross_month_1440");
+
+  // Focus & open detail inside 60-photo All Dates corridor -> verify detail counter spans full 60 frames
+  let bigHit = false;
+  for (const [px, py] of probePoints) {
+    await cdp.clickAt(px, py);
+    await sleep(160);
+    if (await cdp.eval(`Boolean(document.querySelector('[data-corridor-enter-detail]'))`)) {
+      bigHit = true;
+      break;
+    }
+  }
+  assert(bigHit, "clicking artwork after >1 lap virtual rebinding still focuses cleanly");
+  await sleep(950);
+  await cdp.click('[data-corridor-enter-detail]');
+  await cdp.waitFor(`document.querySelector('[data-corridor-detail]')`);
+  await sleep(400);
+  const bigDetailCounter = await cdp.eval(`document.querySelector('[data-corridor-detail-counter]')?.textContent?.trim() || ''`);
+  assert(bigDetailCounter.endsWith("/ 60"), "detail overlay pages across full 60-photo list", bigDetailCounter);
+  await cdp.key("ArrowRight", "ArrowRight");
+  await sleep(180);
+  await cdp.key("Escape", "Escape");
+  await cdp.waitFor(`document.querySelector('[data-corridor-stage]')?.getAttribute('data-corridor-detail-open') === 'false'`);
+  await sleep(400);
+  await cdp.key("Escape", "Escape"); // step back to walking pose
+  await sleep(800);
+
+  // Quick-jump to a specific month while staying in All Dates mode
+  await cdp.click('[data-corridor-month-trigger]');
+  await cdp.waitFor(`document.querySelector('[data-corridor-month-menu]')`);
+  await cdp.click('[data-corridor-month-jump="2024-02"]');
+  await sleep(900);
+  const afterJump = await cdp.eval(`({
+    scope: document.querySelector('[data-corridor-stage]')?.getAttribute('data-corridor-scope'),
+    cursorMonth: document.querySelector('[data-corridor-stage]')?.getAttribute('data-corridor-cursor-month'),
+    cursorIndex: parseInt(document.querySelector('[data-corridor-stage]')?.getAttribute('data-corridor-cursor-index') || '-1', 10),
+    statusText: document.querySelector('[data-corridor-status]')?.textContent?.trim() || '',
+  })`);
+  assert(
+    afterJump.scope === "all" && afterJump.cursorMonth === "2024-02" && afterJump.cursorIndex >= 40,
+    "quick-jump glides directly to 2024-02 inside All Dates continuous corridor",
+    JSON.stringify(afterJump),
+  );
+
+  // One-click "Only View Month" filter -> 2025-11 (14 photos)
+  await cdp.click('[data-corridor-month-trigger]');
+  await cdp.waitFor(`document.querySelector('[data-corridor-month-menu]')`);
+  await cdp.click('[data-corridor-month-option="2025-11"]');
+  await sleep(1100);
+  const filteredMonth = await cdp.eval(`({
+    scope: document.querySelector('[data-corridor-stage]')?.getAttribute('data-corridor-scope'),
+    totalPhotos: parseInt(document.querySelector('[data-corridor-stage]')?.getAttribute('data-corridor-total-photos') || '0', 10),
+    virtualMode: document.querySelector('[data-corridor-stage]')?.getAttribute('data-corridor-virtual'),
+    statusText: document.querySelector('[data-corridor-status]')?.textContent?.trim() || '',
+    hasResetBtn: Boolean(document.querySelector('[data-corridor-month-reset]')),
     health: window.__dhCorridorHealth(),
   })`);
-  assert(hall2.roomIdx === 1 && hall2.health.activeContexts === 1, "switching exhibition hall disposes old ring & keeps activeContexts=1", JSON.stringify(hall2));
+  assert(
+    filteredMonth.scope === "2025-11" &&
+      filteredMonth.totalPhotos === 14 &&
+      filteredMonth.virtualMode === "false" &&
+      filteredMonth.hasResetBtn &&
+      filteredMonth.health.activeContexts === 1,
+    "selecting a month filters corridor to that month (14 frames) with zero WebGL context leaks",
+    JSON.stringify(filteredMonth),
+  );
+  await cdp.shot("05c_corridor_month_filtered_1440");
+
+  // One-click reset back to "All Dates"
+  await cdp.click('[data-corridor-month-reset]');
+  await sleep(1000);
+  const backToAll = await cdp.eval(`({
+    scope: document.querySelector('[data-corridor-stage]')?.getAttribute('data-corridor-scope'),
+    totalPhotos: parseInt(document.querySelector('[data-corridor-stage]')?.getAttribute('data-corridor-total-photos') || '0', 10),
+    virtualMode: document.querySelector('[data-corridor-stage]')?.getAttribute('data-corridor-virtual'),
+    health: window.__dhCorridorHealth(),
+  })`);
+  assert(
+    backToAll.scope === "all" && backToAll.totalPhotos === 60 && backToAll.virtualMode === "true" && backToAll.health.activeContexts === 1,
+    "one-click reset restores All Dates 60-photo virtual corridor cleanly",
+    JSON.stringify(backToAll),
+  );
 
   // =========================================================================
   // 5. Rapid 3-View Stress Switching (wall <-> deck <-> corridor) + WebGL Leak Check
@@ -720,7 +880,7 @@ try {
   }
 
   // =========================================================================
-  // 6. Graceful WebGL Context Lost -> 2D Canvas Fallback + Banner
+  // 6. Graceful WebGL Context Lost -> 2D Canvas Fallback + Full 60-Photo Stroll
   // =========================================================================
   await cdp.eval(`(() => {
     const cv = document.querySelector('[data-corridor-canvas="webgl"]');
@@ -729,7 +889,21 @@ try {
   })()`);
   await cdp.waitFor(`document.querySelector('[data-corridor-stage]')?.getAttribute('data-corridor-engine') === 'fallback2d'`);
   await cdp.waitFor(`document.querySelector('[data-corridor-fallback-banner]')`);
-  assert(true, "webglcontextlost gracefully degrades to 2D curved corridor with fallback banner");
+  const fbBefore = await cdp.eval(`({
+    total: parseInt(document.querySelector('[data-corridor-stage]')?.getAttribute('data-corridor-total-photos') || '0', 10),
+    cursor: parseInt(document.querySelector('[data-corridor-stage]')?.getAttribute('data-corridor-cursor-index') || '0', 10),
+  })`);
+  for (let s = 0; s < 12; s++) {
+    await cdp.wheel(720, 450, 340);
+    await sleep(80);
+  }
+  await sleep(450);
+  const fbAfter = await cdp.eval(`parseInt(document.querySelector('[data-corridor-stage]')?.getAttribute('data-corridor-cursor-index') || '0', 10)`);
+  assert(
+    fbBefore.total === 60 && fbAfter > 18,
+    "webglcontextlost degrades to 2D Canvas fallback with full 60-photo virtual strolling (>18 frames)",
+    `total=${fbBefore.total}, cursor=${fbBefore.cursor} -> ${fbAfter}`,
+  );
 
   // =========================================================================
   // 7. Admin In-Place WYSIWYG Edit inside 3D Corridor Detail (no WebGL reset)
@@ -761,10 +935,10 @@ try {
   await cdp.eval(`localStorage.clear(); sessionStorage.clear();`);
 
   // =========================================================================
-  // 8. Mobile (390x844): 3-Tab Top Bar, Touch Drag, Focus & Detail Zero Overflow
+  // 8. Mobile (390x844): 3-Tab Top Bar, Multi-Month Bottom Dock, Touch Drag & Detail
   // =========================================================================
   await cdp.setViewport(390, 844, true);
-  await cdp.navigate(`${baseUrl}/g/kyoto-autumn?view=corridor`);
+  await cdp.navigate(`${baseUrl}/g/big-corridor`);
   await cdp.waitFor(`document.querySelector('[data-corridor-stage]')`);
   await sleep(1600);
 
@@ -774,16 +948,20 @@ try {
       const r = el?.getBoundingClientRect();
       return { k, visible: Boolean(r && r.width > 20 && r.height > 20) };
     });
+    const mBtn = document.querySelector('[data-corridor-month-trigger]')?.getBoundingClientRect();
     return {
       overflowX: document.documentElement.scrollWidth > window.innerWidth,
       scrollW: document.documentElement.scrollWidth,
       innerW: window.innerWidth,
       tabs,
+      monthTriggerVisible: Boolean(mBtn && mBtn.width > 40 && mBtn.right <= window.innerWidth + 1),
       engine: document.querySelector('[data-corridor-stage]')?.getAttribute('data-corridor-engine'),
+      totalPhotos: parseInt(document.querySelector('[data-corridor-stage]')?.getAttribute('data-corridor-total-photos') || '0', 10),
     };
   })()`);
   assert(!mobileLayout.overflowX, "mobile 390px 3D corridor has zero horizontal overflow", `${mobileLayout.scrollW}/${mobileLayout.innerW}`);
   assert(mobileLayout.tabs.every((t) => t.visible), "all 3 view tabs visible on 390px mobile", JSON.stringify(mobileLayout.tabs));
+  assert(mobileLayout.monthTriggerVisible && mobileLayout.totalPhotos === 60, "mobile 390px shows All Dates month picker with 60 frames", JSON.stringify(mobileLayout));
   await cdp.shot("06_corridor_mobile_390");
 
   // Single-finger drag on mobile
@@ -823,7 +1001,7 @@ try {
   assert(Math.abs(rmR - 15.6) < 0.05, "prefers-reduced-motion skips 1400ms intro glide immediately", `r=${rmR}`);
 
   assert(cdp.errors.length === 0, "zero console/page errors across entire 3D Corridor E2E suite", cdp.errors.join("; "));
-  console.log("\nALL RHEA-327 3D CORRIDOR E2E CHECKS PASSED!");
+  console.log("\nALL RHEA-327 / RHEA-349 3D CORRIDOR E2E CHECKS PASSED!");
   ws.close();
 } catch (err) {
   console.error(err);

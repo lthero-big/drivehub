@@ -3,8 +3,12 @@ import {
   AlertTriangle,
   ArrowLeft,
   ArrowRight,
+  Calendar,
+  Check,
+  ChevronDown,
   ChevronLeft,
   ChevronRight,
+  Compass,
   Download,
   EyeOff,
   Layers,
@@ -12,6 +16,7 @@ import {
   MapPin,
   Maximize2,
   Pencil,
+  RotateCcw,
   Sparkles,
   Star,
   X,
@@ -33,6 +38,7 @@ import {
   PY,
   R_IN,
   R_OUT,
+  SINGLE_RING_MAX,
   WALK_D,
   WALK_POSE,
   type CorridorCamera,
@@ -42,85 +48,60 @@ import {
 } from "./corridorEngine";
 import { PhotoEditPanel } from "./PhotoEditPanel";
 
-// ---- Large-Album Ring Partitioning (9-18 works per comfortable ring) ----
+// ---- Month Classification & Formatting (matches SpatialWall semantics) ----
 
-const SINGLE_RING_MAX = 18;
-const RING_TARGET = 16;
-
-export interface CorridorRoom {
-  id: string;
-  label: string;
-  shortLabel: string;
-  items: PublicPhotoItem[];
+export interface CorridorMonthGroup {
+  key: string; // "YYYY-MM" | "undated"
+  label: string; // "2025年08月" | "未标注日期"
+  shortLabel: string; // "2025-08" | "未标注"
+  count: number;
+  firstIndex: number; // first occurrence index in gallery.items
 }
 
-function buildCorridorRooms(items: PublicPhotoItem[]): CorridorRoom[] {
-  if (items.length <= SINGLE_RING_MAX) {
-    return [
-      {
-        id: "ring-0",
-        label: "主展环",
-        shortLabel: "01 厅",
-        items,
-      },
-    ];
-  }
+function getPhotoMonthKey(item: PublicPhotoItem): string {
+  const ts = item.taken_at ?? item.modified_unix;
+  if (typeof ts !== "number" || !Number.isFinite(ts) || ts <= 0) return "undated";
+  const d = new Date(ts * 1000);
+  if (Number.isNaN(d.getTime())) return "undated";
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, "0");
+  return `${y}-${m}`;
+}
 
-  // Group by chapter first when meaningful multi-chapter structure exists
-  const byChapter = new Map<string, PublicPhotoItem[]>();
-  for (const it of items) {
-    const ch = (it.chapter ?? "").trim();
-    const list = byChapter.get(ch) ?? [];
-    list.push(it);
-    byChapter.set(ch, list);
-  }
-  const namedChapters = Array.from(byChapter.keys()).filter((k) => k.length > 0);
-  const rooms: CorridorRoom[] = [];
+function formatMonthLabel(ym: string): string {
+  if (ym === "undated") return "未标注日期";
+  const match = /^(\d{4})-(\d{2})$/.exec(ym);
+  if (!match) return ym;
+  return `${match[1]}年${match[2]}月`;
+}
 
-  if (namedChapters.length >= 2) {
-    for (const [ch, list] of byChapter.entries()) {
-      const baseName = ch || "主展区";
-      if (list.length <= SINGLE_RING_MAX) {
-        rooms.push({
-          id: `ch-${rooms.length}-${baseName}`,
-          label: baseName,
-          shortLabel: baseName,
-          items: list,
-        });
-      } else {
-        const chunks = Math.ceil(list.length / RING_TARGET);
-        const per = Math.ceil(list.length / chunks);
-        for (let c = 0; c < chunks; c++) {
-          const slice = list.slice(c * per, (c + 1) * per);
-          if (!slice.length) continue;
-          const partNum = String(c + 1).padStart(2, "0");
-          rooms.push({
-            id: `ch-${rooms.length}-${baseName}-${partNum}`,
-            label: `${baseName} · ${partNum}`,
-            shortLabel: `${baseName} ${partNum}`,
-            items: slice,
-          });
-        }
-      }
+function formatMonthShort(ym: string): string {
+  if (ym === "undated") return "未标注";
+  return ym;
+}
+
+function buildMonthGroups(items: PublicPhotoItem[]): CorridorMonthGroup[] {
+  const map = new Map<string, CorridorMonthGroup>();
+  for (let i = 0; i < items.length; i++) {
+    const key = getPhotoMonthKey(items[i]);
+    const existing = map.get(key);
+    if (existing) {
+      existing.count += 1;
+    } else {
+      map.set(key, {
+        key,
+        label: formatMonthLabel(key),
+        shortLabel: formatMonthShort(key),
+        count: 1,
+        firstIndex: i,
+      });
     }
-    return rooms;
   }
-
-  // Otherwise partition evenly into numbered exhibition halls (01 厅 / 02 厅 ...)
-  const numRooms = Math.ceil(items.length / RING_TARGET);
-  const perRoom = Math.ceil(items.length / numRooms);
-  for (let i = 0; i < numRooms; i++) {
-    const slice = items.slice(i * perRoom, (i + 1) * perRoom);
-    if (!slice.length) continue;
-    const hallNo = String(i + 1).padStart(2, "0");
-    rooms.push({
-      id: `hall-${hallNo}`,
-      label: `${hallNo} 厅`,
-      shortLabel: `${hallNo} 厅`,
-      items: slice,
-    });
-  }
-  return rooms;
+  const list = Array.from(map.values());
+  // Keep exhibition order, placing "undated" at the end when mixed with dated months
+  const dated = list.filter((g) => g.key !== "undated");
+  const undated = list.filter((g) => g.key === "undated");
+  return [...dated, ...undated];
 }
 
 function shortAngle(from: number, to: number): number {
@@ -146,9 +127,11 @@ declare global {
 
 /**
  * View 3: 3D Curved Print Gallery (`corridor`), modeled after `web-ms-print-gallery`.
- * First-person strolling along an 18m/12.2m curved architectural ring, smooth click-to-focus,
- * 300ms fly-in narrative detail overlay, multi-ring partitioning for >18 photos, dual themes,
- * and automatic 2D Canvas fallback on WebGL loss/unavailability.
+ * Stage 7 (RHEA-349) Plan A:
+ *   - Defaults to "All Dates" (全部日期) continuous gallery instead of splitting into 20+ chapter rooms.
+ *   - <= 18 photos: stable single-ring layout; > 18 photos: seamless Virtual Sliding Ring with bounded
+ *     WebGL texture LRU cache (max 48 photos + 48 plaques) and matching 2D Canvas fallback.
+ *   - Compact bottom bar showing live strolling date/progress + optional month filter & quick jump.
  */
 export function CorridorGallery({
   gallery,
@@ -185,25 +168,41 @@ export function CorridorGallery({
   const resolveUrlRef = useRef(resolveUrl);
   resolveUrlRef.current = resolveUrl;
 
-  // Multi-ring rooms for large albums (> 18 photos)
-  const rooms = useMemo(() => buildCorridorRooms(gallery.items), [gallery.items]);
-  const [roomIndex, setRoomIndex] = useState(0);
-  const safeRoomIndex = Math.min(roomIndex, Math.max(0, rooms.length - 1));
-  const activeRoom = rooms[safeRoomIndex] ?? rooms[0];
-  const roomItems = activeRoom?.items ?? [];
+  // Month groups across the active gallery items (default: "" = All Dates)
+  const monthGroups = useMemo(() => buildMonthGroups(gallery.items), [gallery.items]);
+  const [selectedMonth, setSelectedMonth] = useState<string>("");
+  const [monthMenuOpen, setMonthMenuOpen] = useState(false);
+
+  // Auto-reset month filter if upstream search/filter removes all photos of the selected month
+  const effectiveMonth = useMemo(() => {
+    if (!selectedMonth) return "";
+    return monthGroups.some((g) => g.key === selectedMonth) ? selectedMonth : "";
+  }, [selectedMonth, monthGroups]);
+
+  useEffect(() => {
+    if (selectedMonth && !effectiveMonth) {
+      setSelectedMonth("");
+    }
+  }, [selectedMonth, effectiveMonth]);
+
+  const activeItems = useMemo(() => {
+    if (!effectiveMonth) return gallery.items;
+    return gallery.items.filter((it) => getPhotoMonthKey(it) === effectiveMonth);
+  }, [gallery.items, effectiveMonth]);
 
   // Structural key so metadata-only edits never recreate the WebGL context or reset camera!
-  const roomStructureKey = useMemo(() => `${activeRoom?.id ?? ""}::${roomItems.map((p) => p.rel).join("\0")}`, [
-    activeRoom?.id,
-    roomItems,
-  ]);
-  const roomItemsRef = useRef(roomItems);
-  roomItemsRef.current = roomItems;
+  const activeStructureKey = useMemo(
+    () => `${effectiveMonth}::${activeItems.map((p) => p.rel).join("\0")}`,
+    [effectiveMonth, activeItems],
+  );
+  const activeItemsRef = useRef(activeItems);
+  activeItemsRef.current = activeItems;
 
   const stageRef = useRef<HTMLDivElement>(null);
   const viewportRef = useRef<HTMLDivElement>(null);
   const pillRef = useRef<HTMLDivElement>(null);
   const detailImgBoxRef = useRef<HTMLDivElement>(null);
+  const monthPickerRef = useRef<HTMLDivElement>(null);
 
   const engineRef = useRef<CorridorEngine | null>(null);
   const [engineKind, setEngineKind] = useState<"webgl" | "fallback2d">("webgl");
@@ -217,6 +216,10 @@ export function CorridorGallery({
   const [focusedPhotoIdx, setFocusedPhotoIdx] = useState<number | null>(null);
   const focusedSlotRef = useRef<CorridorSlot | null>(null);
 
+  // Live strolling cursor index (0..activeItems.length-1), updated only on frame-step changes
+  const [cursorPhotoIdx, setCursorPhotoIdx] = useState(0);
+  const cursorIdxRef = useRef(0);
+
   // Detail narrative overlay state
   const [detailPhotoIdx, setDetailPhotoIdx] = useState<number | null>(null);
   const [detailContentReady, setDetailContentReady] = useState(false);
@@ -228,6 +231,18 @@ export function CorridorGallery({
   useEffect(() => {
     if (!editMode) setInlineEditOpen(false);
   }, [editMode]);
+
+  // Close month popover when clicking outside
+  useEffect(() => {
+    if (!monthMenuOpen) return;
+    const onOutside = (e: PointerEvent) => {
+      const target = e.target as Node | null;
+      if (target && monthPickerRef.current?.contains(target)) return;
+      setMonthMenuOpen(false);
+    };
+    window.addEventListener("pointerdown", onOutside, true);
+    return () => window.removeEventListener("pointerdown", onOutside, true);
+  }, [monthMenuOpen]);
 
   // Camera & motion state (kept in refs for 60fps zero-re-render rAF loop)
   const camRef = useRef<CorridorCamera>({
@@ -246,7 +261,6 @@ export function CorridorGallery({
   useEffect(() => {
     window.__dhCorridorHealth = getGlobalCorridorWebGLHealth;
     return () => {
-      // Keep helper available even right after unmount so tests can inspect 0 active contexts
       window.__dhCorridorHealth = getGlobalCorridorWebGLHealth;
     };
   }, []);
@@ -272,18 +286,32 @@ export function CorridorGallery({
   }, []);
 
   const focusOnSlot = useCallback(
-    (slot: CorridorSlot) => {
+    (slot: CorridorSlot, opts?: { targetTh?: number; teleport?: boolean }) => {
+      const eng = engineRef.current;
       focusedSlotRef.current = slot;
       setFocusedPhotoIdx(slot.photoIndex);
-      engineRef.current?.upgradePhotoToLarge(slot.photoIndex);
+      setMonthMenuOpen(false);
+      eng?.upgradePhotoToLarge(slot.photoIndex);
 
-      const th = shortAngle(camRef.current.th, slot.angle);
+      const th =
+        opts?.targetTh ??
+        (eng?.virtualMode ? slot.virtualAngle : shortAngle(camRef.current.th, slot.angle));
       const isNarrow = (stageRef.current?.clientWidth ?? 1200) < 640;
       const dist = isNarrow ? Math.min(4.9, slot.focusDist * 1.08) : slot.focusDist;
       const targetR =
         slot.wall === "out"
           ? Math.max(R_IN + 1.35, R_OUT - dist)
           : Math.min(R_OUT - 1.35, R_IN + dist);
+
+      if (opts?.teleport) {
+        // Arrive smoothly without multi-lap dizzying spin
+        camRef.current = {
+          ...WALK_POSE,
+          th: th + (reducedRef.current ? 0 : 0.22),
+        };
+        targetThRef.current = th;
+        eng?.syncToCamera(th);
+      }
 
       const to: CorridorCamera = {
         th,
@@ -292,7 +320,7 @@ export function CorridorGallery({
         y: PY - 0.34,
         pitch: 0.02,
       };
-      startGlide(to, 950, "focus");
+      startGlide(to, opts?.teleport ? 650 : 950, "focus");
     },
     [startGlide],
   );
@@ -320,27 +348,59 @@ export function CorridorGallery({
       const eng = engineRef.current;
       if (!eng) return;
       interruptIntroIfActive();
+      setMonthMenuOpen(false);
       if (focusedSlotRef.current) {
-        // When already focused, step directly to the next/prev outer-wall artwork smoothly
-        const n = roomItemsRef.current.length;
+        const n = activeItemsRef.current.length;
         if (n <= 1) return;
         const nextPhotoIdx = (focusedSlotRef.current.photoIndex + dir + n) % n;
-        const candidates = eng.slots.filter((s) => s.photoIndex === nextPhotoIdx);
-        if (candidates.length > 0) {
-          candidates.sort(
-            (a, b) =>
-              Math.abs(shortAngle(camRef.current.th, a.angle) - camRef.current.th) -
-              Math.abs(shortAngle(camRef.current.th, b.angle) - camRef.current.th),
-          );
-          focusOnSlot(candidates[0]);
+        const prepared = eng.findOrPrepareSlotForPhoto(nextPhotoIdx, camRef.current.th);
+        if (prepared) {
+          focusOnSlot(prepared.slot, { targetTh: prepared.targetTh, teleport: prepared.teleport });
           return;
         }
       }
-      const step = eng.stepAngle;
+      const step = eng.photoStepAngle;
       targetThRef.current = (Math.round((targetThRef.current - WALK_D) / step) - dir) * step + WALK_D;
-      if (reducedRef.current) camRef.current.th = targetThRef.current;
+      if (reducedRef.current) {
+        camRef.current.th = targetThRef.current;
+        const nextCursor = eng.syncToCamera(camRef.current.th);
+        if (nextCursor !== cursorIdxRef.current) {
+          cursorIdxRef.current = nextCursor;
+          setCursorPhotoIdx(nextCursor);
+        }
+      }
     },
     [focusOnSlot, interruptIntroIfActive],
+  );
+
+  const jumpToMonthInAllDates = useCallback(
+    (monthKey: string) => {
+      const group = monthGroups.find((g) => g.key === monthKey);
+      const eng = engineRef.current;
+      if (!group || !eng) return;
+      setMonthMenuOpen(false);
+      focusedSlotRef.current = null;
+      setFocusedPhotoIdx(null);
+      hidePill();
+      interruptIntroIfActive();
+
+      const { targetTh, teleport } = eng.computeWalkTargetForPhoto(group.firstIndex, camRef.current.th);
+      if (teleport) {
+        camRef.current = {
+          ...WALK_POSE,
+          th: targetTh + (reducedRef.current ? 0 : 0.26),
+        };
+        targetThRef.current = targetTh;
+        eng.syncToCamera(targetTh);
+        startGlide({ th: targetTh, ...WALK_POSE }, 720, "walk");
+      } else {
+        targetThRef.current = targetTh;
+        startGlide({ th: targetTh, ...WALK_POSE }, 720, "walk");
+      }
+      cursorIdxRef.current = group.firstIndex;
+      setCursorPhotoIdx(group.firstIndex);
+    },
+    [hidePill, interruptIntroIfActive, monthGroups, startGlide],
   );
 
   // Open detail narrative page with 300ms cubic-bezier(.25,.75,.25,1) fly-in
@@ -358,10 +418,11 @@ export function CorridorGallery({
 
   const openDetailForPhoto = useCallback(
     (photoIdx: number, fromRect?: ProjectedRect | null) => {
-      const photo = roomItemsRef.current[photoIdx];
+      const photo = activeItemsRef.current[photoIdx];
       if (!photo) return;
       cleanupFlyer();
       hidePill();
+      setMonthMenuOpen(false);
       engineRef.current?.upgradePhotoToLarge(photoIdx);
       setDetailPhotoIdx(photoIdx);
       setInlineEditOpen(editMode && gallery.can_edit);
@@ -375,7 +436,6 @@ export function CorridorGallery({
       setFlyingActive(true);
       const imgUrl = resolveUrlRef.current(photo.thumb_lg_url || photo.thumb_sm_url);
 
-      // Next frame: measure destination frame rect and launch WAAPI flyer (exact 300ms cubic-bezier(.25,.75,.25,1))
       requestAnimationFrame(() => {
         const stageEl = stageRef.current;
         const destEl = detailImgBoxRef.current;
@@ -428,37 +488,33 @@ export function CorridorGallery({
     setDetailPhotoIdx(null);
     setDetailContentReady(false);
     setInlineEditOpen(false);
-    // Keep camera focused smoothly on the last viewed photo in this ring
     const eng = engineRef.current;
     if (eng && lastIdx !== null) {
-      const candidates = eng.slots.filter((s) => s.photoIndex === lastIdx);
-      if (candidates.length > 0) {
-        candidates.sort(
-          (a, b) =>
-            Math.abs(shortAngle(camRef.current.th, a.angle) - camRef.current.th) -
-            Math.abs(shortAngle(camRef.current.th, b.angle) - camRef.current.th),
-        );
-        focusOnSlot(candidates[0]);
+      const prepared = eng.findOrPrepareSlotForPhoto(lastIdx, camRef.current.th);
+      if (prepared) {
+        focusOnSlot(prepared.slot, { targetTh: prepared.targetTh, teleport: prepared.teleport });
       }
     }
   }, [cleanupFlyer, detailPhotoIdx, focusOnSlot]);
 
-  // Mount & manage engine lifecycle per active ring / fallback mode
+  // Mount & manage engine lifecycle per active item slice / fallback mode
   useEffect(() => {
     const vp = viewportRef.current;
     if (!vp) return;
 
-    // Reset interaction states for the newly mounted ring
     focusedSlotRef.current = null;
     setFocusedPhotoIdx(null);
     setDetailPhotoIdx(null);
     setDetailContentReady(false);
+    setMonthMenuOpen(false);
     setEntered(false);
+    cursorIdxRef.current = 0;
+    setCursorPhotoIdx(0);
     hidePill();
 
     const engine = createCorridorEngine({
       container: vp,
-      photos: roomItemsRef.current,
+      photos: activeItemsRef.current,
       theme: themeRef.current,
       resolveUrl: (raw) => resolveUrlRef.current(raw),
       forceFallback2D,
@@ -489,7 +545,6 @@ export function CorridorGallery({
 
     const enterRaf = requestAnimationFrame(() => setEntered(true));
 
-    // ResizeObserver for crisp viewport sizing
     const ro = new ResizeObserver(() => engine.resize());
     ro.observe(vp);
 
@@ -506,12 +561,10 @@ export function CorridorGallery({
         if (glide) {
           const t = Math.min(1, (now - glide.start) / Math.max(1, glide.dur));
           if (glide.mode === "intro") {
-            // Exact 1400ms exponential ease-out: 1 - 2^(-10t)
             const e = t >= 1 ? 1 : 1 - Math.pow(2, -10 * t);
             cam.th = glide.from.th + (glide.to.th - glide.from.th) * e;
             cam.r = glide.from.r + (glide.to.r - glide.from.r) * e;
           } else {
-            // Exact 950ms focus/walk curves: quartic angle, quadratic yaw, cubic radial/height/pitch
             const eTh = 1 - Math.pow(1 - t, 4);
             const eYaw = 1 - Math.pow(1 - t, 2);
             const ePos = 1 - Math.pow(1 - t, 3);
@@ -527,7 +580,6 @@ export function CorridorGallery({
             glideRef.current = null;
           }
         } else if (!focusedSlotRef.current) {
-          // Exact strolling inertia: exponential smoothing tau = 0.36s (~0.8s coast)
           if (reducedRef.current) {
             cam.th = targetThRef.current;
           } else {
@@ -535,18 +587,29 @@ export function CorridorGallery({
           }
         }
 
-        const floatY = !reducedRef.current && !focusedSlotRef.current && !glideRef.current
-          ? Math.sin(now * 0.001 * 0.85) * 0.018
-          : 0;
+        const floatY =
+          !reducedRef.current && !focusedSlotRef.current && !glideRef.current
+            ? Math.sin(now * 0.001 * 0.85) * 0.018
+            : 0;
         engine.render(camRef.current, now * 0.001, floatY);
+
+        const stats = engine.getStats();
+        const nextCursor = focusedSlotRef.current ? focusedSlotRef.current.photoIndex : stats.cursorIndex;
+        if (nextCursor !== cursorIdxRef.current) {
+          cursorIdxRef.current = nextCursor;
+          setCursorPhotoIdx(nextCursor);
+        }
 
         // Update lightweight DOM telemetry attributes for automated verification without React re-renders
         const stEl = stageRef.current;
         if (stEl) {
           stEl.dataset.corridorCamTh = camRef.current.th.toFixed(4);
           stEl.dataset.corridorCamR = camRef.current.r.toFixed(2);
-          const stats = engine.getStats();
+          stEl.dataset.corridorCursorIndex = String(nextCursor);
           stEl.dataset.webglTexturesActive = String(stats.texturesActive);
+          stEl.dataset.webglPhotoTexturesActive = String(stats.photoTexturesActive);
+          stEl.dataset.webglPlaqueTexturesActive = String(stats.plaqueTexturesActive);
+          stEl.dataset.webglTexturesEvicted = String(stats.texturesEvicted);
         }
       }
 
@@ -562,7 +625,7 @@ export function CorridorGallery({
       engine.dispose();
       if (engineRef.current === engine) engineRef.current = null;
     };
-  }, [roomStructureKey, forceFallback2D, cleanupFlyer, hidePill, startGlide]);
+  }, [activeStructureKey, forceFallback2D, cleanupFlyer, hidePill, startGlide]);
 
   // Live theme sync without losing WebGL context or camera state
   useEffect(() => {
@@ -573,31 +636,28 @@ export function CorridorGallery({
   useEffect(() => {
     const eng = engineRef.current;
     if (!eng) return;
-    roomItems.forEach((p, idx) => {
+    activeItems.forEach((p, idx) => {
       eng.updatePhotoMeta(idx, p);
     });
-  }, [roomItems]);
+  }, [activeItems]);
 
-  // External focus jump (e.g. clicking a hit inside SimilarPanel)
+  // External focus jump (e.g. clicking a hit inside SimilarPanel or Search)
   const lastFocusSeqRef = useRef(0);
   const pendingFocusRelRef = useRef<string | null>(null);
 
-  const jumpToRoomPhoto = useCallback(
-    (idxInRoom: number) => {
+  const jumpToActivePhoto = useCallback(
+    (idxInActive: number) => {
       const eng = engineRef.current;
       if (eng) {
-        const candidates = eng.slots.filter((s) => s.photoIndex === idxInRoom);
-        if (candidates.length > 0) {
-          candidates.sort(
-            (a, b) =>
-              Math.abs(shortAngle(camRef.current.th, a.angle) - camRef.current.th) -
-              Math.abs(shortAngle(camRef.current.th, b.angle) - camRef.current.th),
-          );
-          focusOnSlot(candidates[0]);
+        const prepared = eng.findOrPrepareSlotForPhoto(idxInActive, camRef.current.th);
+        if (prepared) {
+          focusOnSlot(prepared.slot, { targetTh: prepared.targetTh, teleport: prepared.teleport });
         }
-        eng.upgradePhotoToLarge(idxInRoom);
+        eng.upgradePhotoToLarge(idxInActive);
       }
-      setDetailPhotoIdx(idxInRoom);
+      cursorIdxRef.current = idxInActive;
+      setCursorPhotoIdx(idxInActive);
+      setDetailPhotoIdx(idxInActive);
       setDetailContentReady(true);
     },
     [focusOnSlot],
@@ -605,28 +665,30 @@ export function CorridorGallery({
 
   useEffect(() => {
     if (!focusRequest || focusRequest.seq <= lastFocusSeqRef.current) return;
-    const targetRoomIdx = rooms.findIndex((rm) => rm.items.some((it) => it.rel === focusRequest.rel));
-    if (targetRoomIdx < 0) return;
+    const existsInGallery = gallery.items.some((it) => it.rel === focusRequest.rel);
+    if (!existsInGallery) return;
     lastFocusSeqRef.current = focusRequest.seq;
-    if (targetRoomIdx !== safeRoomIndex) {
-      pendingFocusRelRef.current = focusRequest.rel;
-      setRoomIndex(targetRoomIdx);
+
+    const idxInActive = activeItems.findIndex((it) => it.rel === focusRequest.rel);
+    if (idxInActive >= 0) {
+      jumpToActivePhoto(idxInActive);
     } else {
-      const idxInRoom = roomItems.findIndex((it) => it.rel === focusRequest.rel);
-      if (idxInRoom >= 0) jumpToRoomPhoto(idxInRoom);
+      // Auto-switch back to All Dates when current month filter excludes target photo
+      pendingFocusRelRef.current = focusRequest.rel;
+      setSelectedMonth("");
     }
-  }, [focusRequest, rooms, safeRoomIndex, roomItems, jumpToRoomPhoto]);
+  }, [focusRequest, gallery.items, activeItems, jumpToActivePhoto]);
 
   useEffect(() => {
     const pending = pendingFocusRelRef.current;
     if (!pending) return;
-    const idxInRoom = roomItems.findIndex((it) => it.rel === pending);
-    if (idxInRoom >= 0) {
+    const idxInActive = activeItems.findIndex((it) => it.rel === pending);
+    if (idxInActive >= 0) {
       pendingFocusRelRef.current = null;
-      const id = requestAnimationFrame(() => jumpToRoomPhoto(idxInRoom));
+      const id = requestAnimationFrame(() => jumpToActivePhoto(idxInActive));
       return () => cancelAnimationFrame(id);
     }
-  }, [roomStructureKey, roomItems, jumpToRoomPhoto]);
+  }, [activeStructureKey, activeItems, jumpToActivePhoto]);
 
   // Pointer & wheel interaction handlers on the 3D viewport
   useEffect(() => {
@@ -636,6 +698,7 @@ export function CorridorGallery({
     const onWheel = (e: WheelEvent) => {
       if (detailOpenRef.current) return;
       e.preventDefault();
+      setMonthMenuOpen(false);
       interruptIntroIfActive();
       if (focusedSlotRef.current) stepBack();
       const raw = Math.abs(e.deltaX) > Math.abs(e.deltaY) ? e.deltaX : e.deltaY;
@@ -667,6 +730,7 @@ export function CorridorGallery({
         if (!drag.moved && Math.hypot(dx, dy) > 6) {
           drag.moved = true;
           setDragging(true);
+          setMonthMenuOpen(false);
           interruptIntroIfActive();
           if (focusedSlotRef.current) {
             stepBack();
@@ -746,7 +810,7 @@ export function CorridorGallery({
     };
   }, [focusOnSlot, hidePill, interruptIntroIfActive, openDetailForPhoto, stepBack]);
 
-  // Keyboard navigation for both corridor and detail overlay
+  // Keyboard navigation for corridor, month menu, and detail overlay
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.defaultPrevented) return;
@@ -765,7 +829,7 @@ export function CorridorGallery({
           closeDetailToCorridor();
         } else if (e.key === "ArrowLeft") {
           e.preventDefault();
-          const n = roomItemsRef.current.length;
+          const n = activeItemsRef.current.length;
           if (n > 1) {
             const next = (detailPhotoIdx - 1 + n) % n;
             engineRef.current?.upgradePhotoToLarge(next);
@@ -773,7 +837,7 @@ export function CorridorGallery({
           }
         } else if (e.key === "ArrowRight") {
           e.preventDefault();
-          const n = roomItemsRef.current.length;
+          const n = activeItemsRef.current.length;
           if (n > 1) {
             const next = (detailPhotoIdx + 1) % n;
             engineRef.current?.upgradePhotoToLarge(next);
@@ -784,6 +848,11 @@ export function CorridorGallery({
       }
 
       if (e.key === "Escape") {
+        if (monthMenuOpen) {
+          e.preventDefault();
+          setMonthMenuOpen(false);
+          return;
+        }
         if (focusedSlotRef.current) {
           e.preventDefault();
           stepBack();
@@ -804,22 +873,40 @@ export function CorridorGallery({
 
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [closeDetailToCorridor, detailPhotoIdx, openDetailForPhoto, stepBack, stepSlot]);
+  }, [closeDetailToCorridor, detailPhotoIdx, monthMenuOpen, openDetailForPhoto, stepBack, stepSlot]);
 
-  const focusedPhoto = focusedPhotoIdx !== null ? roomItems[focusedPhotoIdx] ?? null : null;
-  const detailPhoto = detailPhotoIdx !== null ? roomItems[detailPhotoIdx] ?? null : null;
+  const focusedPhoto = focusedPhotoIdx !== null ? activeItems[focusedPhotoIdx] ?? null : null;
+  const detailPhoto = detailPhotoIdx !== null ? activeItems[detailPhotoIdx] ?? null : null;
   const detailLgSrc = detailPhoto ? resolveUrl(detailPhoto.thumb_lg_url || detailPhoto.thumb_sm_url) : "";
   const detailOrigSrc = detailPhoto?.original_url ? resolveUrl(detailPhoto.original_url) : null;
   const detailExif = detailPhoto && gallery.show_exif ? formatExifTokens(detailPhoto.exif) : [];
   const detailDate = detailPhoto ? formatTakenDate(detailPhoto.taken_at ?? detailPhoto.modified_unix) : "";
+
+  const safeCursorIdx = Math.min(cursorPhotoIdx, Math.max(0, activeItems.length - 1));
+  const cursorPhoto = activeItems[safeCursorIdx] ?? null;
+  const cursorMonthKey = cursorPhoto ? getPhotoMonthKey(cursorPhoto) : "";
+  const cursorMonthLabel = cursorMonthKey ? formatMonthLabel(cursorMonthKey) : "";
+  const activeMonthGroup = effectiveMonth ? monthGroups.find((g) => g.key === effectiveMonth) ?? null : null;
+  const progressPct = activeItems.length > 0 ? ((safeCursorIdx + 1) / activeItems.length) * 100 : 0;
+
+  const statusLine = effectiveMonth
+    ? `仅看 ${activeMonthGroup?.shortLabel ?? effectiveMonth} · 第 ${safeCursorIdx + 1} / ${activeItems.length} 帧`
+    : cursorMonthLabel
+      ? `全部日期 · ${cursorMonthLabel} · 第 ${safeCursorIdx + 1} / ${activeItems.length} 帧`
+      : `全部日期 · 第 ${safeCursorIdx + 1} / ${activeItems.length} 帧`;
 
   return (
     <div
       ref={stageRef}
       data-corridor-stage
       data-corridor-engine={engineKind}
-      data-corridor-room-index={safeRoomIndex}
-      data-corridor-room-count={rooms.length}
+      data-corridor-virtual={activeItems.length > SINGLE_RING_MAX ? "true" : "false"}
+      data-corridor-scope={effectiveMonth || "all"}
+      data-corridor-month={effectiveMonth}
+      data-corridor-month-count={monthGroups.length}
+      data-corridor-total-photos={activeItems.length}
+      data-corridor-cursor-index={safeCursorIdx}
+      data-corridor-cursor-month={cursorMonthKey}
       data-corridor-focused-rel={focusedPhoto?.rel ?? ""}
       data-corridor-detail-open={detailPhoto ? "true" : "false"}
       className="dh-cor-stage"
@@ -837,43 +924,12 @@ export function CorridorGallery({
         <div className="dh-cor-veil" data-gone={entered ? "true" : "false"} aria-hidden="true" />
       </div>
 
-      {/* Multi-ring Exhibition Hall Switcher (>18 photos) */}
-      {rooms.length > 1 && detailPhoto === null && (
-        <div className="pointer-events-none fixed inset-x-0 top-[68px] z-30 flex justify-center px-3">
-          <div
-            role="tablist"
-            aria-label="展厅分区切换"
-            data-corridor-room-switcher
-            className="dh-cor-hud-glass pointer-events-auto flex max-w-full items-center gap-1 overflow-x-auto rounded-full px-1.5 py-1"
-          >
-            {rooms.map((rm, idx) => {
-              const active = idx === safeRoomIndex;
-              return (
-                <button
-                  key={rm.id}
-                  type="button"
-                  role="tab"
-                  aria-selected={active}
-                  data-corridor-room-tab={idx}
-                  data-active={active ? "true" : "false"}
-                  onClick={() => setRoomIndex(idx)}
-                  className="dh-cor-room-pill shrink-0 rounded-full px-3 py-1 text-xs font-medium whitespace-nowrap transition"
-                >
-                  <span>{rm.shortLabel}</span>
-                  <span className="dh-gal-mono ml-1.5 text-[10.5px] opacity-65">{rm.items.length}</span>
-                </button>
-              );
-            })}
-          </div>
-        </div>
-      )}
-
       {/* Graceful WebGL Fallback Notice Banner */}
       {fallbackReason && !fallbackDismissed && (
         <div
           role="status"
           data-corridor-fallback-banner
-          className="fixed inset-x-3 bottom-24 z-35 mx-auto flex max-w-xl flex-wrap items-center justify-between gap-2.5 rounded-2xl border px-4 py-2.5 text-xs shadow-lg sm:bottom-6"
+          className="fixed inset-x-3 top-[68px] z-35 mx-auto flex max-w-xl flex-wrap items-center justify-between gap-2.5 rounded-2xl border px-4 py-2.5 text-xs shadow-lg"
           style={{
             background: "var(--gal-glass-strong)",
             borderColor: "var(--gal-border-strong)",
@@ -944,102 +1000,271 @@ export function CorridorGallery({
           </button>
         </div>
 
-        {/* Bottom-Right Subtle Guide Hint */}
-        <div className="dh-cor-hint hidden sm:block" aria-live="polite">
-          {focusedPhoto ? (
-            <>
+        {/* Bottom HUD: Focused Nameplate OR Strolling Progress + Optional Month Filter Dock */}
+        {focusedPhoto ? (
+          <>
+            <div className="dh-cor-hint hidden lg:block" aria-live="polite">
               <div>再次点击作品或按 Enter 进入详情</div>
               <div className="opacity-70">Esc 或点击空白处退回环廊</div>
-            </>
-          ) : (
-            <>
-              <div>滚轮、拖拽或方向键沿曲墙漫步</div>
-              <div className="opacity-70">点击任意画作自动拉近聚焦</div>
-            </>
-          )}
-        </div>
+            </div>
 
-        {/* Bottom-Left Exhibition Title (when strolling) OR Centered Focused Nameplate (when focused) */}
-        {focusedPhoto ? (
-          <div
-            data-corridor-nameplate
-            className="dh-cor-nameplate pointer-events-auto"
-            onPointerDown={(e) => e.stopPropagation()}
-          >
-            <div className="min-w-0 flex-1">
-              <div className="flex flex-wrap items-center gap-1.5 text-[11px]" style={{ color: "var(--cor-ink-60)" }}>
-                <span className="dh-gal-mono">
-                  {String((focusedPhotoIdx ?? 0) + 1).padStart(2, "0")} / {String(roomItems.length).padStart(2, "0")}
-                </span>
-                {focusedPhoto.location_label && (
-                  <span className="inline-flex items-center gap-0.5 truncate">
-                    · <MapPin className="size-3 shrink-0" />
-                    {focusedPhoto.location_label}
+            <div
+              data-corridor-nameplate
+              className="dh-cor-nameplate pointer-events-auto"
+              onPointerDown={(e) => e.stopPropagation()}
+            >
+              <div className="min-w-0 flex-1">
+                <div className="flex flex-wrap items-center gap-1.5 text-[11px]" style={{ color: "var(--cor-ink-60)" }}>
+                  <span className="dh-gal-mono">
+                    {effectiveMonth ? `仅看 ${activeMonthGroup?.shortLabel ?? effectiveMonth}` : "全部日期"} ·{" "}
+                    {String((focusedPhotoIdx ?? 0) + 1).padStart(2, "0")} / {String(activeItems.length).padStart(2, "0")}
                   </span>
-                )}
-                {focusedPhoto.featured && (
-                  <span
-                    className="inline-flex items-center gap-0.5 rounded-full px-1.5 py-0.5 text-[10px] font-medium"
-                    style={{ background: "var(--gal-accent-soft)", color: "var(--gal-accent)" }}
+                  {focusedPhoto.location_label && (
+                    <span className="inline-flex items-center gap-0.5 truncate">
+                      · <MapPin className="size-3 shrink-0" />
+                      {focusedPhoto.location_label}
+                    </span>
+                  )}
+                  {focusedPhoto.featured && (
+                    <span
+                      className="inline-flex items-center gap-0.5 rounded-full px-1.5 py-0.5 text-[10px] font-medium"
+                      style={{ background: "var(--gal-accent-soft)", color: "var(--gal-accent)" }}
+                    >
+                      <Star className="size-2.5" fill="currentColor" /> 精选
+                    </span>
+                  )}
+                </div>
+                <h2 className="dh-gal-serif mt-0.5 truncate text-[17px] font-semibold tracking-tight sm:text-[19px]">
+                  {photoDisplayTitle(focusedPhoto)}
+                </h2>
+                {focusedPhoto.caption && (
+                  <p
+                    className="mt-0.5 line-clamp-2 text-[12.5px] leading-snug"
+                    style={{ color: "var(--cor-ink-60)" }}
                   >
-                    <Star className="size-2.5" fill="currentColor" /> 精选
-                  </span>
+                    {focusedPhoto.caption}
+                  </p>
                 )}
               </div>
-              <h2 className="dh-gal-serif mt-0.5 truncate text-[17px] font-semibold tracking-tight sm:text-[19px]">
-                {photoDisplayTitle(focusedPhoto)}
-              </h2>
-              {focusedPhoto.caption && (
-                <p
-                  className="mt-0.5 line-clamp-2 text-[12.5px] leading-snug"
-                  style={{ color: "var(--cor-ink-60)" }}
+
+              <div className="flex shrink-0 items-center gap-1.5">
+                <button
+                  type="button"
+                  data-corridor-step-back
+                  onClick={stepBack}
+                  className="inline-flex h-8 items-center rounded-full border px-3 text-xs font-medium transition hover:opacity-80"
+                  style={{ borderColor: "var(--cor-ink-25)", color: "var(--cor-ink)" }}
                 >
-                  {focusedPhoto.caption}
-                </p>
+                  退回
+                </button>
+                <button
+                  type="button"
+                  data-corridor-enter-detail
+                  onClick={() => {
+                    const sl = focusedSlotRef.current;
+                    if (sl && engineRef.current) {
+                      openDetailForPhoto(sl.photoIndex, engineRef.current.projectRect(sl));
+                    } else if (focusedPhotoIdx !== null) {
+                      openDetailForPhoto(focusedPhotoIdx, null);
+                    }
+                  }}
+                  className="inline-flex h-8 items-center gap-1 rounded-full px-3.5 text-xs font-medium transition hover:opacity-90"
+                  style={{ background: "var(--cor-ink)", color: "var(--cor-wall)" }}
+                >
+                  <span>查看详情</span>
+                  <ChevronRight className="size-3.5" />
+                </button>
+              </div>
+            </div>
+          </>
+        ) : (
+          <div className="dh-cor-bottom-bar">
+            {/* Bottom-Left: Live Strolling Date/Frame Status + Exhibition Title */}
+            <div className="dh-cor-caption" data-entered={entered ? "true" : "false"}>
+              <span className="dh-cor-mask">
+                <span
+                  data-corridor-status
+                  className="dh-gal-mono inline-flex items-center gap-1.5 text-[11px] tracking-[0.04em]"
+                  style={{ color: "var(--cor-ink-80)" }}
+                >
+                  {statusLine}
+                </span>
+              </span>
+              {activeItems.length > 1 && (
+                <div className="dh-cor-progress-track" aria-hidden="true">
+                  <div className="dh-cor-progress-fill" style={{ width: `${Math.max(2, Math.min(100, progressPct))}%` }} />
+                </div>
               )}
+              <span className="dh-cor-mask">
+                <h1 className="dh-gal-serif mt-0.5 truncate text-[20px] leading-tight font-semibold tracking-tight sm:text-[30px]">
+                  {gallery.title}
+                </h1>
+              </span>
             </div>
 
-            <div className="flex shrink-0 items-center gap-1.5">
-              <button
-                type="button"
-                data-corridor-step-back
-                onClick={stepBack}
-                className="inline-flex h-8 items-center rounded-full border px-3 text-xs font-medium transition hover:opacity-80"
-                style={{ borderColor: "var(--cor-ink-25)", color: "var(--cor-ink)" }}
-              >
-                退回
-              </button>
-              <button
-                type="button"
-                data-corridor-enter-detail
-                onClick={() => {
-                  const sl = focusedSlotRef.current;
-                  if (sl && engineRef.current) {
-                    openDetailForPhoto(sl.photoIndex, engineRef.current.projectRect(sl));
-                  } else if (focusedPhotoIdx !== null) {
-                    openDetailForPhoto(focusedPhotoIdx, null);
-                  }
-                }}
-                className="inline-flex h-8 items-center gap-1 rounded-full px-3.5 text-xs font-medium transition hover:opacity-90"
-                style={{ background: "var(--cor-ink)", color: "var(--cor-wall)" }}
-              >
-                <span>查看详情</span>
-                <ChevronRight className="size-3.5" />
-              </button>
+            {/* Bottom-Right: Optional Month Filter / Quick Jump Dock + Subtle Desktop Hint */}
+            <div className="dh-cor-bottom-right">
+              {monthGroups.length >= 2 && (
+                <div
+                  ref={monthPickerRef}
+                  data-corridor-month-picker
+                  className="pointer-events-auto relative flex items-center gap-1.5"
+                  onPointerDown={(e) => e.stopPropagation()}
+                >
+                  {effectiveMonth && (
+                    <button
+                      type="button"
+                      data-corridor-month-reset
+                      onClick={() => {
+                        setSelectedMonth("");
+                        setMonthMenuOpen(false);
+                      }}
+                      title="切回全部日期连续环廊"
+                      className="dh-cor-hud-glass inline-flex h-9 shrink-0 items-center gap-1 rounded-full px-3 text-xs font-medium transition hover:opacity-85"
+                      style={{ color: "var(--cor-ink)" }}
+                    >
+                      <RotateCcw className="size-3" />
+                      <span>全部日期</span>
+                    </button>
+                  )}
+
+                  <button
+                    type="button"
+                    data-corridor-month-trigger
+                    aria-expanded={monthMenuOpen}
+                    aria-haspopup="menu"
+                    data-filtered={effectiveMonth ? "true" : "false"}
+                    onClick={() => setMonthMenuOpen((v) => !v)}
+                    className="dh-cor-month-trigger dh-cor-hud-glass inline-flex h-9 max-w-[200px] items-center gap-1.5 rounded-full px-3 text-xs font-medium transition sm:max-w-[240px]"
+                  >
+                    <Calendar className="size-3.5 shrink-0" />
+                    <span className="truncate">
+                      {effectiveMonth ? `仅看 ${activeMonthGroup?.shortLabel ?? effectiveMonth}` : "全部日期"}
+                    </span>
+                    <span className="dh-gal-mono text-[10.5px] opacity-65">
+                      {effectiveMonth ? activeItems.length : gallery.items.length}
+                    </span>
+                    <ChevronDown
+                      className="size-3.5 shrink-0 opacity-70 transition-transform duration-200"
+                      style={{ transform: monthMenuOpen ? "rotate(180deg)" : "rotate(0deg)" }}
+                    />
+                  </button>
+
+                  {monthMenuOpen && (
+                    <div
+                      role="menu"
+                      aria-label="按月筛选或定位环廊"
+                      data-corridor-month-menu
+                      className="dh-cor-month-menu dh-cor-hud-glass"
+                    >
+                      <div
+                        className="flex items-center justify-between border-b px-3.5 py-2.5 text-[11px]"
+                        style={{ borderColor: "var(--cor-ink-15)", color: "var(--cor-ink-60)" }}
+                      >
+                        <span className="font-medium">时间漫游与筛选</span>
+                        <span className="dh-gal-mono">
+                          {monthGroups.length} 月 · {gallery.items.length} 帧
+                        </span>
+                      </div>
+
+                      <div className="max-h-[min(46dvh,320px)] overflow-y-auto p-1.5">
+                        {/* All Dates Option */}
+                        <button
+                          type="button"
+                          role="menuitemradio"
+                          aria-checked={!effectiveMonth}
+                          data-corridor-month-option=""
+                          data-active={!effectiveMonth ? "true" : "false"}
+                          onClick={() => {
+                            setSelectedMonth("");
+                            setMonthMenuOpen(false);
+                          }}
+                          className="dh-cor-month-row flex w-full items-center justify-between gap-2 rounded-xl px-2.5 py-2 text-left text-xs transition"
+                        >
+                          <span className="flex min-w-0 items-center gap-2">
+                            <Check
+                              className="size-3.5 shrink-0"
+                              style={{ opacity: !effectiveMonth ? 1 : 0 }}
+                            />
+                            <span className="truncate font-medium">全部日期（连续环廊）</span>
+                          </span>
+                          <span className="dh-gal-mono shrink-0 text-[11px] opacity-65">
+                            {gallery.items.length} 帧
+                          </span>
+                        </button>
+
+                        <div className="my-1 border-t" style={{ borderColor: "var(--cor-ink-15)" }} />
+
+                        {/* Per-Month Filter + Quick Jump */}
+                        {monthGroups.map((m) => {
+                          const isSelected = effectiveMonth === m.key;
+                          const isCurrentInAll = !effectiveMonth && cursorMonthKey === m.key;
+                          return (
+                            <div
+                              key={m.key}
+                              className="flex items-center gap-1"
+                            >
+                              <button
+                                type="button"
+                                role="menuitemradio"
+                                aria-checked={isSelected}
+                                data-corridor-month-option={m.key}
+                                data-active={isSelected ? "true" : "false"}
+                                onClick={() => {
+                                  setSelectedMonth(m.key);
+                                  setMonthMenuOpen(false);
+                                }}
+                                className="dh-cor-month-row flex min-w-0 flex-1 items-center justify-between gap-2 rounded-xl px-2.5 py-2 text-left text-xs transition"
+                              >
+                                <span className="flex min-w-0 items-center gap-2">
+                                  <Check
+                                    className="size-3.5 shrink-0"
+                                    style={{ opacity: isSelected ? 1 : 0 }}
+                                  />
+                                  <span className="truncate font-medium">{m.label}</span>
+                                  {isCurrentInAll && (
+                                    <span
+                                      className="rounded-full px-1.5 py-0.2 text-[9.5px] font-medium"
+                                      style={{
+                                        background: "var(--gal-accent-soft)",
+                                        color: "var(--gal-accent)",
+                                      }}
+                                    >
+                                      当前
+                                    </span>
+                                  )}
+                                </span>
+                                <span className="dh-gal-mono shrink-0 text-[11px] opacity-65">
+                                  {m.count} 帧
+                                </span>
+                              </button>
+
+                              {!effectiveMonth && (
+                                <button
+                                  type="button"
+                                  data-corridor-month-jump={m.key}
+                                  title={`在全部日期环廊中定位至 ${m.label}`}
+                                  onClick={() => jumpToMonthInAllDates(m.key)}
+                                  className="dh-cor-month-jump inline-flex h-7 shrink-0 items-center gap-1 rounded-lg border px-2 text-[11px] font-medium transition"
+                                >
+                                  <Compass className="size-3" />
+                                  <span>定位</span>
+                                </button>
+                              )}
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )}
+
+              <div className="dh-cor-hint-inline hidden lg:block" aria-live="polite">
+                <div>滚轮、拖拽或方向键沿曲墙漫步</div>
+                <div className="opacity-70">点击任意画作自动拉近聚焦</div>
+              </div>
             </div>
-          </div>
-        ) : (
-          <div className="dh-cor-caption" data-entered={entered ? "true" : "false"}>
-            <span className="dh-cor-mask">
-              <span className="dh-gal-mono text-[10.5px] tracking-[0.14em] uppercase" style={{ color: "var(--cor-ink-60)" }}>
-                3D CURVED GALLERY · {activeRoom?.label} · {roomItems.length} 帧
-              </span>
-            </span>
-            <span className="dh-cor-mask">
-              <h1 className="dh-gal-serif mt-0.5 text-[24px] leading-tight font-semibold tracking-tight sm:text-[34px]">
-                {gallery.title}
-              </h1>
-            </span>
           </div>
         )}
       </div>
@@ -1100,9 +1325,9 @@ export function CorridorGallery({
                     type="button"
                     data-corridor-detail-prev
                     aria-label="上一幅"
-                    disabled={roomItems.length <= 1}
+                    disabled={activeItems.length <= 1}
                     onClick={() => {
-                      const next = (detailPhotoIdx - 1 + roomItems.length) % roomItems.length;
+                      const next = (detailPhotoIdx - 1 + activeItems.length) % activeItems.length;
                       engineRef.current?.upgradePhotoToLarge(next);
                       setDetailPhotoIdx(next);
                     }}
@@ -1111,16 +1336,20 @@ export function CorridorGallery({
                   >
                     <ChevronLeft className="size-4" />
                   </button>
-                  <span className="dh-gal-mono px-1.5 text-[11.5px]" style={{ color: "var(--cor-ink-60)" }}>
-                    {String(detailPhotoIdx + 1).padStart(2, "0")} / {String(roomItems.length).padStart(2, "0")}
+                  <span
+                    data-corridor-detail-counter
+                    className="dh-gal-mono px-1.5 text-[11.5px]"
+                    style={{ color: "var(--cor-ink-60)" }}
+                  >
+                    {String(detailPhotoIdx + 1).padStart(2, "0")} / {String(activeItems.length).padStart(2, "0")}
                   </span>
                   <button
                     type="button"
                     data-corridor-detail-next
                     aria-label="下一幅"
-                    disabled={roomItems.length <= 1}
+                    disabled={activeItems.length <= 1}
                     onClick={() => {
-                      const next = (detailPhotoIdx + 1) % roomItems.length;
+                      const next = (detailPhotoIdx + 1) % activeItems.length;
                       engineRef.current?.upgradePhotoToLarge(next);
                       setDetailPhotoIdx(next);
                     }}
