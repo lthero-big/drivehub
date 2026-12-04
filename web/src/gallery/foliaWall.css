@@ -99,6 +99,27 @@ body.dh-folia-wall-active [contenteditable="true"],
   cursor: grabbing;
 }
 
+/* Mute resting card hit-testing, hover zoom & shadow repaint while dragging */
+.fw-vp.fw-dragging .fw-cards,
+.fw-vp.fw-dragging .fw-card {
+  pointer-events: none !important;
+}
+
+.fw-vp.fw-dragging .fw-card:hover {
+  border-color: color-mix(in srgb, var(--fw-fg) 11%, transparent);
+  box-shadow: 0 4px 18px color-mix(in srgb, #000 10%, transparent);
+  z-index: auto;
+}
+
+.fw-vp.fw-dragging .fw-card:hover .fw-poster,
+.fw-vp.fw-dragging .fw-date-card:hover .fw-poster {
+  transform: none;
+}
+
+.fw-vp.fw-dragging .fw-card:hover .fw-cap {
+  opacity: 0;
+}
+
 .fw-vp:focus-visible {
   box-shadow: inset 0 0 0 2px var(--fw-accent);
 }
@@ -258,7 +279,7 @@ body.dh-folia-wall-active [contenteditable="true"],
   background: color-mix(in srgb, var(--fw-card) 82%, transparent);
 }
 
-/* Virtualized Bravais wall card */
+/* Virtualized Bravais wall card — NO resting will-change so 40+ cards composite into twin world layers */
 .fw-card {
   position: absolute;
   top: 0;
@@ -275,8 +296,14 @@ body.dh-folia-wall-active [contenteditable="true"],
   pointer-events: auto;
   display: flex;
   flex-direction: column;
-  will-change: transform, width, height;
   contain: layout style;
+}
+
+/* Promote individual GPU layers ONLY during active FLIP, spring motion, or expanded showcase */
+.fw-card.fw-flipping,
+.fw-card.fw-springing,
+.fw-card.fw-expanded {
+  will-change: transform, width, height;
 }
 
 .fw-card:hover {
@@ -285,19 +312,20 @@ body.dh-folia-wall-active [contenteditable="true"],
   z-index: 2;
 }
 
-.fw-card.fw-kb-focus {
+.fw-card.fw-kb-focus:not(.fw-expanded) {
   outline: 2px solid var(--fw-accent);
   outline-offset: 2px;
   z-index: 3;
 }
 
 .fw-card.fw-expanded {
-  z-index: 12;
+  z-index: 30;
   cursor: default;
-  border-color: color-mix(in srgb, var(--fw-accent) 48%, var(--fw-line-strong));
+  border-color: color-mix(in srgb, var(--fw-fg) 22%, var(--fw-line-strong));
   box-shadow:
-    0 24px 64px color-mix(in srgb, #000 32%, transparent),
-    0 0 0 1px color-mix(in srgb, var(--fw-accent) 26%, transparent);
+    0 28px 76px -12px color-mix(in srgb, #000 38%, transparent),
+    0 12px 28px -10px color-mix(in srgb, #000 20%, transparent),
+    0 0 0 1px color-mix(in srgb, var(--fw-fg) 10%, transparent);
 }
 
 /* Resting visual stage */
@@ -325,7 +353,12 @@ body.dh-folia-wall-active [contenteditable="true"],
   display: block;
   z-index: 1;
   pointer-events: none;
-  transition: transform 340ms cubic-bezier(0.2, 0.8, 0.2, 1);
+  opacity: 0;
+  transition: opacity 220ms ease, transform 340ms cubic-bezier(0.2, 0.8, 0.2, 1);
+}
+
+.fw-poster.fw-poster-loaded {
+  opacity: 1;
 }
 
 .fw-card:not(.fw-expanded):hover .fw-poster {
@@ -351,12 +384,11 @@ body.dh-folia-wall-active [contenteditable="true"],
   width: 22px;
   height: 22px;
   border-radius: 999px;
-  background: rgba(14, 13, 12, 0.62);
+  background: rgba(16, 14, 12, 0.82);
+  border: 1px solid rgba(255, 255, 255, 0.14);
   color: #f6c85f;
   font-size: 12px;
   line-height: 1;
-  backdrop-filter: blur(6px);
-  -webkit-backdrop-filter: blur(6px);
 }
 
 .fw-badge-hidden {
@@ -431,17 +463,37 @@ body.dh-folia-wall-active [contenteditable="true"],
   display: flex;
 }
 
-/* Compact top action bar inside expanded 6x6 card */
+/* Compact top action bar inside adaptive expanded card */
 .fw-bar {
   display: flex;
   flex: none;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  min-height: 44px;
-  padding: 6px 10px;
+  height: 42px;
+  min-height: 42px;
+  padding: 5px 10px;
   background: var(--fw-card);
   border-bottom: 1px solid var(--fw-line);
+  box-sizing: border-box;
+}
+
+.fw-bar.fw-bar-compact {
+  gap: 5px;
+  padding: 5px 8px;
+}
+
+.fw-bar.fw-bar-compact .fw-bdate,
+.fw-bar.fw-bar-compact .fw-bloc {
+  display: none;
+}
+
+.fw-bar.fw-bar-compact .fw-act-label {
+  display: none;
+}
+
+.fw-bar.fw-bar-compact .fw-act {
+  padding: 0 6px;
 }
 
 .fw-bar-meta {
@@ -546,19 +598,27 @@ body.dh-folia-wall-active [contenteditable="true"],
   color: var(--fw-accent);
 }
 
-/* Expanded 6x6 stage body: crisp image showcase + scrollable narrative / edit sheet */
+/* Adaptive expanded stage body: zero side whitespace on portrait/landscape/square */
 .fw-exp-body {
   display: flex;
   flex-direction: column;
   flex: 1;
   min-height: 0;
+  min-width: 0;
   overflow: hidden;
+  background: var(--fw-card);
+}
+
+.fw-exp-body.fw-exp-split {
+  flex-direction: row;
+  align-items: stretch;
 }
 
 .fw-exp-media {
   position: relative;
-  flex: 1 1 56%;
-  min-height: 120px;
+  flex: 1 1 auto;
+  min-height: 0;
+  min-width: 0;
   display: flex;
   align-items: center;
   justify-content: center;
@@ -566,35 +626,52 @@ body.dh-folia-wall-active [contenteditable="true"],
   overflow: hidden;
 }
 
-.fw-exp-body.fw-exp-editing .fw-exp-media {
-  flex: 0 0 24%;
-  min-height: 76px;
+.fw-exp-body.fw-exp-split > .fw-exp-media {
+  flex: 0 0 auto;
+}
+
+.fw-exp-body.fw-exp-pure > .fw-exp-media {
+  flex: 1 1 100%;
+}
+
+.fw-exp-frame-click {
+  cursor: zoom-in;
 }
 
 .fw-exp-img {
   width: 100%;
   height: 100%;
-  object-fit: contain;
+  object-fit: cover;
   display: block;
   cursor: zoom-in;
 }
 
 .fw-exp-narrative {
-  flex: 0 1 auto;
-  max-height: 44%;
+  flex: 0 0 auto;
   overflow-y: auto;
-  padding: 10px 13px 12px;
+  padding: 10px 14px 12px;
   border-top: 1px solid var(--fw-line);
   background: var(--fw-card);
   display: flex;
   flex-direction: column;
   gap: 7px;
   cursor: auto;
+  box-sizing: border-box;
 }
 
-.fw-exp-body.fw-exp-editing .fw-exp-narrative {
-  flex: 1 1 70%;
-  max-height: none;
+.fw-exp-body.fw-exp-split > .fw-exp-narrative {
+  flex: 1 1 auto;
+  min-width: 0;
+  border-top: 0;
+  border-left: 1px solid var(--fw-line);
+  padding: 14px 15px 16px;
+  gap: 10px;
+}
+
+.fw-exp-body.fw-exp-stacked > .fw-exp-narrative {
+  max-height: 112px;
+  padding: 9px 14px 10px;
+  gap: 6px;
 }
 
 .fw-exp-meta-row {
@@ -678,19 +755,17 @@ body.dh-folia-wall-active [contenteditable="true"],
   border-radius: 999px;
   font: 700 11px/1 var(--fw-font);
   letter-spacing: 0.03em;
-  backdrop-filter: blur(8px);
-  -webkit-backdrop-filter: blur(8px);
 }
 
 .fw-date-issue {
-  background: rgba(14, 13, 12, 0.72);
+  background: rgba(14, 13, 12, 0.86);
   color: #fff;
   border: 1px solid rgba(255, 255, 255, 0.16);
 }
 
 .fw-date-count {
-  background: rgba(14, 13, 12, 0.54);
-  color: rgba(255, 255, 255, 0.92);
+  background: rgba(14, 13, 12, 0.74);
+  color: rgba(255, 255, 255, 0.94);
   border: 1px solid rgba(255, 255, 255, 0.14);
   font-family: var(--fw-mono);
 }
@@ -809,6 +884,11 @@ body.dh-folia-wall-active [contenteditable="true"],
   z-index: 10;
   transform-origin: 0 0;
   pointer-events: none;
+}
+
+/* Let large adaptive expanded cards float cleanly above the middle seam pillar without occluding actions or EXIF */
+.fw-root.fw-has-expanded .fw-seam-track {
+  z-index: 1;
 }
 
 .fw-seam {
@@ -1222,8 +1302,8 @@ body.dh-folia-wall-active [contenteditable="true"],
   border: 1px solid var(--fw-line-strong);
   border-radius: 999px;
   background: var(--fw-glass);
-  backdrop-filter: blur(16px) saturate(140%);
-  -webkit-backdrop-filter: blur(16px) saturate(140%);
+  backdrop-filter: blur(10px);
+  -webkit-backdrop-filter: blur(10px);
   box-shadow: var(--gal-card-shadow);
 }
 
@@ -1386,8 +1466,8 @@ body.dh-folia-wall-active [contenteditable="true"],
   border: 1px solid var(--fw-line-strong);
   border-radius: 999px;
   background: var(--fw-glass);
-  backdrop-filter: blur(18px) saturate(140%);
-  -webkit-backdrop-filter: blur(18px) saturate(140%);
+  backdrop-filter: blur(10px);
+  -webkit-backdrop-filter: blur(10px);
   box-shadow: var(--gal-card-shadow);
   overflow-x: auto;
   scrollbar-width: none;

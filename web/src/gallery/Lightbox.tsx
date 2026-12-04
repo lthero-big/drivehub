@@ -1,5 +1,15 @@
-import { useEffect, useState } from "react";
-import { ChevronLeft, ChevronRight, Download, Info, X } from "lucide-react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  Check,
+  ChevronLeft,
+  ChevronRight,
+  Download,
+  Frame,
+  ImageDown,
+  Info,
+  Loader2,
+  X,
+} from "lucide-react";
 import {
   formatExifTokens,
   formatTakenDate,
@@ -7,6 +17,15 @@ import {
   withGalleryImgAuth,
   type PublicPhotoItem,
 } from "../lib/gallery";
+import {
+  getWatermarkFrameMetrics,
+  PhotoWatermarkFrame,
+  renderFramedPhotoBlob,
+  triggerBlobDownload,
+  useWatermarkStyle,
+  WATERMARK_STYLE_LABELS,
+  WATERMARK_STYLE_SHORT,
+} from "./PhotoWatermarkFrame";
 
 export function GalleryLightbox({
   items,
@@ -17,6 +36,7 @@ export function GalleryLightbox({
   needsAdminAuth,
   allowDownload,
   showExif,
+  galleryTitle,
 }: {
   items: PublicPhotoItem[];
   index: number;
@@ -26,9 +46,49 @@ export function GalleryLightbox({
   needsAdminAuth: boolean;
   allowDownload: boolean;
   showExif: boolean;
+  galleryTitle?: string;
 }) {
   const [showInfo, setShowInfo] = useState(true);
+  const [watermarkStyle, , cycleWatermarkStyle] = useWatermarkStyle();
+  const [exportStatus, setExportStatus] = useState<"idle" | "busy" | "done" | "error">("idle");
+  const [exportErr, setExportErr] = useState<string | null>(null);
+  const [stageBox, setStageBox] = useState<{ w: number; h: number }>({ w: 0, h: 0 });
+  const [measuredRatio, setMeasuredRatio] = useState<number | null>(null);
+  const stageRef = useRef<HTMLDivElement>(null);
+  const exportTimerRef = useRef<number>(0);
+
   const item = items[index];
+
+  // Reset per-photo export feedback & measured aspect when navigating
+  useEffect(() => {
+    setMeasuredRatio(null);
+    setExportStatus("idle");
+    setExportErr(null);
+  }, [item?.rel]);
+
+  useEffect(() => {
+    return () => window.clearTimeout(exportTimerRef.current);
+  }, []);
+
+  // Track exact Lightbox stage box so PhotoWatermarkFrame fits any 9:16 / 3:2 / 1:1 photo with zero overflow
+  useEffect(() => {
+    const el = stageRef.current;
+    if (!el) return;
+    const measure = () => {
+      const r = el.getBoundingClientRect();
+      if (r.width > 40 && r.height > 40) {
+        setStageBox({ w: Math.round(r.width), h: Math.round(r.height) });
+      }
+    };
+    measure();
+    const ro = typeof ResizeObserver === "function" ? new ResizeObserver(measure) : null;
+    ro?.observe(el);
+    window.addEventListener("resize", measure, { passive: true });
+    return () => {
+      ro?.disconnect();
+      window.removeEventListener("resize", measure);
+    };
+  }, [showInfo, watermarkStyle]);
 
   useEffect(() => {
     if (!item) return;
@@ -49,12 +109,86 @@ export function GalleryLightbox({
     return () => window.removeEventListener("keydown", onKey, true);
   }, [item, index, items.length, onClose, onIndexChange]);
 
-  if (!item) return null;
-
-  const lgSrc = withGalleryImgAuth(item.thumb_lg_url, { guestToken, needsAdminAuth });
-  const origSrc = item.original_url
+  const lgSrc = item ? withGalleryImgAuth(item.thumb_lg_url, { guestToken, needsAdminAuth }) : "";
+  const origSrc = item?.original_url
     ? withGalleryImgAuth(item.original_url, { guestToken, needsAdminAuth })
     : null;
+
+  const handleExportFramed = useCallback(async () => {
+    if (!item || exportStatus === "busy") return;
+    setExportStatus("busy");
+    setExportErr(null);
+    window.clearTimeout(exportTimerRef.current);
+    try {
+      const result = await renderFramedPhotoBlob({
+        item,
+        primaryUrl: origSrc || lgSrc,
+        fallbackUrl: lgSrc,
+        styleMode: watermarkStyle,
+        showExif,
+        galleryTitle,
+      });
+      triggerBlobDownload(result.blob, result.filename);
+      (window as unknown as Record<string, unknown>).__dhLastFramedExport = {
+        filename: result.filename,
+        width: result.width,
+        height: result.height,
+        size: result.blob.size,
+        styleUsed: result.styleUsed,
+      };
+      setExportStatus("done");
+      exportTimerRef.current = window.setTimeout(() => setExportStatus("idle"), 2400);
+    } catch (err) {
+      setExportStatus("error");
+      setExportErr(err instanceof Error ? err.message : "相框图导出失败");
+      exportTimerRef.current = window.setTimeout(() => {
+        setExportStatus("idle");
+        setExportErr(null);
+      }, 3600);
+    }
+  }, [item, exportStatus, origSrc, lgSrc, watermarkStyle, showExif, galleryTitle]);
+
+  const fit = useMemo(() => {
+    if (!item || stageBox.w <= 0 || stageBox.h <= 0) return null;
+    const rawAspect =
+      measuredRatio && measuredRatio > 0
+        ? measuredRatio
+        : item.width && item.height && item.width > 0 && item.height > 0
+          ? item.width / item.height
+          : 1.33;
+    const aspect = Math.max(0.38, Math.min(2.8, rawAspect));
+    const isNarrowViewport = stageBox.w < 640;
+    const hPad = isNarrowViewport ? 20 : items.length > 1 ? 116 : 48;
+    const vPad = isNarrowViewport ? 14 : 20;
+    const maxW = Math.max(180, stageBox.w - hPad);
+    const maxH = Math.max(180, stageBox.h - vPad);
+
+    const prelimCompact = isNarrowViewport || aspect < 0.78;
+    let metrics = getWatermarkFrameMetrics(watermarkStyle, prelimCompact);
+
+    let availW = Math.max(140, maxW - metrics.padSide * 2);
+    let availH = Math.max(140, maxH - metrics.padTop - metrics.barH);
+    let imgW = availW / availH > aspect ? availH * aspect : availW;
+    let imgH = imgW / aspect;
+
+    const compact = isNarrowViewport || prelimCompact || imgW < 400;
+    if (compact !== prelimCompact) {
+      metrics = getWatermarkFrameMetrics(watermarkStyle, compact);
+      availW = Math.max(140, maxW - metrics.padSide * 2);
+      availH = Math.max(140, maxH - metrics.padTop - metrics.barH);
+      imgW = availW / availH > aspect ? availH * aspect : availW;
+      imgH = imgW / aspect;
+    }
+
+    return {
+      imgW: Math.round(imgW),
+      imgH: Math.round(imgH),
+      compact,
+    };
+  }, [item, stageBox.w, stageBox.h, measuredRatio, watermarkStyle, items.length]);
+
+  if (!item) return null;
+
   const title = photoDisplayTitle(item);
   const dateStr = formatTakenDate(item.taken_at ?? item.modified_unix);
   const exifTokens = showExif ? formatExifTokens(item.exif) : [];
@@ -70,7 +204,7 @@ export function GalleryLightbox({
     >
       {/* Top bar */}
       <header
-        className="flex shrink-0 items-center justify-between gap-3 px-4 py-3 sm:px-6"
+        className="flex shrink-0 items-center justify-between gap-2 px-3 py-3 sm:gap-3 sm:px-6"
         onClick={(e) => e.stopPropagation()}
       >
         <div className="min-w-0">
@@ -79,17 +213,62 @@ export function GalleryLightbox({
           </span>
           <h2 className="dh-gal-serif truncate text-base font-medium text-white">{title}</h2>
         </div>
-        <div className="flex items-center gap-1.5">
+        <div className="flex shrink-0 items-center gap-1.5">
+          {/* Watermark frame style switcher */}
+          <button
+            type="button"
+            data-lightbox-frame-toggle
+            data-frame-style={watermarkStyle}
+            onClick={cycleWatermarkStyle}
+            title={`切换相机相框风格（当前：${WATERMARK_STYLE_LABELS[watermarkStyle]}）`}
+            aria-label={`相框风格：${WATERMARK_STYLE_LABELS[watermarkStyle]}`}
+            className="inline-flex h-9 items-center gap-1.5 rounded-full border border-white/15 bg-white/10 px-3 text-xs font-medium text-white transition hover:bg-white/20"
+          >
+            <Frame className="size-3.5 shrink-0" />
+            <span className="hidden sm:inline">{WATERMARK_STYLE_LABELS[watermarkStyle]}</span>
+            <span className="sm:hidden">{WATERMARK_STYLE_SHORT[watermarkStyle]}</span>
+          </button>
+
+          {/* Client-side Canvas framed watermark export (zero server CPU) */}
+          {allowDownload && (
+            <button
+              type="button"
+              data-lightbox-export-frame
+              data-export-status={exportStatus}
+              disabled={exportStatus === "busy"}
+              onClick={() => void handleExportFramed()}
+              title="将高清图与相机相框、品牌徽标及 EXIF 参数合成为成品图导出"
+              className="inline-flex h-9 items-center gap-1.5 rounded-full border border-white/20 bg-white/15 px-3 text-xs font-medium text-white transition hover:bg-white/25 disabled:opacity-60"
+            >
+              {exportStatus === "busy" ? (
+                <Loader2 className="size-3.5 animate-spin" />
+              ) : exportStatus === "done" ? (
+                <Check className="size-3.5 text-emerald-300" />
+              ) : (
+                <ImageDown className="size-3.5" />
+              )}
+              <span className="hidden md:inline">
+                {exportStatus === "busy"
+                  ? "合成中…"
+                  : exportStatus === "done"
+                    ? "已导出"
+                    : "导出相框图"}
+              </span>
+            </button>
+          )}
+
           {allowDownload && origSrc && (
             <a
               href={origSrc}
               download={item.name}
-              className="inline-flex h-9 items-center gap-1.5 rounded-full border border-white/15 bg-white/10 px-3.5 text-xs font-medium text-white transition hover:bg-white/20"
+              data-lightbox-download-original
+              className="inline-flex h-9 items-center gap-1.5 rounded-full border border-white/15 bg-white/10 px-3 text-xs font-medium text-white transition hover:bg-white/20"
             >
               <Download className="size-3.5" />
-              <span className="hidden sm:inline">下载原图</span>
+              <span className="hidden lg:inline">下载原图</span>
             </a>
           )}
+
           <button
             type="button"
             onClick={() => setShowInfo((v) => !v)}
@@ -111,8 +290,21 @@ export function GalleryLightbox({
         </div>
       </header>
 
-      {/* Main image */}
-      <div className="relative flex min-h-0 flex-1 items-center justify-center px-4 py-2 sm:px-14">
+      {exportErr && (
+        <div
+          role="alert"
+          onClick={(e) => e.stopPropagation()}
+          className="mx-auto mb-1 rounded-full border border-red-400/35 bg-red-500/20 px-3.5 py-1 text-xs text-red-200"
+        >
+          {exportErr}
+        </div>
+      )}
+
+      {/* Main image stage wrapped in PhotoWatermarkFrame */}
+      <div
+        ref={stageRef}
+        className="relative flex min-h-0 flex-1 items-center justify-center px-2.5 py-2 sm:px-14"
+      >
         {items.length > 1 && (
           <button
             type="button"
@@ -127,12 +319,26 @@ export function GalleryLightbox({
           </button>
         )}
 
-        <img
-          src={lgSrc}
-          alt={title}
-          onClick={(e) => e.stopPropagation()}
-          className="max-h-full max-w-full rounded-md object-contain shadow-2xl select-none"
-        />
+        <div onClick={(e) => e.stopPropagation()} className="flex items-center justify-center">
+          <PhotoWatermarkFrame
+            item={item}
+            src={lgSrc}
+            alt={title}
+            styleMode={watermarkStyle}
+            showExif={showExif}
+            galleryTitle={galleryTitle}
+            compact={fit?.compact ?? false}
+            imgWidth={fit?.imgW}
+            imgHeight={fit?.imgH}
+            className="dh-lb-frame"
+            onImageLoad={(e) => {
+              const img = e.currentTarget;
+              if (img.naturalWidth > 0 && img.naturalHeight > 0) {
+                setMeasuredRatio(img.naturalWidth / img.naturalHeight);
+              }
+            }}
+          />
+        </div>
 
         {items.length > 1 && (
           <button
@@ -153,7 +359,7 @@ export function GalleryLightbox({
       {showInfo && (
         <footer
           onClick={(e) => e.stopPropagation()}
-          className="shrink-0 border-t border-white/10 bg-black/35 px-5 py-3.5 text-sm sm:px-8"
+          className="shrink-0 border-t border-white/10 bg-black/35 px-5 py-3 text-sm sm:px-8"
         >
           <div className="mx-auto flex max-w-3xl flex-col gap-1.5">
             <div className="flex flex-wrap items-center gap-2 text-xs text-white/65">
@@ -170,7 +376,7 @@ export function GalleryLightbox({
             {item.caption && (
               <p className="dh-wall-selectable text-[13.5px] leading-relaxed text-white/90">{item.caption}</p>
             )}
-            {exifTokens.length > 0 && (
+            {watermarkStyle === "none" && exifTokens.length > 0 && (
               <p className="dh-gal-mono text-[11px] text-white/55">{exifTokens.join(" · ")}</p>
             )}
           </div>
