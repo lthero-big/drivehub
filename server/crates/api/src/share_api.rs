@@ -433,6 +433,7 @@ pub async fn create(
         let folder = rand_str(CODE_ALPHABET, 10);
         mount.driver.mkdir(&format!("{base}/{folder}")).await?;
         st.vfs.invalidate(&mount.cfg.name);
+        st.gallery.invalidate_manifest_for_mount(&mount.cfg.name);
         let vp = format!("{}/.droprooms/{folder}", parent.trim_end_matches('/'));
         b.paths = vec![vp];
         b.perm = Some(if up { "upload" } else { "download" }.into());
@@ -1306,12 +1307,14 @@ pub async fn visit_upload(
     if !ok {
         let _ = mount.driver.delete(&mrel).await;
         st.vfs.invalidate(&mount.cfg.name);
+        st.gallery.invalidate_manifest_for_path(&real);
         return Err(ApiError(
             StatusCode::PAYLOAD_TOO_LARGE,
             "room upload limit reached".into(),
         ));
     }
     st.vfs.invalidate(&mount.cfg.name);
+    st.gallery.invalidate_manifest_for_path(&real);
     if let Ok(e) = mount.driver.stat(&mrel).await {
         st.index_upsert(&mount.cfg.name, &e).await;
     }
@@ -1405,6 +1408,7 @@ async fn remove_room_folder(st: &AppState, s: &Share) {
         if let Ok((mount, rel)) = st.vfs.resolve_in(&real, true) {
             let _ = mount.driver.delete(&rel).await;
             st.vfs.invalidate(&mount.cfg.name);
+            st.gallery.invalidate_manifest_for_path(&real);
         }
     }
 }

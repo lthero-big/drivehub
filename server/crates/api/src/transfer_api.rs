@@ -270,6 +270,7 @@ pub async fn complete(
     let _ = tokio::fs::remove_file(&part).await;
     let _ = tokio::fs::remove_file(&mj).await;
     st.vfs.invalidate(&mount.cfg.name);
+    st.gallery.invalidate_manifest_for_path(&real);
     st.add_usage(&p, n as i64 - old.map(|s| s as i64).unwrap_or(0))
         .await;
     st.audit(

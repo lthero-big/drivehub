@@ -17,10 +17,13 @@ use crate::error::{ApiError, ApiResult};
 use crate::AppState;
 use data_encoding::BASE64URL_NOPAD;
 use drivehub_core::acl::{EDIT, READ};
-use drivehub_storage::Entry;
+use drivehub_storage::{Entry, StorageError};
+use futures::{stream, StreamExt};
 use hmac::{Hmac, Mac};
 use serde_json::{json, Value};
 use sha2::Sha256;
+use std::collections::HashSet;
+use std::sync::Arc;
 
 pub const GALLERY_TOKEN_TTL: i64 = 24 * 3600;
 pub const GALLERY_TOKEN_HEADER: &str = "x-drivehub-gallery-token";
@@ -157,15 +160,82 @@ pub fn verify_guest_token(st: &AppState, g: &GalleryRow, tok: &str) -> bool {
 
 // ---------------------------------------------------------------- VFS scanning
 
-/// Scans all supported image entries under `g.root_path`, returning `(gallery_rel, Entry)`.
+/// Bounded-concurrency BFS directory walker for recursive gallery scans.
+/// Uses flat `list_recursive` for S3 (single paginated ListObjectsV2 prefix call) and
+/// concurrent `list()` (`buffer_unordered(8)`) for hierarchical drivers (fs/webdav/p115/pikpak).
+async fn list_recursive_concurrent(
+    mount: &crate::vfs::Mount,
+    base_rel: &str,
+) -> ApiResult<Vec<Entry>> {
+    if mount.cfg.kind == "s3" {
+        return Ok(mount.driver.list_recursive(base_rel).await?);
+    }
+    const SCAN_CONCURRENCY: usize = 8;
+    const MAX_DEPTH: usize = 64;
+
+    let root_entries = mount.driver.list(base_rel).await?;
+    let mut out = Vec::with_capacity(root_entries.len());
+    let mut frontier = Vec::new();
+    let mut visited = HashSet::new();
+    visited.insert(base_rel.to_string());
+
+    for e in root_entries {
+        if e.is_dir && visited.insert(e.path.clone()) {
+            frontier.push(e.path.clone());
+        }
+        out.push(e);
+    }
+
+    let mut depth = 0usize;
+    while !frontier.is_empty() && depth < MAX_DEPTH {
+        depth += 1;
+        let batch = std::mem::take(&mut frontier);
+        let driver = mount.driver.clone();
+        let results: Vec<(String, drivehub_storage::Result<Vec<Entry>>)> = stream::iter(batch)
+            .map(|dir| {
+                let driver = driver.clone();
+                async move {
+                    let res = driver.list(&dir).await;
+                    (dir, res)
+                }
+            })
+            .buffer_unordered(SCAN_CONCURRENCY)
+            .collect()
+            .await;
+
+        for (dir, res) in results {
+            match res {
+                Ok(entries) => {
+                    for e in entries {
+                        if e.is_dir && visited.insert(e.path.clone()) {
+                            frontier.push(e.path.clone());
+                        }
+                        out.push(e);
+                    }
+                }
+                Err(e @ (StorageError::Backend(_) | StorageError::NotFound(_))) => {
+                    tracing::warn!(dir = %dir, error = %e, "skipping unreadable gallery subdirectory");
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Scans all supported image entries under `g.root_path`, returning cached `(gallery_rel, Entry)`.
 pub async fn scan_gallery_entries(
     st: &AppState,
     g: &GalleryRow,
-) -> ApiResult<Vec<(String, Entry)>> {
+) -> ApiResult<Arc<Vec<(String, Entry)>>> {
+    let cache_key = (g.id, g.root_path.clone(), g.recursive != 0);
+    if let Some(cached) = st.gallery.get_cached_manifest(&cache_key) {
+        return Ok(cached);
+    }
     let root_no_slash = g.root_path.trim_start_matches('/');
     let (mount, base_rel) = st.vfs.resolve_in(root_no_slash, false)?;
     let raw_entries = if g.recursive != 0 {
-        mount.driver.list_recursive(&base_rel).await?
+        list_recursive_concurrent(&mount, &base_rel).await?
     } else {
         mount.driver.list(&base_rel).await?
     };
@@ -191,7 +261,9 @@ pub async fn scan_gallery_entries(
         }
         out.push((rel, e));
     }
-    Ok(out)
+    let arc = Arc::new(out);
+    st.gallery.put_cached_manifest(cache_key, Arc::clone(&arc));
+    Ok(arc)
 }
 
 // ---------------------------------------------------------------- VFS path lifecycle hooks
@@ -282,6 +354,8 @@ pub async fn on_move(st: &AppState, from: &str, to: &str) {
             }
         }
     }
+    st.gallery.invalidate_manifest_for_path(from);
+    st.gallery.invalidate_manifest_for_path(to);
 }
 
 /// Drops `photo_meta` and `photo_embeddings` rows of a deleted file or directory subtree.
@@ -290,6 +364,7 @@ pub async fn on_delete(st: &AppState, real: &str) {
     if real_clean.is_empty() {
         return;
     }
+    st.gallery.invalidate_manifest_for_path(real);
     let real_p = format!("/{real_clean}");
     let n = real_p.chars().count() as i64;
     let _ =

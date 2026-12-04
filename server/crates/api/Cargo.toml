@@ -43,6 +43,7 @@ flate2 = "1.1.11"
 tar = "0.4.46"
 base64 = "0.22"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "gif", "bmp", "tiff"] }
+webp = { version = "0.3", default-features = false }
 kamadak-exif = "0.5"
 
 [dev-dependencies]
