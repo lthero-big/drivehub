@@ -11,6 +11,7 @@ import {
   formatCameraDisplayModel,
   type DetectedCameraBrand,
 } from "./cameraBrands";
+import { ProgressivePhotoImg } from "./ProgressivePhotoImg";
 
 export type WatermarkFrameStyle = "classic" | "gallery" | "none";
 
@@ -176,6 +177,7 @@ export function getWatermarkFrameMetrics(
 export function PhotoWatermarkFrame({
   item,
   src,
+  placeholderSrc,
   alt,
   styleMode,
   showExif,
@@ -191,6 +193,7 @@ export function PhotoWatermarkFrame({
 }: {
   item: PublicPhotoItem;
   src: string;
+  placeholderSrc?: string | null;
   alt: string;
   styleMode: WatermarkFrameStyle;
   showExif: boolean;
@@ -230,8 +233,9 @@ export function PhotoWatermarkFrame({
             height: isSized ? `${Math.round(imgHeight)}px` : undefined,
           }}
         >
-          <img
+          <ProgressivePhotoImg
             src={src}
+            placeholderSrc={placeholderSrc}
             alt={alt}
             onClick={onImageClick}
             onLoad={onImageLoad}
@@ -271,8 +275,9 @@ export function PhotoWatermarkFrame({
             height: isSized ? `${Math.round(imgHeight)}px` : undefined,
           }}
         >
-          <img
+          <ProgressivePhotoImg
             src={src}
+            placeholderSrc={placeholderSrc}
             alt={alt}
             onClick={onImageClick}
             onLoad={onImageLoad}

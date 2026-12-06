@@ -26,6 +26,7 @@ import {
   WATERMARK_STYLE_LABELS,
   WATERMARK_STYLE_SHORT,
 } from "./PhotoWatermarkFrame";
+import { preloadGalleryImage } from "./ProgressivePhotoImg";
 
 export function GalleryLightbox({
   items,
@@ -109,10 +110,20 @@ export function GalleryLightbox({
     return () => window.removeEventListener("keydown", onKey, true);
   }, [item, index, items.length, onClose, onIndexChange]);
 
+  const smSrc = item ? withGalleryImgAuth(item.thumb_sm_url, { guestToken, needsAdminAuth }) : "";
   const lgSrc = item ? withGalleryImgAuth(item.thumb_lg_url, { guestToken, needsAdminAuth }) : "";
   const origSrc = item?.original_url
     ? withGalleryImgAuth(item.original_url, { guestToken, needsAdminAuth })
     : null;
+
+  // Quietly preload previous & next high-res frames so arrow navigation is zero-flash
+  useEffect(() => {
+    if (items.length <= 1) return;
+    const prev = items[(index - 1 + items.length) % items.length];
+    const next = items[(index + 1) % items.length];
+    if (prev) void preloadGalleryImage(withGalleryImgAuth(prev.thumb_lg_url, { guestToken, needsAdminAuth }));
+    if (next) void preloadGalleryImage(withGalleryImgAuth(next.thumb_lg_url, { guestToken, needsAdminAuth }));
+  }, [items, index, guestToken, needsAdminAuth]);
 
   const handleExportFramed = useCallback(async () => {
     if (!item || exportStatus === "busy") return;
@@ -323,6 +334,7 @@ export function GalleryLightbox({
           <PhotoWatermarkFrame
             item={item}
             src={lgSrc}
+            placeholderSrc={smSrc}
             alt={title}
             styleMode={watermarkStyle}
             showExif={showExif}

@@ -23,6 +23,9 @@ import {
 } from "../lib/gallery";
 import { PhotoEditPanel } from "./PhotoEditPanel";
 import { CameraBrandMark, detectCameraBrand } from "./cameraBrands";
+import { MonthTimelineBar, type TimelineBucket } from "./MonthTimelineBar";
+import { GalleryResultFilmstrip, type ActiveResultSession } from "./GalleryResultFilmstrip";
+import { preloadGalleryImage, ProgressivePhotoImg } from "./ProgressivePhotoImg";
 
 // Exact ui-21st-photo-deck resting stack angles & spring constants
 const CARD_TILTS = [-2.5, 3, -4, 2] as const;
@@ -86,6 +89,11 @@ export function PhotoDeck({
   editMode,
   initialRel,
   focusRequest,
+  activeResultSession,
+  onSelectResultPhoto,
+  onLoadMoreResults,
+  onOpenSearch,
+  onClearResults,
   onOpenLightbox,
   onPhotoUpdated,
   onFindSimilar,
@@ -97,6 +105,11 @@ export function PhotoDeck({
   editMode: boolean;
   initialRel?: string | null;
   focusRequest?: { rel: string; seq: number } | null;
+  activeResultSession?: ActiveResultSession | null;
+  onSelectResultPhoto?: (rel: string) => void;
+  onLoadMoreResults?: () => void;
+  onOpenSearch?: () => void;
+  onClearResults?: () => void;
   onOpenLightbox: (rel: string) => void;
   onPhotoUpdated: (updated: PublicPhotoItem, setAsCover?: boolean) => void;
   onFindSimilar?: (item: PublicPhotoItem) => void;
@@ -105,17 +118,21 @@ export function PhotoDeck({
   const reducedMotion = useReducedMotion();
   const needsAdminAuth = gallery.can_edit && (gallery.visibility !== "public" || gallery.items.some((i) => i.hidden));
 
-  // Chapter list for large galleries (> 30 photos)
-  const chapters = useMemo(() => {
+  // Chapter / Month buckets for large galleries (> 30 photos) when not viewing a search/similar slice
+  const timelineBuckets = useMemo<TimelineBucket[]>(() => {
     const counts = new Map<string, number>();
     for (const it of gallery.items) {
       const ch = it.chapter || "未分类";
       counts.set(ch, (counts.get(ch) ?? 0) + 1);
     }
-    return Array.from(counts.entries()).map(([name, count]) => ({ name, count }));
+    return Array.from(counts.entries()).map(([name, count]) => ({
+      key: name,
+      shortLabel: name,
+      count,
+    }));
   }, [gallery.items]);
 
-  const showChapterFilter = gallery.items.length > 30 && chapters.length > 1;
+  const showChapterFilter = !activeResultSession && gallery.items.length > 30 && timelineBuckets.length > 1;
   const [selectedChapter, setSelectedChapter] = useState<string>("__all__");
 
   const deckItems = useMemo(() => {
@@ -162,6 +179,21 @@ export function PhotoDeck({
     if (deckItems.length === 0) setActiveIndex(0);
     else if (activeIndex >= deckItems.length) setActiveIndex(deckItems.length - 1);
   }, [deckItems.length, activeIndex]);
+
+  // Preload high-res images for top + upcoming 2 cards so card promotion & Lightbox open are zero-flash
+  useEffect(() => {
+    if (deckItems.length === 0) return;
+    const lookahead = Math.min(3, deckItems.length);
+    for (let offset = 0; offset < lookahead; offset++) {
+      const nextItem = deckItems[(activeIndex + offset) % deckItems.length];
+      if (!nextItem) continue;
+      const lgUrl = withGalleryImgAuth(nextItem.thumb_lg_url, {
+        guestToken,
+        needsAdminAuth: needsAdminAuth || nextItem.hidden,
+      });
+      void preloadGalleryImage(lgUrl);
+    }
+  }, [deckItems, activeIndex, guestToken, needsAdminAuth]);
 
   const [inlineEditOpen, setInlineEditOpen] = useState(false);
   useEffect(() => {
@@ -563,39 +595,32 @@ export function PhotoDeck({
         style={{ background: ambientBg }}
       />
 
-      {/* Chapter Filter Strip for large albums (> 30 photos) */}
+      {/* Refined Month/Chapter Timeline Bar (5A: hidden scrollbar + fade edges + year×month matrix) */}
       {showChapterFilter && (
         <div
           data-deck-chapter-bar
-          className="relative z-10 mx-auto flex w-full max-w-6xl items-center gap-1.5 overflow-x-auto px-5 pt-22 pb-1 sm:px-10"
+          className="relative z-20 mx-auto w-full max-w-6xl px-5 pt-22 pb-1 sm:px-10"
         >
-          <button
-            type="button"
-            data-active={selectedChapter === "__all__" ? "true" : "false"}
-            onClick={() => (setSelectedChapter("__all__"), setActiveIndex(0))}
-            className="dh-gal-pill-btn shrink-0 rounded-full border px-3 py-1 text-xs font-medium"
-            style={{ borderColor: "var(--gal-border)" }}
-          >
-            全部 ({gallery.items.length})
-          </button>
-          {chapters.map((ch) => (
-            <button
-              key={ch.name}
-              type="button"
-              data-active={selectedChapter === ch.name ? "true" : "false"}
-              onClick={() => (setSelectedChapter(ch.name), setActiveIndex(0))}
-              className="dh-gal-pill-btn shrink-0 rounded-full border px-3 py-1 text-xs font-medium"
-              style={{ borderColor: "var(--gal-border)" }}
-            >
-              {ch.name} <span className="dh-gal-mono opacity-60">{ch.count}</span>
-            </button>
-          ))}
+          <MonthTimelineBar
+            buckets={timelineBuckets}
+            selectedKey={selectedChapter}
+            totalCount={gallery.items.length}
+            allKey="__all__"
+            allLabel="全部"
+            popoverPlacement="down"
+            variant="deck"
+            ariaLabel="按时间/章节筛选叠卡"
+            onSelect={(key) => {
+              setSelectedChapter(key);
+              setActiveIndex(0);
+            }}
+          />
         </div>
       )}
 
       {/* Main Two-Column Editorial Album Stage */}
       <div
-        className={`relative z-10 mx-auto grid w-full max-w-6xl flex-1 grid-cols-1 items-center gap-8 px-5 pb-12 sm:px-10 lg:grid-cols-[minmax(0,1fr)_minmax(0,1.12fr)] lg:gap-14 ${showChapterFilter ? "pt-6" : "pt-24 sm:pt-28"}`}
+        className={`relative z-10 mx-auto grid w-full max-w-6xl flex-1 grid-cols-1 items-center gap-8 px-5 sm:px-10 lg:grid-cols-[minmax(0,1fr)_minmax(0,1.12fr)] lg:gap-14 ${showChapterFilter ? "pt-5" : "pt-24 sm:pt-28"} ${activeResultSession ? "pb-36 sm:pb-40" : "pb-12"}`}
       >
         {/* Left Narrative Column */}
         <div className="order-2 flex min-w-0 flex-col justify-between gap-6 lg:order-1 lg:min-h-[460px] lg:py-4">
@@ -848,17 +873,18 @@ export function PhotoDeck({
               const baseTilt = CARD_TILTS[itemIndex % CARD_TILTS.length];
               const initScale = 1 - d * LAYER_SCALE_STEP;
               const initY = -d * LAYER_Y_STEP;
-              const src = withGalleryImgAuth(
-                isTop ? item.thumb_lg_url : item.thumb_sm_url,
-                {
-                  guestToken,
-                  needsAdminAuth: needsAdminAuth || item.hidden,
-                },
-              );
+              const smSrc = withGalleryImgAuth(item.thumb_sm_url, {
+                guestToken,
+                needsAdminAuth: needsAdminAuth || item.hidden,
+              });
+              const lgSrc = withGalleryImgAuth(item.thumb_lg_url, {
+                guestToken,
+                needsAdminAuth: needsAdminAuth || item.hidden,
+              });
 
               return (
                 <div
-                  key={`${item.rel}-${d}`}
+                  key={item.rel}
                   ref={(el) => {
                     if (el) cardElsRef.current.set(d, el);
                     else cardElsRef.current.delete(d);
@@ -885,11 +911,12 @@ export function PhotoDeck({
                       background: item.dominant_color ?? "#e7e2d9",
                     }}
                   >
-                    <img
-                      src={src}
+                    <ProgressivePhotoImg
+                      src={isTop ? lgSrc : smSrc}
+                      placeholderSrc={smSrc}
                       alt={photoDisplayTitle(item)}
                       draggable={false}
-                      decoding="async"
+                      className="size-full object-cover"
                     />
                   </div>
                   {/* Subtle archival paper footer edge */}
@@ -907,6 +934,27 @@ export function PhotoDeck({
           </p>
         </div>
       </div>
+
+      {/* Persistent Bottom Result Filmstrip (replaces right drawer for Search & Find Similar) */}
+      {activeResultSession && onClearResults && (
+        <GalleryResultFilmstrip
+          session={activeResultSession}
+          activeRel={current.rel}
+          guestToken={guestToken}
+          needsAdminAuth={needsAdminAuth}
+          onSelectPhoto={(rel) => {
+            const idx = deckItems.findIndex((it) => it.rel === rel);
+            if (idx >= 0) {
+              setActiveIndex(idx);
+            } else {
+              onSelectResultPhoto?.(rel);
+            }
+          }}
+          onLoadMore={onLoadMoreResults}
+          onOpenSearch={onOpenSearch}
+          onClear={onClearResults}
+        />
+      )}
     </div>
   );
 }
