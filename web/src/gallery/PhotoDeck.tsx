@@ -620,7 +620,7 @@ export function PhotoDeck({
 
       {/* Main Two-Column Editorial Album Stage */}
       <div
-        className={`relative z-10 mx-auto grid w-full max-w-6xl flex-1 grid-cols-1 items-center gap-8 px-5 sm:px-10 lg:grid-cols-[minmax(0,1fr)_minmax(0,1.12fr)] lg:gap-14 ${showChapterFilter ? "pt-5" : "pt-24 sm:pt-28"} ${activeResultSession ? "pb-36 sm:pb-40" : "pb-12"}`}
+        className={`relative z-10 mx-auto grid w-full max-w-6xl flex-1 grid-cols-1 items-center gap-8 px-5 sm:px-10 lg:grid-cols-[minmax(0,1fr)_minmax(0,1.12fr)] lg:gap-14 ${showChapterFilter ? "pt-5" : "pt-24 sm:pt-28"} ${activeResultSession ? "pb-42 sm:pb-48" : "pb-12"}`}
       >
         {/* Left Narrative Column */}
         <div className="order-2 flex min-w-0 flex-col justify-between gap-6 lg:order-1 lg:min-h-[460px] lg:py-4">

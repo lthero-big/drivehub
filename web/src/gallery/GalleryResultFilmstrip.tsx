@@ -6,6 +6,7 @@ import {
   withGalleryImgAuth,
   type PublicPhotoItem,
 } from "../lib/gallery";
+import { preloadGalleryImage } from "./ProgressivePhotoImg";
 
 export interface GalleryResultEntry {
   item: PublicPhotoItem;
@@ -35,7 +36,10 @@ export function formatMatchScore(score: number): string {
 
 /**
  * Persistent non-drawer bottom filmstrip for PhotoDeck, 3D Corridor, and SpatialWall mobile.
- * Keeps all search/similar results visible for effortless 1-click jumping without occluding the stage.
+ * - Generous 108×78px thumbnails (desktop) with brand-godly-woven-stamps elastic hover magnification
+ *   (440ms cubic-bezier(.22, 1.24, .36, 1)) & smooth neighbor push-aside wave.
+ * - Compact status & controls bar sits underneath the rail so hovered cards rise freely upward
+ *   into open air with zero clipping.
  */
 export function GalleryResultFilmstrip({
   session,
@@ -59,6 +63,13 @@ export function GalleryResultFilmstrip({
   const stripRef = useRef<HTMLDivElement>(null);
   const [canLeft, setCanLeft] = useState(false);
   const [canRight, setCanRight] = useState(false);
+  const [hoveredIdx, setHoveredIdx] = useState<number | null>(null);
+  const [thumpRel, setThumpRel] = useState<string | null>(null);
+  const thumpTimerRef = useRef<number>(0);
+
+  useEffect(() => {
+    return () => window.clearTimeout(thumpTimerRef.current);
+  }, []);
 
   const syncScrollState = useCallback(() => {
     const el = stripRef.current;
@@ -76,6 +87,11 @@ export function GalleryResultFilmstrip({
     return () => ro.disconnect();
   }, [session.items.length, syncScrollState]);
 
+  // Reset hover index if result list changes
+  useEffect(() => {
+    setHoveredIdx(null);
+  }, [session.kind, session.title, session.items.length]);
+
   // Smoothly keep the currently focused thumbnail centered inside the filmstrip
   useEffect(() => {
     const el = stripRef.current;
@@ -89,7 +105,7 @@ export function GalleryResultFilmstrip({
   const scrollByStep = (dir: -1 | 1) => {
     const el = stripRef.current;
     if (!el) return;
-    el.scrollBy({ left: Math.max(200, Math.round(el.clientWidth * 0.65)) * dir, behavior: "smooth" });
+    el.scrollBy({ left: Math.max(260, Math.round(el.clientWidth * 0.65)) * dir, behavior: "smooth" });
   };
 
   const handleWheel = (e: React.WheelEvent<HTMLDivElement>) => {
@@ -104,6 +120,23 @@ export function GalleryResultFilmstrip({
     }
   };
 
+  const handleCardHover = (idx: number, item: PublicPhotoItem, pointerType: string) => {
+    if (pointerType === "touch") return;
+    setHoveredIdx(idx);
+    const lgUrl = withGalleryImgAuth(item.thumb_lg_url, {
+      guestToken,
+      needsAdminAuth: needsAdminAuth || item.hidden,
+    });
+    if (lgUrl) void preloadGalleryImage(lgUrl);
+  };
+
+  const handleCardSelect = (rel: string) => {
+    setThumpRel(rel);
+    window.clearTimeout(thumpTimerRef.current);
+    thumpTimerRef.current = window.setTimeout(() => setThumpRel(null), 360);
+    onSelectPhoto(rel);
+  };
+
   const isSimilar = session.kind === "similar";
   const isColorFallback = isSimilar && session.method === "color_fallback";
   const modeLabel = !isSimilar && session.modeUsed
@@ -113,13 +146,168 @@ export function GalleryResultFilmstrip({
   return (
     <div
       data-result-filmstrip={session.kind}
+      data-filmstrip-hover-index={hoveredIdx ?? ""}
       className="dh-filmstrip-wrap"
       onPointerDown={(e) => e.stopPropagation()}
       onMouseDown={(e) => e.stopPropagation()}
       onClick={(e) => e.stopPropagation()}
     >
       <div className="dh-filmstrip-shell">
-        {/* Compact header row */}
+        {/* Frosted glass backdrop aligned strictly behind resting rail + bottom meta bar */}
+        <div className="dh-filmstrip-backdrop" aria-hidden="true" />
+
+        {/* Elevated Thumbnail Rail (top transparent buffer lets hovered cards scale freely upward) */}
+        {session.loading ? (
+          <div className="dh-filmstrip-state">
+            <Loader2 className="size-4 animate-spin" style={{ color: "var(--gal-accent)" }} />
+            <span>正在检索相关画面…</span>
+          </div>
+        ) : session.error ? (
+          <div className="dh-filmstrip-state text-red-500">{session.error}</div>
+        ) : session.items.length === 0 ? (
+          <div className="dh-filmstrip-state">暂无更多匹配结果</div>
+        ) : (
+          <div
+            className="dh-filmstrip-rail-wrap"
+            onPointerLeave={() => setHoveredIdx(null)}
+          >
+            {canLeft && (
+              <button
+                type="button"
+                aria-label="向左滚动结果"
+                onClick={() => scrollByStep(-1)}
+                className="dh-filmstrip-arrow dh-filmstrip-arrow-left"
+              >
+                <ChevronLeft className="size-4" />
+              </button>
+            )}
+
+            <div
+              ref={stripRef}
+              className="dh-filmstrip-rail"
+              onScroll={syncScrollState}
+              onWheel={handleWheel}
+            >
+              {session.items.map((entry, idx) => {
+                const isActive = activeRel === entry.item.rel;
+                const isHovered = hoveredIdx === idx;
+                const isSource = isSimilar && session.sourceItem?.rel === entry.item.rel;
+                const thumb = withGalleryImgAuth(entry.item.thumb_sm_url, {
+                  guestToken,
+                  needsAdminAuth: needsAdminAuth || entry.item.hidden,
+                });
+                const title = photoDisplayTitle(entry.item);
+
+                // Woven-stamps elastic magnification + neighbor push-aside geometry
+                let tx = 0;
+                let ty = 0;
+                let sc = 1;
+                let rot = 0;
+                let z = isActive ? 8 : 2;
+                let op = 1;
+
+                if (hoveredIdx !== null) {
+                  const d = idx - hoveredIdx;
+                  const ad = Math.abs(d);
+                  const dir = d < 0 ? -1 : 1;
+                  if (ad === 0) {
+                    tx = 0;
+                    ty = -24;
+                    sc = 1.56;
+                    rot = 0;
+                    z = 30;
+                    op = 1;
+                  } else if (ad === 1) {
+                    tx = dir * 24;
+                    ty = -7;
+                    sc = 1.09;
+                    rot = dir * 1.8;
+                    z = 20;
+                    op = 0.96;
+                  } else if (ad === 2) {
+                    tx = dir * 16;
+                    ty = -2;
+                    sc = 1.0;
+                    rot = dir * 0.9;
+                    z = 12;
+                    op = 0.9;
+                  } else {
+                    tx = dir * 10;
+                    ty = 0;
+                    sc = 0.96;
+                    rot = 0;
+                    z = 2;
+                    op = 0.86;
+                  }
+                }
+
+                const styleVars = {
+                  background: entry.item.dominant_color ?? "var(--gal-bg-alt)",
+                  "--fs-tx": `${tx}px`,
+                  "--fs-ty": `${ty}px`,
+                  "--fs-sc": String(sc),
+                  "--fs-rot": `${rot}deg`,
+                  "--fs-z": String(z),
+                  opacity: op,
+                } as React.CSSProperties;
+
+                return (
+                  <button
+                    key={entry.item.rel}
+                    type="button"
+                    data-filmstrip-rel={entry.item.rel}
+                    data-active={isActive ? "true" : "false"}
+                    data-hovered={isHovered ? "true" : "false"}
+                    onPointerEnter={(e) => handleCardHover(idx, entry.item, e.pointerType)}
+                    onFocus={() => setHoveredIdx(idx)}
+                    onBlur={() => setHoveredIdx((cur) => (cur === idx ? null : cur))}
+                    onClick={() => handleCardSelect(entry.item.rel)}
+                    title={isSource ? `原图 · ${title}` : `${title} (${formatMatchScore(entry.score)})`}
+                    className={`dh-filmstrip-thumb${thumpRel === entry.item.rel ? " dh-filmstrip-thump" : ""}`}
+                    style={styleVars}
+                  >
+                    <img src={thumb} alt={title} loading="lazy" decoding="async" />
+                    <span className="dh-filmstrip-badge">
+                      {isSource ? "原图" : entry.score > 0 ? formatMatchScore(entry.score) : `#${idx + 1}`}
+                    </span>
+                    <span className="dh-filmstrip-caption">{title}</span>
+                  </button>
+                );
+              })}
+
+              {session.canLoadMore && onLoadMore && (
+                <button
+                  type="button"
+                  disabled={session.loadingMore}
+                  onClick={onLoadMore}
+                  className="dh-filmstrip-more-card"
+                >
+                  {session.loadingMore ? (
+                    <Loader2 className="size-4 animate-spin" />
+                  ) : (
+                    <>
+                      <Plus className="size-4" />
+                      <span>更多</span>
+                    </>
+                  )}
+                </button>
+              )}
+            </div>
+
+            {canRight && (
+              <button
+                type="button"
+                aria-label="向右滚动结果"
+                onClick={() => scrollByStep(1)}
+                className="dh-filmstrip-arrow dh-filmstrip-arrow-right"
+              >
+                <ChevronRight className="size-4" />
+              </button>
+            )}
+          </div>
+        )}
+
+        {/* Compact Status & Controls Footer Bar (sits cleanly beneath the thumbnails) */}
         <div className="dh-filmstrip-head">
           <div className="flex min-w-0 items-center gap-2">
             {isSimilar ? (
@@ -202,96 +390,6 @@ export function GalleryResultFilmstrip({
             </button>
           </div>
         </div>
-
-        {/* Horizontal thumbnail strip */}
-        {session.loading ? (
-          <div className="flex items-center gap-2 px-3 py-2.5 text-xs" style={{ color: "var(--gal-ink-3)" }}>
-            <Loader2 className="size-3.5 animate-spin" />
-            <span>正在检索相关画面…</span>
-          </div>
-        ) : session.error ? (
-          <div className="px-3 py-2 text-xs text-red-500">{session.error}</div>
-        ) : session.items.length === 0 ? (
-          <div className="px-3 py-2 text-xs" style={{ color: "var(--gal-ink-3)" }}>
-            暂无更多匹配结果
-          </div>
-        ) : (
-          <div className="dh-filmstrip-rail-wrap">
-            {canLeft && (
-              <button
-                type="button"
-                aria-label="向左滚动结果"
-                onClick={() => scrollByStep(-1)}
-                className="dh-filmstrip-arrow dh-filmstrip-arrow-left"
-              >
-                <ChevronLeft className="size-3.5" />
-              </button>
-            )}
-
-            <div
-              ref={stripRef}
-              className="dh-filmstrip-rail"
-              onScroll={syncScrollState}
-              onWheel={handleWheel}
-            >
-              {session.items.map((entry, idx) => {
-                const isActive = activeRel === entry.item.rel;
-                const isSource = isSimilar && session.sourceItem?.rel === entry.item.rel;
-                const thumb = withGalleryImgAuth(entry.item.thumb_sm_url, {
-                  guestToken,
-                  needsAdminAuth: needsAdminAuth || entry.item.hidden,
-                });
-                const title = photoDisplayTitle(entry.item);
-                return (
-                  <button
-                    key={entry.item.rel}
-                    type="button"
-                    data-filmstrip-rel={entry.item.rel}
-                    data-active={isActive ? "true" : "false"}
-                    onClick={() => onSelectPhoto(entry.item.rel)}
-                    title={isSource ? `原图 · ${title}` : `${title} (${formatMatchScore(entry.score)})`}
-                    className="dh-filmstrip-thumb"
-                    style={{ background: entry.item.dominant_color ?? "var(--gal-bg-alt)" }}
-                  >
-                    <img src={thumb} alt={title} loading="lazy" decoding="async" />
-                    <span className="dh-filmstrip-badge">
-                      {isSource ? "原图" : entry.score > 0 ? formatMatchScore(entry.score) : `#${idx + 1}`}
-                    </span>
-                  </button>
-                );
-              })}
-
-              {session.canLoadMore && onLoadMore && (
-                <button
-                  type="button"
-                  disabled={session.loadingMore}
-                  onClick={onLoadMore}
-                  className="dh-filmstrip-more-card"
-                >
-                  {session.loadingMore ? (
-                    <Loader2 className="size-4 animate-spin" />
-                  ) : (
-                    <>
-                      <Plus className="size-4" />
-                      <span>更多</span>
-                    </>
-                  )}
-                </button>
-              )}
-            </div>
-
-            {canRight && (
-              <button
-                type="button"
-                aria-label="向右滚动结果"
-                onClick={() => scrollByStep(1)}
-                className="dh-filmstrip-arrow dh-filmstrip-arrow-right"
-              >
-                <ChevronRight className="size-3.5" />
-              </button>
-            )}
-          </div>
-        )}
       </div>
     </div>
   );
