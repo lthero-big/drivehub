@@ -3,11 +3,16 @@ import { createPortal } from "react-dom";
 import {
   Download,
   EyeOff,
+  Filter,
   Frame,
   Layers,
+  Loader2,
   MapPin,
   Maximize2,
+  Palette,
   Pencil,
+  Plus,
+  Search,
   Sparkles,
   Star,
   X,
@@ -59,6 +64,13 @@ import {
   WATERMARK_STYLE_SHORT,
   type WatermarkFrameStyle,
 } from "./PhotoWatermarkFrame";
+import { MonthTimelineBar, type TimelineBucket } from "./MonthTimelineBar";
+import {
+  formatMatchScore,
+  GalleryResultFilmstrip,
+  type ActiveResultSession,
+} from "./GalleryResultFilmstrip";
+import { preloadGalleryImage } from "./ProgressivePhotoImg";
 
 // ---- Constants & Helpers ----
 
@@ -68,6 +80,7 @@ const TILT_STORAGE_KEY = "dh_wall_tilt";
 const TILT_DUR_MS = 480;
 const SEAM_ANIM_MS = 320;
 const SEAM_OPEN_W = BRAVAIS_SEAM.width;
+const SEAM_RESULTS_W = 248;
 const TILT_EASE = cubicBezier(0.45, 0, 0.2, 1);
 const MAX_CARD_POOL_SIZE = 24;
 const EXPANDED_BAR_H = 42;
@@ -513,6 +526,14 @@ export function SpatialWall({
   editMode,
   isSearchFiltered,
   focusRequest,
+  clearMonthSeq,
+  activeResultSession,
+  resultSessionSeq,
+  wallFilterOnlyHits,
+  onToggleWallFilterOnlyHits,
+  onLoadMoreResults,
+  onOpenSearch,
+  onClearResults,
   onOpenInDeck,
   onOpenLightbox,
   onPhotoUpdated,
@@ -524,6 +545,14 @@ export function SpatialWall({
   editMode: boolean;
   isSearchFiltered?: boolean;
   focusRequest?: { rel: string; seq: number } | null;
+  clearMonthSeq?: number;
+  activeResultSession?: ActiveResultSession | null;
+  resultSessionSeq?: number;
+  wallFilterOnlyHits?: boolean;
+  onToggleWallFilterOnlyHits?: () => void;
+  onLoadMoreResults?: () => void;
+  onOpenSearch?: () => void;
+  onClearResults?: () => void;
   onOpenInDeck: (rel: string) => void;
   onOpenLightbox: (rel: string) => void;
   onPhotoUpdated: (updated: PublicPhotoItem, setAsCover?: boolean) => void;
@@ -554,13 +583,25 @@ export function SpatialWall({
   const [inlineEditRel, setInlineEditRel] = useState<string | null>(null);
   const [focusBadge, setFocusBadge] = useState<FocusBadgeState | null>(null);
   const [watermarkStyle, , cycleWatermarkStyle] = useWatermarkStyle();
+  const [seamTab, setSeamTab] = useState<"controls" | "results">("controls");
   const measuredAspectRef = useRef<Map<string, number>>(new Map());
+  const seamShowsResults = Boolean(activeResultSession) && seamTab === "results";
 
   // Sync month filter with URL `?month=YYYY-MM`
   const handleSelectMonth = useCallback((nextMonth: string) => {
     setSelectedMonth(nextMonth);
     syncMonthUrlParam(nextMonth);
   }, []);
+
+  // Clear stale month filter when a new search fires so results aren't unexpectedly truncated
+  const lastClearMonthSeqRef = useRef(clearMonthSeq ?? 0);
+  useEffect(() => {
+    const seq = clearMonthSeq ?? 0;
+    if (seq > lastClearMonthSeqRef.current) {
+      lastClearMonthSeqRef.current = seq;
+      handleSelectMonth("");
+    }
+  }, [clearMonthSeq, handleSelectMonth]);
 
   const handleToggleMonthPill = useCallback(
     (ym: string) => {
@@ -610,6 +651,17 @@ export function SpatialWall({
 
   // ---- Derived Photo Lists & Month Albums ----
   const monthAlbums = useMemo(() => buildMonthAlbums(gallery.items), [gallery.items]);
+  const monthTimelineBuckets = useMemo<TimelineBucket[]>(
+    () =>
+      monthAlbums.map((m) => ({
+        key: m.ym,
+        shortLabel: m.shortLabel,
+        monthLabel: m.ym === "undated" ? "未标注日期" : `${parseInt(m.monthNum, 10)} 月`,
+        year: m.year || "其他",
+        count: m.count,
+      })),
+    [monthAlbums],
+  );
 
   const sortedItems = useMemo(() => {
     if (!userSorted) return gallery.items;
@@ -685,6 +737,8 @@ export function SpatialWall({
     sortOrder,
     isNarrowFiltered,
     activeEntries,
+    activeResultSession,
+    seamShowsResults,
     onOpenLightbox,
     onEnterMonthCover: handleEnterMonthCover,
     onSelectMonth: handleSelectMonth,
@@ -702,6 +756,8 @@ export function SpatialWall({
     sortOrder,
     isNarrowFiltered,
     activeEntries,
+    activeResultSession,
+    seamShowsResults,
     onOpenLightbox,
     onEnterMonthCover: handleEnterMonthCover,
     onSelectMonth: handleSelectMonth,
@@ -832,11 +888,12 @@ export function SpatialWall({
   const engineApiRef = useRef<{
     setTilt: (deg: number, persist?: boolean) => void;
     setSeamCollapsed: (collapsed: boolean) => void;
+    syncSeamWidth: (ensureVisible?: boolean) => void;
     recallSeam: () => void;
     goHome: () => void;
     expandCard: (key: string) => void;
     collapseExpanded: () => void;
-    focusPhotoByRel: (rel: string) => boolean;
+    focusPhotoByRel: (rel: string, opts?: { keepSeamVisible?: boolean }) => boolean;
     handleSeamFocusClick: () => void;
     rebuildLayout: (resetCam: boolean, opts?: { animate?: boolean }) => void;
     updateItemsInPlace: (items: PublicPhotoItem[]) => void;
@@ -945,9 +1002,13 @@ export function SpatialWall({
       return eng.cachedSafeInsets;
     };
 
+    const getDesiredSeamW = () =>
+      latestRef.current.seamShowsResults ? SEAM_RESULTS_W : SEAM_OPEN_W;
+
     const getClampOpts = () => {
+      const targetSeamW = getDesiredSeamW();
       const opts: { seamWidth: number; expandedRect?: { x: number; y: number; w: number; h: number }; targetCam?: Point2D } = {
-        seamWidth: !eng.seamUserCollapsed ? SEAM_OPEN_W : 0,
+        seamWidth: !eng.seamUserCollapsed ? targetSeamW : 0,
       };
       if (eng.expandedKey) {
         const rec = eng.mountedCards.get(eng.expandedKey);
@@ -961,8 +1022,9 @@ export function SpatialWall({
       if (!eng.layout) return { x: 0, y: 0 };
       let rx = eng.layout.initialCamera.x;
       const ry = eng.layout.initialCamera.y;
+      const targetSeamW = getDesiredSeamW();
       if (!eng.seamUserCollapsed && eng.seamAnchorX != null && eng.layout.mode !== "continuous") {
-        const minScreenX = SEAM_OPEN_W * 0.5 + BRAVAIS_SEAM.edgeMargin + 6;
+        const minScreenX = targetSeamW * 0.5 + BRAVAIS_SEAM.edgeMargin + 6;
         const curScreenX = eng.vw * 0.5 + (eng.seamAnchorX - rx);
         if (curScreenX < minScreenX && eng.seamAnchorX <= 0) {
           rx = eng.seamAnchorX + eng.vw * 0.5 - minScreenX;
@@ -1294,9 +1356,10 @@ export function SpatialWall({
         seamEl.style.visibility = showSeam ? "visible" : "hidden";
         seamEl.classList.toggle("fw-seam-tilted", Math.abs(eng.tiltDeg) >= 0.01);
         if (seamInnerEl) {
-          const contentOp = eng.seamOpenW > 1 ? clamp((seamGeo.width / SEAM_OPEN_W - 0.35) / 0.65, 0, 1) : 0;
+          const desiredW = getDesiredSeamW();
+          const contentOp = eng.seamOpenW > 1 ? clamp((seamGeo.width / desiredW - 0.35) / 0.65, 0, 1) : 0;
           seamInnerEl.style.opacity = contentOp.toFixed(3);
-          const insets = seamTiltInsets(SEAM_OPEN_W, eng.vh, eng.tiltDeg);
+          const insets = seamTiltInsets(desiredW, eng.vh, eng.tiltDeg);
           seamEl.style.setProperty("--fw-seam-inset-top", `${Math.round(insets.top)}px`);
           seamEl.style.setProperty("--fw-seam-inset-bottom", `${Math.round(insets.bottom)}px`);
           const shiftY = computeSeamTiltShiftY(seamGeo, tilt);
@@ -1308,7 +1371,12 @@ export function SpatialWall({
       if (seamTabEl) {
         seamTabEl.hidden = !showTab;
         seamTabEl.dataset.side = seamGeo.side;
-        seamTabEl.textContent = eng.seamUserCollapsed ? "展开中柱" : "召回中柱";
+        const resSess = latestRef.current.activeResultSession;
+        seamTabEl.textContent = resSess
+          ? `结果 (${resSess.items.length})`
+          : eng.seamUserCollapsed
+            ? "展开中柱"
+            : "召回中柱";
       }
 
       eng.lastSeamState = {
@@ -1328,7 +1396,7 @@ export function SpatialWall({
       if (!layout || !eng.mounted) return;
 
       const activeSeamW = eng.seamAnchorX != null ? eng.seamOpenW : 0;
-      const seamGeo =
+      const rawSeamGeo =
         eng.seamAnchorX != null
           ? getSeamGeometry({
               anchorX: eng.seamAnchorX,
@@ -1338,7 +1406,29 @@ export function SpatialWall({
               edge: BRAVAIS_SEAM.edgeMargin,
             })
           : { screenX: eng.vw * 0.5, width: 0, visible: false, collapsed: false, side: "left" as const };
-      const offsets = getSeamSplitOffsets(seamGeo.width, layout.gapPx);
+      // While the middle seam is displaying persistent Search/Similar results (and not user-collapsed),
+      // keep it cleanly docked inside the viewport at full width & 100% opacity so jumping across far blocks
+      // never clips or fades the results list at the screen edge — and while a card is expanded, snap it
+      // cleanly to the near viewport edge so it never overlaps the expanded card's action bar or EXIF footer.
+      const seamGeo =
+        latestRef.current.seamShowsResults && !eng.seamUserCollapsed && activeSeamW > 1
+          ? {
+              ...rawSeamGeo,
+              screenX: eng.expandedKey
+                ? rawSeamGeo.screenX < eng.vw * 0.5
+                  ? activeSeamW * 0.5 + 12
+                  : Math.max(activeSeamW * 0.5 + 12, eng.vw - activeSeamW * 0.5 - 12)
+                : clamp(
+                    rawSeamGeo.screenX,
+                    activeSeamW * 0.5 + 12,
+                    Math.max(activeSeamW * 0.5 + 12, eng.vw - activeSeamW * 0.5 - 12),
+                  ),
+              width: activeSeamW,
+              visible: true,
+              collapsed: false,
+            }
+          : rawSeamGeo;
+      const offsets = getSeamSplitOffsets(rawSeamGeo.width, layout.gapPx);
       const tilt = { deg: eng.tiltDeg, pivotX: eng.vw * 0.5, pivotY: eng.vh * 0.5 };
 
       // Pure-pan fast path: when camera displacement stays well inside overscan cushion and topology inputs are unchanged,
@@ -1887,7 +1977,7 @@ export function SpatialWall({
         seam: {
           enabled: !eng.seamUserCollapsed && eng.seamAnchorX != null,
           anchorX: eng.seamAnchorX,
-          openWidth: eng.seamUserCollapsed ? 0 : SEAM_OPEN_W,
+          openWidth: eng.seamUserCollapsed ? 0 : getDesiredSeamW(),
           gapPx: eng.layout ? eng.layout.gapPx : 12,
           edge: BRAVAIS_SEAM.edgeMargin,
         },
@@ -1979,7 +2069,7 @@ export function SpatialWall({
       const next = Boolean(collapsed);
       if (eng.seamUserCollapsed === next) return;
       eng.seamUserCollapsed = next;
-      const targetW = next ? 0 : SEAM_OPEN_W;
+      const targetW = next ? 0 : getDesiredSeamW();
       if (reducedRef.current || Math.abs(eng.seamOpenW - targetW) < 0.5) {
         eng.seamOpenW = targetW;
         eng.seamOpenAnim = null;
@@ -1997,6 +2087,7 @@ export function SpatialWall({
 
     const recallSeam = () => {
       if (!eng.layout) return;
+      const desiredW = getDesiredSeamW();
       const prevVisibleW = Math.max(0, eng.lastSeamState.width || 0);
       const recalled = computeInPlaceSeamRecall({
         camX: eng.cam.x,
@@ -2004,7 +2095,7 @@ export function SpatialWall({
         vw: eng.vw,
         blockPxW: eng.layout.blockPxW,
         blockGapPx: eng.layout.blockGapPx,
-        openWidth: SEAM_OPEN_W,
+        openWidth: desiredW,
         edge: BRAVAIS_SEAM.edgeMargin,
         mode: eng.layout.mode,
         seamCandidates: eng.layout.seamCandidates,
@@ -2018,18 +2109,18 @@ export function SpatialWall({
       eng.cam.vy = 0;
 
       if (reducedRef.current) {
-        eng.seamOpenW = SEAM_OPEN_W;
+        eng.seamOpenW = desiredW;
         eng.seamOpenAnim = null;
         eng.cam.x = goal.x;
         eng.cam.y = goal.y;
         eng.camGoal = null;
         syncViewport(true);
       } else {
-        if (prevVisibleW < SEAM_OPEN_W - 1) {
+        if (Math.abs(prevVisibleW - desiredW) > 1) {
           eng.seamOpenW = prevVisibleW;
-          eng.seamOpenAnim = { from: prevVisibleW, to: SEAM_OPEN_W, start: performance.now(), dur: SEAM_ANIM_MS };
+          eng.seamOpenAnim = { from: prevVisibleW, to: desiredW, start: performance.now(), dur: SEAM_ANIM_MS };
         } else {
-          eng.seamOpenW = SEAM_OPEN_W;
+          eng.seamOpenW = desiredW;
           eng.seamOpenAnim = null;
         }
         eng.camGoal = Math.hypot(goal.x - eng.cam.x, goal.y - eng.cam.y) > 0.5 ? goal : null;
@@ -2039,8 +2130,38 @@ export function SpatialWall({
       announce("已在当前位置呼出中间导览柱");
     };
 
+    const syncSeamWidth = (ensureVisible = false) => {
+      if (!eng.mounted || !eng.layout) return;
+      const desiredW = getDesiredSeamW();
+      if (ensureVisible) {
+        const seamOffscreen =
+          eng.seamUserCollapsed ||
+          !eng.lastSeamState.visible ||
+          eng.lastSeamState.collapsed ||
+          eng.lastSeamState.width < 24;
+        if (seamOffscreen) {
+          recallSeam();
+          return;
+        }
+      }
+      if (eng.seamUserCollapsed) return;
+      if (reducedRef.current || Math.abs(eng.seamOpenW - desiredW) < 0.5) {
+        eng.seamOpenW = desiredW;
+        eng.seamOpenAnim = null;
+      } else {
+        eng.seamOpenAnim = { from: eng.seamOpenW, to: desiredW, start: performance.now(), dur: SEAM_ANIM_MS };
+      }
+      if (eng.expandedKey) {
+        const rec = eng.mountedCards.get(eng.expandedKey);
+        if (rec) bringCardIntoSafeArea(rec);
+      }
+      syncViewport(false, null, true);
+      kick();
+    };
+
     const goHome = () => {
       if (!eng.layout) return;
+      const desiredW = getDesiredSeamW();
       const prevVisibleW = Math.max(0, eng.lastSeamState.width || 0);
       const initialAnchor = eng.layout.seamAnchorX ?? null;
       eng.seamUserCollapsed = false;
@@ -2050,18 +2171,18 @@ export function SpatialWall({
       eng.cam.vx = 0;
       eng.cam.vy = 0;
       if (reducedRef.current) {
-        eng.seamOpenW = SEAM_OPEN_W;
+        eng.seamOpenW = desiredW;
         eng.seamOpenAnim = null;
         eng.cam.x = rest.x;
         eng.cam.y = rest.y;
         eng.camGoal = null;
         syncViewport(true);
       } else {
-        if (prevVisibleW < SEAM_OPEN_W - 1) {
+        if (Math.abs(prevVisibleW - desiredW) > 1) {
           eng.seamOpenW = prevVisibleW;
-          eng.seamOpenAnim = { from: prevVisibleW, to: SEAM_OPEN_W, start: performance.now(), dur: SEAM_ANIM_MS };
+          eng.seamOpenAnim = { from: prevVisibleW, to: desiredW, start: performance.now(), dur: SEAM_ANIM_MS };
         } else {
-          eng.seamOpenW = SEAM_OPEN_W;
+          eng.seamOpenW = desiredW;
           eng.seamOpenAnim = null;
         }
         eng.camGoal = { x: rest.x, y: rest.y };
@@ -2295,12 +2416,50 @@ export function SpatialWall({
       }
     };
 
-    const focusPhotoByRel = (rel: string): boolean => {
+    const focusPhotoByRel = (rel: string, opts?: { keepSeamVisible?: boolean }): boolean => {
       if (!eng.mounted || !eng.layout) return false;
+      const keepSeamVisible = Boolean(opts?.keepSeamVisible);
+      const ensureSeamOnScreenNearExpanded = (key: string) => {
+        if (!keepSeamVisible || !eng.layout || eng.seamUserCollapsed) return;
+        const desiredW = getDesiredSeamW();
+        const camX = eng.camGoal?.x ?? eng.cam.x;
+        const geo =
+          eng.seamAnchorX != null
+            ? getSeamGeometry({
+                anchorX: eng.seamAnchorX,
+                cameraX: camX,
+                openWidth: desiredW,
+                vw: eng.vw,
+                edge: BRAVAIS_SEAM.edgeMargin,
+              })
+            : null;
+        if (!geo || !geo.visible || geo.collapsed || geo.width < desiredW * 0.7) {
+          const recalled = computeInPlaceSeamRecall({
+            camX,
+            camY: eng.camGoal?.y ?? eng.cam.y,
+            vw: eng.vw,
+            blockPxW: eng.layout.blockPxW,
+            blockGapPx: eng.layout.blockGapPx,
+            openWidth: desiredW,
+            edge: BRAVAIS_SEAM.edgeMargin,
+            mode: eng.layout.mode,
+            seamCandidates: eng.layout.seamCandidates,
+          });
+          reassignSeamAnchor(recalled.anchorX);
+          eng.seamOpenW = desiredW;
+          eng.seamOpenAnim = null;
+          const rec = eng.mountedCards.get(key);
+          if (rec) bringCardIntoSafeArea(rec);
+          syncViewport(false, null, true);
+          kick();
+        }
+      };
+
       // 1. Prefer the first mounted card in DOM order (matches `document.querySelector('[data-wall-card="..."]')`)
       const firstDomEl = vpEl.querySelector<HTMLElement>(`[data-wall-card="${CSS.escape(rel)}"]`);
       if (firstDomEl && firstDomEl.dataset.key && eng.mountedCards.has(firstDomEl.dataset.key)) {
         expandCard(firstDomEl.dataset.key);
+        ensureSeamOnScreenNearExpanded(firstDomEl.dataset.key);
         return true;
       }
 
@@ -2328,10 +2487,25 @@ export function SpatialWall({
         eng.cam.vx = 0;
         eng.cam.vy = 0;
         eng.camGoal = null;
+        if (keepSeamVisible && !eng.seamUserCollapsed) {
+          const recalled = computeInPlaceSeamRecall({
+            camX: eng.cam.x,
+            camY: eng.cam.y,
+            vw: eng.vw,
+            blockPxW: eng.layout.blockPxW,
+            blockGapPx: eng.layout.blockGapPx,
+            openWidth: getDesiredSeamW(),
+            edge: BRAVAIS_SEAM.edgeMargin,
+            mode: eng.layout.mode,
+            seamCandidates: eng.layout.seamCandidates,
+          });
+          reassignSeamAnchor(recalled.anchorX);
+        }
         syncViewport(true);
         const key = `c:${foundBx},${foundBy}:${idx % CARDS_PER_BLOCK}`;
         if (eng.mountedCards.has(key)) {
           expandCard(key);
+          ensureSeamOnScreenNearExpanded(key);
           return true;
         }
       } else if (eng.layout.mode === "grouped") {
@@ -2359,6 +2533,7 @@ export function SpatialWall({
       const afterEl = vpEl.querySelector<HTMLElement>(`[data-wall-card="${CSS.escape(rel)}"]`);
       if (afterEl && afterEl.dataset.key && eng.mountedCards.has(afterEl.dataset.key)) {
         expandCard(afterEl.dataset.key);
+        ensureSeamOnScreenNearExpanded(afterEl.dataset.key);
         return true;
       }
       return false;
@@ -2380,6 +2555,7 @@ export function SpatialWall({
     engineApiRef.current = {
       setTilt,
       setSeamCollapsed,
+      syncSeamWidth,
       recallSeam,
       goHome,
       expandCard,
@@ -2672,11 +2848,35 @@ export function SpatialWall({
       }
     };
 
+    // Quietly preload high-res thumbnail after 110ms hover so clicking a card expands with zero flash
+    let hoverPreloadTimer = 0;
+    let lastHoverRel = "";
+    const onPointerOver = (e: PointerEvent) => {
+      if (!eng.mounted || eng.drag) return;
+      const cardEl = (e.target as HTMLElement | null)?.closest<HTMLElement>(".fw-card");
+      const rel = cardEl?.dataset.wallCard;
+      if (!rel || rel === lastHoverRel) return;
+      lastHoverRel = rel;
+      window.clearTimeout(hoverPreloadTimer);
+      hoverPreloadTimer = window.setTimeout(() => {
+        if (!eng.mounted || eng.drag) return;
+        const { gallery: curGal, guestToken: gt, needsAdminAuth: na } = latestRef.current;
+        const photo = curGal.items.find((it) => it.rel === rel);
+        if (!photo) return;
+        const lgUrl = withGalleryImgAuth(photo.thumb_lg_url, {
+          guestToken: gt,
+          needsAdminAuth: na || photo.hidden,
+        });
+        if (lgUrl) void preloadGalleryImage(lgUrl);
+      }, 110);
+    };
+
     vpEl.addEventListener("selectstart", onSelectStart);
     vpEl.addEventListener("pointerdown", onPointerDown);
     vpEl.addEventListener("mousedown", onMouseDown);
     vpEl.addEventListener("auxclick", onAuxClick);
     vpEl.addEventListener("pointermove", onPointerMove);
+    vpEl.addEventListener("pointerover", onPointerOver, { passive: true });
     vpEl.addEventListener("pointerup", endDrag);
     vpEl.addEventListener("pointercancel", endDrag);
     vpEl.addEventListener("wheel", onWheel, { passive: false });
@@ -2738,6 +2938,8 @@ export function SpatialWall({
       vpEl.removeEventListener("mousedown", onMouseDown);
       vpEl.removeEventListener("auxclick", onAuxClick);
       vpEl.removeEventListener("pointermove", onPointerMove);
+      vpEl.removeEventListener("pointerover", onPointerOver);
+      window.clearTimeout(hoverPreloadTimer);
       vpEl.removeEventListener("pointerup", endDrag);
       vpEl.removeEventListener("pointercancel", endDrag);
       vpEl.removeEventListener("wheel", onWheel);
@@ -2778,7 +2980,58 @@ export function SpatialWall({
     engineApiRef.current?.refreshExpandedGeometry();
   }, [isMobile, expandedPortal, watermarkStyle, editMode, inlineEditRel]);
 
-  // External focusRequest (e.g. clicking a hit inside SimilarPanel)
+  // Auto-open the middle seam in "results" mode whenever a new search or find-similar session fires
+  const lastResultSeqRef = useRef(resultSessionSeq ?? 0);
+  useEffect(() => {
+    const seq = resultSessionSeq ?? 0;
+    if (seq > lastResultSeqRef.current && activeResultSession) {
+      lastResultSeqRef.current = seq;
+      setSeamTab("results");
+      if (!isMobile) {
+        requestAnimationFrame(() => {
+          engineApiRef.current?.syncSeamWidth(true);
+        });
+      }
+    }
+  }, [resultSessionSeq, activeResultSession, isMobile]);
+
+  // Collapse seam back to 132px control mode when results session is cleared
+  useEffect(() => {
+    if (!activeResultSession && seamTab === "results") {
+      setSeamTab("controls");
+    }
+  }, [activeResultSession, seamTab]);
+
+  // Smoothly animate seam width whenever user toggles between 导览 (132px) and 结果 (248px)
+  useEffect(() => {
+    if (isMobile) return;
+    engineApiRef.current?.syncSeamWidth(false);
+  }, [isMobile, seamShowsResults]);
+
+  // Jump directly to a photo clicked inside the persistent middle seam without closing results
+  const handleSelectSeamResult = useCallback(
+    (rel: string) => {
+      const targetPhoto = photoByRel.get(rel);
+      if (!targetPhoto) return;
+      const needsClearMonth = Boolean(selectedMonth && getPhotoMonthKey(targetPhoto) !== selectedMonth);
+      const needsExitMonthMode = grouping === "months";
+      if (needsClearMonth) handleSelectMonth("");
+      if (needsExitMonthMode) setGrouping("continuous");
+
+      if (isMobile) {
+        setMobileExpandedRel(rel);
+        return;
+      }
+      if (needsClearMonth || needsExitMonthMode) {
+        pendingFocusRelRef.current = rel;
+      } else {
+        engineApiRef.current?.focusPhotoByRel(rel, { keepSeamVisible: true });
+      }
+    },
+    [photoByRel, selectedMonth, grouping, isMobile, handleSelectMonth],
+  );
+
+  // External focusRequest (e.g. clicking a hit inside GalleryResultFilmstrip)
   const lastFocusSeqRef = useRef(0);
   const pendingFocusRelRef = useRef<string | null>(null);
   useEffect(() => {
@@ -2806,9 +3059,9 @@ export function SpatialWall({
     if (needsClearMonth || needsExitMonthMode) {
       pendingFocusRelRef.current = focusRequest.rel;
     } else {
-      engineApiRef.current?.focusPhotoByRel(focusRequest.rel);
+      engineApiRef.current?.focusPhotoByRel(focusRequest.rel, { keepSeamVisible: seamShowsResults });
     }
-  }, [focusRequest, photoByRel, selectedMonth, grouping, isMobile, handleSelectMonth]);
+  }, [focusRequest, photoByRel, selectedMonth, grouping, isMobile, handleSelectMonth, seamShowsResults]);
 
   // Fulfill deferred focusRequest after month filter/mode state settles and layout rebuilds
   useEffect(() => {
@@ -2823,9 +3076,9 @@ export function SpatialWall({
     if (selectedMonth && getPhotoMonthKey(targetPhoto) !== selectedMonth) return;
     pendingFocusRelRef.current = null;
     requestAnimationFrame(() => {
-      engineApiRef.current?.focusPhotoByRel(rel);
+      engineApiRef.current?.focusPhotoByRel(rel, { keepSeamVisible: seamShowsResults });
     });
-  }, [grouping, selectedMonth, structuralSig, isMobile, photoByRel]);
+  }, [grouping, selectedMonth, structuralSig, isMobile, photoByRel, seamShowsResults]);
 
   // ---- Mobile (<= 760px): 2-Column Staggered Vertical Stream + Bottom Drawer ----
   if (isMobile) {
@@ -3058,6 +3311,10 @@ export function SpatialWall({
                     guestToken,
                     needsAdminAuth: needsAdminAuth || activeMobileItem.hidden,
                   })}
+                  placeholderSrc={withGalleryImgAuth(activeMobileItem.thumb_sm_url, {
+                    guestToken,
+                    needsAdminAuth: needsAdminAuth || activeMobileItem.hidden,
+                  })}
                   alt={photoDisplayTitle(activeMobileItem)}
                   styleMode={watermarkStyle}
                   showExif={gallery.show_exif}
@@ -3106,12 +3363,27 @@ export function SpatialWall({
             </div>
           </div>
         )}
+
+        {/* Mobile Persistent Non-Drawer Result Filmstrip */}
+        {activeResultSession && onClearResults && (
+          <GalleryResultFilmstrip
+            session={activeResultSession}
+            activeRel={mobileExpandedRel}
+            guestToken={guestToken}
+            needsAdminAuth={needsAdminAuth}
+            onSelectPhoto={handleSelectSeamResult}
+            onLoadMore={onLoadMoreResults}
+            onOpenSearch={onOpenSearch}
+            onClear={onClearResults}
+          />
+        )}
       </div>
     );
   }
 
   // ---- Desktop Folia 2D Infinite Splicing Wall ----
   const expandedItem = expandedPortal ? photoByRel.get(expandedPortal.rel) ?? null : null;
+  const activeSeamWidthPx = seamShowsResults ? SEAM_RESULTS_W : SEAM_OPEN_W;
 
   return (
     <div
@@ -3120,6 +3392,7 @@ export function SpatialWall({
       data-grouping={grouping}
       data-tilt={String(tiltTarget)}
       data-month-filter={selectedMonth}
+      data-seam-results={seamShowsResults ? "true" : "false"}
       className={`fw-root${Math.abs(tiltTarget) >= 0.01 ? " fw-tilted" : ""}`}
     >
       {/* Interactive 2D Viewport */}
@@ -3146,171 +3419,379 @@ export function SpatialWall({
           </div>
         </div>
 
-        {/* Middle Seam Pillar (132px) */}
+        {/* Middle Seam Pillar (132px Controls ↔ 248px Persistent Search/Similar Results Rail) */}
         <div ref={seamTrackRef} className="fw-seam-track">
           <aside
             ref={seamRef}
-            className="fw-seam"
+            className={`fw-seam${seamShowsResults ? " fw-seam-results-mode" : ""}`}
             data-fw-seam
-            aria-label="拼接墙导览柱"
+            data-fw-seam-mode-active={seamShowsResults ? "results" : "controls"}
+            aria-label={seamShowsResults ? "拼接墙检索结果柱" : "拼接墙导览柱"}
             style={{ visibility: "hidden" }}
           >
-            <div ref={seamInnerRef} className="fw-seam-inner" style={{ width: `${SEAM_OPEN_W}px` }}>
-              <div className="fw-seam-brand">
-                <i className="fw-seam-dot" aria-hidden="true" />
-                <span className="fw-seam-folio">GALLERY</span>
-                <span className="fw-seam-page">拼接墙</span>
-              </div>
-
-              <div className="fw-seam-sec">
-                <span className="fw-seam-label">视角</span>
-                <div className="fw-seam-tilt" role="group" aria-label="倾斜视角">
+            <div ref={seamInnerRef} className="fw-seam-inner" style={{ width: `${activeSeamWidthPx}px` }}>
+              {/* Mode switcher inside seam when a Search or Find-Similar session is active */}
+              {activeResultSession ? (
+                <div className="fw-seam-tabs" role="tablist" aria-label="中柱视图切换">
                   <button
                     type="button"
-                    data-fw-tilt="0"
-                    aria-pressed={tiltTarget === 0}
-                    title="水平视角（0°）"
+                    role="tab"
+                    data-seam-tab="controls"
+                    aria-selected={!seamShowsResults}
                     onClick={(e) => {
                       e.stopPropagation();
-                      engineApiRef.current?.setTilt(0, true);
+                      setSeamTab("controls");
                     }}
                   >
-                    0°
+                    导览
                   </button>
                   <button
                     type="button"
-                    data-fw-tilt="-10"
-                    aria-pressed={tiltTarget === -10}
-                    title="斜切视角（-10°）"
+                    role="tab"
+                    data-seam-tab="results"
+                    aria-selected={seamShowsResults}
                     onClick={(e) => {
                       e.stopPropagation();
-                      engineApiRef.current?.setTilt(-10, true);
+                      setSeamTab("results");
                     }}
                   >
-                    -10°
+                    <span>{activeResultSession.kind === "similar" ? "相似" : "搜索"}</span>
+                    <span className="fw-seam-tab-cnt">
+                      {activeResultSession.loading ? "…" : activeResultSession.items.length}
+                    </span>
                   </button>
                 </div>
-              </div>
+              ) : (
+                <div className="fw-seam-brand">
+                  <i className="fw-seam-dot" aria-hidden="true" />
+                  <span className="fw-seam-folio">GALLERY</span>
+                  <span className="fw-seam-page">拼接墙</span>
+                </div>
+              )}
 
-              <div className="fw-seam-sec">
-                <span className="fw-seam-label">排布</span>
-                <div className="fw-seam-gbtns" role="radiogroup" aria-label="排布方式">
+              {seamShowsResults && activeResultSession ? (
+                <div
+                  className="fw-seam-results"
+                  data-seam-results-panel={activeResultSession.kind}
+                  onPointerDown={(e) => e.stopPropagation()}
+                  onMouseDown={(e) => e.stopPropagation()}
+                  onClick={(e) => e.stopPropagation()}
+                >
+                  {/* Persistent Session Summary Header */}
+                  <div className="fw-seam-res-head">
+                    <div className="flex min-w-0 items-center gap-1.5">
+                      {activeResultSession.kind === "similar" ? (
+                        activeResultSession.method === "color_fallback" ? (
+                          <Palette className="size-3.5 shrink-0" style={{ color: "var(--fw-accent)" }} />
+                        ) : (
+                          <Sparkles className="size-3.5 shrink-0" style={{ color: "var(--fw-accent)" }} />
+                        )
+                      ) : (
+                        <Search className="size-3.5 shrink-0" style={{ color: "var(--fw-accent)" }} />
+                      )}
+                      {activeResultSession.kind === "search" && onOpenSearch ? (
+                        <button
+                          type="button"
+                          onClick={onOpenSearch}
+                          className="fw-seam-res-title hover:underline"
+                          title="点击修改搜索词"
+                        >
+                          {activeResultSession.title}
+                        </button>
+                      ) : (
+                        <span className="fw-seam-res-title" title={activeResultSession.title}>
+                          {activeResultSession.title}
+                        </span>
+                      )}
+                    </div>
+
+                    <div className="fw-seam-res-actions">
+                      {onToggleWallFilterOnlyHits && (
+                        <button
+                          type="button"
+                          data-seam-filter-toggle
+                          data-active={wallFilterOnlyHits ? "true" : "false"}
+                          onClick={onToggleWallFilterOnlyHits}
+                          title={wallFilterOnlyHits ? "当前画布仅显示命中照片，点击恢复完整拼接墙" : "切换为仅在画布中显示命中照片"}
+                          className="fw-seam-res-chip"
+                        >
+                          <Filter className="size-2.5" />
+                          <span>{wallFilterOnlyHits ? "仅看命中" : "完整墙"}</span>
+                        </button>
+                      )}
+                      {onClearResults && (
+                        <button
+                          type="button"
+                          data-seam-results-clear
+                          onClick={onClearResults}
+                          title="清空本次结果"
+                          className="fw-seam-res-clear"
+                        >
+                          <X className="size-3" />
+                          <span>清空</span>
+                        </button>
+                      )}
+                    </div>
+                  </div>
+
+                  {/* Independently scrollable persistent results list */}
+                  <div className="fw-seam-res-list" data-wall-scroll>
+                    {activeResultSession.loading && (
+                      <div className="fw-seam-res-empty">
+                        <Loader2 className="size-4 animate-spin" style={{ color: "var(--fw-accent)" }} />
+                        <span>正在检索相关画面…</span>
+                      </div>
+                    )}
+
+                    {!activeResultSession.loading && activeResultSession.error && (
+                      <div className="fw-seam-res-empty text-red-500">{activeResultSession.error}</div>
+                    )}
+
+                    {!activeResultSession.loading &&
+                      !activeResultSession.error &&
+                      activeResultSession.items.length === 0 && (
+                        <div className="fw-seam-res-empty">
+                          <span>暂无匹配画面</span>
+                        </div>
+                      )}
+
+                    {!activeResultSession.loading &&
+                      !activeResultSession.error &&
+                      activeResultSession.items.map((entry, idx) => {
+                        const isActive = expandedPortal?.rel === entry.item.rel;
+                        const isSource =
+                          activeResultSession.kind === "similar" &&
+                          activeResultSession.sourceItem?.rel === entry.item.rel;
+                        const thumb = withGalleryImgAuth(entry.item.thumb_sm_url, {
+                          guestToken,
+                          needsAdminAuth: needsAdminAuth || entry.item.hidden,
+                        });
+                        const itemTitle = photoDisplayTitle(entry.item);
+                        return (
+                          <button
+                            key={entry.item.rel}
+                            type="button"
+                            data-seam-result-item={entry.item.rel}
+                            data-active={isActive ? "true" : "false"}
+                            onClick={() => handleSelectSeamResult(entry.item.rel)}
+                            className="fw-seam-res-item"
+                          >
+                            <div
+                              className="fw-seam-res-thumb"
+                              style={{ background: entry.item.dominant_color ?? "var(--fw-bg-alt)" }}
+                            >
+                              <img src={thumb} alt={itemTitle} loading="lazy" decoding="async" />
+                              <span className="fw-seam-res-rank">{String(idx + 1).padStart(2, "0")}</span>
+                            </div>
+                            <div className="fw-seam-res-meta">
+                              <span className="fw-seam-res-name" title={itemTitle}>
+                                {itemTitle}
+                              </span>
+                              <div className="fw-seam-res-sub">
+                                <span
+                                  className={`fw-seam-res-score${isSource ? " is-source" : ""}`}
+                                >
+                                  {isSource
+                                    ? "当前参照"
+                                    : entry.score > 0
+                                      ? formatMatchScore(entry.score)
+                                      : `#${idx + 1}`}
+                                </span>
+                                {entry.item.chapter && (
+                                  <span className="truncate opacity-65">{entry.item.chapter}</span>
+                                )}
+                              </div>
+                            </div>
+                          </button>
+                        );
+                      })}
+
+                    {!activeResultSession.loading &&
+                      activeResultSession.canLoadMore &&
+                      onLoadMoreResults && (
+                        <button
+                          type="button"
+                          data-seam-load-more
+                          disabled={activeResultSession.loadingMore}
+                          onClick={onLoadMoreResults}
+                          className="fw-seam-res-more"
+                        >
+                          {activeResultSession.loadingMore ? (
+                            <Loader2 className="size-3.5 animate-spin" />
+                          ) : (
+                            <Plus className="size-3.5" />
+                          )}
+                          <span>{activeResultSession.loadingMore ? "加载中…" : "加载更多相似 (最多 60 张)"}</span>
+                        </button>
+                      )}
+                  </div>
+
                   <button
                     type="button"
-                    role="radio"
-                    data-fw-seam-mode="continuous"
-                    aria-checked={grouping === "continuous"}
+                    className="fw-seam-btn fw-seam-collapse"
+                    data-fw-collapse
+                    title="收起结果柱释放画布（可从边缘随时召回）"
                     onClick={(e) => {
                       e.stopPropagation();
-                      handleSetGrouping("continuous");
+                      engineApiRef.current?.setSeamCollapsed(true);
                     }}
                   >
-                    按时间
-                  </button>
-                  <button
-                    type="button"
-                    role="radio"
-                    data-fw-seam-mode="months"
-                    aria-checked={grouping === "months"}
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      handleSetGrouping("months");
-                    }}
-                  >
-                    按月份
-                  </button>
-                  <button
-                    type="button"
-                    role="radio"
-                    data-fw-seam-mode="grouped"
-                    aria-checked={grouping === "grouped"}
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      handleSetGrouping("grouped");
-                    }}
-                  >
-                    按章节
+                    收起
                   </button>
                 </div>
-              </div>
+              ) : (
+                <>
+                  <div className="fw-seam-sec">
+                    <span className="fw-seam-label">视角</span>
+                    <div className="fw-seam-tilt" role="group" aria-label="倾斜视角">
+                      <button
+                        type="button"
+                        data-fw-tilt="0"
+                        aria-pressed={tiltTarget === 0}
+                        title="水平视角（0°）"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          engineApiRef.current?.setTilt(0, true);
+                        }}
+                      >
+                        0°
+                      </button>
+                      <button
+                        type="button"
+                        data-fw-tilt="-10"
+                        aria-pressed={tiltTarget === -10}
+                        title="斜切视角（-10°）"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          engineApiRef.current?.setTilt(-10, true);
+                        }}
+                      >
+                        -10°
+                      </button>
+                    </div>
+                  </div>
 
-              <div className="fw-seam-sec">
-                <span className="fw-seam-label">顺序</span>
-                <div className="fw-seam-sort" role="group" aria-label="时间排序">
+                  <div className="fw-seam-sec">
+                    <span className="fw-seam-label">排布</span>
+                    <div className="fw-seam-gbtns" role="radiogroup" aria-label="排布方式">
+                      <button
+                        type="button"
+                        role="radio"
+                        data-fw-seam-mode="continuous"
+                        aria-checked={grouping === "continuous"}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          handleSetGrouping("continuous");
+                        }}
+                      >
+                        按时间
+                      </button>
+                      <button
+                        type="button"
+                        role="radio"
+                        data-fw-seam-mode="months"
+                        aria-checked={grouping === "months"}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          handleSetGrouping("months");
+                        }}
+                      >
+                        按月份
+                      </button>
+                      <button
+                        type="button"
+                        role="radio"
+                        data-fw-seam-mode="grouped"
+                        aria-checked={grouping === "grouped"}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          handleSetGrouping("grouped");
+                        }}
+                      >
+                        按章节
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="fw-seam-sec">
+                    <span className="fw-seam-label">顺序</span>
+                    <div className="fw-seam-sort" role="group" aria-label="时间排序">
+                      <button
+                        type="button"
+                        data-fw-sort="desc"
+                        aria-pressed={sortOrder === "desc"}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          handleSetSort("desc");
+                        }}
+                      >
+                        最新
+                      </button>
+                      <button
+                        type="button"
+                        data-fw-sort="asc"
+                        aria-pressed={sortOrder === "asc"}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          handleSetSort("asc");
+                        }}
+                      >
+                        最早
+                      </button>
+                    </div>
+                  </div>
+
                   <button
                     type="button"
-                    data-fw-sort="desc"
-                    aria-pressed={sortOrder === "desc"}
+                    className="fw-seam-btn"
+                    data-fw-home
+                    title="回到默认居中位置（快捷键 0）"
                     onClick={(e) => {
                       e.stopPropagation();
-                      handleSetSort("desc");
+                      engineApiRef.current?.goHome();
                     }}
                   >
-                    最新
+                    归位
                   </button>
+
+                  <div className="fw-seam-spacer" />
+
                   <button
                     type="button"
-                    data-fw-sort="asc"
-                    aria-pressed={sortOrder === "asc"}
+                    className="fw-seam-focus"
+                    data-fw-seam-focus
+                    hidden={!focusBadge}
+                    title={focusBadge?.kind === "month" ? "查看当月拼接墙" : "展开/查看当前焦点照片"}
                     onClick={(e) => {
                       e.stopPropagation();
-                      handleSetSort("asc");
+                      engineApiRef.current?.handleSeamFocusClick();
                     }}
                   >
-                    最早
+                    <i
+                      className="fw-seam-fdot"
+                      style={{ background: focusBadge?.dotColor ?? "var(--fw-accent)" }}
+                      aria-hidden="true"
+                    />
+                    <span className="fw-seam-ftitle">{focusBadge?.title ?? ""}</span>
+                    <span className="fw-seam-fexp" aria-hidden="true">
+                      {focusBadge?.kind === "month" ? "→" : "⤢"}
+                    </span>
                   </button>
-                </div>
-              </div>
 
-              <button
-                type="button"
-                className="fw-seam-btn"
-                data-fw-home
-                title="回到默认居中位置（快捷键 0）"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  engineApiRef.current?.goHome();
-                }}
-              >
-                归位
-              </button>
-
-              <div className="fw-seam-spacer" />
-
-              <button
-                type="button"
-                className="fw-seam-focus"
-                data-fw-seam-focus
-                hidden={!focusBadge}
-                title={focusBadge?.kind === "month" ? "查看当月拼接墙" : "展开/查看当前焦点照片"}
-                onClick={(e) => {
-                  e.stopPropagation();
-                  engineApiRef.current?.handleSeamFocusClick();
-                }}
-              >
-                <i
-                  className="fw-seam-fdot"
-                  style={{ background: focusBadge?.dotColor ?? "var(--fw-accent)" }}
-                  aria-hidden="true"
-                />
-                <span className="fw-seam-ftitle">{focusBadge?.title ?? ""}</span>
-                <span className="fw-seam-fexp" aria-hidden="true">
-                  {focusBadge?.kind === "month" ? "→" : "⤢"}
-                </span>
-              </button>
-
-              <button
-                type="button"
-                className="fw-seam-btn fw-seam-collapse"
-                data-fw-collapse
-                title="收起导览柱释放画布"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  engineApiRef.current?.setSeamCollapsed(true);
-                }}
-              >
-                收起
-              </button>
+                  <button
+                    type="button"
+                    className="fw-seam-btn fw-seam-collapse"
+                    data-fw-collapse
+                    title="收起导览柱释放画布"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      engineApiRef.current?.setSeamCollapsed(true);
+                    }}
+                  >
+                    收起
+                  </button>
+                </>
+              )}
             </div>
           </aside>
         </div>
@@ -3394,31 +3875,24 @@ export function SpatialWall({
           </button>
         </div>
 
-        {monthAlbums.length > 0 && (
+        {monthTimelineBuckets.length > 0 && (
           <>
             <span className="fw-dock-sep" aria-hidden="true" />
-            <div className="fw-months" role="group" aria-label="按月筛选照片">
-              <button
-                type="button"
-                data-month-pill=""
-                aria-pressed={selectedMonth === ""}
-                onClick={() => handleSelectMonth("")}
-              >
-                全部
-                <span className="fw-mcnt">{gallery.items.length}</span>
-              </button>
-              {monthAlbums.map((m) => (
-                <button
-                  key={m.ym}
-                  type="button"
-                  data-month-pill={m.ym}
-                  aria-pressed={selectedMonth === m.ym}
-                  onClick={() => handleToggleMonthPill(m.ym)}
-                >
-                  {m.shortLabel}
-                  <span className="fw-mcnt">{m.count}</span>
-                </button>
-              ))}
+            <div className="fw-dock-timeline">
+              <MonthTimelineBar
+                buckets={monthTimelineBuckets}
+                selectedKey={selectedMonth}
+                totalCount={gallery.items.length}
+                allKey=""
+                allLabel="全部"
+                popoverPlacement="up"
+                variant="wall"
+                ariaLabel="按月筛选拼接墙照片"
+                onSelect={(key) => {
+                  if (!key) handleSelectMonth("");
+                  else handleToggleMonthPill(key);
+                }}
+              />
             </div>
           </>
         )}
@@ -3547,6 +4021,7 @@ function ExpandedFoliaCard({
   const title = photoDisplayTitle(item);
   const dateStr = formatTakenDate(item.taken_at ?? item.modified_unix);
   const exifTokens = gallery.show_exif ? formatExifTokens(item.exif) : [];
+  const smSrc = withGalleryImgAuth(item.thumb_sm_url, { guestToken, needsAdminAuth });
   const lgSrc = withGalleryImgAuth(item.thumb_lg_url, { guestToken, needsAdminAuth });
   const origSrc =
     (gallery.allow_download || gallery.can_edit) && item.original_url
@@ -3689,6 +4164,7 @@ function ExpandedFoliaCard({
           <PhotoWatermarkFrame
             item={item}
             src={lgSrc}
+            placeholderSrc={smSrc}
             alt={title}
             styleMode={watermarkStyle}
             showExif={gallery.show_exif}

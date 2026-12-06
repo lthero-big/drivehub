@@ -47,6 +47,8 @@ import {
   type ProjectedRect,
 } from "./corridorEngine";
 import { PhotoEditPanel } from "./PhotoEditPanel";
+import { GalleryResultFilmstrip, type ActiveResultSession } from "./GalleryResultFilmstrip";
+import { preloadGalleryImage, ProgressivePhotoImg } from "./ProgressivePhotoImg";
 import { CameraBrandMark, detectCameraBrand } from "./cameraBrands";
 
 // ---- Month Classification & Formatting (matches SpatialWall semantics) ----
@@ -140,6 +142,12 @@ export function CorridorGallery({
   guestToken,
   editMode,
   focusRequest,
+  clearMonthSeq,
+  activeResultSession,
+  onSelectResultPhoto,
+  onLoadMoreResults,
+  onOpenSearch,
+  onClearResults,
   onSwitchView,
   onOpenLightbox,
   onPhotoUpdated,
@@ -151,6 +159,12 @@ export function CorridorGallery({
   guestToken: string | null;
   editMode: boolean;
   focusRequest?: { rel: string; seq: number } | null;
+  clearMonthSeq?: number;
+  activeResultSession?: ActiveResultSession | null;
+  onSelectResultPhoto?: (rel: string) => void;
+  onLoadMoreResults?: () => void;
+  onOpenSearch?: () => void;
+  onClearResults?: () => void;
   onSwitchView: (next: GalleryViewMode, focusRel?: string) => void;
   onOpenLightbox: (rel: string) => void;
   onPhotoUpdated: (updated: PublicPhotoItem, setAsCover?: boolean) => void;
@@ -185,6 +199,17 @@ export function CorridorGallery({
       setSelectedMonth("");
     }
   }, [selectedMonth, effectiveMonth]);
+
+  // Clear stale month filter whenever a new search fires so results aren't unexpectedly truncated
+  const lastClearMonthSeqRef = useRef(clearMonthSeq ?? 0);
+  useEffect(() => {
+    const seq = clearMonthSeq ?? 0;
+    if (seq > lastClearMonthSeqRef.current) {
+      lastClearMonthSeqRef.current = seq;
+      setSelectedMonth("");
+      setMonthMenuOpen(false);
+    }
+  }, [clearMonthSeq]);
 
   const activeItems = useMemo(() => {
     if (!effectiveMonth) return gallery.items;
@@ -435,7 +460,9 @@ export function CorridorGallery({
 
       setDetailContentReady(false);
       setFlyingActive(true);
-      const imgUrl = resolveUrlRef.current(photo.thumb_lg_url || photo.thumb_sm_url);
+      const lgUrl = resolveUrlRef.current(photo.thumb_lg_url || photo.thumb_sm_url);
+      const smUrl = resolveUrlRef.current(photo.thumb_sm_url);
+      if (lgUrl) void preloadGalleryImage(lgUrl);
 
       requestAnimationFrame(() => {
         const stageEl = stageRef.current;
@@ -450,7 +477,10 @@ export function CorridorGallery({
 
         const flyer = document.createElement("div");
         flyer.className = "dh-cor-flyer";
-        flyer.style.backgroundImage = imgUrl ? `url("${imgUrl.replace(/"/g, '\\"')}")` : "none";
+        const bgLayers = [lgUrl, smUrl]
+          .filter((u, i, arr): u is string => Boolean(u) && arr.indexOf(u) === i)
+          .map((u) => `url("${u.replace(/"/g, '\\"')}")`);
+        flyer.style.backgroundImage = bgLayers.length > 0 ? bgLayers.join(", ") : "none";
         flyer.style.left = `${fromRect.left}px`;
         flyer.style.top = `${fromRect.top}px`;
         flyer.style.width = `${Math.max(40, fromRect.width)}px`;
@@ -878,10 +908,27 @@ export function CorridorGallery({
 
   const focusedPhoto = focusedPhotoIdx !== null ? activeItems[focusedPhotoIdx] ?? null : null;
   const detailPhoto = detailPhotoIdx !== null ? activeItems[detailPhotoIdx] ?? null : null;
+  const detailSmSrc = detailPhoto ? resolveUrl(detailPhoto.thumb_sm_url) : "";
   const detailLgSrc = detailPhoto ? resolveUrl(detailPhoto.thumb_lg_url || detailPhoto.thumb_sm_url) : "";
   const detailOrigSrc = detailPhoto?.original_url ? resolveUrl(detailPhoto.original_url) : null;
   const detailExif = detailPhoto && gallery.show_exif ? formatExifTokens(detailPhoto.exif) : [];
   const detailDate = detailPhoto ? formatTakenDate(detailPhoto.taken_at ?? detailPhoto.modified_unix) : "";
+
+  // Preload high-res thumbnail as soon as a 3D frame is focused so opening detail is zero-flash
+  useEffect(() => {
+    if (!focusedPhoto) return;
+    const lg = resolveUrl(focusedPhoto.thumb_lg_url);
+    if (lg) void preloadGalleryImage(lg);
+  }, [focusedPhoto, resolveUrl]);
+
+  // Preload adjacent high-res frames when browsing detail overlay
+  useEffect(() => {
+    if (detailPhotoIdx === null || activeItems.length <= 1) return;
+    const prev = activeItems[(detailPhotoIdx - 1 + activeItems.length) % activeItems.length];
+    const next = activeItems[(detailPhotoIdx + 1) % activeItems.length];
+    if (prev) void preloadGalleryImage(resolveUrl(prev.thumb_lg_url));
+    if (next) void preloadGalleryImage(resolveUrl(next.thumb_lg_url));
+  }, [detailPhotoIdx, activeItems, resolveUrl]);
 
   const safeCursorIdx = Math.min(cursorPhotoIdx, Math.max(0, activeItems.length - 1));
   const cursorPhoto = activeItems[safeCursorIdx] ?? null;
@@ -910,6 +957,7 @@ export function CorridorGallery({
       data-corridor-cursor-month={cursorMonthKey}
       data-corridor-focused-rel={focusedPhoto?.rel ?? ""}
       data-corridor-detail-open={detailPhoto ? "true" : "false"}
+      data-has-filmstrip={activeResultSession ? "true" : "false"}
       className="dh-cor-stage"
     >
       {/* 3D WebGL (or 2D Fallback) Viewport */}
@@ -1299,8 +1347,9 @@ export function CorridorGallery({
                         : "4 / 3",
                   }}
                 >
-                  <img
+                  <ProgressivePhotoImg
                     src={detailLgSrc}
+                    placeholderSrc={detailSmSrc}
                     alt={photoDisplayTitle(detailPhoto)}
                     className="size-full object-cover transition-opacity duration-150"
                     style={{ opacity: flyingActive ? 0 : 1 }}
@@ -1545,6 +1594,30 @@ export function CorridorGallery({
             </div>
           </div>
         </section>
+      )}
+
+      {/* Persistent Non-Drawer Bottom Result Filmstrip for Search & Find Similar */}
+      {activeResultSession && onClearResults && (
+        <GalleryResultFilmstrip
+          session={activeResultSession}
+          activeRel={detailPhoto?.rel ?? focusedPhoto?.rel ?? null}
+          guestToken={guestToken}
+          needsAdminAuth={needsAdminAuth}
+          onSelectPhoto={(rel) => {
+            if (detailPhotoIdx !== null) {
+              const idx = activeItems.findIndex((p) => p.rel === rel);
+              if (idx >= 0) {
+                engineRef.current?.upgradePhotoToLarge(idx);
+                setDetailPhotoIdx(idx);
+                return;
+              }
+            }
+            onSelectResultPhoto?.(rel);
+          }}
+          onLoadMore={onLoadMoreResults}
+          onOpenSearch={onOpenSearch}
+          onClear={onClearResults}
+        />
       )}
     </div>
   );

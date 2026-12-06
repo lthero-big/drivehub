@@ -14,6 +14,7 @@ import {
   Moon,
   Pencil,
   Search,
+  ShieldCheck,
   Sparkles,
   Sun,
 } from "lucide-react";
@@ -38,11 +39,14 @@ import {
   type UnlockNeeded,
 } from "../lib/gallery";
 import { CorridorGallery } from "../gallery/CorridorGallery";
-import { GalleryActiveFilterBar, GallerySearchPopover } from "../gallery/GallerySearchBar";
+import { GallerySearchPopover } from "../gallery/GallerySearchBar";
 import { GalleryLightbox } from "../gallery/Lightbox";
 import { PhotoDeck } from "../gallery/PhotoDeck";
-import { SimilarPanel } from "../gallery/SimilarPanel";
 import { SpatialWall } from "../gallery/SpatialWall";
+import type { ActiveResultSession } from "../gallery/GalleryResultFilmstrip";
+
+const SIMILAR_INITIAL_LIMIT = 24;
+const SIMILAR_MAX_LIMIT = 60;
 
 const GALLERY_THEME_KEY = "dh_gallery_theme";
 
@@ -440,20 +444,21 @@ function GalleryExhibit({
   const [searchResult, setSearchResult] = useState<GallerySearchResp | null>(null);
   const searchAbortRef = useRef<AbortController | null>(null);
 
-  // ---- Similar Photos Drawer & Similar Deck Subset State ----
-  const [similarOpen, setSimilarOpen] = useState(false);
+  // ---- Persistent Non-Drawer Similar Photos Session State (Seam on Wall, Filmstrip on Deck/3D) ----
   const [similarSource, setSimilarSource] = useState<PublicPhotoItem | null>(null);
   const [similarLoading, setSimilarLoading] = useState(false);
+  const [similarLoadingMore, setSimilarLoadingMore] = useState(false);
   const [similarError, setSimilarError] = useState<string | null>(null);
   const [similarResp, setSimilarResp] = useState<GallerySimilarResp | null>(null);
+  const [similarLimit, setSimilarLimit] = useState(SIMILAR_INITIAL_LIMIT);
   const similarAbortRef = useRef<AbortController | null>(null);
-  const [similarDeck, setSimilarDeck] = useState<{
-    sourceTitle: string;
-    method: string;
-    items: PublicPhotoItem[];
-  } | null>(null);
 
-  // External focus request so clicking a SimilarPanel hit jumps directly inside any active view
+  // Wall-only toggle: keep full spatial wall intact by default while showing results in the persistent middle seam
+  const [wallFilterOnlyHits, setWallFilterOnlyHits] = useState(false);
+  const [resultSessionSeq, setResultSessionSeq] = useState(0);
+  const [clearMonthSeq, setClearMonthSeq] = useState(0);
+
+  // External focus request so clicking a result jumps directly inside any active view
   const [focusRequest, setFocusRequest] = useState<{ rel: string; seq: number } | null>(null);
 
   useEffect(() => {
@@ -555,6 +560,17 @@ function GalleryExhibit({
     return () => window.removeEventListener("keydown", onKey);
   }, [status]);
 
+  const clearSimilar = useCallback(() => {
+    similarAbortRef.current?.abort();
+    setSimilarSource(null);
+    setSimilarResp(null);
+    setSimilarError(null);
+    setSimilarLoading(false);
+    setSimilarLoadingMore(false);
+    setSimilarLimit(SIMILAR_INITIAL_LIMIT);
+    setWallFilterOnlyHits(false);
+  }, []);
+
   const runSearch = useCallback(
     async (rawQuery: string, modeOverride?: GallerySearchMode) => {
       const q = rawQuery.trim().slice(0, 256);
@@ -578,9 +594,11 @@ function GalleryExhibit({
           signal: ctrl.signal,
         });
         if (ctrl.signal.aborted) return;
-        setSimilarDeck(null);
+        clearSimilar();
         setSearchResult(resp);
         setSearchOpen(false);
+        setClearMonthSeq((s) => s + 1);
+        setResultSessionSeq((s) => s + 1);
       } catch (e) {
         if (ctrl.signal.aborted) return;
         if (e instanceof GalleryPublicApiError && e.needPassword) {
@@ -593,7 +611,7 @@ function GalleryExhibit({
         if (!ctrl.signal.aborted) setSearchLoading(false);
       }
     },
-    [slug, searchMode, guestToken, load],
+    [slug, searchMode, guestToken, load, clearSimilar],
   );
 
   const clearSearch = useCallback(() => {
@@ -602,33 +620,48 @@ function GalleryExhibit({
     setSearchResult(null);
     setSearchError(null);
     setSearchOpen(false);
+    setWallFilterOnlyHits(false);
   }, []);
+
+  const clearAllResults = useCallback(() => {
+    clearSearch();
+    clearSimilar();
+  }, [clearSearch, clearSimilar]);
 
   const handleSearchTag = useCallback(
     (tag: string) => {
       const cleaned = tag.trim();
       if (!cleaned) return;
-      setSimilarOpen(false);
+      clearSimilar();
       setSearchQuery(cleaned);
       void runSearch(cleaned);
     },
-    [runSearch],
+    [runSearch, clearSimilar],
   );
 
-  const openSimilar = useCallback(
-    async (item: PublicPhotoItem) => {
+  const fetchSimilarWithLimit = useCallback(
+    async (item: PublicPhotoItem, limit: number, isLoadMore: boolean) => {
       similarAbortRef.current?.abort();
       const ctrl = new AbortController();
       similarAbortRef.current = ctrl;
-      setSimilarSource(item);
-      setSimilarOpen(true);
-      setSimilarLoading(true);
+      if (!isLoadMore) {
+        searchAbortRef.current?.abort();
+        setSearchResult(null);
+        setSearchError(null);
+        setSearchOpen(false);
+        setSimilarSource(item);
+        setSimilarResp(null);
+        setSimilarLoading(true);
+        setResultSessionSeq((s) => s + 1);
+      } else {
+        setSimilarLoadingMore(true);
+      }
       setSimilarError(null);
-      setSimilarResp(null);
+      setSimilarLimit(limit);
       try {
         const resp = await fetchSimilarPhotos(slug, {
           rel: item.rel,
-          limit: 12,
+          limit,
           guestToken,
           signal: ctrl.signal,
         });
@@ -637,49 +670,36 @@ function GalleryExhibit({
       } catch (e) {
         if (ctrl.signal.aborted) return;
         if (e instanceof GalleryPublicApiError && e.needPassword) {
-          setSimilarOpen(false);
+          clearSimilar();
           void load({ tok: null });
           return;
         }
         setSimilarError(e instanceof Error ? e.message : "查找相似照片失败");
       } finally {
-        if (!ctrl.signal.aborted) setSimilarLoading(false);
+        if (!ctrl.signal.aborted) {
+          setSimilarLoading(false);
+          setSimilarLoadingMore(false);
+        }
       }
     },
-    [slug, guestToken, load],
+    [slug, guestToken, load, clearSimilar],
   );
 
-  const handleFocusSimilarHit = useCallback(
-    (rel: string) => {
-      setSimilarOpen(false);
-      // If active filter doesn't contain target photo, clear it so the target photo is always visible
-      if (searchResult && !searchResult.hits.some((h) => h.item.rel === rel)) {
-        setSearchResult(null);
-        setSearchQuery("");
-      }
-      if (similarDeck && !similarDeck.items.some((it) => it.rel === rel)) {
-        setSimilarDeck(null);
-      }
-      setFocusRequest((prev) => ({ rel, seq: (prev?.seq ?? 0) + 1 }));
+  const openSimilar = useCallback(
+    (item: PublicPhotoItem) => {
+      void fetchSimilarWithLimit(item, SIMILAR_INITIAL_LIMIT, false);
     },
-    [searchResult, similarDeck],
+    [fetchSimilarWithLimit],
   );
 
-  const handleOpenSimilarInDeck = useCallback(
-    (items: PublicPhotoItem[]) => {
-      if (items.length === 0) return;
-      setSimilarOpen(false);
-      setSearchResult(null);
-      setSearchQuery("");
-      setSimilarDeck({
-        sourceTitle: similarSource ? (similarSource.title?.trim() || similarSource.name) : "相似记忆",
-        method: similarResp?.method ?? "embedding",
-        items,
-      });
-      switchView("deck", items[0].rel);
-    },
-    [similarSource, similarResp, switchView],
-  );
+  const handleLoadMoreSimilar = useCallback(() => {
+    if (!similarSource || similarLoading || similarLoadingMore || similarLimit >= SIMILAR_MAX_LIMIT) return;
+    void fetchSimilarWithLimit(similarSource, SIMILAR_MAX_LIMIT, true);
+  }, [similarSource, similarLoading, similarLoadingMore, similarLimit, fetchSimilarWithLimit]);
+
+  const handleFocusResultHit = useCallback((rel: string) => {
+    setFocusRequest((prev) => ({ rel, seq: (prev?.seq ?? 0) + 1 }));
+  }, []);
 
   // Popular AI tags across the gallery for quick suggestions inside the search popover
   const suggestedTags = useMemo(() => {
@@ -697,22 +717,85 @@ function GalleryExhibit({
       .map(([t]) => t);
   }, [detail]);
 
-  // Effective gallery passed to views & lightbox: merges live edits into search or similar-deck slices
+  // Unified persistent search / similar results session (rendered in SpatialWall middle seam & Deck/3D filmstrip)
+  const activeResultSession = useMemo<ActiveResultSession | null>(() => {
+    const byRel = new Map((detail?.items ?? []).map((it) => [it.rel, it]));
+    if (similarSource) {
+      const seen = new Set<string>();
+      const entries: ActiveResultSession["items"] = [];
+      const freshSource = byRel.get(similarSource.rel) ?? similarSource;
+      seen.add(freshSource.rel);
+      entries.push({ item: freshSource, score: 1 });
+      for (const h of similarResp?.hits ?? []) {
+        if (seen.has(h.item.rel)) continue;
+        seen.add(h.item.rel);
+        entries.push({ item: byRel.get(h.item.rel) ?? h.item, score: h.score });
+      }
+      const totalOtherPhotos = Math.max(0, (detail?.items.length ?? 0) - 1);
+      const hitCount = similarResp?.hits.length ?? 0;
+      const canLoadMore =
+        !similarLoading &&
+        similarLimit < SIMILAR_MAX_LIMIT &&
+        hitCount >= similarLimit &&
+        totalOtherPhotos > hitCount;
+
+      return {
+        kind: "similar",
+        title: `相似于「${freshSource.title?.trim() || freshSource.name}」`,
+        sourceItem: freshSource,
+        method: similarResp?.method,
+        loading: similarLoading,
+        error: similarError,
+        items: entries,
+        canLoadMore,
+        loadingMore: similarLoadingMore,
+      };
+    }
+
+    if (searchResult) {
+      return {
+        kind: "search",
+        title: `「${searchResult.query}」`,
+        modeUsed: searchResult.mode_used,
+        totalPhotos: searchResult.total_photos,
+        loading: searchLoading,
+        error: searchError,
+        items: searchResult.hits.map((h) => ({
+          item: byRel.get(h.item.rel) ?? h.item,
+          score: h.score,
+          matchKind: h.match_kind,
+        })),
+      };
+    }
+
+    return null;
+  }, [
+    detail,
+    similarSource,
+    similarResp,
+    similarLoading,
+    similarLoadingMore,
+    similarError,
+    similarLimit,
+    searchResult,
+    searchLoading,
+    searchError,
+  ]);
+
+  // Effective gallery passed to each view:
+  // - SpatialWall keeps the FULL wall intact by default while showing results in the persistent middle seam
+  //   (unless the user explicitly toggles "仅看命中").
+  // - PhotoDeck & 3D Corridor slice to the result items when searching or viewing similar memories.
   const displayGallery = useMemo<PublicGalleryDetail | null>(() => {
     if (!detail) return null;
-    if (!searchResult && !similarDeck) return detail;
-    const byRel = new Map(detail.items.map((it) => [it.rel, it]));
-    const sourceList = similarDeck
-      ? similarDeck.items
-      : searchResult
-        ? searchResult.hits.map((h) => h.item)
-        : detail.items;
-    const merged = sourceList.map((it) => byRel.get(it.rel) ?? it);
+    if (!activeResultSession) return detail;
+    if (view === "wall" && !wallFilterOnlyHits) return detail;
+    if (activeResultSession.loading && activeResultSession.items.length <= 1) return detail;
     return {
       ...detail,
-      items: merged,
+      items: activeResultSession.items.map((e) => e.item),
     };
-  }, [detail, searchResult, similarDeck]);
+  }, [detail, activeResultSession, view, wallFilterOnlyHits]);
 
   // ---- Password Gate Screen ----
   if (status === "locked" && unlockInfo) {
@@ -773,7 +856,7 @@ function GalleryExhibit({
   const lightboxIdx = lightboxRel ? activeGallery.items.findIndex((i) => i.rel === lightboxRel) : -1;
   const needsAdminAuth = detail.can_edit && (detail.visibility !== "public" || detail.items.some((i) => i.hidden));
   const semanticReady = Boolean(detail.search_capabilities?.semantic);
-  const isSearchEmpty = Boolean(searchResult && searchResult.hits.length === 0 && !similarDeck);
+  const isSearchEmpty = Boolean(searchResult && searchResult.hits.length === 0 && !similarSource && view !== "wall");
 
   return (
     <div data-gallery-exhibit={detail.slug} data-active-view={view} className="relative min-h-dvh">
@@ -895,20 +978,36 @@ function GalleryExhibit({
             )}
 
             {detail.can_edit && (
-              <button
-                type="button"
-                data-gallery-edit-toggle
-                data-active={editMode ? "true" : "false"}
-                aria-pressed={editMode}
-                onClick={toggleEditMode}
-                className="dh-gal-pill-btn inline-flex h-8 items-center gap-1.5 rounded-full border px-2 text-xs font-medium sm:px-3"
-                style={{
-                  borderColor: editMode ? "transparent" : "var(--gal-border-strong)",
-                }}
-              >
-                <Pencil className="size-3.5" />
-                <span className="hidden sm:inline">{editMode ? "退出编辑" : "编辑模式"}</span>
-              </button>
+              <>
+                <span
+                  data-gallery-admin-badge
+                  title="当前已登录管理员账号 · 仅管理员可见编辑功能，普通访客不可见"
+                  className="hidden h-7 items-center gap-1 rounded-full border px-2 text-[11px] font-medium md:inline-flex"
+                  style={{
+                    borderColor: "color-mix(in oklab, var(--gal-accent) 42%, transparent)",
+                    background: "var(--gal-accent-soft)",
+                    color: "var(--gal-accent)",
+                  }}
+                >
+                  <ShieldCheck className="size-3 shrink-0" />
+                  <span>管理员</span>
+                </span>
+                <button
+                  type="button"
+                  data-gallery-edit-toggle
+                  data-active={editMode ? "true" : "false"}
+                  aria-pressed={editMode}
+                  onClick={toggleEditMode}
+                  title="仅已登录管理员可编辑照片标题与说明（普通访客不可见）"
+                  className="dh-gal-pill-btn inline-flex h-8 items-center gap-1.5 rounded-full border px-2 text-xs font-medium sm:px-3"
+                  style={{
+                    borderColor: editMode ? "transparent" : "var(--gal-border-strong)",
+                  }}
+                >
+                  <Pencil className="size-3.5" />
+                  <span className="hidden sm:inline">{editMode ? "退出编辑" : "编辑模式"}</span>
+                </button>
+              </>
             )}
 
             <button
@@ -925,7 +1024,7 @@ function GalleryExhibit({
         </div>
       </header>
 
-      {/* Floating Search Command Bar */}
+      {/* Centered Spotlight Command Search Modal (with blurred backdrop) */}
       <GallerySearchPopover
         open={searchOpen}
         query={searchQuery}
@@ -938,25 +1037,6 @@ function GalleryExhibit({
         onModeChange={setSearchMode}
         onSubmit={(q, m) => void runSearch(q, m)}
         onClose={() => setSearchOpen(false)}
-      />
-
-      {/* Active Search / Similar Deck Filter Bar */}
-      <GalleryActiveFilterBar
-        searchResult={searchResult}
-        similarDeck={
-          similarDeck
-            ? { sourceTitle: similarDeck.sourceTitle, method: similarDeck.method, count: similarDeck.items.length }
-            : null
-        }
-        currentView={view}
-        searchPanelOpen={searchOpen}
-        onOpenSearch={() => setSearchOpen(true)}
-        onOpenSearchInDeck={() => {
-          const firstRel = searchResult?.hits[0]?.item.rel;
-          switchView("deck", firstRel);
-        }}
-        onClearSearch={clearSearch}
-        onClearSimilarDeck={() => setSimilarDeck(null)}
       />
 
       {/* Main Exhibition Stage */}
@@ -1020,10 +1100,16 @@ function GalleryExhibit({
           guestToken={guestToken}
           editMode={editMode}
           focusRequest={focusRequest}
+          clearMonthSeq={clearMonthSeq}
+          activeResultSession={activeResultSession}
+          onSelectResultPhoto={handleFocusResultHit}
+          onLoadMoreResults={activeResultSession?.kind === "similar" ? handleLoadMoreSimilar : undefined}
+          onOpenSearch={() => setSearchOpen(true)}
+          onClearResults={clearAllResults}
           onSwitchView={switchView}
           onOpenLightbox={(rel) => setLightboxRel(rel)}
           onPhotoUpdated={handlePhotoUpdated}
-          onFindSimilar={(it) => void openSimilar(it)}
+          onFindSimilar={(it) => openSimilar(it)}
           onSearchTag={handleSearchTag}
         />
       ) : view === "deck" ? (
@@ -1034,9 +1120,14 @@ function GalleryExhibit({
           editMode={editMode}
           initialRel={deckInitialRel}
           focusRequest={focusRequest}
+          activeResultSession={activeResultSession}
+          onSelectResultPhoto={handleFocusResultHit}
+          onLoadMoreResults={activeResultSession?.kind === "similar" ? handleLoadMoreSimilar : undefined}
+          onOpenSearch={() => setSearchOpen(true)}
+          onClearResults={clearAllResults}
           onOpenLightbox={(rel) => setLightboxRel(rel)}
           onPhotoUpdated={handlePhotoUpdated}
-          onFindSimilar={(it) => void openSimilar(it)}
+          onFindSimilar={(it) => openSimilar(it)}
           onSearchTag={handleSearchTag}
         />
       ) : (
@@ -1044,29 +1135,23 @@ function GalleryExhibit({
           gallery={activeGallery}
           guestToken={guestToken}
           editMode={editMode}
-          isSearchFiltered={Boolean(searchResult || similarDeck)}
+          isSearchFiltered={Boolean(activeResultSession && wallFilterOnlyHits)}
           focusRequest={focusRequest}
+          clearMonthSeq={clearMonthSeq}
+          activeResultSession={activeResultSession}
+          resultSessionSeq={resultSessionSeq}
+          wallFilterOnlyHits={wallFilterOnlyHits}
+          onToggleWallFilterOnlyHits={() => setWallFilterOnlyHits((v) => !v)}
+          onLoadMoreResults={activeResultSession?.kind === "similar" ? handleLoadMoreSimilar : undefined}
+          onOpenSearch={() => setSearchOpen(true)}
+          onClearResults={clearAllResults}
           onOpenInDeck={(rel) => switchView("deck", rel)}
           onOpenLightbox={(rel) => setLightboxRel(rel)}
           onPhotoUpdated={handlePhotoUpdated}
-          onFindSimilar={(it) => void openSimilar(it)}
+          onFindSimilar={(it) => openSimilar(it)}
           onSearchTag={handleSearchTag}
         />
       )}
-
-      {/* Similar Memories Drawer (shared across all 3 views) */}
-      <SimilarPanel
-        open={similarOpen}
-        sourceItem={similarSource}
-        loading={similarLoading}
-        error={similarError}
-        response={similarResp}
-        guestToken={guestToken}
-        needsAdminAuth={needsAdminAuth}
-        onClose={() => setSimilarOpen(false)}
-        onFocusPhoto={handleFocusSimilarHit}
-        onOpenInDeck={handleOpenSimilarInDeck}
-      />
 
       {/* Distraction-free Fullscreen Lightbox */}
       {lightboxIdx >= 0 && (
