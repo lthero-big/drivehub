@@ -300,6 +300,10 @@ impl SearchIndex {
     }
 
     pub fn build_query(&self, p: &ParsedQuery) -> Box<dyn Query> {
+        self.build_query_with_mount(p, None)
+    }
+
+    fn build_query_with_mount(&self, p: &ParsedQuery, scope_mount: Option<&str>) -> Box<dyn Query> {
         let f = self.f;
         let mut clauses: Vec<(Occur, Box<dyn Query>)> = Vec::new();
         if !p.text.trim().is_empty() {
@@ -333,6 +337,15 @@ impl SearchIndex {
                 )),
             ));
         }
+        if let Some(m) = scope_mount {
+            clauses.push((
+                Occur::Must,
+                Box::new(TermQuery::new(
+                    Term::from_field_text(f.mount, m),
+                    IndexRecordOption::Basic,
+                )),
+            ));
+        }
         if p.size_min.is_some() || p.size_max.is_some() {
             let lo = p.size_min.map_or(Bound::Unbounded, |v| {
                 Bound::Included(Term::from_field_u64(f.size, v))
@@ -355,9 +368,22 @@ impl SearchIndex {
         offset: usize,
         acl: &dyn AclFilter,
     ) -> anyhow::Result<SearchResult> {
+        self.search_scoped(q, None, limit, offset, acl)
+    }
+
+    /// Searches indexed documents, optionally pre-filtering to a single `scope_mount`
+    /// inside tantivy so the ACL/paging window is not consumed by hits from other mounts.
+    pub fn search_scoped(
+        &self,
+        q: &str,
+        scope_mount: Option<&str>,
+        limit: usize,
+        offset: usize,
+        acl: &dyn AclFilter,
+    ) -> anyhow::Result<SearchResult> {
         let t0 = std::time::Instant::now();
         let parsed = parse_query(q);
-        let query = self.build_query(&parsed);
+        let query = self.build_query_with_mount(&parsed, scope_mount);
         let searcher = self.reader.searcher();
         // ACL is applied before paging so hidden files neither show up nor shift pages:
         // over-fetch a window, filter, then page. `total` counts only visible hits.
@@ -463,6 +489,18 @@ mod tests {
         assert_eq!(
             idx.search("报告 mount:s3", 10, 0, &AllowAll).unwrap().total,
             1
+        );
+        assert_eq!(
+            idx.search_scoped("报告", Some("s3"), 10, 0, &AllowAll)
+                .unwrap()
+                .total,
+            1
+        );
+        assert_eq!(
+            idx.search_scoped("报告 mount:nas", Some("s3"), 10, 0, &AllowAll)
+                .unwrap()
+                .total,
+            0
         );
         assert_eq!(idx.search("ext:jpg", 10, 0, &AllowAll).unwrap().total, 1);
         assert_eq!(idx.search("beach", 10, 0, &AllowAll).unwrap().total, 1);

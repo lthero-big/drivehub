@@ -117,3 +117,25 @@ pm2 亦可：`pm2 start /opt/drivehub/drivehub --name drivehub`（环境变量�
 4. 启动并核对版本号。备份之后产生的数据会丢失，请在维护窗口内操作。
 
 > DEPTAI-484（自动更新）合入后，服务端可自行下载、校验、备份数据库并在健康检查失败时自动回滚；以上手动流程仍是兜底方案。
+
+## Nginx 反向代理注意事项
+
+DriveHub 断点续传接口默认单片大小为 **8 MiB**（后端已禁用 Axum 默认 body 限制）。若前置 Nginx 反向代理，请务必关闭请求体大小限制并关闭请求缓冲，避免大于 1 MiB 的分片或文件被 Nginx 默认 `client_max_body_size 1m` 拦截返回 `413`：
+
+```nginx
+client_max_body_size 0;
+
+location / {
+    proxy_pass http://127.0.0.1:8470;
+    proxy_http_version 1.1;
+    proxy_set_header Upgrade $http_upgrade;
+    proxy_set_header Connection 'upgrade';
+    proxy_set_header Host $host;
+    proxy_set_header X-Real-IP $remote_addr;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    proxy_set_header X-Forwarded-Proto $scheme;
+    proxy_request_buffering off;
+    proxy_read_timeout 600s;
+    proxy_send_timeout 600s;
+}
+```

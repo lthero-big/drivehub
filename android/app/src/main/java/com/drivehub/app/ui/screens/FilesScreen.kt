@@ -22,6 +22,7 @@ import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -53,8 +54,15 @@ fun FilesScreen(vm: AppViewModel, onPreview: (FsItem) -> Unit) {
     var dialog by remember { mutableStateOf<String?>(null) }
     var account by remember { mutableStateOf(false) }
     var q by rememberSaveable { mutableStateOf("") }
+    var searchOpen by rememberSaveable { mutableStateOf(false) }
+    var scopeCurrentFolder by rememberSaveable { mutableStateOf(true) }
     var filter by rememberSaveable { mutableStateOf(KindFilter.All) }
-    LaunchedEffect(st.path) { filter = KindFilter.All }
+    LaunchedEffect(st.path) {
+        filter = KindFilter.All
+        searchOpen = false
+        scopeCurrentFolder = true
+        if (st.hits == null) q = ""
+    }
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
         uris.forEach { u ->
             val name = ctx.contentResolver.query(u, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
@@ -63,8 +71,14 @@ fun FilesScreen(vm: AppViewModel, onPreview: (FsItem) -> Unit) {
         }
     }
     val searching = st.hits != null
-    val clearSearch = { vm.search(""); q = "" }
-    BackHandler(enabled = st.path != "/" || searching) { if (searching) clearSearch() else vm.up() }
+    val runSearch: (String, Boolean) -> Unit = { queryText, inFolder ->
+        val prefix = if (inFolder && st.path != "/") st.path else null
+        vm.search(queryText, prefix)
+    }
+    val clearSearch = { vm.search(""); q = ""; searchOpen = false }
+    BackHandler(enabled = st.path != "/" || searching || searchOpen) {
+        if (searching || searchOpen) clearSearch() else vm.up()
+    }
     val home = st.path == "/" && !searching
     val open: (FsItem) -> Unit = { if (it.isDir) vm.loadFiles(it.path) else onPreview(it) }
     val user = vm.prefs.username.orEmpty()
@@ -72,16 +86,26 @@ fun FilesScreen(vm: AppViewModel, onPreview: (FsItem) -> Unit) {
     CompositionLocalProvider(LocalThumbs provides if (thumbsOn) vm.thumbs else null) {
         if (home) {
             BrowseHome(
-                vm, st, recent, q, { q = it }, onSearch = { vm.search(q) }, onClear = clearSearch,
+                vm, st, recent, q, { q = it }, onSearch = { runSearch(q, false) }, onClear = clearSearch,
                 avatar = user.firstOrNull()?.uppercaseChar()?.toString() ?: "D", badge = upd.pkg != null,
                 onAvatar = { account = true }, open = open, onMore = { menu = it },
             )
         } else {
             val source = st.hits?.map { h -> FsItem(h.name, h.path, h.isDir, h.size, h.modifiedUnix) } ?: st.items
             FolderPage(
-                vm, st, searching, source.filter { matchesFilter(it, filter) }, filter, { filter = it }, grid,
+                vm, st, searching, searchOpen, q, { q = it },
+                onOpenSearch = { searchOpen = true },
+                scopeCurrentFolder = scopeCurrentFolder,
+                onScopeChange = { current ->
+                    scopeCurrentFolder = current
+                    if (q.isNotBlank() && (searching || searchOpen)) runSearch(q, current)
+                },
+                onSearch = { runSearch(q, scopeCurrentFolder) },
+                onClearQuery = { q = ""; if (searching) vm.search("") },
+                visible = source.filter { matchesFilter(it, filter) },
+                filter = filter, onFilter = { filter = it }, grid = grid,
                 canAdd = !searching && !vm.isReadOnly(st.path),
-                onBack = { if (searching) clearSearch() else vm.up() },
+                onBack = { if (searching || searchOpen) clearSearch() else vm.up() },
                 onAdd = { dialog = "add" }, open = open, onMore = { menu = it },
             )
         }
@@ -201,30 +225,49 @@ private fun NavRow(first: Boolean, last: Boolean, onClick: () -> Unit, icon: @Co
     }
 }
 
+private fun searchHitSubtitle(it: FsItem): String {
+    val parent = it.path.trimEnd('/').substringBeforeLast('/').trimStart('/')
+    return if (parent.isEmpty()) fileSubtitle(it) else "$parent · ${fileSubtitle(it)}"
+}
+
 /**
- * Folder / search results: "‹ 浏览" back link, view toggle and "+" top-right, Large Title, compact
- * kind chips, then a Grouped Inset list or a 3-column gallery.
+ * Folder / search results: "‹ 浏览" back link, search / view toggle / "+" top-right, Large Title,
+ * expandable search field with directory/global scope toggle, kind chips, then a Grouped Inset
+ * list or a 3-column gallery.
  */
 @Composable
 private fun FolderPage(
-    vm: AppViewModel, st: FilesState, searching: Boolean, visible: List<FsItem>,
+    vm: AppViewModel, st: FilesState, searching: Boolean, searchOpen: Boolean,
+    q: String, onQuery: (String) -> Unit, onOpenSearch: () -> Unit,
+    scopeCurrentFolder: Boolean, onScopeChange: (Boolean) -> Unit,
+    onSearch: () -> Unit, onClearQuery: () -> Unit,
+    visible: List<FsItem>,
     filter: KindFilter, onFilter: (KindFilter) -> Unit, grid: Boolean, canAdd: Boolean,
     onBack: () -> Unit, onAdd: () -> Unit, open: (FsItem) -> Unit, onMore: (FsItem) -> Unit,
 ) {
     val c = Dh.c
     val trimmed = st.path.trimEnd('/')
     val parent = trimmed.substringBeforeLast('/')
-    val title = if (searching) "搜索结果" else trimmed.substringAfterLast('/')
+    val currentFolderName = trimmed.substringAfterLast('/').ifEmpty { "浏览" }
+    val title = if (searching) "搜索结果" else currentFolderName
     val backLabel = when {
-        searching -> "浏览"
+        searching -> if (st.path == "/") "浏览" else currentFolderName
+        searchOpen -> "取消"
         parent.isEmpty() -> "浏览"
         else -> parent.substringAfterLast('/')
     }
     val kind = vm.mountKindOf(st.path)
-    val subtitle = if (searching) "“${st.query}” · ${visible.size} 项"
-    else listOfNotNull(kind?.let { mountBrand(it).label }, if (vm.isReadOnly(st.path)) "只读" else null, "${visible.size} 项").joinToString(" · ")
+    val subtitle = if (searching) {
+        val scopeLabel = if (st.searchPrefix != null) "当前目录" else "全部网盘"
+        "“${st.query}” · $scopeLabel · ${visible.size} 项"
+    } else {
+        listOfNotNull(kind?.let { mountBrand(it).label }, if (vm.isReadOnly(st.path)) "只读" else null, "${visible.size} 项").joinToString(" · ")
+    }
     Column(Modifier.fillMaxSize()) {
         ScreenHeader(title, subtitle, leading = { BackLink(backLabel, onBack) }) {
+            if (!searching && !searchOpen) {
+                HeaderAction(Icons.Default.Search, "搜索", c.fg, onClick = onOpenSearch)
+            }
             HeaderAction(if (grid) Icons.AutoMirrored.Filled.ViewList else Icons.Default.GridView, if (grid) "列表视图" else "画廊视图", c.fg) { vm.setGridView(!grid) }
             if (canAdd) {
                 Spacer(Modifier.width(2.dp))
@@ -232,7 +275,23 @@ private fun FolderPage(
                 Spacer(Modifier.width(8.dp))
             }
         }
-        if (!searching) FilterChips(filter, onFilter)
+        if (searchOpen || searching) {
+            val focusRequester = remember { FocusRequester() }
+            LaunchedEffect(searchOpen) {
+                if (searchOpen && !searching) runCatching { focusRequester.requestFocus() }
+            }
+            val placeholder = if (st.path != "/" && scopeCurrentFolder) "在 $currentFolderName 中搜索" else "搜索所有网盘"
+            SearchField(
+                q, onQuery, onSearch, onClearQuery,
+                Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
+                placeholder = placeholder,
+                focusRequester = if (searchOpen && !searching) focusRequester else null,
+            )
+            if (st.path != "/") {
+                SearchScopeChips(currentFolderName, scopeCurrentFolder, onScopeChange)
+            }
+        }
+        FilterChips(filter, onFilter)
         if (st.offline) StatusPill("离线模式 · 显示缓存目录", c.warning, Modifier.padding(start = 16.dp, top = 6.dp))
         PullToRefreshBox(st.loading, { vm.refresh() }, Modifier.weight(1f).fillMaxWidth()) {
             val err = st.error
@@ -248,7 +307,7 @@ private fun FolderPage(
                         else -> "这里还没有文件"
                     },
                     when {
-                        searching -> "换个关键词，或检查拼写"
+                        searching -> if (st.searchPrefix != null) "换个关键词，或切换到「全部网盘」" else "换个关键词，或检查拼写"
                         canAdd -> "点右上角 + 上传文件或新建文件夹"
                         else -> "此网盘为只读"
                     },
@@ -262,7 +321,11 @@ private fun FolderPage(
                 }
                 else -> LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(top = 8.dp, bottom = 24.dp)) {
                     itemsIndexed(visible, key = { _, it -> it.path }) { i, it ->
-                        FileRow(it, { open(it) }, { onMore(it) }, Modifier.padding(horizontal = 16.dp).groupItem(i == 0, i == visible.lastIndex, c, 68.dp))
+                        FileRow(
+                            it, { open(it) }, { onMore(it) },
+                            Modifier.padding(horizontal = 16.dp).groupItem(i == 0, i == visible.lastIndex, c, 68.dp),
+                            subtitle = if (searching) searchHitSubtitle(it) else fileSubtitle(it),
+                        )
                     }
                 }
             }
