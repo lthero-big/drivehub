@@ -195,6 +195,24 @@ class ApiClientTest {
         assertFalse(f.exists())
     }
 
+    @Test fun searchSendsOptionalPrefix() {
+        srv.enqueue(json("""{"enabled":true,"total":1,"hits":[{"mount":"local","path":"/local/Photos/a.jpg","name":"a.jpg","ext":"jpg","size":12,"is_dir":false}]}"""))
+        val r1 = api.search("a.jpg")
+        assertEquals(1, r1.hits.size)
+        val req1 = srv.takeRequest()
+        assertEquals("/api/search?q=a.jpg&limit=100", req1.path)
+
+        srv.enqueue(json("""{"enabled":true,"total":1,"hits":[{"mount":"local","path":"/local/Photos/a.jpg","name":"a.jpg","ext":"jpg","size":12,"is_dir":false}]}"""))
+        api.search("a.jpg", prefix = "/local/Photos")
+        val req2 = srv.takeRequest()
+        assertEquals("/api/search?q=a.jpg&limit=100&prefix=%2Flocal%2FPhotos", req2.path)
+
+        srv.enqueue(json("""{"enabled":true,"total":0,"hits":[]}"""))
+        api.search("a.jpg", prefix = "/")
+        val req3 = srv.takeRequest()
+        assertEquals("/api/search?q=a.jpg&limit=100", req3.path)
+    }
+
     @Test fun androidLatestRelativeAndAbsoluteUrlsResolve() {
         val rel = ClientPackage(url = "/api/client/android/download", sha256 = "x")
         assertEquals("/api/client/android/download", api.resolvePackageUrl(rel).encodedPath)

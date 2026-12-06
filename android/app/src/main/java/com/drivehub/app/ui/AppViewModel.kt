@@ -35,7 +35,7 @@ sealed interface Stage {
 data class FilesState(
     val path: String = "/", val items: List<FsItem> = emptyList(), val loading: Boolean = false,
     val error: String? = null, val offline: Boolean = false,
-    val query: String = "", val hits: List<SearchHit>? = null,
+    val query: String = "", val searchPrefix: String? = null, val hits: List<SearchHit>? = null,
 )
 
 data class PickupState(val busy: Boolean = false, val error: String? = null, val needPin: Boolean = false,
@@ -355,7 +355,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     // ------------------------------------------------------------------ files
     fun loadFiles(path: String, fallbackToRoot: Boolean = false) {
         val c = api ?: return
-        files.value = files.value.copy(path = path, loading = true, error = null, hits = null, query = "")
+        files.value = files.value.copy(path = path, loading = true, error = null, hits = null, query = "", searchPrefix = null)
         viewModelScope.launch {
             val r = withContext(Dispatchers.IO) { runCatching { c.list(path) } }
             // Ignore late results for a folder the user already left.
@@ -378,16 +378,44 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun up() { val p = files.value.path; if (p != "/") loadFiles(p.trimEnd('/').substringBeforeLast('/').ifEmpty { "/" }) }
-    fun refresh() = loadFiles(files.value.path)
+    fun refresh() {
+        val st = files.value
+        if (st.hits != null && st.query.isNotBlank()) search(st.query, st.searchPrefix)
+        else loadFiles(st.path)
+    }
 
-    fun search(q: String) {
+    fun search(q: String, prefix: String? = null) {
         val c = api ?: return
-        if (q.isBlank()) { files.value = files.value.copy(hits = null, query = ""); return }
-        files.value = files.value.copy(query = q, loading = true, error = null)
+        val trimmed = q.trim()
+        val normalizedPrefix = prefix?.trim()?.takeIf { it.isNotEmpty() && it != "/" }
+        if (trimmed.isEmpty()) {
+            files.value = files.value.copy(hits = null, query = "", searchPrefix = null, error = null)
+            return
+        }
+        files.value = files.value.copy(
+            query = trimmed,
+            searchPrefix = normalizedPrefix,
+            hits = files.value.hits ?: emptyList(),
+            loading = true,
+            error = null,
+        )
         viewModelScope.launch {
-            runCatching { withContext(Dispatchers.IO) { c.search(q) } }
-                .onSuccess { files.value = files.value.copy(hits = it.hits, loading = false, error = if (!it.enabled) it.message else null) }
-                .onFailure { files.value = files.value.copy(loading = false, error = errText(it)) }
+            runCatching { withContext(Dispatchers.IO) { c.search(trimmed, prefix = normalizedPrefix) } }
+                .onSuccess {
+                    val cur = files.value
+                    if (cur.query == trimmed && cur.searchPrefix == normalizedPrefix) {
+                        files.value = cur.copy(
+                            hits = it.hits, loading = false,
+                            error = if (!it.enabled) it.message else null,
+                        )
+                    }
+                }
+                .onFailure {
+                    val cur = files.value
+                    if (cur.query == trimmed && cur.searchPrefix == normalizedPrefix) {
+                        files.value = cur.copy(loading = false, error = errText(it))
+                    }
+                }
         }
     }
 

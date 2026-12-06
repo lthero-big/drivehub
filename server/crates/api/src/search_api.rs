@@ -17,6 +17,8 @@ pub struct SearchQuery {
     pub q: String,
     /// keyword | semantic | hybrid (semantic/hybrid not enabled in M1)
     pub mode: Option<String>,
+    /// Optional virtual path prefix to scope results to a mount or folder (e.g. `/local/Photos`)
+    pub prefix: Option<String>,
     pub limit: Option<usize>,
     pub offset: Option<usize>,
 }
@@ -46,14 +48,28 @@ pub struct SearchResp {
     pub hits: Vec<SearchHitDto>,
 }
 
-/// Visibility = not hidden + the same ACL decision (READ) as list/stat/WebDAV.
+/// Visibility = not hidden + optional directory scope + the same ACL decision (READ) as list/stat/WebDAV.
 struct VisibleTo<'a> {
     mounts: HashSet<String>,
+    scope: Option<(String, String)>,
     st: &'a AppState,
     p: &'a Principal,
 }
 impl AclFilter for VisibleTo<'_> {
     fn allow(&self, mount: &str, path: &str) -> bool {
+        if let Some((scope_mount, scope_rel)) = &self.scope {
+            if mount != scope_mount {
+                return false;
+            }
+            if !scope_rel.is_empty() {
+                let in_dir = path
+                    .strip_prefix(scope_rel.as_str())
+                    .is_some_and(|rest| rest.starts_with('/'));
+                if !in_dir {
+                    return false;
+                }
+            }
+        }
         self.mounts.contains(mount)
             && !crate::share_api::is_room_path(path)
             && self
@@ -93,6 +109,27 @@ pub async fn search(
             hits: vec![],
         }));
     }
+    let scope = match q
+        .prefix
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "/")
+    {
+        Some(raw) => {
+            let real = p.map_in(raw)?;
+            if real.is_empty() {
+                None
+            } else {
+                let (m, rel) = match real.split_once('/') {
+                    Some((m, rest)) => (m.to_string(), rest.to_string()),
+                    None => (real, String::new()),
+                };
+                Some((m, rel))
+            }
+        }
+        None => None,
+    };
+    let scope_mount = scope.as_ref().map(|(m, _)| m.clone());
     let acl = VisibleTo {
         mounts: st
             .vfs
@@ -101,11 +138,18 @@ pub async fn search(
             .filter(|m| m.cfg.listed())
             .map(|m| m.cfg.name.clone())
             .collect(),
+        scope,
         st: &st,
         p: &p,
     };
     let limit = q.limit.unwrap_or(50).clamp(1, 500);
-    let r = st.search.search(&q.q, limit, q.offset.unwrap_or(0), &acl)?;
+    let r = st.search.search_scoped(
+        &q.q,
+        scope_mount.as_deref(),
+        limit,
+        q.offset.unwrap_or(0),
+        &acl,
+    )?;
     Ok(Json(SearchResp {
         mode: "keyword".into(),
         enabled: true,

@@ -30,7 +30,13 @@ import com.drivehub.app.ui.theme.kindTint
  */
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
-fun FileRow(it: FsItem, onClick: () -> Unit, onMore: () -> Unit, modifier: Modifier = Modifier) {
+fun FileRow(
+    it: FsItem,
+    onClick: () -> Unit,
+    onMore: () -> Unit,
+    modifier: Modifier = Modifier,
+    subtitle: String = fileSubtitle(it),
+) {
     val c = Dh.c
     Row(
         modifier.fillMaxWidth().combinedClickable(onClick = onClick, onLongClick = onMore)
@@ -41,7 +47,7 @@ fun FileRow(it: FsItem, onClick: () -> Unit, onMore: () -> Unit, modifier: Modif
         Spacer(Modifier.width(14.dp))
         Column(Modifier.weight(1f)) {
             Text(it.name, maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.bodyLarge, color = c.fg)
-            Text(fileSubtitle(it), color = c.fg3, style = MaterialTheme.typography.bodySmall, maxLines = 1)
+            Text(subtitle, color = c.fg3, style = MaterialTheme.typography.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
         }
         IconButton(onMore) { Icon(Icons.Default.MoreHoriz, "更多", Modifier.size(20.dp), c.fg3) }
     }

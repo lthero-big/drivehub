@@ -482,6 +482,38 @@ async fn search_keyword_filters_and_semantic_placeholder() {
         req(&c, "GET", "/api/search?q=x&mode=bogus", None).await.0,
         StatusCode::BAD_REQUEST
     );
+    // prefix scoping: mount-level, folder-level, and sibling-folder boundary check
+    upload(&c, "/local/工作备份/财务报告-副本.pdf", b"w").await;
+    let (_, v) = req(
+        &c,
+        "GET",
+        &format!("/api/search?q={}&prefix={}", enc("财务"), enc("/local")),
+        None,
+    )
+    .await;
+    assert_eq!(v["total"], 2, "{v}");
+    let (_, v) = req(
+        &c,
+        "GET",
+        &format!(
+            "/api/search?q={}&prefix={}",
+            enc("财务"),
+            enc("/local/工作")
+        ),
+        None,
+    )
+    .await;
+    assert_eq!(v["total"], 1, "{v}");
+    assert_eq!(v["hits"][0]["path"], "/local/工作/2024年度财务报告.pdf");
+    let (_, v) = req(
+        &c,
+        "GET",
+        &format!("/api/search?q={}&prefix=/", enc("财务")),
+        None,
+    )
+    .await;
+    assert_eq!(v["total"], 3, "{v}");
+
     // upload is indexed incrementally without reindex
     upload(&c, "/local/新发票.pdf", b"z").await;
     let (_, v) = req(&c, "GET", &format!("/api/search?q={}", enc("发票")), None).await;

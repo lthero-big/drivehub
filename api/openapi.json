@@ -4568,6 +4568,18 @@
             }
           },
           {
+            "name": "prefix",
+            "in": "query",
+            "description": "Optional virtual path prefix to scope results to a mount or folder (e.g. `/local/Photos`)",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          {
             "name": "limit",
             "in": "query",
             "required": false,

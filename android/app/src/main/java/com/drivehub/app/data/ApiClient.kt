@@ -194,8 +194,15 @@ class ApiClient(
     fun list(path: String, page: Int = 0, perPage: Int = 500): ListResp =
         getJson(url("api/fs/list", "path" to path, "page" to page.toString(), "per_page" to perPage.toString()))
 
-    fun search(q: String, limit: Int = 100): SearchResp =
-        getJson(url("api/search", "q" to q, "limit" to limit.toString()))
+    fun search(q: String, limit: Int = 100, prefix: String? = null): SearchResp =
+        getJson(
+            url(
+                "api/search",
+                "q" to q,
+                "limit" to limit.toString(),
+                "prefix" to prefix?.trim()?.takeIf { it.isNotEmpty() && it != "/" },
+            )
+        )
 
     fun mkdir(path: String) = postUnit(url("api/fs/mkdir"), PathBody(path))
     fun delete(path: String) = postUnit(url("api/fs/delete"), PathBody(path))
