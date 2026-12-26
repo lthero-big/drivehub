@@ -82,7 +82,7 @@ class ScreenshotTest {
     }
 
     private fun vm(files: FilesState, grid: Boolean = false): AppViewModel = AppViewModel(ApplicationProvider.getApplicationContext()).apply {
-        prefs.username = "lthero"; prefs.serverUrl = "https://drive.lthero.cn"
+        prefs.username = "demo"; prefs.serverUrl = "https://drive.example.com"
         stage.value = Stage.Main
         this.files.value = files
         mounts.value = this@ScreenshotTest.mounts.associate { it.name to it.mountKind!! }
@@ -131,7 +131,7 @@ class ScreenshotTest {
         shot("15_login_light", L) { AppRoot(v) }
     }
     @Test fun shareCreatedDark() {
-        val s = Share(1, "Ab3dE", perm = "download", pickupCode = "K7Q2M9", url = "https://drive.lthero.cn/s/Ab3dE")
+        val s = Share(1, "Ab3dE", perm = "download", pickupCode = "K7Q2M9", url = "https://drive.example.com/s/Ab3dE")
         shot("16_share_created_dark", D, screen = true) { ShareCreatedDialog(s) {} }
     }
 }

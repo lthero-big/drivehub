@@ -1,5 +1,5 @@
 """DEPTAI-485 round-7 checks + screenshots.
-Usage: BASE=http://192.168.1.61:8492 DH_USER=.. DH_PASS=.. SHOTS=dir python3 smoke_round7.py
+Usage: BASE=http://127.0.0.1:8492 DH_USER=.. DH_PASS=.. SHOTS=dir python3 smoke_round7.py
 """
 import io, json, os, struct, time, urllib.request, urllib.parse, urllib.error, zlib
 from playwright.sync_api import sync_playwright
