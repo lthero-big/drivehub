@@ -264,8 +264,9 @@ pub fn build_driver(kind: &str, opts: &HashMap<String, String>) -> Result<Box<dy
         }
         "p115" | "115" => Ok(Box::new(drivers::p115::P115Driver::new(opts)?)),
         "pikpak" => Ok(Box::new(drivers::pikpak::PikPakDriver::new(opts)?)),
+        "onedrive" => Ok(Box::new(drivers::onedrive::OneDriveDriver::new(opts)?)),
         other => Err(StorageError::Unsupported(format!(
-            "storage kind '{other}' (supported: fs, s3, webdav; onedrive/gdrive/115/pikpak via rclone/OpenList webdav bridge)"
+            "storage kind '{other}' (supported: fs, s3, webdav, p115, pikpak, onedrive; other drives via rclone/OpenList webdav bridge)"
         ))),
     }
 }

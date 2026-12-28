@@ -8,7 +8,7 @@ use axum::{
     Json, Router,
 };
 use bytes::Bytes;
-use drivehub_storage::{build_driver, drivers::pikpak, ByteRange, StorageDriver};
+use drivehub_storage::{build_driver, drivers::pikpak, ByteRange, DriveSpace, StorageDriver};
 use futures::StreamExt;
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -39,6 +39,10 @@ struct Mock {
     parts: HashMap<String, std::collections::BTreeMap<u32, Vec<u8>>>, // uploadId -> parts
     single_puts: u32,
     completes: u32,
+    captcha_url: Option<String>,
+    fail_part_status: Option<u16>,
+    fail_part_remaining: u32,
+    part_fail_count: u32,
 }
 type S = Arc<Mutex<Mock>>;
 
@@ -74,7 +78,26 @@ async fn captcha(State(s): State<S>, Json(b): Json<Value>) -> Json<Value> {
         .unwrap()
         .starts_with("1."));
     assert_eq!(b["client_id"], "YUMx5nI8ZU8Ap8pm");
+    if let Some(url) = m.captcha_url.clone() {
+        return Json(json!({"url": url, "captcha_token": ""}));
+    }
     Json(json!({"captcha_token": format!("ct{}", m.captcha_inits), "expires_in": 300}))
+}
+
+async fn about(State(s): State<S>, h: HeaderMap) -> Json<Value> {
+    let mut m = s.lock().unwrap();
+    if let Some(e) = authed(&mut m, &h) {
+        return e;
+    }
+    Json(json!({
+        "kind": "drive#about",
+        "quota": {
+            "kind": "drive#quota",
+            "limit": "10995116277760",
+            "usage": "2199023255552",
+            "usage_in_trash": "0"
+        }
+    }))
 }
 
 async fn signin(State(s): State<S>, Json(b): Json<Value>) -> Json<Value> {
@@ -185,6 +208,12 @@ async fn oss(
     let mut m = s.lock().unwrap();
     oss_check(&bucket, &h);
     if let (Some(no), Some(uid)) = (q.get("partNumber"), q.get("uploadId")) {
+        if m.fail_part_remaining > 0 {
+            m.fail_part_remaining -= 1;
+            m.part_fail_count += 1;
+            let code = StatusCode::from_u16(m.fail_part_status.unwrap_or(503)).unwrap();
+            return (code, [("etag", String::new())]);
+        }
         let no: u32 = no.parse().unwrap();
         let Some(parts) = m.parts.get_mut(uid) else {
             return (StatusCode::NOT_FOUND, [("etag", String::new())]);
@@ -356,6 +385,7 @@ async fn start() -> (S, String) {
         .route("/v1/shield/captcha/init", post(captcha))
         .route("/v1/auth/signin", post(signin))
         .route("/v1/auth/token", post(token))
+        .route("/drive/v1/about", get(about))
         .route("/drive/v1/files", get(list).post(create))
         .route("/drive/v1/files/{id}", get(one).patch(patch))
         .route("/drive/v1/{op}", post(files_post))
@@ -380,6 +410,7 @@ fn opts(base: &str, extra: &[(&str, &str)]) -> HashMap<String, String> {
     .map(|(k, v)| (k.to_string(), v.to_string()))
     .collect();
     o.insert("oss_endpoint".into(), format!("{base}/oss"));
+    o.insert("retry_base_ms".into(), "1".into());
     for (k, v) in extra {
         o.insert(k.to_string(), v.to_string());
     }
@@ -700,5 +731,67 @@ fn oss_virtual_host_strips_pikpak_node() {
     assert_eq!(
         oss_virtual_host("bkt", "oss-ap-southeast-1.aliyuncs.com"),
         "https://bkt.oss-ap-southeast-1.aliyuncs.com"
+    );
+}
+
+#[tokio::test]
+async fn pikpak_space_captcha_verification_and_part_retry_recovery() {
+    let (s, base) = start().await;
+    let drv = build_driver("pikpak", &opts(&base, &[("upload_part_size", "7")])).unwrap();
+
+    // 1. space() parses /drive/v1/about quota accurately.
+    let sp = drv.space().await.unwrap().expect("pikpak quota");
+    assert_eq!(
+        sp,
+        DriveSpace {
+            total: Some(10_995_116_277_760),
+            used: Some(2_199_023_255_552),
+            free: Some(10_995_116_277_760 - 2_199_023_255_552),
+        }
+    );
+
+    // 2. Transient 503 during multipart upload retries with exponential backoff and recovers.
+    {
+        let mut m = s.lock().unwrap();
+        m.fail_part_status = Some(503);
+        m.fail_part_remaining = 2;
+    }
+    let big: Vec<u8> = (0..20u8).collect();
+    drv.write("retry/recovered.bin", Bytes::from(big.clone()))
+        .await
+        .unwrap();
+    assert_eq!(s.lock().unwrap().part_fail_count, 2);
+    assert_eq!(
+        collect(drv.read("retry/recovered.bin", None).await.unwrap()).await,
+        big
+    );
+
+    // 3. Non-retryable 403 fails immediately without wasting retries.
+    {
+        let mut m = s.lock().unwrap();
+        m.fail_part_status = Some(403);
+        m.fail_part_remaining = 5;
+        m.part_fail_count = 0;
+    }
+    let err403 = drv
+        .write("retry/forbidden.bin", Bytes::from(vec![1u8; 16]))
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(err403.contains("403"), "{err403}");
+    assert_eq!(
+        s.lock().unwrap().part_fail_count,
+        1,
+        "403 must not be retried"
+    );
+
+    // 4. Risk-control captcha URL is propagated cleanly with captcha_required + verification_url.
+    s.lock().unwrap().captcha_url = Some("https://verify.mypikpak.com/challenge?id=xyz".into());
+    let cap_drv = build_driver("pikpak", &opts(&base, &[])).unwrap();
+    let cap_err = cap_drv.list("").await.unwrap_err().to_string();
+    assert!(cap_err.contains("captcha_required"), "{cap_err}");
+    assert!(
+        cap_err.contains("verification_url=https://verify.mypikpak.com/challenge?id=xyz"),
+        "{cap_err}"
     );
 }

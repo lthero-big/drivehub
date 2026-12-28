@@ -4171,6 +4171,299 @@
         }
       }
     },
+    "/api/mounts/onedrive/callback": {
+      "get": {
+        "tags": [
+          "mount_auth_api"
+        ],
+        "summary": "Microsoft OAuth2 callback: validates CSRF state, exchanges authorization code for\n`refresh_token` server-side, stores it behind a one-time opaque token, and redirects\nback to the Mounts admin page.",
+        "operationId": "onedrive_oauth_callback",
+        "parameters": [
+          {
+            "name": "code",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          {
+            "name": "state",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          {
+            "name": "error",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          {
+            "name": "error_description",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "302": {
+            "description": "redirect back to Mounts admin page"
+          }
+        }
+      }
+    },
+    "/api/mounts/onedrive/oauth/config": {
+      "get": {
+        "tags": [
+          "mount_auth_api"
+        ],
+        "summary": "Returns non-sensitive OneDrive OAuth2 configuration hints (global env availability + callback URL).",
+        "operationId": "onedrive_oauth_config",
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OneDriveOAuthConfigResp"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/mounts/onedrive/oauth/start": {
+      "post": {
+        "tags": [
+          "mount_auth_api"
+        ],
+        "summary": "Generates a CSRF-protected Microsoft OAuth2 authorization link for OneDrive mounts.",
+        "operationId": "onedrive_oauth_start",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/OneDriveOAuthStartReq"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OneDriveOAuthStartResp"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/mounts/p115/qr/poll": {
+      "get": {
+        "tags": [
+          "mount_auth_api"
+        ],
+        "summary": "Polls 115 QR-code login status. When confirmed, exchanges for Cookie server-side\nand returns a one-time opaque `credential_token` without exposing raw Cookie values.",
+        "operationId": "p115_qr_poll",
+        "parameters": [
+          {
+            "name": "uid",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "time",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          },
+          {
+            "name": "sign",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "app",
+            "in": "query",
+            "description": "Optional client app override (defaults to the app recorded at `/qr/start` or `web`).",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/P115QrPollResp"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "502": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/mounts/p115/qr/start": {
+      "post": {
+        "tags": [
+          "mount_auth_api"
+        ],
+        "summary": "Starts a 115 QR-code login session (admin only).",
+        "operationId": "p115_qr_start",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/P115QrStartReq"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/P115QrStartResp"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "502": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/mounts/test": {
       "post": {
         "tags": [
@@ -7180,7 +7473,7 @@
           },
           "kind": {
             "type": "string",
-            "description": "Driver kind: fs | s3 | webdav | p115 | pikpak."
+            "description": "Driver kind: fs | s3 | webdav | p115 | pikpak | onedrive."
           },
           "name": {
             "type": "string",
@@ -7314,7 +7607,7 @@
               "string",
               "null"
             ],
-            "description": "Driver kind (`fs` | `s3` | `webdav` | `p115` | `pikpak`). Optional when `name` refers to a saved mount."
+            "description": "Driver kind (`fs` | `s3` | `webdav` | `p115` | `pikpak` | `onedrive`). Optional when `name` refers to a saved mount."
           },
           "name": {
             "type": [
@@ -7348,6 +7641,13 @@
               "null"
             ]
           },
+          "error_code": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Optional structured diagnostic code (e.g. `captcha_required`, `cookie_expired`, `oauth_expired`)."
+          },
           "latency_ms": {
             "type": "integer",
             "format": "int64",
@@ -7365,6 +7665,13 @@
                 "$ref": "#/components/schemas/MountSpace"
               }
             ]
+          },
+          "verification_url": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Optional human-verification URL surfaced by drivers such as PikPak."
           }
         }
       },
@@ -7576,6 +7883,153 @@
             ],
             "format": "int64",
             "description": "Present when the operation runs as a background task (cross-storage copy/move)."
+          }
+        }
+      },
+      "OneDriveOAuthConfigResp": {
+        "type": "object",
+        "required": [
+          "has_global_credentials",
+          "default_tenant",
+          "callback_url"
+        ],
+        "properties": {
+          "callback_url": {
+            "type": "string",
+            "description": "Redirect URI to register in the Azure App Registration."
+          },
+          "default_tenant": {
+            "type": "string"
+          },
+          "has_global_credentials": {
+            "type": "boolean",
+            "description": "True when `DRIVEHUB_ONEDRIVE_CLIENT_ID` is configured on the server."
+          }
+        }
+      },
+      "OneDriveOAuthStartReq": {
+        "type": "object",
+        "properties": {
+          "client_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Optional per-mount Azure App Client ID override."
+          },
+          "client_secret": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Optional per-mount Azure App Client Secret override."
+          },
+          "mount_name": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Optional existing mount name (reuses saved per-mount client_id/client_secret when omitted or `\"***\"`)."
+          },
+          "tenant": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Optional Azure tenant override (default: `DRIVEHUB_ONEDRIVE_TENANT` or `common`)."
+          }
+        }
+      },
+      "OneDriveOAuthStartResp": {
+        "type": "object",
+        "required": [
+          "url",
+          "state",
+          "callback_url"
+        ],
+        "properties": {
+          "callback_url": {
+            "type": "string"
+          },
+          "state": {
+            "type": "string"
+          },
+          "url": {
+            "type": "string",
+            "description": "Microsoft OAuth2 authorize URL to redirect the admin's browser to."
+          }
+        }
+      },
+      "P115QrPollResp": {
+        "type": "object",
+        "required": [
+          "status"
+        ],
+        "properties": {
+          "account_hint": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Non-sensitive account display hint (e.g. username or user ID) when confirmed."
+          },
+          "credential_token": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Opaque one-time server token returned when `status == \"confirmed\"` (pass as `options.qr_token`)."
+          },
+          "message": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "status": {
+            "type": "string",
+            "description": "`waiting` | `scanned` | `confirmed` | `expired` | `cancelled`"
+          }
+        }
+      },
+      "P115QrStartReq": {
+        "type": "object",
+        "properties": {
+          "app": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Client type: `web` (default) | `android` | `ios` | `tv` | `alipaymini` | `wechatmini` | `qandroid`."
+          }
+        }
+      },
+      "P115QrStartResp": {
+        "type": "object",
+        "required": [
+          "uid",
+          "time",
+          "sign",
+          "app",
+          "qr_content"
+        ],
+        "properties": {
+          "app": {
+            "type": "string"
+          },
+          "qr_content": {
+            "type": "string",
+            "description": "QR payload URL to encode as a QR image on the client."
+          },
+          "sign": {
+            "type": "string"
+          },
+          "time": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "uid": {
+            "type": "string"
           }
         }
       },

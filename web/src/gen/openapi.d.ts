@@ -1566,6 +1566,98 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/mounts/onedrive/callback": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Microsoft OAuth2 callback: validates CSRF state, exchanges authorization code for
+         *     `refresh_token` server-side, stores it behind a one-time opaque token, and redirects
+         *     back to the Mounts admin page.
+         */
+        get: operations["onedrive_oauth_callback"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/mounts/onedrive/oauth/config": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Returns non-sensitive OneDrive OAuth2 configuration hints (global env availability + callback URL). */
+        get: operations["onedrive_oauth_config"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/mounts/onedrive/oauth/start": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Generates a CSRF-protected Microsoft OAuth2 authorization link for OneDrive mounts. */
+        post: operations["onedrive_oauth_start"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/mounts/p115/qr/poll": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Polls 115 QR-code login status. When confirmed, exchanges for Cookie server-side
+         *     and returns a one-time opaque `credential_token` without exposing raw Cookie values.
+         */
+        get: operations["p115_qr_poll"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/mounts/p115/qr/start": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Starts a 115 QR-code login session (admin only). */
+        post: operations["p115_qr_start"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/mounts/test": {
         parameters: {
             query?: never;
@@ -2476,7 +2568,7 @@ export interface components {
              * @description Optional max directory-list requests per second during recursive indexing (0 or omitted = unlimited).
              */
             index_rate_limit?: number | null;
-            /** @description Driver kind: fs | s3 | webdav | p115 | pikpak. */
+            /** @description Driver kind: fs | s3 | webdav | p115 | pikpak | onedrive. */
             kind: string;
             /** @description Top-level folder name in the virtual tree (no '/'). */
             name: string;
@@ -2515,7 +2607,7 @@ export interface components {
             used?: number | null;
         };
         MountTestReq: {
-            /** @description Driver kind (`fs` | `s3` | `webdav` | `p115` | `pikpak`). Optional when `name` refers to a saved mount. */
+            /** @description Driver kind (`fs` | `s3` | `webdav` | `p115` | `pikpak` | `onedrive`). Optional when `name` refers to a saved mount. */
             kind?: string | null;
             /** @description Optional saved mount name; when matched, `"***"` or omitted secrets reuse stored credentials. */
             name?: string | null;
@@ -2526,10 +2618,14 @@ export interface components {
         };
         MountTestResp: {
             error?: string | null;
+            /** @description Optional structured diagnostic code (e.g. `captcha_required`, `cookie_expired`, `oauth_expired`). */
+            error_code?: string | null;
             /** Format: int64 */
             latency_ms: number;
             ok: boolean;
             space?: null | components["schemas"]["MountSpace"];
+            /** @description Optional human-verification URL surfaced by drivers such as PikPak. */
+            verification_url?: string | null;
         };
         NameBody: {
             name: string;
@@ -2612,6 +2708,51 @@ export interface components {
              * @description Present when the operation runs as a background task (cross-storage copy/move).
              */
             task_id?: number | null;
+        };
+        OneDriveOAuthConfigResp: {
+            /** @description Redirect URI to register in the Azure App Registration. */
+            callback_url: string;
+            default_tenant: string;
+            /** @description True when `DRIVEHUB_ONEDRIVE_CLIENT_ID` is configured on the server. */
+            has_global_credentials: boolean;
+        };
+        OneDriveOAuthStartReq: {
+            /** @description Optional per-mount Azure App Client ID override. */
+            client_id?: string | null;
+            /** @description Optional per-mount Azure App Client Secret override. */
+            client_secret?: string | null;
+            /** @description Optional existing mount name (reuses saved per-mount client_id/client_secret when omitted or `"***"`). */
+            mount_name?: string | null;
+            /** @description Optional Azure tenant override (default: `DRIVEHUB_ONEDRIVE_TENANT` or `common`). */
+            tenant?: string | null;
+        };
+        OneDriveOAuthStartResp: {
+            callback_url: string;
+            state: string;
+            /** @description Microsoft OAuth2 authorize URL to redirect the admin's browser to. */
+            url: string;
+        };
+        P115QrPollResp: {
+            /** @description Non-sensitive account display hint (e.g. username or user ID) when confirmed. */
+            account_hint?: string | null;
+            /** @description Opaque one-time server token returned when `status == "confirmed"` (pass as `options.qr_token`). */
+            credential_token?: string | null;
+            message?: string | null;
+            /** @description `waiting` | `scanned` | `confirmed` | `expired` | `cancelled` */
+            status: string;
+        };
+        P115QrStartReq: {
+            /** @description Client type: `web` (default) | `android` | `ios` | `tv` | `alipaymini` | `wechatmini` | `qandroid`. */
+            app?: string | null;
+        };
+        P115QrStartResp: {
+            app: string;
+            /** @description QR payload URL to encode as a QR image on the client. */
+            qr_content: string;
+            sign: string;
+            /** Format: int64 */
+            time: number;
+            uid: string;
         };
         /** @description Request body for `PATCH /api/galleries/{id}`. */
         PatchGalleryBody: {
@@ -5998,6 +6139,191 @@ export interface operations {
                 };
             };
             403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
+    onedrive_oauth_callback: {
+        parameters: {
+            query?: {
+                code?: string | null;
+                state?: string | null;
+                error?: string | null;
+                error_description?: string | null;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description redirect back to Mounts admin page */
+            302: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    onedrive_oauth_config: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OneDriveOAuthConfigResp"];
+                };
+            };
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
+    onedrive_oauth_start: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["OneDriveOAuthStartReq"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OneDriveOAuthStartResp"];
+                };
+            };
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
+    p115_qr_poll: {
+        parameters: {
+            query: {
+                uid: string;
+                time: number;
+                sign: string;
+                /** @description Optional client app override (defaults to the app recorded at `/qr/start` or `web`). */
+                app?: string | null;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["P115QrPollResp"];
+                };
+            };
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            502: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
+    p115_qr_start: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["P115QrStartReq"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["P115QrStartResp"];
+                };
+            };
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            502: {
                 headers: {
                     [name: string]: unknown;
                 };

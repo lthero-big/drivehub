@@ -10,9 +10,10 @@
 //! page_size; test overrides: webapi_endpoint, proapi_endpoint, passport_endpoint, m115_n.
 //! Upload: rapid upload (sha1 + 128 KiB pre-hash, sign_check retry) via ec115-encrypted
 //! `initupload.php`, else STS OSS PUT / multipart with the 115 callback (options uplb_endpoint,
-//! oss_endpoint, ec_remote_pubkey, upload_part_size for tests). Not yet ported: QR-code login.
+//! oss_endpoint, ec_remote_pubkey, upload_part_size, retry_base_ms for tests).
+//! Also implements QR-code login (`qr` module) and `StorageDriver::space()`.
 use super::Src;
-use crate::{norm, ByteRange, ByteStream, Entry, Result, StorageDriver, StorageError};
+use crate::{norm, ByteRange, ByteStream, DriveSpace, Entry, Result, StorageDriver, StorageError};
 use async_trait::async_trait;
 use bytes::Bytes;
 use futures::{StreamExt, TryStreamExt};
@@ -368,8 +369,274 @@ pub struct P115Driver {
     oss_ep: Option<String>,
     ec_remote: Vec<u8>,
     part_size: u64,
+    retry_base_ms: u64,
     /// (user_id, userkey) from `app/uploadinfo`.
     upinfo: Mutex<Option<(String, String)>>,
+}
+
+/// 115 QR-code login protocol (SheltonZhu/115driver & OpenList `drivers/115`).
+pub mod qr {
+    use super::{be, sval, sval_keys, UA_DEFAULT};
+    use crate::{Result, StorageError};
+    use serde_json::Value;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    pub const QRCODE_API_DEFAULT: &str = "https://qrcodeapi.115.com";
+    pub const PASSPORT_API_DEFAULT: &str = "https://passportapi.115.com";
+
+    pub const SUPPORTED_APPS: &[&str] = &[
+        "web",
+        "android",
+        "ios",
+        "tv",
+        "alipaymini",
+        "wechatmini",
+        "qandroid",
+    ];
+
+    pub fn normalize_app(app: Option<&str>) -> Result<&'static str> {
+        let raw = app.unwrap_or("web").trim().to_ascii_lowercase();
+        let target = if raw.is_empty() { "web" } else { raw.as_str() };
+        SUPPORTED_APPS
+            .iter()
+            .copied()
+            .find(|a| *a == target)
+            .ok_or_else(|| {
+                StorageError::Config(format!(
+                    "115: unsupported QR client app '{target}' (supported: {})",
+                    SUPPORTED_APPS.join(", ")
+                ))
+            })
+    }
+
+    #[derive(Debug, Clone)]
+    pub struct QrSession {
+        pub uid: String,
+        pub time: i64,
+        pub sign: String,
+        pub qr_content: String,
+        pub app: String,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum QrStatus {
+        Waiting,
+        Scanned,
+        Confirmed,
+        Expired,
+        Cancelled,
+    }
+
+    impl QrStatus {
+        pub fn as_str(self) -> &'static str {
+            match self {
+                Self::Waiting => "waiting",
+                Self::Scanned => "scanned",
+                Self::Confirmed => "confirmed",
+                Self::Expired => "expired",
+                Self::Cancelled => "cancelled",
+            }
+        }
+    }
+
+    pub struct QrLoginCredentials {
+        pub cookie: String,
+        pub user_id: Option<String>,
+        pub user_name: Option<String>,
+    }
+
+    impl std::fmt::Debug for QrLoginCredentials {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_struct("QrLoginCredentials")
+                .field("cookie", &"[REDACTED]")
+                .field("user_id", &self.user_id)
+                .field("user_name", &self.user_name)
+                .finish()
+        }
+    }
+
+    /// Starts a new 115 QR login session (`GET /api/1.0/web/1.0/token/`).
+    pub async fn start(http: &reqwest::Client, qrcode_api: &str, app: &str) -> Result<QrSession> {
+        let app = normalize_app(Some(app))?;
+        let url = format!(
+            "{}/api/1.0/web/1.0/token/",
+            qrcode_api.trim_end_matches('/')
+        );
+        let resp = http
+            .get(&url)
+            .header("User-Agent", UA_DEFAULT)
+            .send()
+            .await
+            .map_err(be)?;
+        if !resp.status().is_success() {
+            return Err(be(format!("qr start HTTP {}", resp.status())));
+        }
+        let v: Value = resp.json().await.map_err(be)?;
+        let ok_state = v.get("state").and_then(|x| x.as_i64()) == Some(1)
+            || v.get("state").and_then(|x| x.as_bool()) == Some(true);
+        if !ok_state {
+            return Err(be(format!(
+                "qr start failed: code={} {}",
+                sval(&v, "code"),
+                sval(&v, "message")
+            )));
+        }
+        let data = v.get("data").unwrap_or(&Value::Null);
+        let uid = sval(data, "uid");
+        let time = data
+            .get("time")
+            .and_then(|x| x.as_i64().or_else(|| x.as_str()?.parse().ok()))
+            .unwrap_or(0);
+        let sign = sval(data, "sign");
+        if uid.is_empty() || sign.is_empty() {
+            return Err(be("qr start returned incomplete uid/sign"));
+        }
+        let qr_content = {
+            let q = sval(data, "qrcode");
+            if q.is_empty() {
+                format!("https://115.com/scan/dg-{uid}")
+            } else {
+                q
+            }
+        };
+        Ok(QrSession {
+            uid,
+            time,
+            sign,
+            qr_content,
+            app: app.to_string(),
+        })
+    }
+
+    /// Polls 115 QR login status (`GET /get/status/`).
+    pub async fn poll(
+        http: &reqwest::Client,
+        qrcode_api: &str,
+        uid: &str,
+        time: i64,
+        sign: &str,
+    ) -> Result<QrStatus> {
+        let url = format!("{}/get/status/", qrcode_api.trim_end_matches('/'));
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis()
+            .to_string();
+        let time_s = time.to_string();
+        let resp = match http
+            .get(&url)
+            .header("User-Agent", UA_DEFAULT)
+            .query(&[
+                ("uid", uid),
+                ("time", time_s.as_str()),
+                ("sign", sign),
+                ("_", now_ms.as_str()),
+            ])
+            .send()
+            .await
+        {
+            Ok(r) => r,
+            Err(e) if e.is_timeout() => return Ok(QrStatus::Waiting),
+            Err(e) => return Err(be(format!("qr poll failed: {e}"))),
+        };
+        if !resp.status().is_success() {
+            return Err(be(format!("qr poll HTTP {}", resp.status())));
+        }
+        let v: Value = resp.json().await.map_err(be)?;
+        let state_num = v.get("state").and_then(|x| x.as_i64()).unwrap_or(0);
+        let state_bool = v.get("state").and_then(|x| x.as_bool()).unwrap_or(false);
+        if state_num == 0 && !state_bool {
+            let code = v.get("code").and_then(|x| x.as_i64()).unwrap_or(0);
+            let msg = sval(&v, "message");
+            if code == 40199002
+                || msg.contains("过期")
+                || msg.to_ascii_lowercase().contains("expir")
+            {
+                return Ok(QrStatus::Expired);
+            }
+            return Err(be(format!("qr poll error: code={code} {msg}")));
+        }
+        let status = v
+            .pointer("/data/status")
+            .and_then(|x| x.as_i64().or_else(|| x.as_str()?.parse().ok()))
+            .unwrap_or(0);
+        Ok(match status {
+            0 => QrStatus::Waiting,
+            1 => QrStatus::Scanned,
+            2 => QrStatus::Confirmed,
+            -1 => QrStatus::Expired,
+            -2 => QrStatus::Cancelled,
+            _ => QrStatus::Waiting,
+        })
+    }
+
+    /// Exchanges a confirmed QR `uid` for 115 Cookie credentials via `passportapi`.
+    /// Never includes raw Cookie values in error messages or logs.
+    pub async fn exchange(
+        http: &reqwest::Client,
+        passport_api: &str,
+        uid: &str,
+        app: &str,
+    ) -> Result<QrLoginCredentials> {
+        let app = normalize_app(Some(app))?;
+        let url = format!(
+            "{}/app/1.0/{app}/1.0/login/qrcode",
+            passport_api.trim_end_matches('/')
+        );
+        let resp = http
+            .post(&url)
+            .header("User-Agent", UA_DEFAULT)
+            .form(&[("account", uid), ("app", app)])
+            .send()
+            .await
+            .map_err(be)?;
+        if !resp.status().is_success() {
+            return Err(be(format!("qr login HTTP {}", resp.status())));
+        }
+        let v: Value = resp.json().await.map_err(be)?;
+        let ok_state = v.get("state").and_then(|x| x.as_i64()) == Some(1)
+            || v.get("state").and_then(|x| x.as_bool()) == Some(true);
+        if !ok_state {
+            return Err(be(format!(
+                "qr login failed: code={} {}",
+                sval(&v, "code"),
+                sval(&v, "message")
+            )));
+        }
+        let data = v.get("data").unwrap_or(&Value::Null);
+        let cookie_obj = data.get("cookie").unwrap_or(&Value::Null);
+        let uid_c = sval_keys(cookie_obj, &["UID"]);
+        let cid_c = sval_keys(cookie_obj, &["CID"]);
+        let seid_c = sval_keys(cookie_obj, &["SEID"]);
+        let kid_c = sval_keys(cookie_obj, &["KID"]);
+        if uid_c.is_empty() || cid_c.is_empty() || seid_c.is_empty() || kid_c.is_empty() {
+            return Err(be(
+                "qr login succeeded but response missed UID/CID/SEID/KID",
+            ));
+        }
+        let cookie = format!("UID={uid_c}; CID={cid_c}; SEID={seid_c}; KID={kid_c}");
+        let user_id = {
+            let s = sval(data, "user_id");
+            if s.is_empty() {
+                None
+            } else {
+                Some(s)
+            }
+        };
+        let user_name = {
+            let s = sval(data, "user_name");
+            if s.is_empty() {
+                None
+            } else {
+                Some(s)
+            }
+        };
+        Ok(QrLoginCredentials {
+            cookie,
+            user_id,
+            user_name,
+        })
+    }
 }
 
 const MD5_SALT: &str = "Qclm8MGWUv59TnrR0XPg";
@@ -449,7 +716,8 @@ pub fn cookie_from_options(opts: &HashMap<String, String>) -> Result<String> {
             Some(v) => parts.push(format!("{}={}", k, v)),
             None => {
                 return Err(StorageError::Config(
-                    "115: missing 'cookie' or UID/CID/SEID/KID; QR login not ported yet".into(),
+                    "115: missing 'cookie' or UID/CID/SEID/KID (please scan QR code or enter Cookie)"
+                        .into(),
                 ));
             }
         }
@@ -493,8 +761,64 @@ impl P115Driver {
                 .and_then(|v| v.parse().ok())
                 .filter(|v| *v > 0)
                 .unwrap_or(16 << 20),
+            retry_base_ms: get("retry_base_ms")
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(250),
             upinfo: Mutex::new(None),
         })
+    }
+
+    async fn invalidate_auth(&self, code: &str) -> StorageError {
+        *self.checked.lock().await = false;
+        *self.upinfo.lock().await = None;
+        StorageError::Config(format!(
+            "115: 登录已失效（Cookie 过期，错误码 {code}），请重新扫码登录"
+        ))
+    }
+
+    fn detect_auth_expired(v: &Value) -> Option<String> {
+        for k in ["errno", "errNo", "code", "statuscode"] {
+            if let Some(code) = v
+                .get(k)
+                .and_then(|x| x.as_i64().or_else(|| x.as_str()?.parse().ok()))
+            {
+                if matches!(code, 99 | 401 | 990001 | 40101012) {
+                    return Some(code.to_string());
+                }
+            }
+        }
+        let msg = format!(
+            "{} {} {}",
+            sval(v, "error"),
+            sval(v, "msg"),
+            sval(v, "message")
+        );
+        if msg.contains("重新登录")
+            || msg.contains("登录已失效")
+            || msg.contains("未登录")
+            || msg.to_ascii_lowercase().contains("not login")
+        {
+            return Some("99".into());
+        }
+        None
+    }
+
+    fn parse_u64_size(v: &Value) -> Option<u64> {
+        match v {
+            Value::Number(n) => n
+                .as_u64()
+                .or_else(|| n.as_f64().filter(|f| *f >= 0.0).map(|f| f.round() as u64)),
+            Value::String(s) => {
+                let s = s.trim();
+                s.parse::<u64>().ok().or_else(|| {
+                    s.parse::<f64>()
+                        .ok()
+                        .filter(|f| *f >= 0.0)
+                        .map(|f| f.round() as u64)
+                })
+            }
+            _ => None,
+        }
     }
 
     fn req(&self, m: reqwest::Method, url: &str) -> reqwest::RequestBuilder {
@@ -523,7 +847,7 @@ impl P115Driver {
             .unwrap_or_default()
             .as_millis()
             .to_string();
-        let v: Value = self
+        let resp = self
             .req(
                 reqwest::Method::GET,
                 &format!("{}/app/1.0/web/1.0/check/sso", self.passport),
@@ -531,11 +855,19 @@ impl P115Driver {
             .query(&[("_", ms)])
             .send()
             .await
-            .map_err(be)?
-            .json()
-            .await
             .map_err(be)?;
+        if resp.status() == reqwest::StatusCode::UNAUTHORIZED {
+            return Err(StorageError::Config(
+                "115: 登录已失效（Cookie 过期，错误码 401），请重新扫码登录".into(),
+            ));
+        }
+        let v: Value = resp.json().await.map_err(be)?;
         if v.get("state").and_then(|x| x.as_i64()).unwrap_or(1) != 0 {
+            if let Some(code) = Self::detect_auth_expired(&v) {
+                return Err(StorageError::Config(format!(
+                    "115: 登录已失效（Cookie 过期，错误码 {code}），请重新扫码登录"
+                )));
+            }
             return Err(StorageError::Config(format!(
                 "115: cookie login check failed: {v}"
             )));
@@ -544,9 +876,12 @@ impl P115Driver {
         Ok(())
     }
 
-    fn check_basic(v: &Value) -> Result<()> {
+    async fn check_response(&self, v: &Value) -> Result<()> {
         if v.get("state").and_then(|x| x.as_bool()).unwrap_or(false) {
             return Ok(());
+        }
+        if let Some(code) = Self::detect_auth_expired(v) {
+            return Err(self.invalidate_auth(&code).await);
         }
         let msg = format!(
             "{} {} {}",
@@ -562,16 +897,17 @@ impl P115Driver {
 
     async fn form(&self, path: &str, form: &[(String, String)]) -> Result<Value> {
         self.login_check().await?;
-        let v: Value = self
+        let resp = self
             .req(reqwest::Method::POST, &format!("{}{}", self.webapi, path))
             .form(form)
             .send()
             .await
-            .map_err(be)?
-            .json()
-            .await
             .map_err(be)?;
-        Self::check_basic(&v)?;
+        if resp.status() == reqwest::StatusCode::UNAUTHORIZED {
+            return Err(self.invalidate_auth("401").await);
+        }
+        let v: Value = resp.json().await.map_err(be)?;
+        self.check_response(&v).await?;
         Ok(v)
     }
 
@@ -581,17 +917,23 @@ impl P115Driver {
             return Ok(i.clone());
         }
         self.login_check().await?;
-        let v: Value = self
+        let resp = self
             .req(
                 reqwest::Method::POST,
                 &format!("{}/app/uploadinfo", self.proapi),
             )
             .send()
             .await
-            .map_err(be)?
-            .json()
-            .await
             .map_err(be)?;
+        if resp.status() == reqwest::StatusCode::UNAUTHORIZED {
+            drop(g);
+            return Err(self.invalidate_auth("401").await);
+        }
+        let v: Value = resp.json().await.map_err(be)?;
+        if let Some(code) = Self::detect_auth_expired(&v) {
+            drop(g);
+            return Err(self.invalidate_auth(&code).await);
+        }
         let (uid, key) = (sval(&v, "user_id"), sval(&v, "userkey"));
         if uid.is_empty() || uid == "0" || key.is_empty() {
             return Err(be(format!("uploadinfo: {v}")));
@@ -644,7 +986,7 @@ impl P115Driver {
                 form.insert("sign_val", sign_val.clone());
             }
             let body = ec.encrypt(form_encode(&form).as_bytes());
-            let raw = self
+            let resp = self
                 .req(
                     reqwest::Method::POST,
                     &format!("{}/4.0/initupload.php", self.uplb),
@@ -654,14 +996,23 @@ impl P115Driver {
                 .body(body)
                 .send()
                 .await
-                .map_err(be)?
-                .bytes()
-                .await
                 .map_err(be)?;
+            if resp.status() == reqwest::StatusCode::UNAUTHORIZED {
+                return Err(self.invalidate_auth("401").await);
+            }
+            if !resp.status().is_success() {
+                let st = resp.status();
+                let msg = resp.text().await.unwrap_or_default();
+                return Err(be(format!("initupload HTTP {st}: {msg}")));
+            }
+            let raw = resp.bytes().await.map_err(be)?;
             let plain = ec
                 .decrypt(&raw)
                 .ok_or_else(|| be("initupload: bad ec115 reply"))?;
             let v: Value = serde_json::from_slice(&plain).map_err(be)?;
+            if let Some(code) = Self::detect_auth_expired(&v) {
+                return Err(self.invalidate_auth(&code).await);
+            }
             let code = v.get("statuscode").and_then(|x| x.as_i64()).unwrap_or(0);
             if code != 0 && code != 701 {
                 return Err(be(format!("initupload: {code} {}", sval(&v, "statusmsg"))));
@@ -743,8 +1094,13 @@ impl P115Driver {
             rb = rb.header(k.as_str(), v.as_str());
         }
         let r = rb.body(data).send().await.map_err(be)?;
-        if !r.status().is_success() {
-            let st = r.status();
+        let st = r.status();
+        // Aliyun OSS returns HTTP 203 when the object reached OSS but the x-oss-callback failed.
+        if st == reqwest::StatusCode::NON_AUTHORITATIVE_INFORMATION {
+            let body = r.text().await.unwrap_or_default();
+            return Err(be(format!("oss callback failed ({sub}, HTTP 203): {body}")));
+        }
+        if !st.is_success() {
             return Err(be(format!(
                 "oss {sub} HTTP {st}: {}",
                 r.text().await.unwrap_or_default()
@@ -753,20 +1109,66 @@ impl P115Driver {
         Ok(r)
     }
 
+    fn is_retryable_oss_err(err: &StorageError) -> bool {
+        let msg = err.to_string();
+        if msg.contains("oss callback failed") {
+            return false;
+        }
+        if let Some(pos) = msg.find("HTTP ") {
+            let code = msg[pos + 5..]
+                .split_whitespace()
+                .next()
+                .and_then(|s| s.parse::<u16>().ok());
+            if let Some(c) = code {
+                return c == 408 || c == 429 || (500..=599).contains(&c);
+            }
+        }
+        // Network / TLS / connection reset errors from reqwest have no HTTP status.
+        true
+    }
+
+    async fn verify_callback_body(resp: reqwest::Response, ctx: &str) -> Result<()> {
+        let body = resp.text().await.map_err(be)?;
+        let trimmed = body.trim();
+        if trimmed.is_empty() {
+            return Ok(());
+        }
+        if trimmed.contains("CallbackFailed") {
+            return Err(be(format!("oss callback failed ({ctx}): {trimmed}")));
+        }
+        if let Ok(v) = serde_json::from_str::<Value>(trimmed) {
+            if v.get("state").and_then(|x| x.as_bool()) == Some(false)
+                || v.get("status").and_then(|x| x.as_bool()) == Some(false)
+            {
+                return Err(be(format!("oss callback failed ({ctx}): {v}")));
+            }
+        }
+        Ok(())
+    }
+
     /// OSS upload with 115's callback: single PUT up to `part_size`, multipart above
     /// (callback is attached to CompleteMultipartUpload, like the SDK's multipart path).
-    async fn oss_upload(&self, init: &Value, src: &Src) -> Result<()> {
-        let tok: Value = self
+    async fn oss_upload(
+        &self,
+        init: &Value,
+        src: &Src,
+        on_progress: &(dyn Fn(u64) + Send + Sync),
+    ) -> Result<()> {
+        let tok_resp = self
             .req(
                 reqwest::Method::GET,
                 &format!("{}/3.0/gettoken.php", self.uplb),
             )
             .send()
             .await
-            .map_err(be)?
-            .json()
-            .await
             .map_err(be)?;
+        if tok_resp.status() == reqwest::StatusCode::UNAUTHORIZED {
+            return Err(self.invalidate_auth("401").await);
+        }
+        let tok: Value = tok_resp.json().await.map_err(be)?;
+        if let Some(code) = Self::detect_auth_expired(&tok) {
+            return Err(self.invalidate_auth(&code).await);
+        }
         if sval(&tok, "StatusCode") != "200" {
             return Err(be(format!("gettoken: {tok}")));
         }
@@ -782,17 +1184,20 @@ impl P115Driver {
         let n = src.len();
         if n <= self.part_size {
             let data = src.slice(0, n).await?;
-            self.oss(
-                reqwest::Method::PUT,
-                &tok,
-                &bucket,
-                &object,
-                "",
-                OCT,
-                &cbh,
-                data,
-            )
-            .await?;
+            let resp = self
+                .oss(
+                    reqwest::Method::PUT,
+                    &tok,
+                    &bucket,
+                    &object,
+                    "",
+                    OCT,
+                    &cbh,
+                    data,
+                )
+                .await?;
+            Self::verify_callback_body(resp, "single_put").await?;
+            on_progress(n);
             return Ok(());
         }
         let part = self.part_size.max(n.div_ceil(10_000));
@@ -820,7 +1225,7 @@ impl P115Driver {
             let len = part.min(n - off);
             let data = src.slice(off, len).await?;
             let sub = format!("partNumber={no}&uploadId={uid}");
-            let mut tries = 0;
+            let mut attempt = 0u32;
             let r = loop {
                 match self
                     .oss(
@@ -836,8 +1241,14 @@ impl P115Driver {
                     .await
                 {
                     Ok(r) => break r,
-                    Err(e) if tries >= 2 => return Err(e),
-                    Err(_) => tries += 1,
+                    Err(e) if attempt >= 3 || !Self::is_retryable_oss_err(&e) => return Err(e),
+                    Err(_) => {
+                        let delay = self.retry_base_ms.saturating_mul(1u64 << attempt);
+                        if delay > 0 {
+                            tokio::time::sleep(Duration::from_millis(delay)).await;
+                        }
+                        attempt += 1;
+                    }
                 }
             };
             let etag = r
@@ -851,24 +1262,32 @@ impl P115Driver {
             ));
             off += len;
             no += 1;
+            on_progress(off);
         }
         xml.push_str("</CompleteMultipartUpload>");
-        self.oss(
-            reqwest::Method::POST,
-            &tok,
-            &bucket,
-            &object,
-            &format!("uploadId={uid}"),
-            "application/xml",
-            &cbh,
-            Bytes::from(xml),
-        )
-        .await?;
+        let resp = self
+            .oss(
+                reqwest::Method::POST,
+                &tok,
+                &bucket,
+                &object,
+                &format!("uploadId={uid}"),
+                "application/xml",
+                &cbh,
+                Bytes::from(xml),
+            )
+            .await?;
+        Self::verify_callback_body(resp, "complete_multipart").await?;
         Ok(())
     }
 
     /// Rapid upload (秒传, sha1 + 128 KiB pre-hash) or OSS upload, then verify by listing.
-    async fn upload(&self, path: &str, src: Src) -> Result<()> {
+    async fn upload(
+        &self,
+        path: &str,
+        src: Src,
+        on_progress: &(dyn Fn(u64) + Send + Sync),
+    ) -> Result<()> {
         let (parent, name) = Self::split(path)?;
         let dir_id = self.mkdir_id(&parent).await?;
         if let Some(old) = self
@@ -898,8 +1317,10 @@ impl P115Driver {
         };
         let init = self.init_upload(&dir_id, &name, &src, &file_id).await?;
         match init.get("status").and_then(|x| x.as_i64()) {
-            Some(2) => {}
-            Some(1) => self.oss_upload(&init, &src).await?,
+            Some(2) => {
+                on_progress(n);
+            }
+            Some(1) => self.oss_upload(&init, &src, on_progress).await?,
             other => return Err(be(format!("initupload: unexpected status {other:?}"))),
         }
         if self
@@ -919,7 +1340,7 @@ impl P115Driver {
         let mut out = Vec::new();
         let mut offset = 0u64;
         loop {
-            let v: Value = self
+            let resp = self
                 .req(reqwest::Method::GET, &format!("{}/files", self.webapi))
                 .query(&[
                     ("aid", "1"),
@@ -937,11 +1358,12 @@ impl P115Driver {
                 ])
                 .send()
                 .await
-                .map_err(be)?
-                .json()
-                .await
                 .map_err(be)?;
-            Self::check_basic(&v)?;
+            if resp.status() == reqwest::StatusCode::UNAUTHORIZED {
+                return Err(self.invalidate_auth("401").await);
+            }
+            let v: Value = resp.json().await.map_err(be)?;
+            self.check_response(&v).await?;
             // 115 answers the root listing for unknown cids; upstream treats a cid mismatch as empty/missing.
             if sval(&v, "cid") != cid {
                 return Err(StorageError::NotFound(format!("cid {cid}")));
@@ -1051,7 +1473,7 @@ impl P115Driver {
             .unwrap_or_default()
             .as_secs()
             .to_string();
-        let v: Value = self
+        let resp = self
             .download_req(
                 reqwest::Method::POST,
                 &format!("{}/app/chrome/downurl", self.proapi),
@@ -1060,11 +1482,12 @@ impl P115Driver {
             .form(&[("data", data)])
             .send()
             .await
-            .map_err(be)?
-            .json()
-            .await
             .map_err(be)?;
-        Self::check_basic(&v)?;
+        if resp.status() == reqwest::StatusCode::UNAUTHORIZED {
+            return Err(self.invalidate_auth("401").await);
+        }
+        let v: Value = resp.json().await.map_err(be)?;
+        self.check_response(&v).await?;
         let enc = sval(&v, "data");
         let plain = m115::decode(&self.rsa, &enc, &key).ok_or_else(|| be("m115 decode failed"))?;
         let info: Value = serde_json::from_slice(&plain).map_err(be)?;
@@ -1163,7 +1586,7 @@ impl StorageDriver for P115Driver {
     }
 
     async fn write(&self, path: &str, data: Bytes) -> Result<()> {
-        self.upload(path, Src::Mem(data)).await
+        self.upload(path, Src::Mem(data), &|_| {}).await
     }
 
     async fn write_stream(
@@ -1175,8 +1598,7 @@ impl StorageDriver for P115Driver {
         // sha1 must be known before initupload, so spool to disk rather than RAM.
         let src = Src::spool(&mut data, "115").await?;
         let n = src.len();
-        self.upload(path, src).await?;
-        on_progress(n);
+        self.upload(path, src, on_progress).await?;
         Ok(n)
     }
 
@@ -1289,6 +1711,46 @@ impl StorageDriver for P115Driver {
         // return None to make Auto mode proxy through DriveHub.
         let _ = self.download_url(&f.pick_code).await?;
         Ok(None)
+    }
+
+    async fn space(&self) -> Result<Option<DriveSpace>> {
+        self.login_check().await?;
+        let resp = self
+            .req(
+                reqwest::Method::GET,
+                &format!("{}/files/index_info", self.webapi),
+            )
+            .send()
+            .await
+            .map_err(be)?;
+        if resp.status() == reqwest::StatusCode::UNAUTHORIZED {
+            return Err(self.invalidate_auth("401").await);
+        }
+        let v: Value = resp.json().await.map_err(be)?;
+        self.check_response(&v).await?;
+        let info = v
+            .pointer("/data/space_info")
+            .or_else(|| v.get("space_info"))
+            .unwrap_or(&Value::Null);
+        let total = info
+            .pointer("/all_total/size")
+            .and_then(Self::parse_u64_size);
+        let used = info.pointer("/all_use/size").and_then(Self::parse_u64_size);
+        let remain = info
+            .pointer("/all_remain/size")
+            .and_then(Self::parse_u64_size);
+        let Some(total_bytes) = total.filter(|t| *t > 0) else {
+            return Ok(None);
+        };
+        let used_bytes = used
+            .or_else(|| remain.map(|r| total_bytes.saturating_sub(r)))
+            .unwrap_or(0);
+        let free_bytes = remain.unwrap_or_else(|| total_bytes.saturating_sub(used_bytes));
+        Ok(Some(DriveSpace {
+            total: Some(total_bytes),
+            used: Some(used_bytes),
+            free: Some(free_bytes),
+        }))
     }
 }
 

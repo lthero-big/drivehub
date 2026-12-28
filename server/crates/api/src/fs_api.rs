@@ -750,7 +750,7 @@ pub struct MountTestReq {
     /// Optional saved mount name; when matched, `"***"` or omitted secrets reuse stored credentials.
     #[serde(default)]
     pub name: Option<String>,
-    /// Driver kind (`fs` | `s3` | `webdav` | `p115` | `pikpak`). Optional when `name` refers to a saved mount.
+    /// Driver kind (`fs` | `s3` | `webdav` | `p115` | `pikpak` | `onedrive`). Optional when `name` refers to a saved mount.
     #[serde(default)]
     pub kind: Option<String>,
     /// Driver options to test (merged with saved secrets when `name` matches an existing mount).
@@ -764,8 +764,105 @@ pub struct MountTestResp {
     pub latency_ms: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// Optional structured diagnostic code (e.g. `captcha_required`, `cookie_expired`, `oauth_expired`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_code: Option<String>,
+    /// Optional human-verification URL surfaced by drivers such as PikPak.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verification_url: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub space: Option<MountSpace>,
+}
+
+/// Resolves ephemeral one-time tokens (`qr_token` for 115, `oauth_token` for OneDrive)
+/// into real driver credentials stored in `AppState::mount_auth`.
+fn resolve_ephemeral_mount_tokens(
+    st: &AppState,
+    p: &Principal,
+    kind: &str,
+    options: &mut HashMap<String, String>,
+    consume: bool,
+) -> ApiResult<()> {
+    if (kind == "p115" || kind == "115")
+        && options
+            .get("qr_token")
+            .is_some_and(|v| !v.trim().is_empty())
+    {
+        let token = options.remove("qr_token").unwrap_or_default();
+        let resolved = if consume {
+            st.mount_auth.take_pending(token.trim(), "p115", p.uid())
+        } else {
+            st.mount_auth.peek_pending(token.trim(), "p115", p.uid())
+        };
+        let Some(creds) = resolved else {
+            return Err(ApiError::bad("115 扫码凭据无效或已过期，请重新扫码"));
+        };
+        for (k, v) in creds {
+            options.insert(k, v);
+        }
+    }
+    if kind == "onedrive"
+        && options
+            .get("oauth_token")
+            .is_some_and(|v| !v.trim().is_empty())
+    {
+        let token = options.remove("oauth_token").unwrap_or_default();
+        let resolved = if consume {
+            st.mount_auth
+                .take_pending(token.trim(), "onedrive", p.uid())
+        } else {
+            st.mount_auth
+                .peek_pending(token.trim(), "onedrive", p.uid())
+        };
+        let Some(creds) = resolved else {
+            return Err(ApiError::bad(
+                "OneDrive 授权凭据无效或已过期，请重新连接 Microsoft 账号授权",
+            ));
+        };
+        for (k, v) in creds {
+            if k == "refresh_token"
+                || !options
+                    .get(&k)
+                    .is_some_and(|cur| !cur.trim().is_empty() && cur != "***")
+            {
+                options.insert(k, v);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Extracts structured diagnostic hints (`error_code`, `verification_url`) from driver errors.
+fn classify_mount_error(kind: &str, redacted_error: &str) -> (Option<String>, Option<String>) {
+    if kind == "pikpak"
+        && (redacted_error.contains("captcha_required")
+            || redacted_error.contains("verification_url=")
+            || redacted_error.contains("need human verification"))
+    {
+        let url = redacted_error
+            .split("verification_url=")
+            .nth(1)
+            .and_then(|s| s.split_whitespace().next())
+            .map(|u| u.trim_end_matches([')', ',', ';']).to_string())
+            .filter(|u| u.starts_with("https://") || u.starts_with("http://"));
+        return (Some("captcha_required".into()), url);
+    }
+    if (kind == "p115" || kind == "115")
+        && (redacted_error.contains("Cookie 过期")
+            || redacted_error.contains("登录已失效")
+            || redacted_error.contains("错误码 99")
+            || redacted_error.contains("错误码 401"))
+    {
+        return (Some("cookie_expired".into()), None);
+    }
+    if kind == "onedrive"
+        && (redacted_error.contains("invalid_grant")
+            || redacted_error.contains("授权已过期")
+            || redacted_error.contains("HTTP 401"))
+    {
+        return (Some("oauth_expired".into()), None);
+    }
+    (None, None)
 }
 
 /// Tests connectivity and optional storage capacity for a draft or saved mount configuration.
@@ -812,6 +909,18 @@ pub async fn test_mount(
     if let Some(old) = &existing {
         merge_saved_secrets(&old.cfg, &kind, &mut options);
     }
+    if let Err(ApiError(_, msg)) =
+        resolve_ephemeral_mount_tokens(&st, &p, &kind, &mut options, false)
+    {
+        return Ok(Json(MountTestResp {
+            ok: false,
+            latency_ms: 0,
+            error: Some(msg),
+            error_code: None,
+            verification_url: None,
+            space: None,
+        }));
+    }
     normalize_p115_options_map(&kind, &mut options);
     raw_secrets.extend(collect_secret_values(&options));
     let secret_refs: Vec<&str> = raw_secrets.iter().map(String::as_str).collect();
@@ -829,6 +938,8 @@ pub async fn test_mount(
                 ok: false,
                 latency_ms: t0.elapsed().as_millis() as u64,
                 error: Some("fs: missing 'root'".into()),
+                error_code: None,
+                verification_url: None,
                 space: None,
             }));
         };
@@ -838,6 +949,8 @@ pub async fn test_mount(
                 ok: false,
                 latency_ms: t0.elapsed().as_millis() as u64,
                 error: Some(format!("目录不存在：{root}")),
+                error_code: None,
+                verification_url: None,
                 space: None,
             }));
         }
@@ -846,6 +959,8 @@ pub async fn test_mount(
                 ok: false,
                 latency_ms: t0.elapsed().as_millis() as u64,
                 error: Some(format!("路径不是目录：{root}")),
+                error_code: None,
+                verification_url: None,
                 space: None,
             }));
         }
@@ -854,10 +969,14 @@ pub async fn test_mount(
     let driver = match build_driver(&kind, &options) {
         Ok(d) => d,
         Err(e) => {
+            let redacted = redact_secrets(&e.to_string(), &secret_refs);
+            let (error_code, verification_url) = classify_mount_error(&kind, &redacted);
             return Ok(Json(MountTestResp {
                 ok: false,
                 latency_ms: t0.elapsed().as_millis() as u64,
-                error: Some(redact_secrets(&e.to_string(), &secret_refs)),
+                error: Some(redacted),
+                error_code,
+                verification_url,
                 space: None,
             }));
         }
@@ -878,19 +997,29 @@ pub async fn test_mount(
                 ok: true,
                 latency_ms,
                 error: None,
+                error_code: None,
+                verification_url: None,
                 space,
             }))
         }
-        Ok(Err(e)) => Ok(Json(MountTestResp {
-            ok: false,
-            latency_ms,
-            error: Some(redact_secrets(&e.to_string(), &secret_refs)),
-            space: None,
-        })),
+        Ok(Err(e)) => {
+            let redacted = redact_secrets(&e.to_string(), &secret_refs);
+            let (error_code, verification_url) = classify_mount_error(&kind, &redacted);
+            Ok(Json(MountTestResp {
+                ok: false,
+                latency_ms,
+                error: Some(redacted),
+                error_code,
+                verification_url,
+                space: None,
+            }))
+        }
         Err(_) => Ok(Json(MountTestResp {
             ok: false,
             latency_ms,
             error: Some("连接超时（15s）".into()),
+            error_code: None,
+            verification_url: None,
             space: None,
         })),
     }
@@ -939,6 +1068,7 @@ pub async fn add_mount(
     if let Some(old) = st.vfs.get(&cfg.name) {
         merge_saved_secrets(&old.cfg, &cfg.kind, &mut cfg.options);
     }
+    resolve_ephemeral_mount_tokens(&st, &p, &cfg.kind, &mut cfg.options, true)?;
     normalize_p115_options_map(&cfg.kind, &mut cfg.options);
     let name = cfg.name.clone();
     let enabled = cfg.enabled;

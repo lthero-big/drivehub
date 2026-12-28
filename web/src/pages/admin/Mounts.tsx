@@ -1,4 +1,5 @@
-import { useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import QRCode from "qrcode";
 import {
   Activity,
   AlertCircle,
@@ -8,7 +9,9 @@ import {
   CheckCircle2,
   Clock,
   Cloud,
+  Copy,
   Database,
+  ExternalLink,
   Eye,
   EyeOff,
   Folder,
@@ -16,14 +19,18 @@ import {
   Gauge,
   Globe,
   HardDrive,
+  KeyRound,
+  Link2,
   Loader2,
   Lock,
   Pencil,
   PencilLine,
   Plus,
+  QrCode,
   RefreshCw,
   Search,
   Server,
+  ShieldAlert,
   SlidersHorizontal,
   Trash2,
   User,
@@ -37,9 +44,12 @@ import {
   type MountHealthItem,
   type MountSpace,
   type MountTestResp,
+  type OneDriveOAuthConfigResp,
+  type P115QrPollResp,
+  type P115QrStartResp,
 } from "../../lib/api";
 import { useApp } from "../../lib/app";
-import { filesHref, go } from "../../lib/router";
+import { filesHref, go, parse as parseRoute, useRoute } from "../../lib/router";
 import { cx, errMsg, fmtSize, fmtTime } from "../../lib/util";
 import {
   Button,
@@ -62,6 +72,7 @@ import {
   SectionPanel,
   SettingField,
   SettingInput,
+  SettingSelect,
   SettingSwitch,
   StatusPill,
 } from "../../ui/settings-ui";
@@ -69,7 +80,7 @@ import { SegmentedDrag } from "../../ui/motion";
 import { SkCards } from "../../ui/r6";
 
 type TransferMode = "auto" | "direct" | "proxy";
-type Kind = "fs" | "s3" | "webdav" | "rclone" | "openlist" | "pikpak" | "p115";
+type Kind = "fs" | "s3" | "webdav" | "rclone" | "openlist" | "pikpak" | "p115" | "onedrive";
 type StatusFilter = "all" | "enabled" | "disabled";
 
 interface FieldDef {
@@ -88,8 +99,26 @@ const KINDS: { k: Kind; label: string; shortLabel: string; desc: string }[] = [
   { k: "webdav", label: "WebDAV", shortLabel: "WebDAV", desc: "任意标准 WebDAV 服务" },
   { k: "rclone", label: "rclone 桥接", shortLabel: "rclone", desc: "70+ 网盘，经 rclone serve" },
   { k: "openlist", label: "OpenList 桥接", shortLabel: "OpenList", desc: "经 OpenList /dav 桥接" },
+  { k: "p115", label: "115（原生）", shortLabel: "115 网盘", desc: "扫码登录，原生直连" },
+  { k: "onedrive", label: "OneDrive（原生）", shortLabel: "OneDrive", desc: "Microsoft OAuth2 授权" },
   { k: "pikpak", label: "PikPak（原生）", shortLabel: "PikPak", desc: "内置驱动，账号密码直连" },
-  { k: "p115", label: "115（原生）", shortLabel: "115 网盘", desc: "内置驱动，四段凭据登录" },
+];
+
+const P115_QR_APPS = [
+  { value: "web", label: "网页端（web）" },
+  { value: "android", label: "安卓端（android）" },
+  { value: "tv", label: "TV 端（tv）" },
+  { value: "alipaymini", label: "支付宝小程序（alipaymini）" },
+  { value: "wechatmini", label: "微信小程序（wechatmini）" },
+  { value: "ios", label: "iOS 端（ios）" },
+  { value: "qandroid", label: "Android Pad（qandroid）" },
+] as const;
+
+const P115_MANUAL_FIELDS: FieldDef[] = [
+  { key: "uid", label: "UID", ph: "用户 ID", secret: true, req: true },
+  { key: "cid", label: "CID", ph: "客户端 ID", secret: true, req: true },
+  { key: "seid", label: "SEID", ph: "会话 ID", secret: true, req: true },
+  { key: "kid", label: "KID", ph: "密钥 ID", secret: true, req: true },
 ];
 
 const FIELDS: Record<string, FieldDef[]> = {
@@ -118,12 +147,16 @@ const FIELDS: Record<string, FieldDef[]> = {
     { key: "root_id", label: "根目录 ID", ph: "留空挂载云盘根目录", advanced: true },
   ],
   p115: [
-    { key: "uid", label: "UID", ph: "用户 ID", secret: true, req: true },
-    { key: "cid", label: "CID", ph: "客户端 ID", secret: true, req: true },
-    { key: "seid", label: "SEID", ph: "会话 ID", secret: true, req: true },
-    { key: "kid", label: "KID", ph: "密钥 ID", secret: true, req: true },
     { key: "root_id", label: "根目录 ID", ph: "默认 0（网盘根目录）", advanced: true },
     { key: "page_size", label: "分页大小", ph: "默认 1000", advanced: true },
+  ],
+  onedrive: [
+    { key: "root_path", label: "挂载子路径（可选）", ph: "/Photos（留空挂载根目录）", hint: "仅挂载 OneDrive 中的某个子目录" },
+    { key: "client_id", label: "自定义 Client ID", ph: "留空使用服务端环境变量", advanced: true, hint: "覆盖全局 DRIVEHUB_ONEDRIVE_CLIENT_ID" },
+    { key: "client_secret", label: "自定义 Client Secret", secret: true, advanced: true, hint: "覆盖全局 DRIVEHUB_ONEDRIVE_CLIENT_SECRET" },
+    { key: "tenant", label: "Tenant（租户）", ph: "默认 common（个人/商业通用）", advanced: true },
+    { key: "drive_id", label: "指定 Drive ID（可选）", ph: "留空默认 /me/drive", advanced: true, hint: "用于 SharePoint 或特定文档库" },
+    { key: "refresh_token", label: "Refresh Token（手动）", secret: true, advanced: true, hint: "可选，通常由上方 OAuth2 授权自动获取" },
   ],
 };
 
@@ -142,11 +175,13 @@ const TRANSFER_META: Record<TransferMode, { label: string; icon: typeof Zap }> =
 };
 
 const P115_KEYS = ["uid", "cid", "seid", "kid"] as const;
+const ONEDRIVE_DRAFT_KEY = "dh_onedrive_oauth_draft";
 
 /** Infer display brand for a saved mount while keeping backend `kind` intact. */
 export function detectMountBrand(m: Pick<MountConfig, "kind" | "options">): Kind {
   const k = m.kind.toLowerCase();
   if (k === "115" || k === "p115") return "p115";
+  if (k === "onedrive") return "onedrive";
   if (k === "fs" || k === "s3" || k === "pikpak" || k === "rclone" || k === "openlist") return k;
   const ep = String((m.options as Record<string, string> | undefined)?.endpoint ?? "").toLowerCase();
   if (ep.includes("openlist") || ep.includes(":8471") || ep.includes("/dav")) return "openlist";
@@ -210,6 +245,11 @@ function summarizeMountSource(m: MountConfig, brand: Kind): { text: string; icon
       const rootId = opts.root_id && opts.root_id !== "0" ? `目录 #${opts.root_id}` : "云盘根目录";
       return { text: `115 原生凭据 · ${rootId}`, icon: "cloud" };
     }
+    case "onedrive": {
+      const rootPath = opts.root_path ? `/${opts.root_path.replace(/^\/+/, "")}` : "网盘根目录";
+      const driveTag = opts.drive_id ? ` · Drive ${opts.drive_id.slice(0, 6)}` : "";
+      return { text: `OneDrive 原生 · ${rootPath}${driveTag}`, icon: "cloud" };
+    }
   }
 }
 
@@ -234,16 +274,57 @@ function splitP115Options(kind: string, options: Record<string, string> | undefi
   return o;
 }
 
-/** Compose split 115 fields back into cookie. On edit, empty fields keep the stored cookie via "***". */
+/** Compose split 115 fields or QR token. On edit, empty fields keep the stored cookie via "***". */
 function assembleP115(opts: Record<string, string>, isNew: boolean): Record<string, string> {
-  const { uid, cid, seid, kid, cookie: _ignored, ...rest } = opts;
+  const { uid, cid, seid, kid, cookie: _ignored, qr_token, ...rest } = opts;
+  const trimmedToken = (qr_token ?? "").trim();
+  if (trimmedToken) {
+    return { ...rest, qr_token: trimmedToken };
+  }
   const vals = [uid, cid, seid, kid].map((v) => (v ?? "").trim());
   const filled = vals.filter((v) => v && v !== "***");
   if (filled.length === 4 && vals.every((v) => v && v !== "***")) {
     return { ...rest, cookie: ["UID=" + vals[0], "CID=" + vals[1], "SEID=" + vals[2], "KID=" + vals[3]].join("; ") };
   }
   if (!isNew && filled.length === 0) return { ...rest, cookie: "***" };
-  throw new Error("请完整填写 UID / CID / SEID / KID");
+  throw new Error("请先完成 115 扫码登录，或展开「手动填写 Cookie 凭据」完整填写 UID / CID / SEID / KID");
+}
+
+function isP115AuthExpiredError(err?: string | null): boolean {
+  if (!err) return false;
+  return (
+    err.includes("Cookie 过期") ||
+    err.includes("登录已失效") ||
+    err.includes("错误码 99") ||
+    err.includes("错误码 401") ||
+    err.includes("cookie login check failed")
+  );
+}
+
+function isOneDriveAuthExpiredError(err?: string | null): boolean {
+  if (!err) return false;
+  return err.includes("invalid_grant") || err.includes("授权已过期") || err.includes("HTTP 401");
+}
+
+function extractPikPakCaptcha(
+  err?: string | null,
+  errCode?: string | null,
+  verifyUrl?: string | null,
+): { isCaptcha: boolean; verificationUrl: string | null } {
+  const text = err ?? "";
+  const isCaptcha =
+    errCode === "captcha_required" ||
+    text.includes("captcha_required") ||
+    text.includes("verification_url=") ||
+    text.includes("need human verification");
+  if (!isCaptcha) return { isCaptcha: false, verificationUrl: null };
+  let url = verifyUrl ?? null;
+  if (!url) {
+    const m = text.match(/verification_url=(https?:\/\/[^\s),;]+)/) ?? text.match(/(https?:\/\/[^\s),;]+)/);
+    if (m) url = m[1];
+  }
+  if (url && !/^https?:\/\//i.test(url)) url = null;
+  return { isCaptcha: true, verificationUrl: url };
 }
 
 function fieldAutoComplete(f: { key: string; secret?: boolean }) {
@@ -314,6 +395,8 @@ const blank = (): MountConfig & { ui: Kind } => ({
 
 export function MountsPage() {
   const { bumpFs } = useApp();
+  const route = useRoute();
+  const routeQuery = route.q.toString();
   const [mounts, setMounts] = useState<MountConfig[] | null>(null);
   const [mq, setMq] = useState("");
   const [statusFilter, setStatusFilter] = useState<StatusFilter>("all");
@@ -325,6 +408,42 @@ export function MountsPage() {
   const [checkingMount, setCheckingMount] = useState<string | null>(null);
   const [testing, setTesting] = useState(false);
   const [testRes, setTestRes] = useState<MountTestResp | null>(null);
+  const [advOpen, setAdvOpen] = useState(false);
+  const [p115ManualOpen, setP115ManualOpen] = useState(false);
+
+  // 115 QR login state
+  const [qrApp, setQrApp] = useState<string>("web");
+  const [qrSession, setQrSession] = useState<P115QrStartResp | null>(null);
+  const [qrDataUrl, setQrDataUrl] = useState<string | null>(null);
+  const [qrStatus, setQrStatus] = useState<P115QrPollResp | null>(null);
+  const [qrLoading, setQrLoading] = useState(false);
+  const [qrError, setQrError] = useState<string | null>(null);
+  const qrPollTimerRef = useRef<number | null>(null);
+
+  // OneDrive OAuth2 state
+  const [odCfg, setOdCfg] = useState<OneDriveOAuthConfigResp | null>(null);
+  const [odCfgLoading, setOdCfgLoading] = useState(false);
+  const [odStarting, setOdStarting] = useState(false);
+  const [odAuthAccount, setOdAuthAccount] = useState<string | null>(null);
+  const [odAuthError, setOdAuthError] = useState<string | null>(null);
+
+  const captchaInputRef = useRef<HTMLInputElement | null>(null);
+
+  const clearQrPolling = useCallback(() => {
+    if (qrPollTimerRef.current != null) {
+      window.clearTimeout(qrPollTimerRef.current);
+      qrPollTimerRef.current = null;
+    }
+  }, []);
+
+  const resetQrState = useCallback(() => {
+    clearQrPolling();
+    setQrSession(null);
+    setQrDataUrl(null);
+    setQrStatus(null);
+    setQrError(null);
+    setQrLoading(false);
+  }, [clearQrPolling]);
 
   const load = () => ok(client.GET("/api/mounts")).then(setMounts).catch((e) => toast.err(errMsg(e)));
   const refresh = () => {
@@ -334,6 +453,185 @@ export function MountsPage() {
   useEffect(() => {
     load();
   }, []);
+
+  // Load OneDrive OAuth2 server configuration when OneDrive is selected
+  useEffect(() => {
+    if (!edit || edit.ui !== "onedrive") return;
+    let alive = true;
+    setOdCfgLoading(true);
+    ok(client.GET("/api/mounts/onedrive/oauth/config"))
+      .then((cfg) => {
+        if (alive) setOdCfg(cfg);
+      })
+      .catch(() => {
+        if (alive) setOdCfg(null);
+      })
+      .finally(() => {
+        if (alive) setOdCfgLoading(false);
+      });
+    return () => {
+      alive = false;
+    };
+  }, [edit?.ui]);
+
+  // Handle OneDrive OAuth2 callback return on `#/admin/mounts?onedrive_oauth=...`
+  useEffect(() => {
+    const r = parseRoute();
+    const odStatus = r.q.get("onedrive_oauth");
+    if (!odStatus) return;
+
+    const token = r.q.get("token");
+    const account = r.q.get("account");
+    const mountName = r.q.get("mount");
+    const errText = r.q.get("error");
+
+    let savedDraft: { isNew: boolean; edit: MountConfig & { ui: Kind } } | null = null;
+    try {
+      const raw = sessionStorage.getItem(ONEDRIVE_DRAFT_KEY);
+      if (raw) savedDraft = JSON.parse(raw);
+      sessionStorage.removeItem(ONEDRIVE_DRAFT_KEY);
+    } catch {
+      savedDraft = null;
+    }
+
+    const baseDraft: MountConfig & { ui: Kind } =
+      savedDraft?.edit ??
+      (() => {
+        const existing = mountName ? mounts?.find((m) => m.name === mountName) : undefined;
+        if (existing) {
+          return {
+            ...existing,
+            ui: "onedrive",
+            auto_index: existing.auto_index ?? false,
+            index_rate_limit: existing.index_rate_limit ?? 0,
+            options: Object.fromEntries(
+              Object.entries((existing.options ?? {}) as Record<string, string>).map(([k, v]) => [
+                k,
+                v === "***" ? "" : v,
+              ]),
+            ),
+          };
+        }
+        return {
+          ...blank(),
+          ui: "onedrive",
+          kind: "onedrive",
+          name: mountName || "OneDrive",
+          auto_index: false,
+        };
+      })();
+
+    const creating = savedDraft ? savedDraft.isNew : !mounts?.some((m) => m.name === baseDraft.name);
+    setIsNew(creating);
+    setTestRes(null);
+    setAdvOpen(false);
+
+    if (odStatus === "ok" && token) {
+      setOdAuthError(null);
+      setOdAuthAccount(account || "Microsoft 账号");
+      setEdit({
+        ...baseDraft,
+        ui: "onedrive",
+        kind: "onedrive",
+        options: { ...((baseDraft.options ?? {}) as Record<string, string>), oauth_token: token },
+      });
+      toast.ok(`OneDrive 授权成功${account ? `（${account}）` : ""}`);
+    } else {
+      setOdAuthAccount(null);
+      setOdAuthError(errText || "Microsoft 授权失败，请重试");
+      setEdit(baseDraft);
+      toast.err(errText || "OneDrive 授权失败");
+    }
+
+    // Clean OAuth query params from hash without triggering a page reload
+    history.replaceState(null, "", "#/admin/mounts");
+  }, [mounts, routeQuery]);
+
+  // Clean up QR polling timer on unmount
+  useEffect(() => () => clearQrPolling(), [clearQrPolling]);
+
+  const startP115Qr = useCallback(
+    async (appOverride?: string) => {
+      const targetApp = appOverride ?? qrApp;
+      clearQrPolling();
+      setQrLoading(true);
+      setQrError(null);
+      setQrStatus(null);
+      setQrDataUrl(null);
+      try {
+        const sess = await ok(
+          client.POST("/api/mounts/p115/qr/start", { body: { app: targetApp } }),
+        );
+        setQrSession(sess);
+        const img = await QRCode.toDataURL(sess.qr_content, {
+          width: 192,
+          margin: 1,
+          errorCorrectionLevel: "M",
+        });
+        setQrDataUrl(img);
+        setQrStatus({ status: "waiting", message: "等待 115 App 扫码" });
+
+        let active = true;
+        const pollLoop = async () => {
+          if (!active) return;
+          try {
+            const res = await ok(
+              client.GET("/api/mounts/p115/qr/poll", {
+                params: {
+                  query: {
+                    uid: sess.uid,
+                    time: sess.time,
+                    sign: sess.sign,
+                    app: sess.app,
+                  },
+                },
+              }),
+            );
+            if (!active) return;
+            setQrStatus(res);
+            if (res.status === "confirmed" && res.credential_token) {
+              clearQrPolling();
+              setEdit((prev) => {
+                if (!prev || prev.ui !== "p115") return prev;
+                const prevOpts = { ...((prev.options ?? {}) as Record<string, string>) };
+                for (const k of P115_KEYS) delete prevOpts[k];
+                prevOpts.qr_token = res.credential_token!;
+                return { ...prev, options: prevOpts };
+              });
+              setTestRes(null);
+              toast.ok(`115 扫码登录成功${res.account_hint ? `（${res.account_hint}）` : ""}`);
+              return;
+            }
+            if (res.status === "expired" || res.status === "cancelled") {
+              clearQrPolling();
+              return;
+            }
+            qrPollTimerRef.current = window.setTimeout(pollLoop, 2000);
+          } catch (e) {
+            if (!active) return;
+            setQrError(errMsg(e));
+            clearQrPolling();
+          }
+        };
+        qrPollTimerRef.current = window.setTimeout(pollLoop, 1500);
+        return () => {
+          active = false;
+        };
+      } catch (e) {
+        setQrError(errMsg(e));
+      } finally {
+        setQrLoading(false);
+      }
+    },
+    [clearQrPolling, qrApp],
+  );
+
+  // Stop polling whenever modal closes or driver switches away from 115
+  useEffect(() => {
+    if (!edit || edit.ui !== "p115") {
+      resetQrState();
+    }
+  }, [edit?.ui, !!edit, resetQrState]);
 
   const counts = useMemo(() => {
     const list = mounts ?? [];
@@ -459,6 +757,56 @@ export function MountsPage() {
     }
   };
 
+  const startOneDriveOAuth = async () => {
+    if (!edit) return;
+    setOdStarting(true);
+    setOdAuthError(null);
+    try {
+      const curOpts = (edit.options ?? {}) as Record<string, string>;
+      try {
+        sessionStorage.setItem(ONEDRIVE_DRAFT_KEY, JSON.stringify({ isNew, edit }));
+      } catch {
+        // Ignore storage quota errors
+      }
+      const res = await ok(
+        client.POST("/api/mounts/onedrive/oauth/start", {
+          body: {
+            mount_name: isNew ? undefined : edit.name,
+            client_id: curOpts.client_id || undefined,
+            client_secret: curOpts.client_secret || undefined,
+            tenant: curOpts.tenant || undefined,
+          },
+        }),
+      );
+      window.location.assign(res.url);
+    } catch (e) {
+      const msg = errMsg(e);
+      setOdAuthError(msg);
+      toast.err(msg);
+      setOdStarting(false);
+    }
+  };
+
+  const copyCallbackUrl = async () => {
+    const url = odCfg?.callback_url ?? `${window.location.origin}/api/mounts/onedrive/callback`;
+    try {
+      await navigator.clipboard.writeText(url);
+      toast.ok("已复制回调地址");
+    } catch {
+      toast.err("复制失败，请手动选中复制");
+    }
+  };
+
+  const closeModal = () => {
+    resetQrState();
+    setEdit(null);
+    setTestRes(null);
+    setOdAuthAccount(null);
+    setOdAuthError(null);
+    setAdvOpen(false);
+    setP115ManualOpen(false);
+  };
+
   const save = async () => {
     if (!edit) return;
     setBusy(true);
@@ -486,8 +834,7 @@ export function MountsPage() {
       } else {
         toast.ok("已保存");
       }
-      setEdit(null);
-      setTestRes(null);
+      closeModal();
       refresh();
     } catch (e) {
       toast.err(errMsg(e));
@@ -503,17 +850,28 @@ export function MountsPage() {
     setEdit({ ...edit, options: { ...opts, [k]: v } });
   };
 
-  const openEdit = (m: MountConfig) => {
+  const openEdit = (
+    m: MountConfig,
+    focus?: { startP115Qr?: boolean; focusPikPakCaptcha?: boolean },
+  ) => {
+    resetQrState();
     setIsNew(false);
     setTestRes(null);
+    setOdAuthAccount(null);
+    setOdAuthError(null);
     const brand = detectMountBrand(m);
     const rawOpts = splitP115Options(m.kind, (m.options ?? {}) as Record<string, string>);
-    // Clear server-masked "***" in secret fields so "leave blank to keep" works intuitively.
-    const secretKeys = new Set(fieldsOf(brand).filter((f) => f.secret).map((f) => f.key));
+    const secretKeys = new Set(
+      [...fieldsOf(brand), ...(brand === "p115" ? P115_MANUAL_FIELDS : [])]
+        .filter((f) => f.secret)
+        .map((f) => f.key),
+    );
     const formOpts: Record<string, string> = {};
     for (const [k, v] of Object.entries(rawOpts)) {
       formOpts[k] = secretKeys.has(k) && v === "***" ? "" : v;
     }
+    setAdvOpen(!!focus?.focusPikPakCaptcha);
+    setP115ManualOpen(false);
     setEdit({
       ...m,
       ui: brand,
@@ -521,11 +879,26 @@ export function MountsPage() {
       index_rate_limit: m.index_rate_limit ?? 0,
       options: formOpts,
     });
+    if (focus?.startP115Qr && brand === "p115") {
+      window.setTimeout(() => {
+        void startP115Qr();
+      }, 60);
+    }
+    if (focus?.focusPikPakCaptcha) {
+      window.setTimeout(() => {
+        captchaInputRef.current?.focus();
+      }, 150);
+    }
   };
 
   const openCreate = () => {
+    resetQrState();
     setIsNew(true);
     setTestRes(null);
+    setOdAuthAccount(null);
+    setOdAuthError(null);
+    setAdvOpen(false);
+    setP115ManualOpen(false);
     setEdit(blank());
   };
 
@@ -536,6 +909,11 @@ export function MountsPage() {
     const v = opts[f.key];
     return Boolean(v && v.trim() !== "");
   }).length;
+  const p115ManualFilledCount = P115_MANUAL_FIELDS.filter((f) => Boolean(opts[f.key]?.trim())).length;
+
+  const testCaptcha = edit?.ui === "pikpak"
+    ? extractPikPakCaptcha(testRes?.error, testRes?.error_code, testRes?.verification_url)
+    : { isCaptcha: false, verificationUrl: null };
 
   return (
     <div className="space-y-4" data-mounts-page="">
@@ -546,7 +924,7 @@ export function MountsPage() {
             <InfoTip content="挂载点将本地目录、对象存储或云盘映射为顶层文件夹。停用后保留配置但无法访问；删除挂载点不会删除远端或磁盘中的实际文件。" />
           </span>
         }
-        desc="统一连接本地磁盘、对象存储与多网盘后端"
+        desc="统一连接本地磁盘、对象存储与 115 / OneDrive / PikPak 等多网盘后端"
         actions={
           <>
             <div className="relative w-full sm:w-48">
@@ -566,7 +944,7 @@ export function MountsPage() {
             <Button size="sm" loading={reindexing} onClick={reindexAll}>
               <RefreshCw className="size-3.5" /> 重建索引
             </Button>
-            <Button size="sm" variant="primary" onClick={openCreate}>
+            <Button size="sm" variant="primary" onClick={openCreate} data-testid="mount-add-btn">
               <Plus className="size-3.5" /> 添加存储
             </Button>
           </>
@@ -616,7 +994,7 @@ export function MountsPage() {
       {mounts?.length === 0 && (
         <div className="dh-st-panel">
           <Empty icon={<HardDrive className="size-10" />} title="还没有挂载点">
-            添加一个本地目录、S3、WebDAV、PikPak 或 115 存储开始使用
+            添加一个本地目录、S3、WebDAV、115、OneDrive 或 PikPak 存储开始使用
           </Empty>
         </div>
       )}
@@ -645,6 +1023,11 @@ export function MountsPage() {
             src.icon === "path" ? Folder : src.icon === "url" ? Globe : src.icon === "account" ? User : Cloud;
           const isChecking = checkingMount === m.name;
           const isReindexingOne = reindexingMount === m.name;
+          const cardP115Expired = brand === "p115" && healthStatus === "error" && isP115AuthExpiredError(m.health_error);
+          const cardOdExpired = brand === "onedrive" && healthStatus === "error" && isOneDriveAuthExpiredError(m.health_error);
+          const cardPikPakCaptcha = brand === "pikpak" && healthStatus === "error"
+            ? extractPikPakCaptcha(m.health_error)
+            : { isCaptcha: false, verificationUrl: null };
 
           return (
             <article
@@ -774,12 +1157,59 @@ export function MountsPage() {
                 </div>
               </div>
 
-              {/* Health error diagnostics when last check failed */}
+              {/* Health error diagnostics + driver-specific recovery shortcuts */}
               {healthStatus === "error" && m.health_error && (
                 <InlineNote tone="danger" className="mx-4 mb-3 break-words sm:mx-5">
-                  <div className="flex items-start gap-2" data-mount-health-error="">
-                    <AlertCircle className="mt-0.5 size-3.5 shrink-0 text-danger" aria-hidden="true" />
-                    <span className="min-w-0 break-words">{m.health_error}</span>
+                  <div className="space-y-2" data-mount-health-error="">
+                    <div className="flex items-start gap-2">
+                      <AlertCircle className="mt-0.5 size-3.5 shrink-0 text-danger" aria-hidden="true" />
+                      <span className="min-w-0 break-words">{m.health_error}</span>
+                    </div>
+                    {(cardP115Expired || cardOdExpired || cardPikPakCaptcha.isCaptcha) && (
+                      <div className="flex flex-wrap items-center gap-2 pl-5">
+                        {cardP115Expired && (
+                          <Button
+                            size="sm"
+                            variant="primary"
+                            onClick={() => openEdit(m, { startP115Qr: true })}
+                            data-testid={`mount-rescan-${m.name}`}
+                          >
+                            <QrCode className="size-3.5" /> 重新扫码
+                          </Button>
+                        )}
+                        {cardOdExpired && (
+                          <Button
+                            size="sm"
+                            variant="primary"
+                            onClick={() => openEdit(m)}
+                            data-testid={`mount-reauth-${m.name}`}
+                          >
+                            <Link2 className="size-3.5" /> 重新授权
+                          </Button>
+                        )}
+                        {cardPikPakCaptcha.isCaptcha && (
+                          <>
+                            {cardPikPakCaptcha.verificationUrl && (
+                              <a
+                                href={cardPikPakCaptcha.verificationUrl}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                className="inline-flex items-center gap-1 rounded-lg border border-line-2 bg-surface-1 px-2.5 py-1 text-[12px] font-medium text-fg hover:bg-surface-2"
+                              >
+                                <ExternalLink className="size-3.5" /> 打开人机验证
+                              </a>
+                            )}
+                            <Button
+                              size="sm"
+                              onClick={() => openEdit(m, { focusPikPakCaptcha: true })}
+                              data-testid={`mount-captcha-${m.name}`}
+                            >
+                              <KeyRound className="size-3.5" /> 填入 Captcha Token
+                            </Button>
+                          </>
+                        )}
+                      </div>
+                    )}
                   </div>
                 </InlineNote>
               )}
@@ -857,10 +1287,7 @@ export function MountsPage() {
       {/* Create / Edit Mount Modal */}
       <Modal
         open={!!edit}
-        onClose={() => {
-          setEdit(null);
-          setTestRes(null);
-        }}
+        onClose={closeModal}
         title={isNew ? "添加存储挂载点" : `编辑挂载点「${edit?.name}」`}
         wide
         footer={
@@ -873,12 +1300,7 @@ export function MountsPage() {
               <Activity className="size-3.5" /> 测试连接
             </Button>
             <div className="flex items-center gap-2">
-              <Button
-                onClick={() => {
-                  setEdit(null);
-                  setTestRes(null);
-                }}
-              >
+              <Button onClick={closeModal}>
                 取消
               </Button>
               <Button variant="primary" loading={busy} onClick={save} data-testid="mount-save-btn">
@@ -905,11 +1327,19 @@ export function MountsPage() {
                         aria-checked={selected}
                         data-mount-kind-opt={k}
                         onClick={() => {
+                          resetQrState();
                           setTestRes(null);
+                          setOdAuthAccount(null);
+                          setOdAuthError(null);
+                          setAdvOpen(false);
+                          setP115ManualOpen(false);
                           setEdit({
                             ...edit,
                             ui: k,
-                            kind: k === "fs" || k === "s3" || k === "pikpak" || k === "p115" ? k : "webdav",
+                            kind:
+                              k === "fs" || k === "s3" || k === "pikpak" || k === "p115" || k === "onedrive"
+                                ? k
+                                : "webdav",
                             auto_index: k === "fs",
                             options:
                               k === "rclone"
@@ -975,12 +1405,6 @@ export function MountsPage() {
               </InlineNote>
             )}
 
-            {edit.ui === "p115" && (
-              <InlineNote tone="info">
-                填写 115 网页端 Cookie 中的四段核心字段（UID / CID / SEID / KID），提交时将自动拼装并经 AES-256-GCM 加密保存{!isNew ? "；编辑时全部留空则保持原凭据不变" : ""}。
-              </InlineNote>
-            )}
-
             {/* Section 1: Basic connection */}
             <SectionPanel title="基础连接" description="挂载名称与驱动必需的连接参数">
               <div className="grid gap-3.5 sm:grid-cols-2">
@@ -994,7 +1418,13 @@ export function MountsPage() {
                     autoComplete="off"
                     autoCorrect="off"
                     spellCheck={false}
-                    placeholder="例如：我的影音盘"
+                    placeholder={
+                      edit.ui === "onedrive"
+                        ? "例如：OneDrive"
+                        : edit.ui === "p115"
+                          ? "例如：115网盘"
+                          : "例如：我的影音盘"
+                    }
                     value={edit.name}
                     disabled={!isNew}
                     onChange={(e) => setEdit({ ...edit, name: e.target.value.replace(/\//g, "") })}
@@ -1024,6 +1454,292 @@ export function MountsPage() {
               </div>
             </SectionPanel>
 
+            {/* 115 QR Login Panel (Recommended default) */}
+            {edit.ui === "p115" && (
+              <SectionPanel
+                title="扫码登录（推荐）"
+                description="通过 115 App 扫码直接换取凭据，服务端以一次性令牌暂存并在保存时 AES-256-GCM 加密落库"
+                icon={<QrCode />}
+                badge={
+                  opts.qr_token ? (
+                    <StatusPill tone="ok">已获取扫码凭据</StatusPill>
+                  ) : !isNew ? (
+                    <StatusPill tone="neutral" dot={false}>
+                      留空保持原凭据
+                    </StatusPill>
+                  ) : null
+                }
+                data-testid="p115-qr-panel"
+              >
+                <div className="flex flex-col gap-4 sm:flex-row sm:items-start">
+                  <div className="flex shrink-0 flex-col items-center gap-2">
+                    <div className="relative flex size-44 items-center justify-center overflow-hidden rounded-xl border border-line-1 bg-white p-2 shadow-elev-1">
+                      {qrLoading ? (
+                        <div className="flex flex-col items-center gap-2 text-fg-3">
+                          <Loader2 className="size-6 animate-spin text-accent" />
+                          <span className="text-[11.5px]">生成二维码中…</span>
+                        </div>
+                      ) : qrDataUrl ? (
+                        <>
+                          <img
+                            src={qrDataUrl}
+                            alt="115 扫码登录二维码"
+                            className={cx(
+                              "size-40 object-contain",
+                              (qrStatus?.status === "expired" || qrStatus?.status === "cancelled") && "opacity-25",
+                            )}
+                            data-testid="p115-qr-image"
+                          />
+                          {(qrStatus?.status === "expired" || qrStatus?.status === "cancelled") && (
+                            <div className="absolute inset-0 flex flex-col items-center justify-center gap-2 bg-surface-1/75 p-2 text-center">
+                              <span className="text-[12px] font-medium text-fg">
+                                {qrStatus.status === "expired" ? "二维码已过期" : "已取消登录"}
+                              </span>
+                              <Button size="sm" variant="primary" onClick={() => void startP115Qr()}>
+                                <RefreshCw className="size-3.5" /> 刷新二维码
+                              </Button>
+                            </div>
+                          )}
+                        </>
+                      ) : (
+                        <div className="flex flex-col items-center gap-2 px-3 text-center text-fg-3">
+                          <QrCode className="size-9 text-fg-4" />
+                          <span className="text-[11.5px]">点击右侧按钮生成登录二维码</span>
+                        </div>
+                      )}
+                    </div>
+                  </div>
+
+                  <div className="min-w-0 flex-1 space-y-3">
+                    <div className="grid gap-3 sm:grid-cols-[minmax(0,1fr)_auto] sm:items-end">
+                      <SettingField
+                        label="客户端类型"
+                        hint="不同客户端类型对应独立登录会话，推荐默认网页端或安卓/TV 端以避免与手机端互踢。"
+                      >
+                        <SettingSelect
+                          aria-label="115 扫码客户端类型"
+                          value={qrApp}
+                          onChange={(e) => setQrApp(e.target.value)}
+                          data-testid="p115-qr-app-select"
+                        >
+                          {P115_QR_APPS.map((a) => (
+                            <option key={a.value} value={a.value}>
+                              {a.label}
+                            </option>
+                          ))}
+                        </SettingSelect>
+                      </SettingField>
+                      <Button
+                        variant={qrSession ? "outline" : "primary"}
+                        loading={qrLoading}
+                        onClick={() => void startP115Qr()}
+                        data-testid="p115-qr-start-btn"
+                      >
+                        <QrCode className="size-3.5" />
+                        {qrSession ? "刷新二维码" : "生成二维码"}
+                      </Button>
+                    </div>
+
+                    {qrStatus && (
+                      <InlineNote
+                        tone={
+                          qrStatus.status === "confirmed"
+                            ? "ok"
+                            : qrStatus.status === "expired" || qrStatus.status === "cancelled"
+                              ? "warn"
+                              : "info"
+                        }
+                      >
+                        <div className="flex items-center gap-2" data-testid="p115-qr-status">
+                          {qrStatus.status === "confirmed" ? (
+                            <CheckCircle2 className="size-4 shrink-0 text-ok" />
+                          ) : qrStatus.status === "waiting" || qrStatus.status === "scanned" ? (
+                            <Loader2 className="size-4 shrink-0 animate-spin text-accent" />
+                          ) : (
+                            <AlertCircle className="size-4 shrink-0 text-warn" />
+                          )}
+                          <div className="min-w-0">
+                            <p className="font-medium text-fg">
+                              {qrStatus.message ||
+                                (qrStatus.status === "confirmed" ? "扫码登录成功" : "等待扫码")}
+                            </p>
+                            {qrStatus.account_hint && (
+                              <p className="text-[12px] text-fg-2">账号：{qrStatus.account_hint}</p>
+                            )}
+                          </div>
+                        </div>
+                      </InlineNote>
+                    )}
+
+                    {qrError && (
+                      <InlineNote tone="danger">
+                        <div className="flex items-start gap-2">
+                          <AlertCircle className="mt-0.5 size-3.5 shrink-0 text-danger" />
+                          <span className="min-w-0 break-words">{qrError}</span>
+                        </div>
+                      </InlineNote>
+                    )}
+
+                    <p className="text-[12px] text-fg-4">
+                      Cookie 仅在服务端换取并经 AES-256-GCM 加密写入数据库，浏览器与日志均不保留明文。
+                    </p>
+                  </div>
+                </div>
+              </SectionPanel>
+            )}
+
+            {/* 115 Manual Cookie fallback (collapsed by default) */}
+            {edit.ui === "p115" && (
+              <SectionPanel flush>
+                <DisclosureRow
+                  title="手动填写 UID / CID / SEID / KID（高级）"
+                  summary="无扫码条件时，可手动填入 115 网页端 Cookie 四段核心字段"
+                  icon={<KeyRound />}
+                  open={p115ManualOpen}
+                  onOpenChange={setP115ManualOpen}
+                  badge={
+                    p115ManualFilledCount > 0 ? (
+                      <StatusPill tone="accent" dot={false}>
+                        已填 {p115ManualFilledCount}/4
+                      </StatusPill>
+                    ) : (
+                      <StatusPill tone="neutral" dot={false}>
+                        备用
+                      </StatusPill>
+                    )
+                  }
+                >
+                  <div className="grid gap-3.5 sm:grid-cols-2" data-testid="p115-manual-fields">
+                    {P115_MANUAL_FIELDS.map((f) => (
+                      <SettingField
+                        key={f.key}
+                        label={f.label}
+                        caption={!isNew ? "留空表示保持已存凭据不变" : undefined}
+                      >
+                        <SettingInput
+                          name={"mount-opt-" + f.key}
+                          type="password"
+                          placeholder={!isNew ? "已加密保存，留空保持不变" : f.ph}
+                          value={opts[f.key] ?? ""}
+                          onChange={(e) => {
+                            const nextOpts = { ...opts, [f.key]: e.target.value };
+                            delete nextOpts.qr_token;
+                            setTestRes(null);
+                            setEdit({ ...edit, options: nextOpts });
+                          }}
+                          autoComplete="new-password"
+                        />
+                      </SettingField>
+                    ))}
+                  </div>
+                </DisclosureRow>
+              </SectionPanel>
+            )}
+
+            {/* OneDrive OAuth2 Authorization Wizard */}
+            {edit.ui === "onedrive" && (
+              <SectionPanel
+                title="Microsoft OAuth2 授权向导"
+                description="支持 OneDrive 个人版与 Microsoft 365 / SharePoint，自动轮换并加密保存 Refresh Token"
+                icon={<Link2 />}
+                badge={
+                  opts.oauth_token ? (
+                    <StatusPill tone="ok">已授权待保存</StatusPill>
+                  ) : !isNew ? (
+                    <StatusPill tone="neutral" dot={false}>
+                      已存授权令牌
+                    </StatusPill>
+                  ) : odCfg?.has_global_credentials ? (
+                    <StatusPill tone="accent" dot={false}>
+                      全局 Azure App 就绪
+                    </StatusPill>
+                  ) : (
+                    <StatusPill tone="warn" dot={false}>
+                      需配置 Azure App
+                    </StatusPill>
+                  )
+                }
+                data-testid="onedrive-oauth-panel"
+              >
+                <div className="space-y-3.5">
+                  <div className="space-y-1.5">
+                    <p className="text-[12px] font-medium text-fg-2">
+                      Azure App 重定向回调地址（Redirect URI）
+                    </p>
+                    <div className="flex flex-col gap-2 sm:flex-row sm:items-center">
+                      <code
+                        className="block min-w-0 flex-1 overflow-x-auto rounded-lg border border-line-2 bg-surface-0 px-3 py-2 font-mono text-[12px] text-fg-2"
+                        data-testid="onedrive-callback-url"
+                      >
+                        {odCfgLoading
+                          ? "加载中..."
+                          : odCfg?.callback_url ?? `${window.location.origin}/api/mounts/onedrive/callback`}
+                      </code>
+                      <Button
+                        size="sm"
+                        onClick={copyCallbackUrl}
+                        data-testid="onedrive-copy-callback-btn"
+                      >
+                        <Copy className="size-3.5" /> 复制回调地址
+                      </Button>
+                    </div>
+                    <p className="text-[12px] text-fg-4">
+                      请在 Azure 应用注册中添加上述 Web 回调地址，并授予委托权限{" "}
+                      <code>offline_access</code> 与 <code>Files.ReadWrite.All</code>。
+                      {odCfg && !odCfg.has_global_credentials && (
+                        <> 当前未设置全局环境变量，请在下方「高级选项」中填写自定义 Client ID 与 Client Secret。</>
+                      )}
+                    </p>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-2.5">
+                    <Button
+                      variant="primary"
+                      loading={odStarting}
+                      onClick={startOneDriveOAuth}
+                      data-testid="onedrive-connect-btn"
+                    >
+                      <Link2 className="size-3.5" />
+                      {opts.oauth_token || !isNew ? "重新连接 Microsoft 账号授权" : "连接 Microsoft 账号授权"}
+                    </Button>
+                    {odCfg && (
+                      <span className="text-[12px] text-fg-4">
+                        默认 Tenant：<code>{opts.tenant || odCfg.default_tenant}</code>
+                      </span>
+                    )}
+                  </div>
+
+                  {opts.oauth_token && (
+                    <InlineNote tone="ok">
+                      <div className="flex items-center gap-2" data-testid="onedrive-oauth-ok">
+                        <CheckCircle2 className="size-4 shrink-0 text-ok" />
+                        <span>
+                          已获取 Microsoft 授权凭据{odAuthAccount ? `（${odAuthAccount}）` : ""}，可立即测试连接或点击保存加密落库。
+                        </span>
+                      </div>
+                    </InlineNote>
+                  )}
+
+                  {odAuthError && (
+                    <InlineNote tone="danger">
+                      <div className="flex items-start gap-2" data-testid="onedrive-oauth-err">
+                        <AlertCircle className="mt-0.5 size-3.5 shrink-0 text-danger" />
+                        <span className="min-w-0 break-words">{odAuthError}</span>
+                      </div>
+                    </InlineNote>
+                  )}
+                </div>
+              </SectionPanel>
+            )}
+
+            {/* PikPak Risk-control info hint */}
+            {edit.ui === "pikpak" && (
+              <InlineNote tone="info">
+                PikPak 支持自动刷新登录态与空间容量查询；若触发风控人机验证，测试连接结果将直接提供验证链接与{" "}
+                <code>captcha_token</code> 快捷填写入口。
+              </InlineNote>
+            )}
+
             {/* Live connectivity test feedback */}
             {testing && (
               <InlineNote tone="info">
@@ -1035,26 +1751,71 @@ export function MountsPage() {
             )}
             {!testing && testRes && (
               <InlineNote tone={testRes.ok ? "ok" : "danger"}>
-                <div className="flex items-start gap-2" data-testid="mount-test-result">
-                  {testRes.ok ? (
-                    <CheckCircle2 className="mt-0.5 size-4 shrink-0 text-ok" aria-hidden="true" />
-                  ) : (
-                    <AlertCircle className="mt-0.5 size-4 shrink-0 text-danger" aria-hidden="true" />
-                  )}
-                  <div className="min-w-0 flex-1 space-y-0.5">
-                    <p className="font-medium text-fg tabular-nums">
-                      {testRes.ok ? "连接测试成功" : "连接测试失败"}
-                      {` · 延迟 ${testRes.latency_ms} ms`}
-                    </p>
-                    {testRes.ok && formatSpaceSummary(testRes.space) && (
-                      <p className="text-[12px] text-fg-2 tabular-nums">
-                        空间容量：{formatSpaceSummary(testRes.space)}
+                <div className="space-y-2.5" data-testid="mount-test-result">
+                  <div className="flex items-start gap-2">
+                    {testRes.ok ? (
+                      <CheckCircle2 className="mt-0.5 size-4 shrink-0 text-ok" aria-hidden="true" />
+                    ) : (
+                      <AlertCircle className="mt-0.5 size-4 shrink-0 text-danger" aria-hidden="true" />
+                    )}
+                    <div className="min-w-0 flex-1 space-y-0.5">
+                      <p className="font-medium text-fg tabular-nums">
+                        {testRes.ok ? "连接测试成功" : "连接测试失败"}
+                        {` · 延迟 ${testRes.latency_ms} ms`}
                       </p>
-                    )}
-                    {!testRes.ok && testRes.error && (
-                      <p className="break-words text-[12px] text-fg-2">{testRes.error}</p>
-                    )}
+                      {testRes.ok && formatSpaceSummary(testRes.space) && (
+                        <p className="text-[12px] text-fg-2 tabular-nums">
+                          空间容量：{formatSpaceSummary(testRes.space)}
+                        </p>
+                      )}
+                      {!testRes.ok && testRes.error && (
+                        <p className="break-words text-[12px] text-fg-2">{testRes.error}</p>
+                      )}
+                    </div>
                   </div>
+
+                  {/* PikPak captcha guided recovery inside test feedback */}
+                  {!testRes.ok && testCaptcha.isCaptcha && (
+                    <div
+                      className="space-y-2 rounded-lg border border-line-2 bg-surface-1/85 p-3"
+                      data-testid="pikpak-captcha-guide"
+                    >
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <span className="inline-flex items-center gap-1.5 text-[12.5px] font-medium text-fg">
+                          <ShieldAlert className="size-4 text-warn" />
+                          需要完成 PikPak 人机验证
+                        </span>
+                        {testCaptcha.verificationUrl && (
+                          <a
+                            href={testCaptcha.verificationUrl}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="inline-flex items-center gap-1 rounded-lg bg-accent px-2.5 py-1 text-[12px] font-medium text-accent-fg hover:opacity-95"
+                            data-testid="pikpak-verify-link"
+                          >
+                            <ExternalLink className="size-3.5" /> 打开验证链接
+                          </a>
+                        )}
+                      </div>
+                      <p className="text-[12px] text-fg-3">
+                        完成人机验证后，将取得的 <code>captcha_token</code> 粘贴至下方并重新测试连接：
+                      </p>
+                      <div className="flex flex-col gap-2 sm:flex-row">
+                        <SettingInput
+                          type="password"
+                          placeholder="粘贴 PikPak captcha_token"
+                          value={opts.captcha_token ?? ""}
+                          onChange={(e) => setOpt("captcha_token", e.target.value)}
+                          autoComplete="new-password"
+                          className="flex-1"
+                          data-testid="pikpak-quick-captcha-input"
+                        />
+                        <Button size="sm" variant="primary" onClick={runTest}>
+                          重试测试
+                        </Button>
+                      </div>
+                    </div>
+                  )}
                 </div>
               </InlineNote>
             )}
@@ -1066,6 +1827,8 @@ export function MountsPage() {
                   title="高级选项"
                   summary={advancedFields.map((f) => f.label).join(" · ")}
                   icon={<SlidersHorizontal />}
+                  open={advOpen}
+                  onOpenChange={setAdvOpen}
                   badge={
                     configuredAdvCount > 0 ? (
                       <StatusPill tone="accent" dot={false}>
@@ -1087,6 +1850,7 @@ export function MountsPage() {
                         caption={f.secret && !isNew ? "留空表示保持不变" : undefined}
                       >
                         <SettingInput
+                          ref={f.key === "captcha_token" ? captchaInputRef : undefined}
                           name={"mount-opt-" + f.key}
                           type={f.secret ? "password" : "text"}
                           placeholder={f.secret && !isNew ? "已加密保存，留空保持不变" : f.ph}

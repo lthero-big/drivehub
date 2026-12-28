@@ -1,59 +1,105 @@
-# 原生网盘驱动（DEPTAI-481）
+# 原生网盘驱动（115 / OneDrive / PikPak）
 
-移植自 [OpenList](https://github.com/OpenListTeam/OpenList)（AGPL-3.0，参考提交 `7c26f10`），代码位于
+参考 [OpenList](https://github.com/OpenListTeam/OpenList)（AGPL-3.0，参考提交 `7c26f10`）与
+[SheltonZhu/115driver](https://github.com/SheltonZhu/115driver)（MIT）协议实现，代码位于
 `server/crates/storage/src/drivers/`，版权与来源见 `NOTICE` / `THIRD_PARTY.md`。
-挂载时 `kind` 分别为 `pikpak`、`p115`（别名 `115`）；Web 管理页「存储挂载」里可直接选择。
+
+挂载时 `kind` 分别为 `p115`（别名 `115`）、`onedrive`、`pikpak`；Web 管理页「挂载点」可直接配置。
+所有敏感凭据（115 Cookie、OneDrive `client_secret` / `refresh_token`、PikPak 密码 / `refresh_token` /
+`captcha_token`）均经应用层 **AES-256-GCM** 加密落库，API 与日志零明文回显。
+
+---
+
+## 115 网盘（`kind = "p115"`）
+
+### 方式一：后台扫码登录（推荐）
+
+在 Web 后台「挂载点 → 添加存储 → 115（原生）」中默认展示扫码登录面板：
+
+1. 选择客户端类型（`web` / `android` / `ios` / `tv` / `alipaymini` / `wechatmini` / `qandroid`），服务端调用 `POST /api/mounts/p115/qr/start` 生成二维码。
+2. 使用 115 App 扫码并确认；前端轮询 `GET /api/mounts/p115/qr/poll?uid=...&time=...&sign=...` 实时展示 `waiting → scanned → confirmed`（或 `expired` / `cancelled`）。
+3. 确认后由服务端拉取 Cookie 并以一次性安全令牌 `qr_token` 暂存于服务端内存（不向浏览器返回原始 Cookie，也不写入日志）；测试连接或保存挂载点时自动换取并加密落库。
+4. 若健康检查检测到 Cookie 失效（HTTP `401` 或 115 错误码 `99`），挂载卡片会提供「重新扫码」快捷入口。
+
+### 方式二：手动填写 Cookie（高级）
+
+| 选项 | 说明 |
+|---|---|
+| `cookie`（或拆分为 `uid` / `cid` / `seid` / `kid`） | `UID=…; CID=…; SEID=…; KID=…`（浏览器登录 115 后获取） |
+| `root_id` | 可选，默认 `0`（网盘根目录） |
+| `user_agent` | 可选，用于 API（登录/列目录/上传），默认 115Browser UA。下载直链与 CDN 固定使用桌面 Chrome UA（避免 CDN 返回 403 no cookie value） |
+| `page_size` | 可选，默认 1000（上限 1150） |
+| `upload_part_size` | 可选，OSS 分片大小（字节，默认 16 MiB） |
+
+已实现：扫码登录与 Cookie 校验（`check/sso`）、空间容量查询（`/files/index_info`）、Cookie 过期识别（`401` / `99`）、分页列目录、stat、下载（`proapi` downurl，m115 RSA+XOR 信封）与 Range、`mkdir -p`、重命名 / 移动、复制、删除。`link()` 返回 `None`（115 直链绑定 UA/Cookie，Auto 模式自动走服务端代理）。
+
+上传（`RapidUploadOrByOSS`）：`app/uploadinfo` 取 `user_id`/`userkey` → 全文件 SHA1 → `uplb.115.com/4.0/initupload.php`（ec115 信封）；status `7` 时按 `sign_check` 区间补算 SHA1 重试；status `2` 秒传成功；status `1` 走 STS 签名 OSS 单次 PUT 或分片上传（瞬时 5xx/网络错误指数退避重试，显式识别 HTTP `203 CallbackFailed` 与回调 JSON `state: false` 错误）。
+
+限制：不提供离线磁力下载任务管理。
+
+---
+
+## OneDrive（`kind = "onedrive"`）
+
+支持 **OneDrive 个人版（Personal）** 与 **Microsoft 365 / SharePoint（Business / Education）**，基于 Microsoft Graph API v1.0。
+
+### Azure App 配置与回调步骤
+
+1. 打开 [Microsoft Entra / Azure 应用注册](https://portal.azure.com/#view/Microsoft_AAD_RegisteredApps/ApplicationsListBlade)，点击 **新注册（New registration）**：
+   - **受支持的账户类型**：推荐选择「任何组织目录中的账户和个人 Microsoft 账户」（对应 `tenant = common`）。
+   - **重定向 URI（Web）**：填写 `<PUBLIC_URL>/api/mounts/onedrive/callback`（Web 后台 OneDrive 弹窗会直接显示并提供一键复制）。
+2. 在应用的 **API 权限** 中确认委托权限包含：`offline_access`、`Files.ReadWrite.All`。
+3. 在 **证书和密码** 中创建客户端密码（Client Secret），复制其 **值（Value）** 与应用 **应用程序（客户端）ID**。
+4. 凭据配置方式（二选一，支持混合覆盖）：
+   - **全局环境变量（推荐）**：
+     - `DRIVEHUB_ONEDRIVE_CLIENT_ID`
+     - `DRIVEHUB_ONEDRIVE_CLIENT_SECRET`
+     - `DRIVEHUB_ONEDRIVE_TENANT`（可选，默认 `common`）
+   - **单挂载覆盖**：在 Web 后台 OneDrive 挂载弹窗的「高级选项」中单独填入 `client_id` / `client_secret` / `tenant`（经 AES-256-GCM 加密存储）。
+5. 点击「连接 Microsoft 账号授权」完成浏览器 OAuth2 授权回跳，服务端以 CSRF `state` 校验后自动换取 `refresh_token` 并暂存于一次性令牌，保存挂载点时加密落库。后续 Graph 刷新返回的轮换 `refresh_token` 会经 `StorageDriver::set_option_sink` 自动加密回写数据库。
+
+### 配置选项
+
+| 选项 | 说明 |
+|---|---|
+| `refresh_token` | OAuth2 刷新令牌（扫码/一键授权自动填入，也可在高级选项手动填写） |
+| `root_path` | 可选，挂载网盘中的子目录路径（如 `/Photos`），留空挂载根目录 |
+| `drive_id` | 可选，指定 SharePoint / M365 特定 Drive ID，留空默认 `/me/drive` |
+| `client_id` / `client_secret` / `tenant` | 可选，覆盖全局环境变量中的 Azure App 配置（`tenant` 默认 `common`） |
+| `upload_part_size` | 可选，Graph Upload Session 分片大小（默认 10 MiB，生产环境自动对齐 320 KiB 整数倍） |
+
+已实现：OAuth2 授权回跳与 `refresh_token` 自动轮换回写、`401` 自动刷新重试与 `429` `Retry-After` 限流退避、分页列目录（自动跟随 `@odata.nextLink`）、`list_recursive`、`stat`、直链（`@microsoft.graph.downloadUrl`，Auto/Direct 模式直接 302 重定向）、Range 下载、小文件简单 PUT（`<= 4 MiB`）与大文件 Graph Upload Session 分片上传（单片指数退避重试）、`mkdir`、`rename`、`move`、`copy`（自动轮询 `202 Accepted` 异步 `Location` 监控地址）、`delete`、`space()`（读取 `/me/drive` `quota` 总容量/已用/剩余）。
+
+---
 
 ## PikPak（`kind = "pikpak"`）
 
 | 选项 | 说明 |
 |---|---|
 | `username` / `password` | 账号（邮箱或手机号）与密码 |
-| `platform` | `web`（默认）/ `android` / `pc`，决定 client_id 与 captcha 签名算法 |
+| `platform` | `web`（默认）/ `android` / `pc`，决定 `client_id` 与 captcha 签名算法 |
 | `refresh_token` | 可选；有则先刷新，失效（4126）时回退到密码登录 |
-| `captcha_token` | 触发人机验证时，从官方客户端取得后填入 |
-| `device_id` | 可选，默认 `md5(username+password)`（与 OpenList 一致，便于复用其设备） |
+| `captcha_token` | 触发人机验证时，完成验证后填入 |
+| `device_id` | 可选，默认 `md5(username+password)`（与 OpenList 一致，便于复用设备） |
 | `root_id` | 可选，挂载的根目录 ID，默认网盘根 |
 | `skip_verification` | `true` 时忽略 captcha 返回的人机验证链接（同 OpenList，可能触发风控） |
 | `upload_part_size` | 可选，OSS 分片大小（字节，默认 16 MiB）；不超过它走单次 PUT，超过走分片（≤10000 片） |
 
-已实现：登录 / token 自动刷新（16、4121、4122）/ captcha_token 初始化与过期（9）重取、分页列目录、stat、
-直链（`web_content_link`）与 Range 下载、`mkdir -p`、重命名 / 移动（batchMove + PATCH）、复制（batchCopy）、
-删除（batchTrash，进回收站）、上传（GCID 秒传判定 + 阿里云 OSS，STS 签名；小文件单次 PUT，大文件
-Initiate/UploadPart/Complete 分片，单片失败重试 2 次，无 5 GB 上限）。
+已实现：登录 / token 自动刷新（16、4121、4122）与 `refresh_token` 轮换加密回写、空间容量查询（`/drive/v1/about`）、风控人机验证错误透传（`captcha_required` + `verification_url`，Web 后台测试与健康提示直接给出验证入口与 `captcha_token` 快捷填写）、分页列目录、stat、直链（`web_content_link`）与 Range 下载、`mkdir -p`、重命名 / 移动（`batchMove` + `PATCH`）、复制（`batchCopy`）、删除（`batchTrash`，进回收站）、上传（GCID 秒传判定 + 阿里云 OSS STS 签名；小文件单次 PUT，大文件分片上传，对临时网络/TLS/408/429/5xx 错误执行指数退避单片重试并重签 `Date` 头，4xx 权限错误快速失败）。
 
-流式上传（write_stream）先落临时文件（系统临时目录，结束即删）再算 GCID、按片读回上传，不整体进内存；
-需要临时目录有与文件等大的空间。刷新/登录得到的新 refresh_token 通过 `StorageDriver::set_option_sink`
-回写到 `mounts.options`（重启后直接用新 token）。
+限制：
+- 不提供离线磁力下载任务管理；
+- 分片上传不支持跨进程断点续传（失败超过重试次数后需整文件重传）；
+- 触发 PikPak 账号风控时需按提示打开验证链接完成验证并更新 `captcha_token`。
 
-限制：离线下载等扩展接口未移植；分片上传不支持断点续传（失败后整文件重传）。
-
-## 115（`kind = "p115"`，预览）
-
-| 选项 | 说明 |
-|---|---|
-| `cookie` | `UID=…; CID=…; SEID=…; KID=…`（浏览器登录 115 后获取） |
-| `root_id` | 可选，默认 `0` |
-| `user_agent` | 可选，用于 API（登录/列目录/上传），默认 115Browser UA。下载直链与 CDN 固定使用桌面 Chrome UA（115Browser 会令 CDN 返回 403 no cookie value） |
-| `page_size` | 可选，默认 1000（上限 1150） |
-| `upload_part_size` | 可选，OSS 分片大小（字节，默认 16 MiB） |
-
-已实现：Cookie 登录校验（check/sso）、分页列目录、stat、下载（`proapi` downurl，m115 RSA+XOR 信封）与 Range、
-`mkdir -p`、重命名 / 移动、复制、删除。`link()` 返回 None（115 直链绑定 UA/Cookie，Auto 模式会走服务端代理）。
-
-上传（移植 115driver v1.3.5 `RapidUploadOrByOSS`）：`app/uploadinfo` 取 user_id/userkey → 整文件 sha1 →
-`uplb.115.com/4.0/initupload.php`（ec115 信封：P-224 ECDH + AES-CBC 请求体、LZ4 响应、`k_ec` 令牌；sig/token
-同上游）；status 7 时按 `sign_check` 区间算 sha1 带 `sign_key/sign_val` 重试；status 2 即秒传成功；status 1 则
-`gettoken.php` 取 STS，按大小单次 PUT 或 OSS 分片上传（带 `x-oss-callback` / `x-oss-callback-var`），最后列目录确认。
-流式上传同样先落临时文件。
-
-未实现：扫码登录、离线下载；上传未经真实账号验证（分片 + 回调的组合以 OSS 规范实现，上游 SDK 走法未逐字核对）。
+---
 
 ## 测试
 
-`cargo test -p drivehub-storage`：`tests/pikpak_mock.rs`、`tests/p115_mock.rs` 用进程内 mock 服务器
-（PikPak user/drive/OSS 接口；115 webapi/proapi/passport/uplb/OSS，m115 用测试 RSA 密钥、ec115 用测试 P-224 密钥，
-OSS V1 签名逐字校验）跑与 fs/s3/webdav 相同的
-驱动一致性用例。真实账号测试（列目录 / Range 下载 / 上传 / 跨盘复制到本地 fs）在设置
-`DRIVEHUB_TEST_PIKPAK_USER` / `DRIVEHUB_TEST_PIKPAK_PASS` 与 `DRIVEHUB_TEST_115_COOKIE` 时自动跑：
-`cargo test -p drivehub-storage`。115 下载走桌面 Chrome UA；不要把 `user_agent` 设成 115Browser，CDN 会 403。
+- **无外部真账号依赖的全量 Mock 测试**：
+  ```bash
+  cargo test -p drivehub-storage
+  cargo test -p drivehub-api --test native_drivers_api
+  ```
+  覆盖 `tests/onedrive_mock.rs`、`tests/p115_mock.rs`、`tests/pikpak_mock.rs` 及 API 端到端扫码/OAuth/加密测试。
+- **可选真实账号集成测试**：设置 `DRIVEHUB_TEST_PIKPAK_USER` / `DRIVEHUB_TEST_PIKPAK_PASS` 或 `DRIVEHUB_TEST_115_COOKIE` 时自动执行 `cargo test -p drivehub-storage` 中的 live 用例。

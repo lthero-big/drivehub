@@ -14,7 +14,8 @@ on (DEPTAI-481) the whole project is licensed under AGPL-3.0-only.
 Portions derived from OpenList
 -------------------------------------------------------------------------------
 The native cloud-drive drivers under server/crates/storage/src/drivers/
-(pikpak, p115) are Rust ports of the corresponding Go drivers of OpenList:
+(pikpak, p115, onedrive) are Rust ports / implementations referencing the
+corresponding Go drivers of OpenList:
 
   OpenList  https://github.com/OpenListTeam/OpenList
   Copyright (C) OpenList contributors (OpenListTeam)

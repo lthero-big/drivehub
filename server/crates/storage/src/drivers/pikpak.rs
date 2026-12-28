@@ -11,7 +11,7 @@
 //! upload_part_size (bytes, default 16 MiB: single PUT up to it, OSS multipart above).
 //! A rotated refresh_token is reported through `set_option_sink` for persistence.
 use super::Src;
-use crate::{norm, ByteRange, ByteStream, Entry, Result, StorageDriver, StorageError};
+use crate::{norm, ByteRange, ByteStream, DriveSpace, Entry, Result, StorageDriver, StorageError};
 use async_trait::async_trait;
 use bytes::Bytes;
 use futures::{StreamExt, TryStreamExt};
@@ -176,6 +176,7 @@ pub struct PikPakDriver {
     tok: Mutex<Tokens>,
     inited: Mutex<bool>,
     part_size: u64,
+    retry_base_ms: u64,
     sink: std::sync::Mutex<Option<crate::OptionSink>>,
 }
 
@@ -370,8 +371,30 @@ impl PikPakDriver {
                 .and_then(|v| v.parse().ok())
                 .filter(|v| *v > 0)
                 .unwrap_or(DEFAULT_PART),
+            retry_base_ms: get("retry_base_ms")
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(250),
             sink: std::sync::Mutex::new(None),
         })
+    }
+
+    fn parse_u64_field(v: &Value) -> Option<u64> {
+        match v {
+            Value::Number(n) => n.as_u64(),
+            Value::String(s) => s.trim().parse::<u64>().ok(),
+            _ => None,
+        }
+    }
+
+    fn captcha_error(url: Option<&str>, detail: &str) -> StorageError {
+        match url.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(u) => be(format!(
+                "captcha_required verification_url={u} (请先完成人机验证并在高级选项中填入 captcha_token)"
+            )),
+            None => be(format!(
+                "captcha_required ({detail}；请重新获取并填入 captcha_token)"
+            )),
+        }
     }
 
     /// Lazy init (login or refresh + post-login captcha), mirrors upstream Init().
@@ -443,6 +466,16 @@ impl PikPakDriver {
 
     async fn take_tokens(&self, v: &Value) -> Result<()> {
         if Self::err_code(v) != 0 {
+            if let Some(u) = v
+                .get("url")
+                .and_then(|x| x.as_str())
+                .filter(|s| !s.is_empty())
+            {
+                return Err(Self::captcha_error(Some(u), &Self::err_msg(v)));
+            }
+            if Self::err_code(v) == 9 {
+                return Err(Self::captcha_error(None, &Self::err_msg(v)));
+            }
             return Err(be(Self::err_msg(v)));
         }
         let s = |k: &str| v.get(k).and_then(|x| x.as_str()).unwrap_or("").to_string();
@@ -525,6 +558,13 @@ impl PikPakDriver {
                 "meta": meta, "redirect_uri": "xlaccsdk01://xbase.cloud/callback?state=harbor"}))
             .await?;
         if Self::err_code(&v) != 0 {
+            if let Some(u) = v
+                .get("url")
+                .and_then(|x| x.as_str())
+                .filter(|s| !s.is_empty())
+            {
+                return Err(Self::captcha_error(Some(u), &Self::err_msg(&v)));
+            }
             return Err(be(Self::err_msg(&v)));
         }
         if let Some(u) = v
@@ -532,9 +572,7 @@ impl PikPakDriver {
             .and_then(|x| x.as_str())
             .filter(|s| !s.is_empty() && !self.skip_verification)
         {
-            return Err(be(format!(
-                "need human verification: {u} (set captcha_token)"
-            )));
+            return Err(Self::captcha_error(Some(u), "human verification required"));
         }
         self.tok.lock().await.captcha = v
             .get("captcha_token")
@@ -589,6 +627,19 @@ impl PikPakDriver {
                 }
                 _ => {
                     let msg = Self::err_msg(&v);
+                    if let Some(u) = v
+                        .get("url")
+                        .and_then(|x| x.as_str())
+                        .filter(|s| !s.is_empty())
+                    {
+                        return Err(Self::captcha_error(Some(u), &msg));
+                    }
+                    if Self::err_code(&v) == 9
+                        || msg.contains("captcha_invalid")
+                        || msg.contains("verification_required")
+                    {
+                        return Err(Self::captcha_error(None, &msg));
+                    }
                     if msg.contains("not_found") || status.as_u16() == 404 {
                         return Err(StorageError::NotFound(msg));
                     }
@@ -721,7 +772,8 @@ impl PikPakDriver {
     }
 
     /// Signed Aliyun OSS request with STS credentials (V1 signature, like the upstream SDK).
-    /// `sub` is the sub-resource query (e.g. `uploads`, `partNumber=1&uploadId=x`).
+    /// Re-signs `Date` and retries transient network / TLS / 408 / 429 / 5xx errors with
+    /// exponential backoff (up to 3 retries), failing fast on non-retryable 4xx responses.
     async fn oss(
         &self,
         method: reqwest::Method,
@@ -753,35 +805,60 @@ impl PikPakDriver {
             Some(ep) => format!("{}/{bucket}/{key}{q}", ep.trim_end_matches('/')),
             None => format!("{}/{key}{q}", oss_virtual_host(&bucket, &s("endpoint"))),
         };
-        let date = httpdate::fmt_http_date(SystemTime::now());
-        let to_sign = format!(
-            "{method}\n\n{ctype}\n{date}\nx-oss-security-token:{token}\n/{bucket}/{key}{q}"
-        );
-        let mut mac = Hmac::<Sha1>::new_from_slice(sk.as_bytes()).map_err(be)?;
-        mac.update(to_sign.as_bytes());
-        use base64::Engine;
-        let sig = base64::engine::general_purpose::STANDARD.encode(mac.finalize().into_bytes());
-        let req = self
-            .http
-            .request(method, url)
-            .header("Date", date)
-            .header("Content-Type", ctype)
-            .header("X-OSS-Security-Token", token)
-            .header("Authorization", format!("OSS {ak}:{sig}"))
-            .header(
-                "User-Agent",
-                "aliyun-sdk-android/2.9.13(Linux/Android 14/M2004j7ac;UKQ1.231108.001)",
-            )
-            .body(data);
-        let r = send_with_retry(req).await?;
-        if !r.status().is_success() {
-            let st = r.status();
-            return Err(be(format!(
-                "oss {sub} HTTP {st}: {}",
-                r.text().await.unwrap_or_default()
-            )));
+        let max_retries = 3u32;
+        for attempt in 0..=max_retries {
+            let date = httpdate::fmt_http_date(SystemTime::now());
+            let to_sign = format!(
+                "{method}\n\n{ctype}\n{date}\nx-oss-security-token:{token}\n/{bucket}/{key}{q}"
+            );
+            let mut mac = Hmac::<Sha1>::new_from_slice(sk.as_bytes()).map_err(be)?;
+            mac.update(to_sign.as_bytes());
+            use base64::Engine;
+            let sig = base64::engine::general_purpose::STANDARD.encode(mac.finalize().into_bytes());
+            let res = self
+                .http
+                .request(method.clone(), &url)
+                .header("Date", date)
+                .header("Content-Type", ctype)
+                .header("X-OSS-Security-Token", &token)
+                .header("Authorization", format!("OSS {ak}:{sig}"))
+                .header(
+                    "User-Agent",
+                    "aliyun-sdk-android/2.9.13(Linux/Android 14/M2004j7ac;UKQ1.231108.001)",
+                )
+                .body(data.clone())
+                .send()
+                .await;
+            match res {
+                Ok(r) if r.status().is_success() => return Ok(r),
+                Ok(r) => {
+                    let st = r.status();
+                    let retryable = st.as_u16() == 408
+                        || st.as_u16() == 429
+                        || (500..=599).contains(&st.as_u16());
+                    if retryable && attempt < max_retries {
+                        let delay = self.retry_base_ms.saturating_mul(1u64 << attempt);
+                        if delay > 0 {
+                            tokio::time::sleep(Duration::from_millis(delay)).await;
+                        }
+                        continue;
+                    }
+                    return Err(be(format!(
+                        "oss {sub} HTTP {st}: {}",
+                        r.text().await.unwrap_or_default()
+                    )));
+                }
+                Err(e) if attempt < max_retries => {
+                    let delay = self.retry_base_ms.saturating_mul(1u64 << attempt);
+                    if delay > 0 {
+                        tokio::time::sleep(Duration::from_millis(delay)).await;
+                    }
+                    let _ = e;
+                }
+                Err(e) => return Err(be_err(e)),
+            }
         }
-        Ok(r)
+        Err(be(format!("oss {sub}: retries exhausted")))
     }
 
     /// Single PUT for small files, OSS multipart (Initiate / UploadPart / Complete) above
@@ -813,23 +890,15 @@ impl PikPakDriver {
         while off < n {
             let len = part.min(n - off);
             let data = src.slice(off, len).await?;
-            let mut tries = 0;
-            let r = loop {
-                match self
-                    .oss(
-                        reqwest::Method::PUT,
-                        params,
-                        &format!("partNumber={no}&uploadId={upload_id}"),
-                        OCT,
-                        data.clone(),
-                    )
-                    .await
-                {
-                    Ok(r) => break r,
-                    Err(e) if tries >= 2 => return Err(e),
-                    Err(_) => tries += 1,
-                }
-            };
+            let r = self
+                .oss(
+                    reqwest::Method::PUT,
+                    params,
+                    &format!("partNumber={no}&uploadId={upload_id}"),
+                    OCT,
+                    data,
+                )
+                .await?;
             let etag = r
                 .headers()
                 .get("etag")
@@ -1129,5 +1198,24 @@ impl StorageDriver for PikPakDriver {
             return Ok(None);
         }
         Ok(Some(self.download_url(&f.id).await?))
+    }
+
+    async fn space(&self) -> Result<Option<DriveSpace>> {
+        let v = self
+            .api(reqwest::Method::GET, "/drive/v1/about", &[], None)
+            .await?;
+        let quota = v.get("quota").unwrap_or(&Value::Null);
+        let limit = quota.get("limit").and_then(Self::parse_u64_field);
+        let usage = quota.get("usage").and_then(Self::parse_u64_field);
+        let Some(total) = limit.filter(|t| *t > 0) else {
+            return Ok(None);
+        };
+        let used = usage.unwrap_or(0);
+        let free = total.saturating_sub(used);
+        Ok(Some(DriveSpace {
+            total: Some(total),
+            used: Some(used),
+            free: Some(free),
+        }))
     }
 }
