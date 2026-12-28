@@ -36,8 +36,8 @@ import { copy } from "../lib/shares";
 import { errMsg, fmtTime } from "../lib/util";
 import { GalleryFormModal } from "../components/GalleryFormModal";
 import { SkTable } from "../ui/r6";
-import { InlineNote } from "../ui/settings-ui";
-import { Badge, Button, Checkbox, confirmDlg, Empty, IconButton, Modal, PageHeader, Switch, toast } from "../ui/ui";
+import { InlineNote, SettingSwitch, StatusPill } from "../ui/settings-ui";
+import { Button, Checkbox, confirmDlg, Empty, IconButton, Modal, PageHeader, toast } from "../ui/ui";
 
 function visTone(v: string): "ok" | "warn" | "neutral" {
   return v === "public" ? "ok" : v === "password" ? "warn" : "neutral";
@@ -415,27 +415,27 @@ export function GalleriesPage() {
               const pct = job.total > 0 ? Math.min(100, Math.round((processed / job.total) * 100)) : 0;
               return (
                 <div
-                  className="border-t border-line bg-panel-2/60 px-4 py-2 text-xs"
+                  className="border-t border-line-1 bg-surface-0/70 px-4 py-2.5 text-xs"
                   {...{ [attrName]: g.slug }}
                 >
-                  <div className="mb-1 flex flex-wrap items-center justify-between gap-1 text-[11.5px]">
+                  <div className="mb-1.5 flex flex-wrap items-center justify-between gap-1 text-xs">
                     <span className="inline-flex items-center gap-1.5 font-medium text-fg-2">
                       {job.running && <Loader2 className="size-3.5 animate-spin text-accent" />}
                       {job.running ? labelRunning : labelDone}
                     </span>
-                    <span className="font-mono text-muted tabular-nums">
+                    <span className="font-mono text-fg-3 tabular-nums">
                       完成 {job.done} · 跳过 {job.skipped}
                       {job.failed > 0 ? ` · 失败 ${job.failed}` : ""} / {job.total} · {pct}%
                     </span>
                   </div>
-                  <div className="h-1.5 w-full overflow-hidden rounded-full bg-line">
+                  <div className="h-1.5 w-full overflow-hidden rounded-full bg-surface-2">
                     <div
-                      className="h-full rounded-full bg-accent transition-[width] duration-300 ease-out"
-                      style={{ width: `${pct}%` }}
+                      className="h-full w-full origin-left rounded-full bg-accent transition-transform duration-300 ease-[var(--ease-enter)]"
+                      style={{ transform: `scaleX(${pct / 100})` }}
                     />
                   </div>
                   {job.last_error && (
-                    <p className="mt-1 truncate text-[11px] text-danger" title={job.last_error}>
+                    <p className="mt-1 truncate text-xs text-danger" title={job.last_error}>
                       最近错误：{job.last_error}
                     </p>
                   )}
@@ -447,24 +447,24 @@ export function GalleriesPage() {
               <article
                 key={g.id}
                 data-gallery-admin-card={g.slug}
-                className="flex flex-col overflow-hidden rounded-2xl border border-line bg-panel shadow-elev-1 transition hover:border-line-3"
+                className="dh-st-panel card-lift flex flex-col overflow-hidden"
               >
-                <div className="flex gap-4 p-4">
+                <div className="flex gap-4 p-4 sm:p-5">
                   {/* Cover Thumb */}
                   <a
                     href={`/g/${encodeURIComponent(g.slug)}`}
                     target="_blank"
                     rel="noreferrer"
-                    className="relative size-24 shrink-0 overflow-hidden rounded-xl border border-line bg-panel-2 sm:size-28"
+                    className="relative size-24 shrink-0 overflow-hidden rounded-xl border border-line-1 bg-surface-0 sm:size-28"
                   >
                     {coverSrc ? (
                       <img src={coverSrc} alt={g.title} className="size-full object-cover" />
                     ) : (
-                      <div className="flex size-full items-center justify-center text-faint">
+                      <div className="flex size-full items-center justify-center text-fg-4">
                         <Images className="size-7" />
                       </div>
                     )}
-                    <span className="absolute right-1.5 bottom-1.5 rounded-md bg-black/65 px-1.5 py-0.5 font-mono text-[10px] text-white">
+                    <span className="absolute right-1.5 bottom-1.5 rounded-md bg-black/65 px-1.5 py-0.5 font-mono text-[11px] text-white tabular-nums">
                       {g.photo_count} 帧
                     </span>
                   </a>
@@ -473,10 +473,10 @@ export function GalleriesPage() {
                   <div className="min-w-0 flex-1 space-y-1.5">
                     <div className="flex items-start justify-between gap-2">
                       <div className="min-w-0">
-                        <h3 className="truncate text-[16px] font-semibold tracking-tight">{g.title}</h3>
-                        {g.subtitle && <p className="truncate text-[12.5px] text-muted">{g.subtitle}</p>}
+                        <h3 className="truncate text-base font-semibold tracking-tight text-fg">{g.title}</h3>
+                        {g.subtitle && <p className="truncate text-[13px] text-fg-3">{g.subtitle}</p>}
                       </div>
-                      <Switch
+                      <SettingSwitch
                         checked={g.enabled}
                         onChange={(on) => void toggleEnabled(g, on)}
                         label={g.enabled ? `停用展厅 ${g.title}` : `启用展厅 ${g.title}`}
@@ -484,7 +484,7 @@ export function GalleriesPage() {
                     </div>
 
                     <div className="flex flex-wrap items-center gap-1.5">
-                      <Badge tone={visTone(g.visibility)}>
+                      <StatusPill tone={visTone(g.visibility)} dot={false}>
                         <span className="inline-flex items-center gap-1">
                           {g.visibility === "public" ? (
                             <Globe className="size-3" />
@@ -495,16 +495,16 @@ export function GalleriesPage() {
                           )}
                           {VISIBILITY_LABELS[g.visibility] ?? g.visibility}
                         </span>
-                      </Badge>
-                      <Badge tone="neutral">{viewLabel}</Badge>
-                      {!g.enabled && <Badge tone="danger">已停用</Badge>}
+                      </StatusPill>
+                      <StatusPill tone="neutral" dot={false}>{viewLabel}</StatusPill>
+                      {!g.enabled && <StatusPill tone="danger">已停用</StatusPill>}
                     </div>
 
-                    <p className="truncate font-mono text-[11.5px] text-faint" title={g.root_path}>
+                    <p className="truncate font-mono text-xs text-fg-4" title={g.root_path}>
                       目录：{g.root_path}
                     </p>
-                    <p className="truncate font-mono text-[11.5px] text-accent">
-                      /g/{g.slug} <span className="text-faint">· 更新于 {fmtTime(g.updated_at)}</span>
+                    <p className="truncate font-mono text-xs text-accent tabular-nums">
+                      /g/{g.slug} <span className="text-fg-4">· 更新于 {fmtTime(g.updated_at)}</span>
                     </p>
 
                     {/* AI Coverage Summary */}
@@ -513,25 +513,25 @@ export function GalleriesPage() {
                         className="flex flex-wrap items-center gap-1.5 pt-0.5"
                         data-gallery-ai-coverage={g.slug}
                       >
-                        <Badge tone={ai.captioned_count > 0 ? "accent" : "neutral"}>
+                        <StatusPill tone={ai.captioned_count > 0 ? "accent" : "neutral"} dot={false}>
                           <span className="inline-flex items-center gap-1 tabular-nums">
                             <Sparkles className="size-3" />
                             AI 说明 {ai.captioned_count}/{ai.total_photos}
                           </span>
-                        </Badge>
-                        <Badge tone={ai.embedded_count > 0 ? "ok" : "neutral"}>
+                        </StatusPill>
+                        <StatusPill tone={ai.embedded_count > 0 ? "ok" : "neutral"} dot={false}>
                           <span className="inline-flex items-center gap-1 tabular-nums">
                             <DatabaseZap className="size-3" />
                             向量索引 {ai.embedded_count}/{ai.total_photos}
                           </span>
-                        </Badge>
+                        </StatusPill>
                         {ai.stale_embedding_count > 0 && (
-                          <Badge tone="warn">
+                          <StatusPill tone="warn" dot={false}>
                             <span className="inline-flex items-center gap-1 tabular-nums">
                               <AlertTriangle className="size-3" />
                               需重建 {ai.stale_embedding_count}
                             </span>
-                          </Badge>
+                          </StatusPill>
                         )}
                       </div>
                     )}
@@ -540,40 +540,39 @@ export function GalleriesPage() {
 
                 {/* Unconfigured AI guidance banner */}
                 {aiSetupPromptSlug === g.slug && (
-                  <div
-                    data-ai-setup-banner={g.slug}
-                    className="flex flex-wrap items-center justify-between gap-2 border-t border-line bg-warn/10 px-4 py-2 text-xs text-fg-2"
-                  >
-                    <span>尚未配置 AI 视觉或向量模型，配置后即可批量解读与建立文搜图索引。</span>
-                    <button
-                      type="button"
-                      data-ai-setup-link
-                      onClick={() => go("#/admin/ai/models")}
-                      className="inline-flex items-center gap-1 font-medium text-accent underline underline-offset-2"
-                    >
-                      <Settings2 className="size-3.5" />
-                      前往 AI 中心设置
-                    </button>
+                  <div data-ai-setup-banner={g.slug} className="border-t border-line-1 px-4 py-2.5">
+                    <InlineNote tone="warn" className="flex flex-wrap items-center justify-between gap-2">
+                      <span>尚未配置 AI 视觉或向量模型，配置后即可批量解读与建立文搜图索引</span>
+                      <button
+                        type="button"
+                        data-ai-setup-link
+                        onClick={() => go("#/admin/ai/models")}
+                        className="inline-flex items-center gap-1 font-medium text-accent underline underline-offset-2"
+                      >
+                        <Settings2 className="size-3.5" />
+                        前往 AI 中心设置
+                      </button>
+                    </InlineNote>
                   </div>
                 )}
 
                 {/* Live Warmup Progress Bar */}
                 {wu && (wu.running || wu.total > 0) && (
-                  <div className="border-t border-line bg-panel-2/60 px-4 py-2 text-xs" data-warmup-progress={g.slug}>
-                    <div className="mb-1 flex items-center justify-between text-[11.5px]">
+                  <div className="border-t border-line-1 bg-surface-0/70 px-4 py-2.5 text-xs" data-warmup-progress={g.slug}>
+                    <div className="mb-1.5 flex items-center justify-between text-xs">
                       <span className="inline-flex items-center gap-1.5 font-medium text-fg-2">
                         {wu.running && <Loader2 className="size-3.5 animate-spin text-accent" />}
                         {wu.running ? "正在预热 WebP 缩略图与 EXIF…" : "缩略图预热完成"}
                       </span>
-                      <span className="font-mono text-muted tabular-nums">
+                      <span className="font-mono text-fg-3 tabular-nums">
                         {wu.done} / {wu.total}
                         {wu.failed > 0 ? `（失败 ${wu.failed}）` : ""} · {wuPct}%
                       </span>
                     </div>
-                    <div className="h-1.5 w-full overflow-hidden rounded-full bg-line">
+                    <div className="h-1.5 w-full overflow-hidden rounded-full bg-surface-2">
                       <div
-                        className="h-full rounded-full bg-accent transition-[width] duration-300 ease-out"
-                        style={{ width: `${wuPct}%` }}
+                        className="h-full w-full origin-left rounded-full bg-accent transition-transform duration-300 ease-[var(--ease-enter)]"
+                        style={{ transform: `scaleX(${wuPct / 100})` }}
                       />
                     </div>
                   </div>
@@ -584,7 +583,7 @@ export function GalleriesPage() {
                 {ai && renderAiJobBar(ai.embed_job, "正在建立多模态文搜图向量索引…", "文搜图向量索引已完成", "data-ai-embed-progress")}
 
                 {/* Action Footer */}
-                <div className="mt-auto flex flex-wrap items-center gap-1.5 border-t border-line bg-panel-2/40 px-3 py-2">
+                <div className="mt-auto flex flex-wrap items-center gap-1 border-t border-line-1 bg-surface-0/70 px-3 py-2">
                   <Button
                     size="sm"
                     variant="ghost"

@@ -104,22 +104,15 @@ function Readme({ item }: { item: FsItem }) {
   );
 }
 
-/** Floating action dock for the current selection: bottom-centre, genie rise, magnifying buttons. */
+/** Floating liquid-glass control island for the current selection: bottom-centre, crisp surface step hover & micro-press. */
 function Dock({ children, label }: { children: ReactNode; label: string }) {
-  const ref = useRef<HTMLDivElement>(null);
-  const magnify = (x: number | null) => {
-    const el = ref.current;
-    if (!el || window.matchMedia("(prefers-reduced-motion: reduce), (pointer: coarse)").matches) return;
-    el.querySelectorAll<HTMLElement>(".dock-btn").forEach((b) => {
-      if (x == null) return void (b.style.transform = "");
-      const r = b.getBoundingClientRect();
-      const d = Math.abs(x - (r.left + r.width / 2));
-      const s = 1 + 0.32 * Math.max(0, 1 - d / 96);
-      b.style.transform = `translateY(${-(s - 1) * 14}px) scale(${s})`;
-    });
-  };
   return createPortal(
-    <div ref={ref} role="toolbar" aria-label={label} onMouseMove={(e) => magnify(e.clientX)} onMouseLeave={() => magnify(null)} className="dock pop-surface fixed bottom-4 z-40 flex max-w-[calc(100vw-1rem)] items-end gap-0.5 overflow-x-auto rounded-[22px] p-1.5 sm:overflow-visible">
+    <div
+      role="toolbar"
+      aria-label={label}
+      data-selection-dock=""
+      className="dock dh-glass-capsule fixed bottom-4 z-40 flex max-w-[calc(100vw-1rem)] items-center gap-0.5 overflow-x-auto rounded-[20px] p-1.5 sm:overflow-visible"
+    >
       {children}
     </div>,
     document.body,
@@ -128,9 +121,18 @@ function Dock({ children, label }: { children: ReactNode; label: string }) {
 
 function DockBtn({ icon, label, onClick, danger, className }: { icon: ReactNode; label: string; onClick: () => void; danger?: boolean; className?: string }) {
   return (
-    <button onClick={onClick} aria-label={label} className={cx(className, "dock-btn relative flex size-11 shrink-0 flex-col items-center justify-center rounded-2xl [&>svg]:size-[19px]", danger ? "text-danger hover:bg-danger/10" : "text-fg hover:bg-hover")}>
+    <button
+      type="button"
+      onClick={onClick}
+      aria-label={label}
+      className={cx(
+        className,
+        "dock-btn relative flex size-10 shrink-0 flex-col items-center justify-center rounded-xl [&>svg]:size-[18px] [&>svg]:stroke-[1.6]",
+        danger ? "text-danger hover:bg-danger-soft" : "text-fg-2 hover:bg-surface-2/85 hover:text-fg",
+      )}
+    >
       {icon}
-      <span className="dock-tip pointer-events-none absolute -top-8 left-1/2 hidden rounded-lg bg-fg px-2 py-1 text-[11px] whitespace-nowrap text-bg shadow-pop sm:block">{label}</span>
+      <span className="dock-tip pointer-events-none absolute -top-8 left-1/2 hidden rounded-lg bg-fg px-2 py-1 text-xs whitespace-nowrap text-bg shadow-elev-2 sm:block">{label}</span>
     </button>
   );
 }
@@ -639,7 +641,7 @@ export function FileBrowser({ path, hidden }: { path: string; hidden?: boolean }
 
   return (
     <div className={cx("relative flex flex-1 flex-col", hidden && "hidden", selected.length > 0 && "pb-20")} onContextMenu={onBlankContext} onDragOver={(e) => hasExternalFiles(e.dataTransfer) && (e.preventDefault(), !isRoot && setDragging(true))} onDragLeave={(e) => e.currentTarget === e.target && setDragging(false)} onDrop={onDrop}>
-      <div className="sticky top-[var(--tabs-h,0px)] z-10 -mx-4 flex flex-wrap items-center gap-2 border-b border-line bg-panel px-4 py-2 sm:-mx-8 sm:px-8">
+      <div className="dh-glass-bar sticky top-[var(--tabs-h,0px)] z-10 -mx-4 flex flex-wrap items-center gap-2 px-4 py-2 sm:-mx-8 sm:px-8">
         <div className="min-w-0 basis-full sm:flex-1 sm:basis-auto">
           <Crumbs path={path} />
         </div>
@@ -690,11 +692,11 @@ export function FileBrowser({ path, hidden }: { path: string; hidden?: boolean }
         </div>
         {tagBar && me && (
           <div className="anim-in basis-full space-y-2 pt-1" data-tag-filter>
-            {myTags.length === 0 ? <p className="text-[12.5px] text-faint">还没有标签：右键文件 →「标签…」创建第一个标签</p> : (
+            {myTags.length === 0 ? <p className="text-[13px] text-faint">还没有标签：右键文件 →「标签…」创建第一个标签</p> : (
               <>
                 <div className="flex flex-wrap items-center gap-2">
-                  <span className="text-[12px] font-medium text-muted">按标签筛选</span>
-                  <span className="ml-auto inline-flex rounded-lg border border-line p-0.5 text-[12px]" role="radiogroup" aria-label="匹配方式">
+                  <span className="text-xs font-medium text-muted">按标签筛选</span>
+                  <span className="ml-auto inline-flex rounded-lg border border-line p-0.5 text-xs" role="radiogroup" aria-label="匹配方式">
                     {(["any", "all"] as const).map((m) => <button key={m} type="button" role="radio" aria-checked={tagMode === m} onClick={() => setTagMode(m)} className={cx("rounded-md px-2 py-0.5", tagMode === m ? "bg-hover text-fg" : "text-muted")}>{m === "any" ? "任一" : "全部"}</button>)}
                   </span>
                 </div>
@@ -788,10 +790,10 @@ export function FileBrowser({ path, hidden }: { path: string; hidden?: boolean }
                     <FileIcon name={i.name} isDir={i.is_dir} mountKind={i.mount_kind} className="size-6" />
                   )}
                   <span className="min-w-0">
-                    <a data-row-link href={i.is_dir ? filesHref(i.path) : undefined} onClick={(e) => { if (!i.is_dir) return; if (e.metaKey || e.ctrlKey || e.shiftKey) e.preventDefault(); }} className="block truncate text-[13.5px]">
+                    <a data-row-link href={i.is_dir ? filesHref(i.path) : undefined} onClick={(e) => { if (!i.is_dir) return; if (e.metaKey || e.ctrlKey || e.shiftKey) e.preventDefault(); }} className="block truncate text-sm">
                       {i.name}
                     </a>
-                    <span className="block text-[11px] text-faint sm:hidden">{i.is_dir ? (i.mount_kind ? i.mount_kind.toUpperCase() : "文件夹") : `${fmtSize(i.size)} · ${fmtTime(i.modified_unix)}`}</span>
+                    <span className="block text-xs text-faint sm:hidden">{i.is_dir ? (i.mount_kind ? i.mount_kind.toUpperCase() : "文件夹") : `${fmtSize(i.size)} · ${fmtTime(i.modified_unix)}`}</span>
                   </span>
                   {tagPills(i)}
                   {!i.is_dir && kindOf(i.name) === "audio" && <WaveRowExtra item={i} queue={audios} />}
@@ -828,15 +830,15 @@ export function FileBrowser({ path, hidden }: { path: string; hidden?: boolean }
                   </div>
                   {cover ? (
                     <div className="pointer-events-none absolute inset-x-0 bottom-0 bg-gradient-to-t from-black/75 via-black/30 to-transparent px-2.5 pb-2.5 pt-12">
-                      <span className="block truncate text-[13.5px] font-medium tracking-tight text-white">{i.name}</span>
-                      <span className="block text-[11px] text-white/70">{fmtSize(i.size)}</span>
+                      <span className="block truncate text-sm font-medium tracking-tight text-white">{i.name}</span>
+                      <span className="block text-xs text-white/75 tabular-nums">{fmtSize(i.size)}</span>
                       {tagPills(i, true)}
                     </div>
                   ) : (
                     <div className="flex items-center gap-1 px-2.5 py-2">
                       <span className="min-w-0 flex-1">
-                        <span className="block truncate text-[13.5px] font-medium tracking-tight">{i.name}</span>
-                        <span className="block text-[11px] text-faint">
+                        <span className="block truncate text-sm font-medium tracking-tight">{i.name}</span>
+                        <span className="block text-xs text-faint tabular-nums">
                           {i.mount_kind ? resolveMountBrand({ name: i.name, kind: i.mount_kind, brand: i.mount_brand }).label : i.is_dir ? "文件夹" : fmtSize(i.size)}
                         </span>
                         {tagPills(i, true)}
@@ -888,9 +890,9 @@ export function FileBrowser({ path, hidden }: { path: string; hidden?: boolean }
       <DirPicker open={!!picker} title={picker === "move" ? `移动 ${selected.length} 项到…` : `复制 ${selected.length} 项到…`} start={path} onClose={() => setPicker(null)} onPick={(d) => transfer(picker!, d)} />
       {!hidden && selected.length > 0 && (
         <Dock label="批量操作">
-          <span className="mr-1 flex h-11 shrink-0 items-center gap-1 rounded-2xl bg-accent-soft pr-1 pl-3 text-[13px] font-medium text-accent">
+          <span className="mr-1 flex h-10 shrink-0 items-center gap-1 rounded-xl bg-accent-soft pr-1 pl-3 text-[13px] font-medium text-accent tabular-nums">
             <span className="max-sm:hidden">已选&nbsp;</span>{selected.length} 项{selected.some((x) => !x.is_dir) && <span className="hidden font-normal sm:inline"> · {fmtSize(selected.reduce((a, b) => a + (b.is_dir ? 0 : b.size), 0))}</span>}
-            <button aria-label="取消选择" onClick={() => setSel(new Set())} className="ml-1 rounded-full p-1.5 hover:bg-accent/15"><X className="size-3.5" /></button>
+            <button aria-label="取消选择" onClick={() => setSel(new Set())} className="ml-1 rounded-lg p-1.5 hover:bg-accent/15"><X className="size-3.5" /></button>
           </span>
           {selected.length === 1 && <DockBtn icon={<Eye />} label="打开" onClick={() => open(selected[0])} />}
           <DockBtn icon={selected.length === 1 && !selected[0].is_dir ? <Download /> : <FileArchive />} label={selected.length === 1 && !selected[0].is_dir ? "下载" : "打包下载"} onClick={() => download(selected)} />
@@ -902,7 +904,7 @@ export function FileBrowser({ path, hidden }: { path: string; hidden?: boolean }
           {selected.length === 1 && <DockBtn className="max-sm:hidden" icon={<Info />} label="属性" onClick={() => setDetails(selected[0])} />}
           <DockBtn className="max-sm:hidden" icon={<CheckSquare />} label="全选" onClick={() => setSel(new Set(list.map((i) => i.path)))} />
           {!isRoot && (
-            <span className="ml-1 flex h-11 items-center border-l border-line pl-1.5">
+            <span className="ml-1 flex h-10 items-center border-l border-line-1 pl-1.5">
               <ConfirmButton icon={<Trash2 />} label="删除" confirmLabel={`删除 ${selected.length} 项`} onConfirm={() => scheduleDelete(selected)} />
             </span>
           )}

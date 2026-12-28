@@ -51,11 +51,11 @@ import { usePopoverPos } from "./ui";
  */
 
 export const settingFieldClass =
-  "block w-full min-h-10 rounded-lg border border-line-2 bg-surface-0 px-3 py-2 text-[13.5px] font-medium text-fg shadow-[inset_0_1px_1px_rgb(0_0_0/0.03)] transition-[border-color,box-shadow,background-color] duration-[var(--dur-fast)] placeholder:font-normal placeholder:text-fg-4 hover:border-line-3 focus-visible:border-accent focus-visible:bg-surface-1 focus-visible:outline-none focus-visible:ring-3 focus-visible:ring-ring/35 disabled:cursor-not-allowed disabled:bg-surface-2 disabled:text-fg-3 disabled:hover:border-line-2 aria-invalid:border-danger";
+  "block w-full min-h-10 rounded-lg border border-line-2 bg-surface-0 px-3 py-2 text-sm font-medium text-fg shadow-[inset_0_1px_1px_rgb(0_0_0/0.03)] transition-[border-color,box-shadow,background-color] duration-[var(--dur-fast)] placeholder:font-normal placeholder:text-fg-4 hover:border-line-3 focus-visible:border-accent focus-visible:bg-surface-1 focus-visible:outline-none focus-visible:ring-3 focus-visible:ring-ring/35 disabled:cursor-not-allowed disabled:bg-surface-2 disabled:text-fg-3 disabled:hover:border-line-2 aria-invalid:border-danger";
 
 export const settingSelectClass = `${settingFieldClass} dh-select-native cursor-pointer`;
 
-export const settingLabelClass = "inline-flex items-center gap-1.5 text-[12.5px] font-medium text-fg-2";
+export const settingLabelClass = "inline-flex items-center gap-1.5 text-[13px] font-medium text-fg-2";
 
 // ---------------------------------------------------------------------------
 // InfoTip — keeps long explanations out of headings & setting rows
@@ -154,7 +154,7 @@ export function InfoTip({ content, label = "查看说明", className }: InfoTipP
             style={pos}
             onMouseEnter={() => setHover(true)}
             onMouseLeave={() => setHover(false)}
-            className="anim-in pop-surface z-[80] max-w-xs rounded-xl px-3 py-2 text-[12px] leading-relaxed text-fg-2"
+            className="anim-in dh-glass-popover pop-surface z-[80] max-w-xs rounded-xl px-3 py-2 text-xs leading-relaxed text-fg-2"
           >
             {content}
           </div>,
@@ -207,7 +207,7 @@ export function StatusPill({
       data-status-pill=""
       data-tone={tone}
       className={cx(
-        "inline-flex shrink-0 items-center gap-1.5 rounded-full px-2.5 py-0.5 text-[11.5px] font-medium leading-5 whitespace-nowrap select-none",
+        "inline-flex shrink-0 items-center gap-1.5 rounded-full px-2.5 py-0.5 text-xs font-medium leading-5 whitespace-nowrap select-none",
         STATUS_TONE_CLASS[tone],
         className,
       )}
@@ -279,7 +279,7 @@ export function SectionPanel({
             <div className="min-w-0">
               <div className="flex flex-wrap items-center gap-1.5">
                 {title && (
-                  <h2 id={titleId} className="text-[14.5px] font-semibold tracking-tight text-fg">
+                  <h2 id={titleId} className="text-sm font-semibold tracking-tight text-fg">
                     {title}
                   </h2>
                 )}
@@ -287,7 +287,7 @@ export function SectionPanel({
                 {badge}
               </div>
               {description && (
-                <p className="mt-0.5 max-w-[66ch] text-[12.5px] leading-relaxed text-fg-3">{description}</p>
+                <p className="mt-0.5 max-w-[66ch] text-[13px] leading-relaxed text-fg-3">{description}</p>
               )}
             </div>
           </div>
@@ -351,16 +351,16 @@ export function SettingRow({
         <div className="min-w-0 flex-1">
           <div className="flex flex-wrap items-center gap-1.5">
             {htmlFor ? (
-              <label htmlFor={htmlFor} className="cursor-pointer text-[13.5px] font-medium text-fg">
+              <label htmlFor={htmlFor} className="cursor-pointer text-sm font-medium text-fg">
                 {title}
               </label>
             ) : (
-              <p className="text-[13.5px] font-medium text-fg">{title}</p>
+              <p className="text-sm font-medium text-fg">{title}</p>
             )}
             {hint && <InfoTip content={hint} />}
             {badge}
           </div>
-          {description && <p className="mt-0.5 text-[12.5px] leading-relaxed text-fg-3">{description}</p>}
+          {description && <p className="mt-0.5 text-[13px] leading-relaxed text-fg-3">{description}</p>}
         </div>
       </div>
       {children != null && (
@@ -462,10 +462,10 @@ export function DisclosureRow({
           )}
           <span className="min-w-0 flex-1">
             <span className="flex flex-wrap items-center gap-1.5">
-              <span className="text-[13.5px] font-medium text-fg">{title}</span>
+              <span className="text-sm font-medium text-fg">{title}</span>
               {badge}
             </span>
-            {summary && <span className="mt-0.5 block truncate text-[12.5px] text-fg-3">{summary}</span>}
+            {summary && <span className="mt-0.5 block truncate text-[13px] text-fg-3">{summary}</span>}
           </span>
           <ChevronDown
             aria-hidden="true"
@@ -549,11 +549,11 @@ export function SettingField({
       </div>
       {children}
       {error ? (
-        <p role="alert" className="text-[12px] text-danger">
+        <p role="alert" className="text-xs text-danger">
           {error}
         </p>
       ) : caption ? (
-        <p className="text-[12px] text-fg-4">{caption}</p>
+        <p className="text-xs text-fg-4">{caption}</p>
       ) : null}
     </div>
   );
@@ -614,12 +614,12 @@ export function SettingSwitch({
       <span className="min-w-0">
         <label
           htmlFor={inputId}
-          className="block cursor-pointer text-[13.5px] font-medium text-fg after:absolute after:inset-0 after:content-['']"
+          className="block cursor-pointer text-sm font-medium text-fg after:absolute after:inset-0 after:content-['']"
         >
           {label}
         </label>
         {description && (
-          <span id={descId} className="mt-0.5 block text-[12px] text-fg-3">
+          <span id={descId} className="mt-0.5 block text-xs text-fg-3">
             {description}
           </span>
         )}
@@ -759,10 +759,10 @@ export function FactsGrid({ items, cols = 4, className }: { items: FactItem[]; c
   const colCls =
     cols === 2 ? "sm:grid-cols-2" : cols === 3 ? "sm:grid-cols-3" : "grid-cols-2 md:grid-cols-4";
   return (
-    <dl className={cx("grid gap-x-4 gap-y-3 text-[13.5px]", colCls, className)}>
+    <dl className={cx("grid gap-x-4 gap-y-3 text-sm", colCls, className)}>
       {items.map((item) => (
         <div key={item.label} className="min-w-0">
-          <dt className="text-[11.5px] font-medium text-fg-3">{item.label}</dt>
+          <dt className="text-xs font-medium text-fg-3">{item.label}</dt>
           <dd className="mt-0.5 truncate font-medium text-fg tabular-nums">{item.value}</dd>
         </div>
       ))}
@@ -783,7 +783,7 @@ export function InlineNote({
   return (
     <div
       className={cx(
-        "rounded-lg border-l-2 px-3 py-2 text-[12.5px] leading-relaxed text-fg-2",
+        "rounded-lg border-l-2 px-3 py-2 text-[13px] leading-relaxed text-fg-2",
         tone === "info" && "border-l-line-3 bg-surface-2/80",
         tone === "warn" && "border-l-warn bg-warn-soft",
         tone === "danger" && "border-l-danger bg-danger-soft",

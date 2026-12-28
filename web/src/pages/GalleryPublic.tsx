@@ -209,8 +209,8 @@ function GalleryOverview({
       {/* Quiet museum masthead */}
       <header className="mx-auto flex max-w-6xl items-center justify-between gap-4 px-5 pt-7 pb-4 sm:px-10 sm:pt-10">
         <div className="min-w-0">
-          <p className="dh-gal-mono text-xs tracking-normal" style={{ color: "var(--gal-accent)" }}>
-            Curated photographic exhibits
+          <p className="dh-gal-mono text-xs tracking-[0.04em]" style={{ color: "var(--gal-accent)" }}>
+            Curated Photographic Exhibits
           </p>
           <h1 className="dh-gal-serif mt-1.5 text-[28px] leading-tight font-medium tracking-tight sm:text-[38px]">
             公开摄影展厅
@@ -274,10 +274,10 @@ function GalleryOverview({
                 className="overflow-hidden rounded-2xl border"
                 style={{ borderColor: "var(--gal-border)", background: "var(--gal-surface)" }}
               >
-                <div className="sk aspect-[4/3]" style={{ background: "var(--gal-bg-alt)" }} />
+                <div className="aspect-[4/3]" style={{ background: "var(--gal-bg-alt)" }} />
                 <div className="space-y-2.5 p-5">
-                  <div className="sk h-5 w-2/3 rounded" style={{ background: "var(--gal-bg-alt)" }} />
-                  <div className="sk h-3.5 w-1/2 rounded" style={{ background: "var(--gal-bg-alt)" }} />
+                  <div className="h-5 w-2/3 rounded" style={{ background: "var(--gal-bg-alt)" }} />
+                  <div className="h-3.5 w-1/2 rounded" style={{ background: "var(--gal-bg-alt)" }} />
                 </div>
               </div>
             ))}
@@ -335,8 +335,8 @@ function GalleryOverview({
                         >
                           {isLocked ? <Lock className="size-5" /> : <LayoutGrid className="size-5" />}
                         </div>
-                        <span className="dh-gal-mono text-xs tracking-normal" style={{ color: "var(--gal-ink-3)" }}>
-                          {isLocked ? "Protected exhibit" : "Exhibition"}
+                        <span className="dh-gal-mono text-xs tracking-[0.04em]" style={{ color: "var(--gal-ink-3)" }}>
+                          {isLocked ? "Protected Exhibit" : "Exhibition"}
                         </span>
                       </div>
                     )}
@@ -818,8 +818,8 @@ function GalleryExhibit({
     return (
       <div className="flex min-h-dvh flex-col items-center justify-center gap-3">
         <Loader2 className="size-6 animate-spin opacity-50" />
-        <span className="dh-gal-mono text-xs tracking-normal" style={{ color: "var(--gal-ink-3)" }}>
-          Loading exhibit
+        <span className="dh-gal-mono text-xs tracking-[0.04em]" style={{ color: "var(--gal-ink-3)" }}>
+          Loading Exhibit
         </span>
       </div>
     );
@@ -1239,8 +1239,8 @@ function PasswordGate({
           <Lock className="size-5" />
         </div>
 
-        <p className="dh-gal-mono text-xs tracking-normal" style={{ color: "var(--gal-ink-3)" }}>
-          Private exhibition
+        <p className="dh-gal-mono text-xs tracking-[0.04em]" style={{ color: "var(--gal-ink-3)" }}>
+          Private Exhibition
         </p>
         <h1 className="dh-gal-serif mt-2 text-2xl font-medium tracking-tight">{unlock.title}</h1>
         {unlock.subtitle && (

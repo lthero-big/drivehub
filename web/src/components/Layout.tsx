@@ -86,10 +86,10 @@ function NavLink({
       aria-label={mini ? tip : undefined}
       aria-current={active ? "page" : undefined}
       className={cx(
-        "nav-item flex items-center rounded-xl [&>svg]:shrink-0",
+        "nav-item flex items-center rounded-xl [&>svg]:size-4 [&>svg]:shrink-0 [&>svg]:stroke-[1.6]",
         nested && !mini
-          ? "min-h-8 gap-2 px-2.5 py-1 text-[13px] [&>svg]:size-4"
-          : "min-h-9 gap-2.5 py-1.5 text-[13.5px] [&>svg]:size-[17px]",
+          ? "min-h-8 gap-2 px-2.5 py-1 text-[13px]"
+          : "min-h-9 gap-2.5 py-1.5 text-sm",
         mini ? "justify-center px-0" : !nested && "px-3",
         active
           ? "bg-accent-soft font-medium text-accent shadow-[inset_0_0_0_1px_color-mix(in_oklab,var(--accent)_18%,transparent)]"
@@ -111,7 +111,7 @@ function ThemeSwitch({ theme, setTheme }: { theme: ThemePref; setTheme: (t: Them
   ] as const;
   const i = opts.findIndex((o) => o[0] === theme);
   return (
-    <div role="radiogroup" aria-label="主题" className="relative flex h-9 shrink-0 items-center rounded-xl border border-line-2 bg-surface-0 p-0.5">
+    <div role="radiogroup" aria-label="主题" className="dh-glass-capsule-sm relative flex h-9 shrink-0 items-center rounded-xl p-0.5">
       <span
         aria-hidden
         className="theme-seg-ind absolute top-0.5 left-0.5 size-[30px] rounded-lg border border-line-1 bg-surface-1 shadow-elev-1"
@@ -176,7 +176,7 @@ function NavSection({
   const bodyId = `nav-${id}`;
   const toggleLabel = collapsed ? `展开${title}` : `收起${title}`;
   const headCls =
-    "sec-head flex w-full min-h-9 items-center gap-2.5 rounded-xl px-3 py-1.5 text-left text-[13.5px] font-medium [&>svg]:size-[17px] [&>svg]:shrink-0 [&>a>svg]:size-[17px] [&>a>svg]:shrink-0";
+    "sec-head flex w-full min-h-9 items-center gap-2.5 rounded-xl px-3 py-1.5 text-left text-sm font-medium [&>svg]:size-4 [&>svg]:shrink-0 [&>svg]:stroke-[1.6] [&>a>svg]:size-4 [&>a>svg]:shrink-0 [&>a>svg]:stroke-[1.6]";
   const chevron = (
     <ChevronRight
       data-sec-chevron
@@ -187,7 +187,7 @@ function NavSection({
     <>
       {icon}
       <span className="min-w-0 flex-1 truncate text-left">{title}</span>
-      {count != null && <span className="text-[11.5px] font-normal text-fg-4 tabular-nums">{count}</span>}
+      {count != null && <span className="text-xs font-normal text-fg-4 tabular-nums">{count}</span>}
     </>
   );
   return (
@@ -274,6 +274,7 @@ export function Layout({
   const [mounts, setMounts] = useState<FsItem[]>([]);
   const [drawer, setDrawer] = useState(false);
   const [collapsed, setCollapsed] = useCollapsed();
+  const [scrolled, setScrolled] = useState(false);
   const favs = useFavorites();
   const pf = usePrefs();
   useEffect(() => {
@@ -577,14 +578,14 @@ export function Layout({
           aria-label={collapsed ? "展开侧栏" : "收起侧栏"}
           data-sidebar-toggle
           className={cx(
-            "flex min-h-8.5 w-full items-center gap-2 rounded-xl py-1 text-[12.5px] text-fg-4 hover:bg-hover hover:text-fg max-lg:hidden",
+            "flex min-h-8.5 w-full items-center gap-2 rounded-xl py-1 text-[13px] text-fg-4 hover:bg-hover hover:text-fg max-lg:hidden",
             mini ? "justify-center" : "px-3",
           )}
         >
           {collapsed ? <PanelLeftOpen className="size-4" /> : <PanelLeftClose className="size-4" />}
           {!mini && "收起侧栏"}
         </button>
-        {!mini && <p className="px-2.5 text-[10.5px] text-fg-4 tabular-nums">Web {WEB_VERSION} · Server {serverVersion ?? "…"}</p>}
+        {!mini && <p className="px-2.5 text-xs text-fg-4 tabular-nums">Web {WEB_VERSION} · Server {serverVersion ?? "…"}</p>}
       </div>
     </nav>
   );
@@ -613,21 +614,31 @@ export function Layout({
       )}
       <div className="flex min-w-0 flex-1 flex-col p-2 sm:p-2.5 sm:pl-1">
         <div className="dh-app-shell flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
-          <header className="dh-topbar sticky top-0 z-30 flex h-14 shrink-0 items-center gap-2 px-3 backdrop-blur-xl lg:px-5">
+          <header
+            data-scrolled={scrolled ? "true" : undefined}
+            className="dh-topbar dh-glass-bar sticky top-0 z-30 flex h-14 shrink-0 items-center gap-2 px-3 lg:px-5"
+          >
             <IconButton label="打开菜单" className="lg:hidden" onClick={() => setDrawer(true)}>
               <MenuIcon className="size-5" />
             </IconButton>
             <IconButton label={collapsed ? "展开侧栏（Ctrl/⌘ B）" : "收起侧栏（Ctrl/⌘ B）"} aria-expanded={!collapsed} className="max-lg:hidden" onClick={() => setCollapsed(!collapsed)}>
               {collapsed ? <PanelLeftOpen className="size-[18px]" /> : <PanelLeftClose className="size-[18px]" />}
             </IconButton>
-            <h2 className="min-w-0 flex-1 truncate text-[16px] font-semibold tracking-tight">{crumb}</h2>
+            <h2 className="min-w-0 flex-1 truncate text-base font-semibold tracking-tight">{crumb}</h2>
             <IconButton label="搜索（⌘K）" onClick={openPalette}>
               <Search className="size-[18px]" />
             </IconButton>
             <SkinMenu />
             <ThemeSwitch theme={theme} setTheme={setTheme} />
           </header>
-          <main id="main" className="scroll-thin min-h-0 flex-1 overflow-y-auto bg-surface-1 px-4 pt-5 pb-8 sm:px-8">
+          <main
+            id="main"
+            onScroll={(e) => {
+              const next = e.currentTarget.scrollTop > 8;
+              if (next !== scrolled) setScrolled(next);
+            }}
+            className="scroll-thin min-h-0 flex-1 overflow-y-auto bg-surface-1 px-4 pt-5 pb-8 sm:px-8"
+          >
             {children}
           </main>
         </div>

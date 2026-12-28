@@ -136,9 +136,9 @@ export function CommandPalette({ open, onClose, setTheme }: { open: boolean; onC
   };
   let lastGroup = "";
   return (
-    <div className="fixed inset-0 z-[60] flex items-start justify-center bg-black/40 p-3 pt-[12vh]" onMouseDown={(e) => e.target === e.currentTarget && onClose()}>
-      <div ref={panel} role="dialog" aria-modal="true" aria-label="命令面板" data-palette className="cp-panel w-full max-w-xl overflow-hidden border border-line bg-panel shadow-pop" style={{ opacity: 0 }}>
-        <div className="flex items-center gap-2 border-b border-line px-4">
+    <div className="fixed inset-0 z-[60] flex items-start justify-center bg-black/30 p-3 pt-[12vh] backdrop-blur-[4px]" onMouseDown={(e) => e.target === e.currentTarget && onClose()}>
+      <div ref={panel} role="dialog" aria-modal="true" aria-label="命令面板" data-palette className="cp-panel dh-glass-dialog w-full max-w-xl overflow-hidden" style={{ opacity: 0 }}>
+        <div className="flex items-center gap-2.5 border-b border-line-1/80 px-4">
           <Search className="size-4 text-faint" />
           <input
             ref={input}
@@ -153,31 +153,31 @@ export function CommandPalette({ open, onClose, setTheme }: { open: boolean; onC
               else if (e.key === "Enter") (e.preventDefault(), q.trim() && !items.length ? (onClose(), go(`#/search?q=${encodeURIComponent(q)}`)) : run(items[active]));
               else if (e.key === "Escape") onClose();
             }}
-            placeholder="搜索文件、跳转页面、执行命令…  支持 ext:pdf size:>10m mount:名称"
+            placeholder="搜索文件、跳转页面、执行命令… 支持 ext:pdf size:>10m"
             aria-label="命令或搜索"
-            className="h-12 flex-1 bg-transparent text-sm outline-none placeholder:text-faint"
+            className="h-12 flex-1 bg-transparent text-sm outline-none focus-visible:outline-none placeholder:text-faint"
           />
-          <kbd className="rounded border border-line px-1.5 text-[11px] text-faint">Esc</kbd>
+          <kbd className="rounded border border-line-2 px-1.5 py-0.5 text-xs text-fg-4">Esc</kbd>
         </div>
         <ul ref={listRef} role="listbox" className="cp-list scroll-thin relative max-h-[calc(6*38px+40px)] overflow-auto sm:max-h-[55vh]">
           {items.length > 0 && <div ref={hl} className="cp-hl" aria-hidden data-cp-hl />}
           {items.length === 0 && <li className="px-3 py-6 text-center text-[13px] text-muted">回车进行高级搜索「{q}」</li>}
           {items.map((i, idx) => {
-            const head = i.group !== lastGroup ? ((lastGroup = i.group), <li key={`g-${i.group}`} className="px-2.5 pt-2 pb-1 text-[11px] font-medium text-faint">{i.group}</li>) : null;
+            const head = i.group !== lastGroup ? ((lastGroup = i.group), <li key={`g-${i.group}`} className="px-2.5 pt-2 pb-1 text-xs font-medium text-fg-4">{i.group}</li>) : null;
             return [
               head,
               <li key={i.id} role="option" aria-selected={idx === active} data-idx={idx} className="relative">
                 <button onMouseMove={() => idx !== active && setActive(idx)} onClick={() => run(i)} className={cx("cp-row", idx === active ? "text-fg" : "text-muted")}>
                   <span className="text-muted [&>svg]:size-4">{i.icon}</span>
                   <span className="truncate">{i.label}</span>
-                  {i.hint && <span className="ml-auto truncate pl-3 text-[11px] text-faint">{i.hint}</span>}
+                  {i.hint && <span className="ml-auto truncate pl-3 text-xs text-fg-4">{i.hint}</span>}
                 </button>
               </li>,
             ];
           })}
         </ul>
-        <footer className="flex items-center gap-3 border-t border-line px-4 py-2 text-[11px] text-faint">
-          <Command className="size-3" /> K 打开 · ↑↓ 循环选择 · Home/End 首尾 · ↵ 执行 · Esc 关闭
+        <footer className="flex items-center gap-3 border-t border-line-1/80 px-4 py-2 text-xs text-fg-4">
+          <Command className="size-3.5" /> K 打开 · ↑↓ 选择 · ↵ 执行 · Esc 关闭
         </footer>
       </div>
     </div>

@@ -549,7 +549,7 @@ try {
   await cdp.shot("11-admin-roles-paper-dark");
 
   await goto("#/admin/settings");
-  await cdp.waitFor(`document.querySelector('.dh-bento-settings')`);
+  await cdp.waitFor(`document.querySelector('[data-settings-page]')`);
   await sleep(300);
 
   // 8. Login (AuthPage) under Paper Light & Swiss Dark

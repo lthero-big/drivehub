@@ -17,15 +17,15 @@ function Shell({ title, sub, children }: { title: string; sub?: string; children
   return (
     <main className="auth-bg flex min-h-full items-center justify-center p-4">
       <div className="anim-in w-full max-w-sm">
-        <div className="mb-6 flex items-center gap-2">
-          <span className="flex size-9 items-center justify-center rounded-xl bg-accent text-accent-fg">
-            <HardDrive className="size-5" />
+        <div className="mb-6 flex items-center gap-2.5">
+          <span className="flex size-9 items-center justify-center rounded-xl bg-accent text-accent-fg shadow-elev-1">
+            <HardDrive className="size-[18px]" />
           </span>
-          <span className="text-lg font-semibold">DriveHub</span>
+          <span className="text-base font-semibold tracking-tight text-fg">DriveHub</span>
         </div>
-        <div className="dh-auth-card glass rounded-3xl border border-line-2 p-7 shadow-pop">
-          <h1 className="text-lg font-semibold">{title}</h1>
-          {sub && <p className="mt-1 text-[13px] text-muted">{sub}</p>}
+        <div className="dh-auth-card dh-glass-dialog rounded-[20px] p-6 sm:p-7">
+          <h1 className="text-[20px] leading-snug font-semibold tracking-tight text-fg">{title}</h1>
+          {sub && <p className="mt-1 text-[13px] text-fg-3">{sub}</p>}
           <div className="mt-5">{children}</div>
         </div>
       </div>

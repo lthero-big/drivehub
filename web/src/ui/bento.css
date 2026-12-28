@@ -151,13 +151,12 @@
 .dh-hero-mosaic img { width: 100%; height: 100%; object-fit: cover; }
 
 .dh-file-tile {
-  transition: transform .28s var(--bento-ease, cubic-bezier(.22,1,.36,1)), box-shadow .28s ease, background .2s ease;
+  transition: border-color var(--dur-fast) var(--ease-enter), box-shadow var(--dur-base) var(--ease-enter), background-color var(--dur-fast) var(--ease-enter);
 }
 .dh-file-tile-media .dh-cover img {
-  transition: transform .5s var(--bento-ease, cubic-bezier(.22,1,.36,1));
+  transition: transform .36s var(--ease-enter);
 }
-.dh-file-tile-media:hover .dh-cover img { transform: scale(1.05); }
-.dh-file-tile:hover { transform: translateY(-2px); }
+.dh-file-tile-media:hover .dh-cover img { transform: scale(1.03); }
 
 @media (prefers-reduced-motion: reduce) {
   .dh-bento { transition-duration: .01ms; }

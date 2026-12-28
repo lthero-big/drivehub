@@ -46,6 +46,16 @@ html[data-skin="bento"] {
   --elev-1: 0 1px 2px rgb(20 22 28 / 0.06), 0 8px 24px -16px rgb(20 22 28 / 0.22);
   --elev-2: 0 2px 4px rgb(20 22 28 / 0.06), 0 14px 34px -16px rgb(20 22 28 / 0.28);
   --elev-3: 0 24px 56px -18px rgb(20 22 28 / 0.34), 0 8px 18px -8px rgb(20 22 28 / 0.14);
+
+  --glass-bar-bg: rgb(248 249 252 / 0.74);
+  --glass-bar-bg-scrolled: rgb(248 249 252 / 0.86);
+  --glass-bar-border: rgb(20 22 28 / 0.08);
+  --glass-capsule-bg: rgb(255 255 255 / 0.76);
+  --glass-capsule-edge: rgb(20 22 28 / 0.1);
+  --glass-dialog-bg: rgb(255 255 255 / 0.88);
+  --glass-dialog-border: rgb(20 22 28 / 0.1);
+  --glass-popover-bg: rgb(255 255 255 / 0.9);
+  --glass-popover-border: rgb(20 22 28 / 0.1);
 }
 
 html[data-skin="bento"][data-theme="dark"] {
@@ -76,6 +86,16 @@ html[data-skin="bento"][data-theme="dark"] {
   --elev-1: 0 1px 0 rgb(255 255 255 / 0.03) inset, 0 2px 6px rgb(0 0 0 / 0.38);
   --elev-2: 0 1px 0 rgb(255 255 255 / 0.04) inset, 0 12px 30px -12px rgb(0 0 0 / 0.62);
   --elev-3: 0 1px 0 rgb(255 255 255 / 0.05) inset, 0 24px 56px -16px rgb(0 0 0 / 0.78);
+
+  --glass-bar-bg: rgb(23 27 36 / 0.74);
+  --glass-bar-bg-scrolled: rgb(23 27 36 / 0.86);
+  --glass-bar-border: rgb(255 255 255 / 0.1);
+  --glass-capsule-bg: rgb(26 33 48 / 0.74);
+  --glass-capsule-edge: rgb(255 255 255 / 0.2);
+  --glass-dialog-bg: rgb(23 27 36 / 0.88);
+  --glass-dialog-border: rgb(255 255 255 / 0.16);
+  --glass-popover-bg: rgb(24 29 39 / 0.9);
+  --glass-popover-border: rgb(255 255 255 / 0.14);
 }
 
 html[data-skin="bento"] .dh-app-shell {
@@ -168,11 +188,32 @@ html[data-skin="swiss"] .dh-app-shell {
   border: 1px solid var(--line-2);
   box-shadow: none;
 }
-html[data-skin="swiss"] .dh-topbar {
+html[data-skin="swiss"] .dh-topbar,
+html[data-skin="swiss"] .dh-glass-bar {
   border-bottom: 2px solid var(--line-2);
   background: var(--surface-1);
-  backdrop-filter: none;
+  box-shadow: none;
   -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+}
+html[data-skin="swiss"] .dh-glass-capsule,
+html[data-skin="swiss"] .dh-glass-capsule-sm,
+html[data-skin="swiss"] .dh-glass-dialog,
+html[data-skin="swiss"] .dh-glass-popover,
+html[data-skin="swiss"] .pop-surface {
+  border-radius: 0px;
+  background: var(--surface-1);
+  border: 1px solid var(--line-2);
+  box-shadow: var(--elev-3);
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+}
+html[data-skin="swiss"] .dh-glass-capsule-sm {
+  box-shadow: none;
+}
+html[data-skin="swiss"] .dh-glass-capsule::before,
+html[data-skin="swiss"] .dh-glass-dialog::before {
+  display: none;
 }
 html[data-skin="swiss"] .dh-st-panel,
 html[data-skin="swiss"] .dh-bento {
@@ -201,8 +242,9 @@ html[data-skin="swiss"] .auth-bg {
 html[data-skin="swiss"] .dh-auth-card {
   background: var(--surface-1);
   border: 2px solid var(--line-2);
-  backdrop-filter: none;
+  border-radius: 0px;
   -webkit-backdrop-filter: none;
+  backdrop-filter: none;
 }
 html[data-skin="swiss"] h1 {
   font-weight: 800;

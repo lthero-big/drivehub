@@ -1,6 +1,6 @@
 // Roles (RBAC): a role is a named bundle of permissions; assigned to users and user groups.
 import { useEffect, useMemo, useState } from "react";
-import { Lock, Pencil, Plus, ShieldCheck, Trash2, User, Users } from "lucide-react";
+import { Lock, Pencil, Plus, ShieldCheck, SlidersHorizontal, Trash2, User, Users } from "lucide-react";
 import { PERM_CATEGORIES, PERM_LABEL, PERMS, permsOf, rbac, type Role } from "../../lib/api";
 import { cx, errMsg } from "../../lib/util";
 import { LoadingButton } from "../../ui/motion";
@@ -71,21 +71,21 @@ function RoleCard({
         <ProviderIcon kind={vis.kind} size="md" />
         <div className="min-w-0 flex-1">
           <div className="flex flex-wrap items-center gap-1.5">
-            <h3 className="truncate text-[14.5px] font-semibold tracking-tight text-fg">{r.name}</h3>
+            <h3 className="truncate text-sm font-semibold tracking-tight text-fg">{r.name}</h3>
             {r.builtin && (
               <span
-                className="inline-flex items-center gap-0.5 rounded-md bg-surface-2 px-1.5 py-0.5 text-[10.5px] font-medium text-fg-3"
+                className="inline-flex items-center gap-0.5 rounded-md bg-surface-2 px-1.5 py-0.5 text-xs font-medium text-fg-3"
                 title="系统内置角色（不可删除或改名）"
               >
                 <Lock className="size-2.5" aria-hidden="true" />
                 内置
               </span>
             )}
-            <StatusPill tone={vis.pillTone} dot={false} className="px-2 py-0 text-[11px]">
+            <StatusPill tone={vis.pillTone} dot={false} className="px-2 py-0 text-xs">
               {vis.pillLabel}
             </StatusPill>
           </div>
-          <p className="mt-0.5 truncate text-[12.5px] text-fg-3" title={r.description || undefined}>
+          <p className="mt-0.5 truncate text-[13px] text-fg-3" title={r.description || undefined}>
             {r.description || "未填写角色描述"}
           </p>
         </div>
@@ -160,9 +160,9 @@ function RoleCard({
                 </div>
                 <div className="mt-1.5 h-1.5 w-full overflow-hidden rounded-full bg-surface-2">
                   <div
-                    className="h-full rounded-full transition-[width] duration-300"
+                    className="h-full w-full origin-left rounded-full transition-transform duration-300 ease-[var(--ease-enter)]"
                     style={{
-                      width: `${pct}%`,
+                      transform: `scaleX(${pct / 100})`,
                       backgroundColor: full ? "var(--ok)" : got.length > 0 ? meta.color : "transparent",
                     }}
                   />
@@ -262,10 +262,10 @@ export function RolesPage() {
         <section className="space-y-3" aria-labelledby="roles-builtin-heading">
           <header className="flex items-center gap-2">
             <ShieldCheck className="size-4 text-fg-3" aria-hidden="true" />
-            <h2 id="roles-builtin-heading" className="text-[13.5px] font-semibold tracking-tight text-fg">
+            <h2 id="roles-builtin-heading" className="text-sm font-semibold tracking-tight text-fg">
               系统内置角色
             </h2>
-            <span className="rounded-full bg-surface-2 px-2 py-0.5 text-[11px] font-medium text-fg-3 tabular-nums">
+            <span className="rounded-full bg-surface-2 px-2 py-0.5 text-xs font-medium text-fg-3 tabular-nums">
               {builtinRoles.length}
             </span>
           </header>
@@ -287,11 +287,11 @@ export function RolesPage() {
         <section className="space-y-3" aria-labelledby="roles-custom-heading">
           <header className="flex items-center justify-between gap-2">
             <div className="flex items-center gap-2">
-              <ShieldCheck className="size-4 text-fg-3" aria-hidden="true" />
-              <h2 id="roles-custom-heading" className="text-[13.5px] font-semibold tracking-tight text-fg">
+              <SlidersHorizontal className="size-4 text-fg-3" aria-hidden="true" />
+              <h2 id="roles-custom-heading" className="text-sm font-semibold tracking-tight text-fg">
                 自定义角色
               </h2>
-              <span className="rounded-full bg-surface-2 px-2 py-0.5 text-[11px] font-medium text-fg-3 tabular-nums">
+              <span className="rounded-full bg-surface-2 px-2 py-0.5 text-xs font-medium text-fg-3 tabular-nums">
                 {customRoles.length}
               </span>
             </div>
@@ -299,7 +299,7 @@ export function RolesPage() {
 
           {customRoles.length === 0 ? (
             <div className="dh-st-panel">
-              <Empty icon={<ShieldCheck className="size-8" />} title="还没有自定义角色">
+              <Empty icon={<SlidersHorizontal className="size-8" />} title="还没有自定义角色">
                 <p className="mb-3">根据团队协作或运维分工创建精细权限包</p>
                 <Button size="sm" variant="outline" onClick={openCreate}>
                   <Plus className="size-3.5" /> 创建第一个自定义角色
@@ -363,7 +363,7 @@ export function RolesPage() {
             </div>
 
             <div className="space-y-2">
-              <p className="text-[12.5px] font-medium text-fg-2">包含的权限</p>
+              <p className="text-[13px] font-medium text-fg-2">包含的权限</p>
               <PermMatrix value={d.permissions} onChange={(permissions) => setD({ ...d, permissions })} />
             </div>
           </div>

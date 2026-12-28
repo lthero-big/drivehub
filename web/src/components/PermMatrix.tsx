@@ -314,7 +314,7 @@ export function PermMatrix({
                                 onChange(on ? value.filter((x) => x !== p) : [...value, p])
                               }
                               className={cx(
-                                "group flex w-full items-center gap-2.5 rounded-xl border px-2.5 py-2 text-left transition-[border-color,background-color,transform] duration-150 active:scale-[0.985]",
+                                "group flex w-full items-center gap-2.5 rounded-xl border px-2.5 py-2 text-left transition-[border-color,background-color,box-shadow,transform] duration-150 active:scale-[0.985]",
                                 on
                                   ? "border-accent/45 bg-accent-soft/75 shadow-[inset_0_0_0_1px_color-mix(in_oklab,var(--accent)_14%,transparent)]"
                                   : "border-line-1 bg-surface-1 hover:border-line-2 hover:bg-surface-2/60",

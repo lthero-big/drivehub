@@ -1099,9 +1099,9 @@ export function MountsPage() {
                       </span>
                     </div>
 
-                    <p className="flex min-w-0 items-center gap-1.5 text-[12.5px] text-fg-3" title={src.text}>
+                    <p className="flex min-w-0 items-center gap-1.5 text-[13px] text-fg-3" title={src.text}>
                       <SrcIcon className="size-3.5 shrink-0 text-fg-4" aria-hidden="true" />
-                      <span className={cx("truncate", (src.icon === "path" || src.icon === "url") && "font-mono text-[12px]")}>
+                      <span className={cx("truncate", (src.icon === "path" || src.icon === "url") && "font-mono text-xs")}>
                         {src.text}
                       </span>
                     </p>
@@ -1358,7 +1358,7 @@ export function MountsPage() {
             {/* Driver picker on create; brand banner on edit */}
             {isNew ? (
               <div className="space-y-2">
-                <p className="text-[12.5px] font-medium text-fg-2">选择存储类型</p>
+                <p className="text-[13px] font-medium text-fg-2">选择存储类型</p>
                 <div className="grid grid-cols-2 gap-2 sm:grid-cols-3 lg:grid-cols-4" role="radiogroup" aria-label="存储类型">
                   {KINDS.map(({ k, label, desc }) => {
                     const selected = edit.ui === k;
@@ -1393,7 +1393,7 @@ export function MountsPage() {
                           });
                         }}
                         className={cx(
-                          "group relative flex items-start gap-2.5 rounded-xl border p-2.5 text-left transition-colors",
+                          "group relative flex items-start gap-2.5 rounded-xl border p-2.5 text-left transition-[border-color,background-color,box-shadow] duration-150",
                           selected
                             ? "border-accent/55 bg-accent-soft/65 shadow-elev-1 ring-1 ring-accent/25"
                             : "border-line-1 bg-surface-0/75 hover:border-line-2 hover:bg-surface-2/60",
@@ -1401,8 +1401,8 @@ export function MountsPage() {
                       >
                         <ProviderIcon kind={k} size="sm" />
                         <span className="min-w-0 flex-1 pr-3">
-                          <span className="block truncate text-[12.5px] font-semibold text-fg">{label}</span>
-                          <span className="mt-0.5 block truncate text-[11px] text-fg-3">{desc}</span>
+                          <span className="block truncate text-[13px] font-semibold text-fg">{label}</span>
+                          <span className="mt-0.5 block truncate text-xs text-fg-3">{desc}</span>
                         </span>
                         {selected && (
                           <span className="absolute top-2 right-2 flex size-4 items-center justify-center rounded-full bg-accent text-accent-fg">

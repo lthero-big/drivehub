@@ -401,32 +401,32 @@ export function UpdatePopover({
 
         {!mini && (
           <span className="flex min-w-0 flex-1 items-center gap-1.5">
-            <span className="truncate text-[16.5px] font-semibold tracking-tight text-fg">DriveHub</span>
+            <span className="truncate text-base font-semibold tracking-tight text-fg">DriveHub</span>
             {needsRefresh ? (
               <span
                 data-version-pill="refresh"
-                className="inline-flex shrink-0 items-center gap-0.5 rounded-md bg-ok/15 px-1.5 py-0.5 font-mono text-[10.5px] font-semibold leading-none tabular-nums text-ok"
+                className="inline-flex shrink-0 items-center gap-0.5 rounded-md bg-ok/15 px-1.5 py-0.5 font-mono text-xs font-semibold leading-none tabular-nums text-ok"
               >
                 新版本 ↻
               </span>
             ) : running ? (
               <span
                 data-version-pill="running"
-                className="inline-flex shrink-0 items-center gap-1 rounded-md bg-accent-soft px-1.5 py-0.5 font-mono text-[10.5px] font-medium leading-none tabular-nums text-accent"
+                className="inline-flex shrink-0 items-center gap-1 rounded-md bg-accent-soft px-1.5 py-0.5 font-mono text-xs font-medium leading-none tabular-nums text-accent"
               >
                 {pctLabel && st?.state === "downloading" ? pctLabel : admin.offline || st?.state === "restarting" ? "重启中" : "更新中"}
               </span>
             ) : isAdmin && updateAvailable && latestVer ? (
               <span
                 data-version-pill="available"
-                className="inline-flex shrink-0 items-center gap-0.5 rounded-md bg-accent-soft px-1.5 py-0.5 font-mono text-[10.5px] font-semibold leading-none tabular-nums text-accent ring-1 ring-accent/25"
+                className="inline-flex shrink-0 items-center gap-0.5 rounded-md bg-accent-soft px-1.5 py-0.5 font-mono text-xs font-semibold leading-none tabular-nums text-accent ring-1 ring-accent/25"
               >
                 {fmtVersion(latestVer)} ↑
               </span>
             ) : currentVer ? (
               <span
                 data-version-pill="current"
-                className="inline-flex shrink-0 items-center rounded-md bg-hover px-1.5 py-0.5 font-mono text-[10.5px] font-medium leading-none tabular-nums text-muted"
+                className="inline-flex shrink-0 items-center rounded-md bg-hover px-1.5 py-0.5 font-mono text-xs font-medium leading-none tabular-nums text-muted"
               >
                 {fmtVersion(currentVer)}
               </span>
@@ -444,7 +444,7 @@ export function UpdatePopover({
             aria-label="系统版本与更新"
             data-update-popover
             style={posStyle}
-            className="upd-pop-in pop-surface scroll-thin z-[75] w-[336px] max-w-[calc(100vw-1rem)] overflow-y-auto rounded-2xl text-fg"
+            className="upd-pop-in dh-glass-popover pop-surface scroll-thin z-[75] w-[336px] max-w-[calc(100vw-1rem)] overflow-y-auto rounded-2xl text-fg"
           >
             {/* Header: Status pill + check update icon button (admin only) */}
             <div className="flex items-center justify-between gap-2 border-b border-line px-4 py-3">

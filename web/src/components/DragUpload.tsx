@@ -61,9 +61,13 @@ function useAbsorb(ref: React.RefObject<HTMLElement | null>) {
 
 function Progress({ p }: { p: Ph }) {
   const pct = p.size ? Math.min(100, Math.round((p.loaded / p.size) * 100)) : p.status === "done" ? 100 : 0;
+  const ratio = (p.status === "queued" ? 3 : pct) / 100;
   return (
     <div className="h-1.5 overflow-hidden rounded-full bg-hover" role="progressbar" aria-valuenow={pct} aria-valuemin={0} aria-valuemax={100}>
-      <div className={cx("h-full rounded-full transition-[width] duration-200", p.status === "error" ? "bg-danger" : p.status === "done" ? "bg-ok" : "up-bar")} style={{ width: `${p.status === "queued" ? 3 : pct}%` }} />
+      <div
+        className={cx("h-full w-full origin-left rounded-full transition-transform duration-200 ease-[var(--ease-enter)]", p.status === "error" ? "bg-danger" : p.status === "done" ? "bg-ok" : "up-bar")}
+        style={{ transform: `scaleX(${ratio})` }}
+      />
     </div>
   );
 }
