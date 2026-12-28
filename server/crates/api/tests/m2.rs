@@ -9,6 +9,7 @@ use drivehub_api::{connect, router, AppState};
 use http_body_util::BodyExt;
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
+use std::str::FromStr;
 use std::sync::Arc;
 use tower::ServiceExt;
 
@@ -1597,4 +1598,910 @@ async fn roles_crud_and_assignment_grant_permissions() {
         .await;
     let g = t.adm("GET", "/api/admin/groups", None).await.json();
     assert_eq!(g[0]["roles"].as_array().unwrap().len(), 0);
+}
+
+// ------------------------------------------------------------------ TOTP recovery codes (RHEA-792)
+
+async fn enable_totp_for(t: &T, tok: &str) -> (String, Vec<String>) {
+    let s = t
+        .call("POST", "/api/auth/totp/setup", Some(tok), None)
+        .await;
+    assert_eq!(s.status, StatusCode::OK, "{}", s.text());
+    let secret = s.json()["secret"].as_str().unwrap().to_string();
+    let now = drivehub_api::auth::now();
+    let code = totp_at(&secret, now).unwrap();
+    let en = t
+        .call(
+            "POST",
+            "/api/auth/totp/enable",
+            Some(tok),
+            Some(json!({"code": code})),
+        )
+        .await;
+    assert_eq!(en.status, StatusCode::OK, "{}", en.text());
+    let body = en.json();
+    assert_eq!(body["ok"], true);
+    let codes: Vec<String> = body["recovery_codes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap().to_string())
+        .collect();
+    (secret, codes)
+}
+
+#[tokio::test]
+async fn totp_recovery_codes_lifecycle_login_oauth_audit_and_exhaustion() {
+    let t = T::new().await;
+    let base = mock_oauth().await;
+    t.st.auth
+        .set_oauth_provider(provider("github", &base, true));
+
+    let (octo_id, octo_tok) = t.user("octo", "user").await;
+    let (_bob_id, bob_tok) = t.user("bob", "user").await;
+
+    // Before TOTP enabled: remaining/total are 0.
+    let me0 = t
+        .call("GET", "/api/auth/me", Some(&octo_tok), None)
+        .await
+        .json();
+    assert_eq!(me0["totp_enabled"], false);
+    assert_eq!(me0["totp_recovery_codes_remaining"], 0);
+    assert_eq!(me0["totp_recovery_codes_total"], 0);
+
+    // Enable TOTP for octo and bob.
+    let (octo_secret, octo_codes) = enable_totp_for(&t, &octo_tok).await;
+    let (_bob_secret, _bob_codes) = enable_totp_for(&t, &bob_tok).await;
+    assert_eq!(octo_codes.len(), 10);
+    assert_eq!(
+        octo_codes.iter().collect::<BTreeSet<_>>().len(),
+        10,
+        "all 10 recovery codes must be distinct"
+    );
+    for c in &octo_codes {
+        assert_eq!(c.len(), 19, "expected XXXX-XXXX-XXXX-XXXX: {c}");
+        assert!(!c.contains(['0', '1', 'I', 'O']), "confusable char in {c}");
+    }
+
+    // Plaintext cannot be fetched again via enable / me / status.
+    let again = t
+        .call(
+            "POST",
+            "/api/auth/totp/enable",
+            Some(&octo_tok),
+            Some(json!({"code": totp_at(&octo_secret, drivehub_api::auth::now()).unwrap()})),
+        )
+        .await;
+    assert_eq!(again.status, StatusCode::BAD_REQUEST);
+
+    let me = t.call("GET", "/api/auth/me", Some(&octo_tok), None).await;
+    let me_text = me.text();
+    let me_json = me.json();
+    assert_eq!(me_json["totp_enabled"], true);
+    assert_eq!(me_json["totp_recovery_codes_remaining"], 10);
+    assert_eq!(me_json["totp_recovery_codes_total"], 10);
+    let st_resp = t
+        .call("GET", "/api/auth/status", Some(&octo_tok), None)
+        .await;
+    assert_eq!(st_resp.json()["me"]["totp_recovery_codes_remaining"], 10);
+    for c in &octo_codes {
+        assert!(!me_text.contains(c));
+        assert!(!st_resp.text().contains(c));
+    }
+
+    // Valid recovery code with WRONG password must fail AND not consume the code.
+    let bad_pw = t
+        .call(
+            "POST",
+            "/api/auth/login",
+            None,
+            Some(json!({
+                "login": "octo",
+                "password": "wrong-password",
+                "recovery_code": octo_codes[0]
+            })),
+        )
+        .await;
+    assert_eq!(bad_pw.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        t.call("GET", "/api/auth/me", Some(&octo_tok), None)
+            .await
+            .json()["totp_recovery_codes_remaining"],
+        10
+    );
+
+    // Cross-user isolation: bob cannot log in with octo's recovery code.
+    let cross = t
+        .call(
+            "POST",
+            "/api/auth/login",
+            None,
+            Some(json!({
+                "login": "bob",
+                "password": "bob-pass-1",
+                "recovery_code": octo_codes[0]
+            })),
+        )
+        .await;
+    assert_eq!(cross.status, StatusCode::UNAUTHORIZED);
+
+    // Password login using recovery code with lowercase + spaces + no hyphens succeeds.
+    let formatted_variant = format!("  {}  ", octo_codes[0].to_lowercase().replace('-', " "));
+    let ok_login = t
+        .call(
+            "POST",
+            "/api/auth/login",
+            None,
+            Some(json!({
+                "login": "octo",
+                "password": "octo-pass-1",
+                "recovery_code": formatted_variant
+            })),
+        )
+        .await;
+    assert_eq!(ok_login.status, StatusCode::OK, "{}", ok_login.text());
+    assert!(ok_login.json()["access_token"].as_str().is_some());
+
+    // Reusing the same recovery code fails with identical status/body to a nonexistent code.
+    let reuse = t
+        .call(
+            "POST",
+            "/api/auth/login",
+            None,
+            Some(json!({
+                "login": "octo",
+                "password": "octo-pass-1",
+                "recovery_code": octo_codes[0]
+            })),
+        )
+        .await;
+    let fake = t
+        .call(
+            "POST",
+            "/api/auth/login",
+            None,
+            Some(json!({
+                "login": "octo",
+                "password": "octo-pass-1",
+                "recovery_code": "2222-3333-4444-5555"
+            })),
+        )
+        .await;
+    assert_eq!(reuse.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(fake.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        reuse.text(),
+        fake.text(),
+        "must not leak whether recovery code is used vs nonexistent"
+    );
+
+    // OAuth login second step with recovery code succeeds (and legacy TOTP `code` still works).
+    let f = oauth_round(&t, "github", "good-gh", None).await;
+    assert_eq!(f[0].0, "totp_ticket", "{f:?}");
+    let ticket = f[0].1.clone();
+    // Reuse of already-used code on OAuth ticket fails identically to nonexistent code.
+    let oauth_reuse = t
+        .call(
+            "POST",
+            "/api/auth/login/totp",
+            None,
+            Some(json!({"ticket": ticket, "recovery_code": octo_codes[0]})),
+        )
+        .await;
+    let oauth_fake = t
+        .call(
+            "POST",
+            "/api/auth/login/totp",
+            None,
+            Some(json!({"ticket": ticket, "recovery_code": "2222-3333-4444-5555"})),
+        )
+        .await;
+    assert_eq!(oauth_reuse.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(oauth_fake.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(oauth_reuse.text(), oauth_fake.text());
+
+    let oauth_ok = t
+        .call(
+            "POST",
+            "/api/auth/login/totp",
+            None,
+            Some(json!({
+                "ticket": ticket,
+                "recovery_code": octo_codes[1].replace('-', "")
+            })),
+        )
+        .await;
+    assert_eq!(oauth_ok.status, StatusCode::OK, "{}", oauth_ok.text());
+
+    // Legacy OAuth TOTP `code` path still works untouched.
+    let f2 = oauth_round(&t, "github", "good-gh", None).await;
+    let ticket2 = f2[0].1.clone();
+    let oauth_totp = t
+        .call(
+            "POST",
+            "/api/auth/login/totp",
+            None,
+            Some(json!({
+                "ticket": ticket2,
+                "code": totp_at(&octo_secret, drivehub_api::auth::now()).unwrap()
+            })),
+        )
+        .await;
+    assert_eq!(oauth_totp.status, StatusCode::OK, "{}", oauth_totp.text());
+
+    // Consume the remaining 8 codes to verify exhaustion state and audit event.
+    for c in &octo_codes[2..] {
+        let r = t
+            .call(
+                "POST",
+                "/api/auth/login",
+                None,
+                Some(json!({
+                    "login": "octo",
+                    "password": "octo-pass-1",
+                    "recovery_code": c
+                })),
+            )
+            .await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    }
+    let me_empty = t
+        .call("GET", "/api/auth/me", Some(&octo_tok), None)
+        .await
+        .json();
+    assert_eq!(me_empty["totp_recovery_codes_remaining"], 0);
+    assert_eq!(me_empty["totp_recovery_codes_total"], 10);
+
+    // Flush audit log and inspect both DB tables for plaintext/hash leaks.
+    t.st.audit_log.flush().await;
+    let stored_hashes: Vec<String> =
+        sqlx::query_scalar("SELECT code_hash FROM totp_recovery_codes WHERE user_id = ?")
+            .bind(octo_id)
+            .fetch_all(&t.st.db)
+            .await
+            .unwrap();
+    assert_eq!(stored_hashes.len(), 10);
+    let audit_rows: Vec<(String, String)> =
+        sqlx::query_as("SELECT action, detail FROM audit_log WHERE channel = 'auth'")
+            .fetch_all(&t.st.db)
+            .await
+            .unwrap();
+    assert!(
+        audit_rows.iter().any(|(a, _)| a == "totp_recovery_login"),
+        "expected totp_recovery_login in audit_log: {audit_rows:?}"
+    );
+    assert!(
+        audit_rows
+            .iter()
+            .any(|(a, _)| a == "totp_recovery_exhausted"),
+        "expected totp_recovery_exhausted in audit_log: {audit_rows:?}"
+    );
+    for c in &octo_codes {
+        let norm = drivehub_api::auth::normalize_recovery_code(c);
+        for h in &stored_hashes {
+            assert!(!h.contains(c), "plaintext found in totp_recovery_codes");
+            assert!(!h.contains(&norm), "normalized plaintext found in DB");
+        }
+        for (_, detail) in &audit_rows {
+            assert!(!detail.contains(c), "plaintext leaked to audit_log");
+            assert!(
+                !detail.contains(&norm),
+                "normalized code leaked to audit_log"
+            );
+        }
+    }
+    for h in &stored_hashes {
+        for (_, detail) in &audit_rows {
+            assert!(!detail.contains(h), "code_hash leaked to audit_log");
+        }
+    }
+}
+
+#[tokio::test]
+async fn totp_recovery_codes_concurrent_single_use() {
+    // Use a real file-backed SQLite WAL database so multiple pool connections race concurrently.
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("concurrent.db");
+    let url = format!("sqlite://{}?mode=rwc", db_path.display());
+    let db = connect(&url).await.unwrap();
+    let st = AppState::new(db, Some(dir.path())).await.unwrap();
+    let app = router(st.clone(), None);
+
+    let call = |app: axum::Router,
+                method: &'static str,
+                uri: &'static str,
+                tok: Option<String>,
+                body: Option<Value>| async move {
+        let mut b = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header("content-type", "application/json");
+        if let Some(t) = tok {
+            b = b.header(header::AUTHORIZATION, format!("Bearer {t}"));
+        }
+        let res = app
+            .oneshot(
+                b.body(
+                    body.map(|v| Body::from(v.to_string()))
+                        .unwrap_or_else(Body::empty),
+                )
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = res.status();
+        let bytes = res.into_body().collect().await.unwrap().to_bytes();
+        let json: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+        (status, json)
+    };
+
+    let (s, init_j) = call(
+        app.clone(),
+        "POST",
+        "/api/auth/init",
+        None,
+        Some(json!({"username": "race", "email": "race@example.com", "password": "race-pass-123"})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    let tok = init_j["access_token"].as_str().unwrap().to_string();
+
+    let (_, setup_j) = call(
+        app.clone(),
+        "POST",
+        "/api/auth/totp/setup",
+        Some(tok.clone()),
+        None,
+    )
+    .await;
+    let secret = setup_j["secret"].as_str().unwrap().to_string();
+    let code = totp_at(&secret, drivehub_api::auth::now()).unwrap();
+    let (s, en_j) = call(
+        app.clone(),
+        "POST",
+        "/api/auth/totp/enable",
+        Some(tok.clone()),
+        Some(json!({"code": code})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    let target_code = en_j["recovery_codes"][0].as_str().unwrap().to_string();
+
+    // Raise IP/account rate limit only for this concurrency burst? No: 16 concurrent calls
+    // may hit 401 or 429 for losers, but strictly ONE must succeed with 200 and zero 500s!
+    let mut futs = Vec::new();
+    for _ in 0..16 {
+        let app_c = app.clone();
+        let rc = target_code.clone();
+        futs.push(tokio::spawn(async move {
+            call(
+                app_c,
+                "POST",
+                "/api/auth/login",
+                None,
+                Some(json!({
+                    "login": "race",
+                    "password": "race-pass-123",
+                    "recovery_code": rc
+                })),
+            )
+            .await
+            .0
+        }));
+    }
+    let mut ok_count = 0;
+    let mut rejected_count = 0;
+    for f in futs {
+        let status = f.await.unwrap();
+        match status {
+            StatusCode::OK => ok_count += 1,
+            StatusCode::UNAUTHORIZED | StatusCode::TOO_MANY_REQUESTS => rejected_count += 1,
+            other => panic!("unexpected status under concurrent recovery login: {other}"),
+        }
+    }
+    assert_eq!(
+        ok_count, 1,
+        "exactly one concurrent request may consume a recovery code"
+    );
+    assert_eq!(rejected_count, 15);
+
+    let (_, me_j) = call(app.clone(), "GET", "/api/auth/me", Some(tok), None).await;
+    assert_eq!(me_j["totp_recovery_codes_remaining"], 9);
+}
+
+#[tokio::test]
+async fn totp_recovery_codes_rate_limit_no_bypass() {
+    let t = T::new().await;
+    let base = mock_oauth().await;
+    t.st.auth
+        .set_oauth_provider(provider("github", &base, true));
+
+    // Password login: alternating TOTP and recovery code failures cannot bypass 429.
+    let (_, tok) = t.user("lim", "user").await;
+    let (secret, codes) = enable_totp_for(&t, &tok).await;
+    for i in 0..5 {
+        let body = if i % 2 == 0 {
+            json!({"login": "lim", "password": "lim-pass-1", "totp_code": "000000"})
+        } else {
+            json!({"login": "lim", "password": "lim-pass-1", "recovery_code": "2222-3333-4444-5555"})
+        };
+        assert_eq!(
+            t.call("POST", "/api/auth/login", None, Some(body))
+                .await
+                .status,
+            StatusCode::UNAUTHORIZED
+        );
+    }
+    // 6th attempt with a VALID recovery code is blocked (429) and code is NOT consumed.
+    assert_eq!(
+        t.call(
+            "POST",
+            "/api/auth/login",
+            None,
+            Some(json!({"login": "lim", "password": "lim-pass-1", "recovery_code": codes[0]}))
+        )
+        .await
+        .status,
+        StatusCode::TOO_MANY_REQUESTS
+    );
+    // Switching back to a VALID TOTP code is ALSO blocked (429).
+    assert_eq!(
+        t.call(
+            "POST",
+            "/api/auth/login",
+            None,
+            Some(json!({
+                "login": "lim",
+                "password": "lim-pass-1",
+                "totp_code": totp_at(&secret, drivehub_api::auth::now()).unwrap()
+            }))
+        )
+        .await
+        .status,
+        StatusCode::TOO_MANY_REQUESTS
+    );
+    // Valid code was not burned while rate limited.
+    assert_eq!(
+        t.call("GET", "/api/auth/me", Some(&tok), None).await.json()
+            ["totp_recovery_codes_remaining"],
+        10
+    );
+
+    // OAuth login/totp: alternating TOTP and recovery code failures also hits 429.
+    let (_, otok) = t.user("octo", "user").await;
+    let (osecret, ocodes) = enable_totp_for(&t, &otok).await;
+    let f = oauth_round(&t, "github", "good-gh", None).await;
+    let ticket = f[0].1.clone();
+    for i in 0..5 {
+        let body = if i % 2 == 0 {
+            json!({"ticket": ticket, "recovery_code": "2222-3333-4444-5555"})
+        } else {
+            json!({"ticket": ticket, "code": "000000"})
+        };
+        assert_eq!(
+            t.call("POST", "/api/auth/login/totp", None, Some(body))
+                .await
+                .status,
+            StatusCode::UNAUTHORIZED
+        );
+    }
+    assert_eq!(
+        t.call(
+            "POST",
+            "/api/auth/login/totp",
+            None,
+            Some(json!({"ticket": ticket, "recovery_code": ocodes[0]}))
+        )
+        .await
+        .status,
+        StatusCode::TOO_MANY_REQUESTS
+    );
+    assert_eq!(
+        t.call(
+            "POST",
+            "/api/auth/login/totp",
+            None,
+            Some(json!({"ticket": ticket, "code": totp_at(&osecret, drivehub_api::auth::now()).unwrap()}))
+        )
+        .await
+        .status,
+        StatusCode::TOO_MANY_REQUESTS
+    );
+}
+
+#[tokio::test]
+async fn totp_recovery_codes_regenerate_disable_admin_reset_and_delete() {
+    let t = T::new().await;
+    let (uid, tok) = t.user("regen", "user").await;
+
+    // Cannot regenerate before TOTP is enabled.
+    assert_eq!(
+        t.call(
+            "POST",
+            "/api/auth/totp/recovery-codes/regenerate",
+            Some(&tok),
+            Some(json!({"code": "123456"}))
+        )
+        .await
+        .status,
+        StatusCode::BAD_REQUEST
+    );
+
+    let (secret, batch1) = enable_totp_for(&t, &tok).await;
+
+    // Regeneration requires valid confirmation.
+    assert_eq!(
+        t.call(
+            "POST",
+            "/api/auth/totp/recovery-codes/regenerate",
+            Some(&tok),
+            Some(json!({}))
+        )
+        .await
+        .status,
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        t.call(
+            "POST",
+            "/api/auth/totp/recovery-codes/regenerate",
+            Some(&tok),
+            Some(json!({"code": "000000"}))
+        )
+        .await
+        .status,
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        t.call(
+            "POST",
+            "/api/auth/totp/recovery-codes/regenerate",
+            Some(&tok),
+            Some(json!({"recovery_code": "2222-3333-4444-5555"}))
+        )
+        .await
+        .status,
+        StatusCode::BAD_REQUEST
+    );
+
+    // Regenerate with TOTP code invalidates batch1 completely.
+    let r2 = t
+        .call(
+            "POST",
+            "/api/auth/totp/recovery-codes/regenerate",
+            Some(&tok),
+            Some(json!({"code": totp_at(&secret, drivehub_api::auth::now()).unwrap()})),
+        )
+        .await;
+    assert_eq!(r2.status, StatusCode::OK, "{}", r2.text());
+    let batch2: Vec<String> = r2.json()["recovery_codes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(batch2.len(), 10);
+    assert_eq!(
+        t.call(
+            "POST",
+            "/api/auth/login",
+            None,
+            Some(json!({"login": "regen", "password": "regen-pass-1", "recovery_code": batch1[0]}))
+        )
+        .await
+        .status,
+        StatusCode::UNAUTHORIZED
+    );
+
+    // Regenerate with a valid recovery code from batch2 invalidates batch2 completely.
+    let r3 = t
+        .call(
+            "POST",
+            "/api/auth/totp/recovery-codes/regenerate",
+            Some(&tok),
+            Some(json!({"recovery_code": batch2[0]})),
+        )
+        .await;
+    assert_eq!(r3.status, StatusCode::OK, "{}", r3.text());
+    let batch3: Vec<String> = r3.json()["recovery_codes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(batch3.len(), 10);
+    assert_eq!(
+        t.call(
+            "POST",
+            "/api/auth/login",
+            None,
+            Some(json!({"login": "regen", "password": "regen-pass-1", "recovery_code": batch2[1]}))
+        )
+        .await
+        .status,
+        StatusCode::UNAUTHORIZED
+    );
+
+    // Disable TOTP using a valid recovery code clears all recovery codes.
+    let dis = t
+        .call(
+            "POST",
+            "/api/auth/totp/disable",
+            Some(&tok),
+            Some(json!({"recovery_code": batch3[0]})),
+        )
+        .await;
+    assert_eq!(dis.status, StatusCode::OK, "{}", dis.text());
+    let me = t.call("GET", "/api/auth/me", Some(&tok), None).await.json();
+    assert_eq!(me["totp_enabled"], false);
+    assert_eq!(me["totp_recovery_codes_remaining"], 0);
+    let cnt: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM totp_recovery_codes WHERE user_id = ?")
+        .bind(uid)
+        .fetch_one(&t.st.db)
+        .await
+        .unwrap();
+    assert_eq!(cnt, 0);
+
+    // Re-enabling TOTP does not revive old codes from batch3.
+    let (_secret2, batch4) = enable_totp_for(&t, &tok).await;
+    assert_eq!(
+        t.call(
+            "POST",
+            "/api/auth/login",
+            None,
+            Some(json!({"login": "regen", "password": "regen-pass-1", "recovery_code": batch3[1]}))
+        )
+        .await
+        .status,
+        StatusCode::UNAUTHORIZED
+    );
+
+    // Admin reset_totp clears recovery codes; re-enabling does not revive batch4.
+    t.adm(
+        "PATCH",
+        &format!("/api/admin/users/{uid}"),
+        Some(json!({"reset_totp": true})),
+    )
+    .await;
+    let cnt_after_reset: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM totp_recovery_codes WHERE user_id = ?")
+            .bind(uid)
+            .fetch_one(&t.st.db)
+            .await
+            .unwrap();
+    assert_eq!(cnt_after_reset, 0);
+    let (_secret3, _batch5) = enable_totp_for(&t, &tok).await;
+    assert_eq!(
+        t.call(
+            "POST",
+            "/api/auth/login",
+            None,
+            Some(json!({"login": "regen", "password": "regen-pass-1", "recovery_code": batch4[0]}))
+        )
+        .await
+        .status,
+        StatusCode::UNAUTHORIZED
+    );
+
+    // Deleting user removes all their recovery codes.
+    t.adm("DELETE", &format!("/api/admin/users/{uid}"), None)
+        .await;
+    let cnt_after_del: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM totp_recovery_codes WHERE user_id = ?")
+            .bind(uid)
+            .fetch_one(&t.st.db)
+            .await
+            .unwrap();
+    assert_eq!(cnt_after_del, 0);
+
+    // Audit records regeneration.
+    t.st.audit_log.flush().await;
+    let regen_events: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM audit_log WHERE channel = 'auth' AND action = 'totp_recovery_regenerate' AND allowed = 1",
+    )
+    .fetch_one(&t.st.db)
+    .await
+    .unwrap();
+    assert_eq!(regen_events, 2);
+}
+
+#[tokio::test]
+async fn totp_recovery_codes_webdav_rejected_app_password_allowed() {
+    let t = T::new().await;
+    let (_, tok) = t.user("davuser", "user").await;
+    let (_secret, codes) = enable_totp_for(&t, &tok).await;
+    let ap = t
+        .call(
+            "POST",
+            "/api/auth/app-passwords",
+            Some(&tok),
+            Some(json!({"name": "rclone"})),
+        )
+        .await
+        .json();
+    let app_pw = ap["password"].as_str().unwrap().to_string();
+
+    // WebDAV Basic rejects recovery code (and does NOT consume it).
+    let r = t
+        .dav(
+            "PROPFIND",
+            "/dav/local/",
+            ("davuser", &codes[0]),
+            None,
+            &[("depth", "1")],
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::UNAUTHORIZED);
+
+    // Bearer API auth rejects recovery code.
+    let r = t.call("GET", "/api/auth/me", Some(&codes[0]), None).await;
+    assert_eq!(r.status, StatusCode::UNAUTHORIZED);
+
+    // App password still works on WebDAV.
+    let r = t
+        .dav(
+            "PROPFIND",
+            "/dav/local/",
+            ("davuser", &app_pw),
+            None,
+            &[("depth", "1")],
+        )
+        .await;
+    assert_eq!(r.status.as_u16(), 207);
+
+    // Recovery code remains unconsumed.
+    assert_eq!(
+        t.call("GET", "/api/auth/me", Some(&tok), None).await.json()
+            ["totp_recovery_codes_remaining"],
+        10
+    );
+}
+
+#[tokio::test]
+async fn totp_recovery_codes_legacy_db_upgrade() {
+    // Simulate a pre-0015 database: run migrations 0001..=0014 only, insert a TOTP-enabled
+    // user, then open via drivehub_api::connect() to apply 0015_totp_recovery_codes.sql.
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("legacy.db");
+    let url = format!("sqlite://{}?mode=rwc", db_path.display());
+
+    {
+        let opts = sqlx::sqlite::SqliteConnectOptions::from_str(&url).unwrap();
+        let pool = sqlx::SqlitePool::connect_with(opts).await.unwrap();
+        let migrator = sqlx::migrate!("./migrations");
+        let legacy_migrator = sqlx::migrate::Migrator {
+            migrations: std::borrow::Cow::Owned(
+                migrator
+                    .migrations
+                    .iter()
+                    .filter(|m| m.version < 15)
+                    .cloned()
+                    .collect(),
+            ),
+            ignore_missing: migrator.ignore_missing,
+            locking: migrator.locking,
+            no_tx: migrator.no_tx,
+        };
+        legacy_migrator.run(&pool).await.unwrap();
+
+        // Confirm totp_recovery_codes does not exist before 0015.
+        let tbl: Option<String> = sqlx::query_scalar(
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'totp_recovery_codes'",
+        )
+        .fetch_optional(&pool)
+        .await
+        .unwrap();
+        assert!(tbl.is_none());
+
+        // Seed a legacy TOTP-enabled admin user directly into pre-0015 schema.
+        let pw_hash = drivehub_api::auth::hash_password("legacy-pass-1").unwrap();
+        let secret = drivehub_api::auth::totp_new_secret();
+        sqlx::query(
+            "INSERT INTO users (username, email, password_hash, role, email_verified, totp_secret, created_at) VALUES ('legacy', 'legacy@example.com', ?, 'admin', 1, ?, ?)",
+        )
+        .bind(pw_hash)
+        .bind(&secret)
+        .bind(drivehub_api::auth::now())
+        .execute(&pool)
+        .await
+        .unwrap();
+        let uid: i64 = sqlx::query_scalar("SELECT id FROM users WHERE username = 'legacy'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        drivehub_api::auth::set_level_role(&mut pool.acquire().await.unwrap(), uid, "admin")
+            .await
+            .unwrap();
+        pool.close().await;
+
+        // Upgrade via connect() (applies 0015_totp_recovery_codes.sql).
+        let upgraded = connect(&url).await.unwrap();
+        let st = AppState::new(upgraded, Some(dir.path())).await.unwrap();
+        let app = router(st, None);
+
+        // Legacy user still logs in with TOTP code.
+        let login_res = app
+            .clone()
+            .oneshot(
+                Request::post("/api/auth/login")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "login": "legacy",
+                            "password": "legacy-pass-1",
+                            "totp_code": totp_at(&secret, drivehub_api::auth::now()).unwrap()
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(login_res.status(), StatusCode::OK);
+        let tok_json: Value =
+            serde_json::from_slice(&login_res.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        let tok = tok_json["access_token"].as_str().unwrap().to_string();
+
+        // /api/auth/me reports totp_enabled=true and 0/0 recovery codes (legacy state).
+        let me_res = app
+            .clone()
+            .oneshot(
+                Request::get("/api/auth/me")
+                    .header(header::AUTHORIZATION, format!("Bearer {tok}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(me_res.status(), StatusCode::OK);
+        let me_json: Value =
+            serde_json::from_slice(&me_res.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(me_json["totp_enabled"], true);
+        assert_eq!(me_json["totp_recovery_codes_remaining"], 0);
+        assert_eq!(me_json["totp_recovery_codes_total"], 0);
+
+        // Legacy user can generate their first set of recovery codes using TOTP.
+        let gen_res = app
+            .clone()
+            .oneshot(
+                Request::post("/api/auth/totp/recovery-codes/regenerate")
+                    .header("content-type", "application/json")
+                    .header(header::AUTHORIZATION, format!("Bearer {tok}"))
+                    .body(Body::from(
+                        json!({"code": totp_at(&secret, drivehub_api::auth::now()).unwrap()})
+                            .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(gen_res.status(), StatusCode::OK);
+        let gen_json: Value =
+            serde_json::from_slice(&gen_res.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        let codes = gen_json["recovery_codes"].as_array().unwrap();
+        assert_eq!(codes.len(), 10);
+
+        // Newly generated recovery code works for login.
+        let rc_login = app
+            .clone()
+            .oneshot(
+                Request::post("/api/auth/login")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "login": "legacy",
+                            "password": "legacy-pass-1",
+                            "recovery_code": codes[0].as_str().unwrap()
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(rc_login.status(), StatusCode::OK);
+    }
 }

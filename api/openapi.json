@@ -1682,7 +1682,7 @@
         "tags": [
           "auth_api"
         ],
-        "summary": "Password login. Rate limited per account and per IP (429). With TOTP enabled the first\ncall without `totp_code` answers 401 `{\"totp_required\": true}`.",
+        "summary": "Password login. Rate limited per account and per IP (429). With TOTP enabled the first\ncall without `totp_code` or `recovery_code` answers 401 `{\"totp_required\": true}`.",
         "operationId": "login",
         "requestBody": {
           "content": {
@@ -1719,7 +1719,7 @@
         "tags": [
           "auth_api"
         ],
-        "summary": "Second step for OAuth logins on TOTP-enabled accounts.",
+        "summary": "Second step for OAuth logins on TOTP-enabled accounts (accepts TOTP `code` or `recovery_code`).",
         "operationId": "login_totp",
         "requestBody": {
           "content": {
@@ -1741,6 +1741,12 @@
                 }
               }
             }
+          },
+          "401": {
+            "description": "invalid ticket or code"
+          },
+          "429": {
+            "description": "rate limited"
           }
         }
       }
@@ -2089,13 +2095,13 @@
         "tags": [
           "auth_api"
         ],
-        "summary": "Disables TOTP (requires a current code).",
+        "summary": "Disables TOTP and clears all recovery codes (requires a valid TOTP `code` or an unused\n`recovery_code`).",
         "operationId": "totp_disable",
         "requestBody": {
           "content": {
             "application/json": {
               "schema": {
-                "$ref": "#/components/schemas/CodeBody"
+                "$ref": "#/components/schemas/TotpVerifyBody"
               }
             }
           },
@@ -2104,6 +2110,12 @@
         "responses": {
           "200": {
             "description": "disabled"
+          },
+          "400": {
+            "description": "totp not enabled or invalid code"
+          },
+          "429": {
+            "description": "rate limited"
           }
         }
       }
@@ -2113,7 +2125,7 @@
         "tags": [
           "auth_api"
         ],
-        "summary": "Confirms enrolment with a valid code and enables TOTP 2FA.",
+        "summary": "Confirms enrolment with a valid code, enables TOTP 2FA, and returns 10 single-use\nrecovery codes (shown only once).",
         "operationId": "totp_enable",
         "requestBody": {
           "content": {
@@ -2127,7 +2139,51 @@
         },
         "responses": {
           "200": {
-            "description": "enabled"
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RecoveryCodesResp"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/auth/totp/recovery-codes/regenerate": {
+      "post": {
+        "tags": [
+          "auth_api"
+        ],
+        "summary": "Regenerates the 10 single-use recovery codes (requires a valid TOTP `code` or an unused\n`recovery_code`; invalidates all previous recovery codes atomically).",
+        "operationId": "totp_recovery_regenerate",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/TotpVerifyBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RecoveryCodesResp"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "totp not enabled or invalid code"
+          },
+          "429": {
+            "description": "rate limited"
           }
         }
       }
@@ -7069,11 +7125,19 @@
           "password": {
             "type": "string"
           },
+          "recovery_code": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Single-use recovery code (alternative to `totp_code`; case/space/hyphen insensitive)."
+          },
           "totp_code": {
             "type": [
               "string",
               "null"
-            ]
+            ],
+            "description": "6-digit TOTP code (legacy clients keep using this field)."
           }
         }
       },
@@ -8247,6 +8311,25 @@
           }
         }
       },
+      "RecoveryCodesResp": {
+        "type": "object",
+        "description": "Returned once when enabling TOTP or regenerating recovery codes.",
+        "required": [
+          "ok",
+          "recovery_codes"
+        ],
+        "properties": {
+          "ok": {
+            "type": "boolean"
+          },
+          "recovery_codes": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        }
+      },
       "RefreshBody": {
         "type": "object",
         "required": [
@@ -8632,12 +8715,22 @@
       "TicketBody": {
         "type": "object",
         "required": [
-          "ticket",
-          "code"
+          "ticket"
         ],
         "properties": {
           "code": {
-            "type": "string"
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "6-digit TOTP code (legacy clients keep sending this field)."
+          },
+          "recovery_code": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Single-use recovery code (alternative to `code`; case/space/hyphen insensitive)."
           },
           "ticket": {
             "type": "string"
@@ -8680,6 +8773,26 @@
           },
           "token_type": {
             "type": "string"
+          }
+        }
+      },
+      "TotpVerifyBody": {
+        "type": "object",
+        "description": "Second-factor confirmation body accepting either a 6-digit TOTP `code`\nor a single-use `recovery_code` (exactly one must be provided).",
+        "properties": {
+          "code": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "6-digit TOTP code (legacy clients keep sending this field)."
+          },
+          "recovery_code": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Single-use recovery code (case/space/hyphen insensitive)."
           }
         }
       },

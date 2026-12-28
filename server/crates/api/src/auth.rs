@@ -142,6 +142,150 @@ pub fn totp_check(secret_b32: &str, code: &str) -> bool {
         .any(|d| totp_at(secret_b32, t + d).as_deref() == Some(code))
 }
 
+// ---------------------------------------------------------------- TOTP recovery codes
+
+/// Unambiguous 32-character alphabet (omits 0, 1, I, O) — 5 bits per character.
+pub const RECOVERY_CODE_ALPHABET: &[u8; 32] = b"23456789ABCDEFGHJKLMNPQRSTUVWXYZ";
+pub const RECOVERY_CODE_COUNT: usize = 10;
+pub const RECOVERY_CODE_LEN: usize = 16;
+
+/// Generates one CSPRNG recovery code with 80 bits of entropy formatted as
+/// `XXXX-XXXX-XXXX-XXXX` using [`RECOVERY_CODE_ALPHABET`].
+pub fn generate_recovery_code() -> String {
+    let mut raw = [0u8; 10]; // 80 bits from OS CSPRNG
+    OsRng.fill_bytes(&mut raw);
+    let mut chars = [0u8; RECOVERY_CODE_LEN];
+    // Pack 80 bits bijectively into 16 5-bit indices (2 × 40-bit blocks → 2 × 8 chars).
+    for block in 0..2 {
+        let mut acc: u64 = 0;
+        for i in 0..5 {
+            acc = (acc << 8) | (raw[block * 5 + i] as u64);
+        }
+        for j in 0..8 {
+            let shift = (7 - j) * 5;
+            let idx = ((acc >> shift) & 0x1f) as usize;
+            chars[block * 8 + j] = RECOVERY_CODE_ALPHABET[idx];
+        }
+    }
+    format!(
+        "{}-{}-{}-{}",
+        std::str::from_utf8(&chars[0..4]).unwrap(),
+        std::str::from_utf8(&chars[4..8]).unwrap(),
+        std::str::from_utf8(&chars[8..12]).unwrap(),
+        std::str::from_utf8(&chars[12..16]).unwrap(),
+    )
+}
+
+/// Generates [`RECOVERY_CODE_COUNT`] unique recovery codes.
+pub fn generate_recovery_codes() -> Vec<String> {
+    let mut seen = std::collections::HashSet::with_capacity(RECOVERY_CODE_COUNT);
+    let mut out = Vec::with_capacity(RECOVERY_CODE_COUNT);
+    while out.len() < RECOVERY_CODE_COUNT {
+        let c = generate_recovery_code();
+        if seen.insert(c.clone()) {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// Normalizes a user-supplied recovery code by stripping whitespace and hyphens
+/// and folding ASCII letters to uppercase.
+pub fn normalize_recovery_code(input: &str) -> String {
+    input
+        .chars()
+        .filter(|c| !c.is_whitespace() && *c != '-')
+        .map(|c| c.to_ascii_uppercase())
+        .collect()
+}
+
+/// Domain-separated, per-user SHA-256 hash of a normalized recovery code.
+/// Deterministic so SQLite can consume codes in a single atomic `UPDATE`.
+pub fn hash_recovery_code(user_id: i64, normalized: &str) -> String {
+    let mut h = Sha256::new();
+    h.update(b"drivehub:totp_recovery_code:v1:");
+    h.update(user_id.to_string().as_bytes());
+    h.update(b":");
+    h.update(normalized.as_bytes());
+    HEXLOWER.encode(&h.finalize())
+}
+
+/// Replaces all recovery codes for `user_id` inside the caller's transaction,
+/// returning the freshly generated plaintext codes (shown once).
+pub async fn replace_recovery_codes(
+    conn: &mut sqlx::SqliteConnection,
+    user_id: i64,
+) -> ApiResult<Vec<String>> {
+    let codes = generate_recovery_codes();
+    let ts = now();
+    sqlx::query("DELETE FROM totp_recovery_codes WHERE user_id = ?")
+        .bind(user_id)
+        .execute(&mut *conn)
+        .await?;
+    for code in &codes {
+        let norm = normalize_recovery_code(code);
+        let hash = hash_recovery_code(user_id, &norm);
+        sqlx::query(
+            "INSERT INTO totp_recovery_codes (user_id, code_hash, created_at, used_at) VALUES (?, ?, ?, NULL)",
+        )
+        .bind(user_id)
+        .bind(hash)
+        .bind(ts)
+        .execute(&mut *conn)
+        .await?;
+    }
+    Ok(codes)
+}
+
+/// Atomically consumes a single-use recovery code for `user_id`.
+/// Returns `Ok(true)` iff an unused matching code was marked used by this call.
+pub async fn consume_recovery_code<'e, E: sqlx::SqliteExecutor<'e>>(
+    db: E,
+    user_id: i64,
+    input: &str,
+) -> ApiResult<bool> {
+    let norm = normalize_recovery_code(input);
+    if norm.len() != RECOVERY_CODE_LEN {
+        return Ok(false);
+    }
+    let hash = hash_recovery_code(user_id, &norm);
+    let r = sqlx::query(
+        "UPDATE totp_recovery_codes SET used_at = ? WHERE user_id = ? AND code_hash = ? AND used_at IS NULL",
+    )
+    .bind(now())
+    .bind(user_id)
+    .bind(hash)
+    .execute(db)
+    .await?;
+    Ok(r.rows_affected() == 1)
+}
+
+/// Returns `(remaining_unused, total)` recovery code counts for `user_id`.
+pub async fn recovery_code_counts<'e, E: sqlx::SqliteExecutor<'e>>(
+    db: E,
+    user_id: i64,
+) -> ApiResult<(i64, i64)> {
+    let (rem, total): (i64, i64) = sqlx::query_as(
+        "SELECT COALESCE(SUM(CASE WHEN used_at IS NULL THEN 1 ELSE 0 END), 0), COUNT(*) FROM totp_recovery_codes WHERE user_id = ?",
+    )
+    .bind(user_id)
+    .fetch_one(db)
+    .await?;
+    Ok((rem, total))
+}
+
+/// Removes every recovery code belonging to `user_id`.
+pub async fn clear_recovery_codes<'e, E: sqlx::SqliteExecutor<'e>>(
+    db: E,
+    user_id: i64,
+) -> ApiResult<()> {
+    sqlx::query("DELETE FROM totp_recovery_codes WHERE user_id = ?")
+        .bind(user_id)
+        .execute(db)
+        .await?;
+    Ok(())
+}
+
 // ---------------------------------------------------------------- rate limiting
 
 pub struct RateLimiter {
@@ -174,20 +318,37 @@ impl RateLimiter {
         v.len()
     }
     pub fn blocked(&self, account: &str, ip: &str) -> bool {
-        self.count(&format!("a:{}", account.to_lowercase())) >= self.max_account
+        self.blocked_any(&[account], ip)
+    }
+    pub fn blocked_any(&self, accounts: &[&str], ip: &str) -> bool {
+        accounts
+            .iter()
+            .any(|a| self.count(&format!("a:{}", a.to_lowercase())) >= self.max_account)
             || self.count(&format!("i:{ip}")) >= self.max_ip
     }
     pub fn fail(&self, account: &str, ip: &str) {
+        self.fail_keys(&[account], ip);
+    }
+    pub fn fail_keys(&self, accounts: &[&str], ip: &str) {
         let mut m = self.hits.lock().unwrap();
-        for k in [format!("a:{}", account.to_lowercase()), format!("i:{ip}")] {
-            m.entry(k).or_default().push(Instant::now());
+        let now_inst = Instant::now();
+        let mut seen = std::collections::HashSet::new();
+        for a in accounts {
+            let k = format!("a:{}", a.to_lowercase());
+            if seen.insert(k.clone()) {
+                m.entry(k).or_default().push(now_inst);
+            }
         }
+        m.entry(format!("i:{ip}")).or_default().push(now_inst);
     }
     pub fn success(&self, account: &str) {
-        self.hits
-            .lock()
-            .unwrap()
-            .remove(&format!("a:{}", account.to_lowercase()));
+        self.success_keys(&[account]);
+    }
+    pub fn success_keys(&self, accounts: &[&str]) {
+        let mut m = self.hits.lock().unwrap();
+        for a in accounts {
+            m.remove(&format!("a:{}", a.to_lowercase()));
+        }
     }
 }
 
@@ -1209,6 +1370,45 @@ mod tests {
         let secret = BASE32_NOPAD.encode(b"12345678901234567890");
         assert_eq!(totp_at(&secret, 59).unwrap(), "287082");
         assert_eq!(totp_at(&secret, 1111111109).unwrap(), "081804");
+    }
+
+    #[test]
+    fn recovery_code_format_alphabet_normalization_and_hashing() {
+        let codes = generate_recovery_codes();
+        assert_eq!(codes.len(), RECOVERY_CODE_COUNT);
+        let uniq: std::collections::HashSet<&String> = codes.iter().collect();
+        assert_eq!(uniq.len(), RECOVERY_CODE_COUNT);
+        for c in &codes {
+            let parts: Vec<&str> = c.split('-').collect();
+            assert_eq!(parts.len(), 4, "expected XXXX-XXXX-XXXX-XXXX, got {c}");
+            for p in parts {
+                assert_eq!(p.len(), 4);
+                for b in p.bytes() {
+                    assert!(
+                        RECOVERY_CODE_ALPHABET.contains(&b),
+                        "unexpected char {} in {c}",
+                        b as char
+                    );
+                    assert!(
+                        !matches!(b, b'0' | b'1' | b'I' | b'O'),
+                        "ambiguous char {} in {c}",
+                        b as char
+                    );
+                }
+            }
+            let norm = normalize_recovery_code(c);
+            assert_eq!(norm.len(), RECOVERY_CODE_LEN);
+            assert_eq!(
+                normalize_recovery_code(&format!("  {}  ", c.to_lowercase().replace('-', " "))),
+                norm
+            );
+            assert_eq!(normalize_recovery_code(&norm.to_lowercase()), norm);
+            let h1 = hash_recovery_code(1, &norm);
+            let h2 = hash_recovery_code(2, &norm);
+            assert_eq!(h1.len(), 64);
+            assert_ne!(h1, h2, "recovery code hash must be salted per user_id");
+            assert!(!h1.contains(&norm));
+        }
     }
 
     #[test]
