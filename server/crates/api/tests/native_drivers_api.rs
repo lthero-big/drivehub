@@ -139,20 +139,70 @@ async fn spawn_upstream_mock() -> (Arc<Mutex<UpstreamMock>>, String) {
                 |State(s): State<Arc<Mutex<UpstreamMock>>>,
                  Form(f): Form<HashMap<String, String>>| async move {
                     let mut m = s.lock().unwrap();
+                    let cid = f.get("client_id").map(String::as_str).unwrap_or("");
+                    let csec = f.get("client_secret").map(String::as_str).unwrap_or("");
                     if f.get("grant_type").map(String::as_str) == Some("authorization_code") {
-                        assert_eq!(f.get("code").map(String::as_str), Some("ms-auth-code-ok"));
-                        return Json(json!({
-                            "access_token": "od_at_0",
-                            "refresh_token": "od_secret_rt_initial",
-                            "expires_in": 3600
-                        }));
+                        match f.get("code").map(String::as_str) {
+                            Some("ms-auth-code-ok") => {
+                                return (
+                                    StatusCode::OK,
+                                    Json(json!({
+                                        "access_token": "od_at_0",
+                                        "refresh_token": "od_secret_rt_initial",
+                                        "expires_in": 3600
+                                    })),
+                                );
+                            }
+                            Some("ms-auth-code-v2") => {
+                                if cid != "azure-app-id-2" || csec != "azure-new-secret-v2" {
+                                    return (
+                                        StatusCode::BAD_REQUEST,
+                                        Json(json!({"error": "invalid_client", "error_description": "wrong v2 client credentials"})),
+                                    );
+                                }
+                                return (
+                                    StatusCode::OK,
+                                    Json(json!({
+                                        "access_token": "od_at_v2_0",
+                                        "refresh_token": "od_secret_rt_v2_initial",
+                                        "expires_in": 3600
+                                    })),
+                                );
+                            }
+                            _ => {
+                                return (
+                                    StatusCode::BAD_REQUEST,
+                                    Json(json!({"error": "invalid_grant"})),
+                                );
+                            }
+                        }
+                    }
+                    let rt = f.get("refresh_token").map(String::as_str).unwrap_or("");
+                    if rt.starts_with("od_secret_rt_v2")
+                        && (cid != "azure-app-id-2" || csec != "azure-new-secret-v2")
+                    {
+                        return (
+                            StatusCode::BAD_REQUEST,
+                            Json(json!({
+                                "error": "invalid_client",
+                                "error_description": "v2 refresh_token requires new client_secret"
+                            })),
+                        );
                     }
                     m.onedrive_refreshes += 1;
-                    Json(json!({
-                        "access_token": format!("od_at_{}", m.onedrive_refreshes),
-                        "refresh_token": format!("od_secret_rt_rot_{}", m.onedrive_refreshes),
-                        "expires_in": 3600
-                    }))
+                    let prefix = if rt.starts_with("od_secret_rt_v2") {
+                        "od_secret_rt_v2_rot"
+                    } else {
+                        "od_secret_rt_rot"
+                    };
+                    (
+                        StatusCode::OK,
+                        Json(json!({
+                            "access_token": format!("od_at_{}", m.onedrive_refreshes),
+                            "refresh_token": format!("{prefix}_{}", m.onedrive_refreshes),
+                            "expires_in": 3600
+                        })),
+                    )
                 },
             ),
         )
@@ -202,7 +252,7 @@ async fn p115_qr_flow_encrypts_cookie_and_never_leaks_secret() {
         onedrive_auth: base.clone(),
         onedrive_graph: format!("{base}/v1.0"),
     });
-    let app = router(state, None);
+    let app = router(state.clone(), None);
 
     // 1. Start QR session
     let (s, _, start) = req(
@@ -319,7 +369,7 @@ async fn onedrive_oauth_flow_and_pikpak_captcha_guidance() {
         onedrive_auth: base.clone(),
         onedrive_graph: format!("{base}/v1.0"),
     });
-    let app = router(state, None);
+    let app = router(state.clone(), None);
 
     // 1. OAuth config returns exact callback URL
     let (s, _, cfg) = req(&app, "GET", "/api/mounts/onedrive/oauth/config", None).await;
@@ -442,7 +492,110 @@ async fn onedrive_oauth_flow_and_pikpak_captcha_guidance() {
         "rotated refresh_token must also be stored encrypted"
     );
 
-    // 7. PikPak captcha verification guidance surfaced cleanly in /api/mounts/test without leaking password.
+    // 7. Regression: editing an existing OneDrive mount with a rotated client_id & client_secret
+    // via OAuth must let oauth_token override the previously saved client_secret (even when the
+    // follow-up test/save requests omit plaintext client_secret after stripping sessionStorage).
+    let (s, _, started_v2) = req(
+        &app,
+        "POST",
+        "/api/mounts/onedrive/oauth/start",
+        Some(json!({
+            "mount_name": "my_od",
+            "client_id": "azure-app-id-2",
+            "client_secret": "azure-new-secret-v2",
+            "tenant": "common"
+        })),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{started_v2}");
+    let state_v2 = started_v2["state"].as_str().unwrap();
+
+    let cb_v2 = format!("/api/mounts/onedrive/callback?code=ms-auth-code-v2&state={state_v2}");
+    let (s, hdrs_v2, _) = req(&app, "GET", &cb_v2, None).await;
+    assert_eq!(s, StatusCode::FOUND);
+    let loc_v2 = hdrs_v2.get(header::LOCATION).unwrap().to_str().unwrap();
+    assert!(
+        !loc_v2.contains("azure-new-secret-v2") && !loc_v2.contains("od_secret_rt_v2_initial"),
+        "redirect URL must never leak rotated secrets: {loc_v2}"
+    );
+    let tok_v2 = loc_v2
+        .split("token=")
+        .nth(1)
+        .unwrap()
+        .split('&')
+        .next()
+        .unwrap()
+        .to_string();
+
+    // Test existing mount with omitted client_secret -> must use new client_secret from oauth_token
+    // (mock rejects old secret with invalid_client).
+    let (s, _, test_v2) = req(
+        &app,
+        "POST",
+        "/api/mounts/test",
+        Some(json!({
+            "name": "my_od",
+            "kind": "onedrive",
+            "options": {
+                "oauth_token": tok_v2,
+                "client_id": "azure-app-id-2",
+                "auth_endpoint": base,
+                "graph_endpoint": format!("{base}/v1.0")
+            }
+        })),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(
+        test_v2["ok"], true,
+        "test_mount must prefer new client_secret from oauth_token over old DB secret: {test_v2}"
+    );
+
+    // Save existing mount with omitted client_secret -> must persist new encrypted client_secret.
+    let (s, _, save_v2) = req(
+        &app,
+        "POST",
+        "/api/mounts",
+        Some(json!({
+            "name": "my_od",
+            "kind": "onedrive",
+            "options": {
+                "oauth_token": tok_v2,
+                "client_id": "azure-app-id-2",
+                "auth_endpoint": base,
+                "graph_endpoint": format!("{base}/v1.0")
+            }
+        })),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{save_v2}");
+
+    let raw_db_v2: String = sqlx::query_scalar("SELECT options FROM mounts WHERE name = 'my_od'")
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    assert!(!raw_db_v2.contains("azure-new-secret-v2"));
+    assert!(!raw_db_v2.contains("azure-super-secret-xyz"));
+    assert!(!raw_db_v2.contains("od_secret_rt_v2_initial"));
+    let db_map_v2: HashMap<String, String> = serde_json::from_str(&raw_db_v2).unwrap();
+    assert!(is_encrypted(&db_map_v2["client_secret"]));
+    assert!(is_encrypted(&db_map_v2["refresh_token"]));
+
+    let saved_mount = state.vfs.get("my_od").expect("saved my_od mount");
+    assert_eq!(saved_mount.cfg.options["client_id"], "azure-app-id-2");
+    assert_eq!(
+        saved_mount.cfg.options["client_secret"],
+        "azure-new-secret-v2"
+    );
+
+    let (s, _, chk_v2) = req(&app, "POST", "/api/mounts/my_od/check", None).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(
+        chk_v2["health_status"], "ok",
+        "health check must succeed with newly rotated client_secret: {chk_v2}"
+    );
+
+    // 8. PikPak captcha verification guidance surfaced cleanly in /api/mounts/test without leaking password.
     let (s, _, pp_test) = req(
         &app,
         "POST",

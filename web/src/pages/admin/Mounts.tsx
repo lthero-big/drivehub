@@ -419,6 +419,8 @@ export function MountsPage() {
   const [qrLoading, setQrLoading] = useState(false);
   const [qrError, setQrError] = useState<string | null>(null);
   const qrPollTimerRef = useRef<number | null>(null);
+  const qrPollGenRef = useRef(0);
+  const qrAbortRef = useRef<AbortController | null>(null);
 
   // OneDrive OAuth2 state
   const [odCfg, setOdCfg] = useState<OneDriveOAuthConfigResp | null>(null);
@@ -430,9 +432,14 @@ export function MountsPage() {
   const captchaInputRef = useRef<HTMLInputElement | null>(null);
 
   const clearQrPolling = useCallback(() => {
+    qrPollGenRef.current += 1;
     if (qrPollTimerRef.current != null) {
       window.clearTimeout(qrPollTimerRef.current);
       qrPollTimerRef.current = null;
+    }
+    if (qrAbortRef.current) {
+      qrAbortRef.current.abort();
+      qrAbortRef.current = null;
     }
   }, []);
 
@@ -489,9 +496,20 @@ export function MountsPage() {
     try {
       const raw = sessionStorage.getItem(ONEDRIVE_DRAFT_KEY);
       if (raw) savedDraft = JSON.parse(raw);
-      sessionStorage.removeItem(ONEDRIVE_DRAFT_KEY);
     } catch {
       savedDraft = null;
+    }
+
+    // When returning without a local draft for an existing mount, wait until `/api/mounts`
+    // has loaded before consuming the callback URL so edit mode & existing fields are preserved.
+    if (!savedDraft && mountName && mounts === null) {
+      return;
+    }
+
+    try {
+      sessionStorage.removeItem(ONEDRIVE_DRAFT_KEY);
+    } catch {
+      // Ignore storage access errors
     }
 
     const baseDraft: MountConfig & { ui: Kind } =
@@ -554,26 +572,35 @@ export function MountsPage() {
     async (appOverride?: string) => {
       const targetApp = appOverride ?? qrApp;
       clearQrPolling();
+      const gen = qrPollGenRef.current;
+      const startController = new AbortController();
+      qrAbortRef.current = startController;
       setQrLoading(true);
       setQrError(null);
       setQrStatus(null);
       setQrDataUrl(null);
       try {
         const sess = await ok(
-          client.POST("/api/mounts/p115/qr/start", { body: { app: targetApp } }),
+          client.POST("/api/mounts/p115/qr/start", {
+            body: { app: targetApp },
+            signal: startController.signal,
+          }),
         );
+        if (qrPollGenRef.current !== gen) return;
         setQrSession(sess);
         const img = await QRCode.toDataURL(sess.qr_content, {
           width: 192,
           margin: 1,
           errorCorrectionLevel: "M",
         });
+        if (qrPollGenRef.current !== gen) return;
         setQrDataUrl(img);
         setQrStatus({ status: "waiting", message: "等待 115 App 扫码" });
 
-        let active = true;
         const pollLoop = async () => {
-          if (!active) return;
+          if (qrPollGenRef.current !== gen) return;
+          const pollController = new AbortController();
+          qrAbortRef.current = pollController;
           try {
             const res = await ok(
               client.GET("/api/mounts/p115/qr/poll", {
@@ -585,9 +612,10 @@ export function MountsPage() {
                     app: sess.app,
                   },
                 },
+                signal: pollController.signal,
               }),
             );
-            if (!active) return;
+            if (qrPollGenRef.current !== gen) return;
             setQrStatus(res);
             if (res.status === "confirmed" && res.credential_token) {
               clearQrPolling();
@@ -608,19 +636,19 @@ export function MountsPage() {
             }
             qrPollTimerRef.current = window.setTimeout(pollLoop, 2000);
           } catch (e) {
-            if (!active) return;
+            if (qrPollGenRef.current !== gen) return;
             setQrError(errMsg(e));
             clearQrPolling();
           }
         };
         qrPollTimerRef.current = window.setTimeout(pollLoop, 1500);
-        return () => {
-          active = false;
-        };
       } catch (e) {
+        if (qrPollGenRef.current !== gen) return;
         setQrError(errMsg(e));
       } finally {
-        setQrLoading(false);
+        if (qrPollGenRef.current === gen) {
+          setQrLoading(false);
+        }
       }
     },
     [clearQrPolling, qrApp],
@@ -763,8 +791,17 @@ export function MountsPage() {
     setOdAuthError(null);
     try {
       const curOpts = (edit.options ?? {}) as Record<string, string>;
+      // Strip sensitive secrets before persisting the draft in sessionStorage;
+      // the server stores per-mount OAuth overrides behind the one-time oauth_token.
+      const {
+        client_secret: _clientSecret,
+        refresh_token: _refreshToken,
+        oauth_token: _oauthToken,
+        ...safeOpts
+      } = curOpts;
+      const safeEdit = { ...edit, options: safeOpts };
       try {
-        sessionStorage.setItem(ONEDRIVE_DRAFT_KEY, JSON.stringify({ isNew, edit }));
+        sessionStorage.setItem(ONEDRIVE_DRAFT_KEY, JSON.stringify({ isNew, edit: safeEdit }));
       } catch {
         // Ignore storage quota errors
       }

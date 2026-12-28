@@ -906,9 +906,8 @@ pub async fn test_mount(
             .filter(|(_, v)| !v.trim().is_empty())
             .collect()
     };
-    if let Some(old) = &existing {
-        merge_saved_secrets(&old.cfg, &kind, &mut options);
-    }
+    // Resolve one-time QR / OAuth tokens FIRST so newly authorized credentials (including
+    // updated client_id/client_secret overrides) take precedence over saved mount secrets.
     if let Err(ApiError(_, msg)) =
         resolve_ephemeral_mount_tokens(&st, &p, &kind, &mut options, false)
     {
@@ -920,6 +919,9 @@ pub async fn test_mount(
             verification_url: None,
             space: None,
         }));
+    }
+    if let Some(old) = &existing {
+        merge_saved_secrets(&old.cfg, &kind, &mut options);
     }
     normalize_p115_options_map(&kind, &mut options);
     raw_secrets.extend(collect_secret_values(&options));
@@ -1064,11 +1066,13 @@ pub async fn add_mount(
     Json(mut cfg): Json<MountConfig>,
 ) -> ApiResult<Json<OkResp>> {
     st.require_cap(&p, drivehub_core::acl::ADMIN_MOUNTS)?;
+    // Resolve one-time QR / OAuth tokens BEFORE merging saved secrets so newly authorized
+    // credentials override previous values while untouched historical secrets are preserved.
+    resolve_ephemeral_mount_tokens(&st, &p, &cfg.kind, &mut cfg.options, true)?;
     // Editing from the UI echoes masked credentials back as "***" or leaves secret inputs blank: keep the stored value.
     if let Some(old) = st.vfs.get(&cfg.name) {
         merge_saved_secrets(&old.cfg, &cfg.kind, &mut cfg.options);
     }
-    resolve_ephemeral_mount_tokens(&st, &p, &cfg.kind, &mut cfg.options, true)?;
     normalize_p115_options_map(&cfg.kind, &mut cfg.options);
     let name = cfg.name.clone();
     let enabled = cfg.enabled;
