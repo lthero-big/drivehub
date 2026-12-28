@@ -199,9 +199,13 @@ pub async fn reindex(
     let t0 = std::time::Instant::now();
     let names: Vec<String> = match q.mount {
         Some(m) => {
-            st.vfs
+            let mount = st
+                .vfs
                 .get(&m)
                 .ok_or_else(|| ApiError::not_found("no such mount"))?;
+            if !mount.cfg.enabled {
+                return Err(ApiError::bad("mount is disabled"));
+            }
             vec![m]
         }
         None => st
@@ -265,6 +269,32 @@ pub async fn upsert_rows(db: &sqlx::SqlitePool, docs: &[FileDoc]) -> sqlx::Resul
     tx.commit().await
 }
 
+/// Rate-limited breadth-first recursive listing using `driver.list()` paced to at most
+/// `rate_limit` directory requests per second.
+async fn list_recursive_rate_limited(
+    driver: &dyn drivehub_storage::StorageDriver,
+    rate_limit: u32,
+) -> ApiResult<Vec<drivehub_storage::Entry>> {
+    let min_gap = std::time::Duration::from_secs_f64(1.0 / rate_limit.max(1) as f64);
+    let mut queue = std::collections::VecDeque::from([String::new()]);
+    let mut out = Vec::new();
+    let mut first = true;
+    while let Some(dir) = queue.pop_front() {
+        if !first {
+            tokio::time::sleep(min_gap).await;
+        }
+        first = false;
+        let entries = driver.list(&dir).await?;
+        for e in entries {
+            if e.is_dir {
+                queue.push_back(e.path.clone());
+            }
+            out.push(e);
+        }
+    }
+    Ok(out)
+}
+
 /// Full rescan of one mount: SQLite `files` rows + tantivy docs are replaced.
 pub async fn index_mount(st: &AppState, name: &str) -> ApiResult<usize> {
     let _g = st.index_lock.lock().await;
@@ -272,7 +302,12 @@ pub async fn index_mount(st: &AppState, name: &str) -> ApiResult<usize> {
         .vfs
         .get(name)
         .ok_or_else(|| ApiError::not_found("no such mount"))?;
-    let entries = m.driver.list_recursive("").await?;
+    let rps = m.cfg.rate_limit();
+    let entries = if rps > 0 {
+        list_recursive_rate_limited(m.driver.as_ref(), rps).await?
+    } else {
+        m.driver.list_recursive("").await?
+    };
     let docs: Vec<FileDoc> = entries.iter().map(|e| to_doc(name, e)).collect();
     sqlx::query("DELETE FROM files WHERE mount = ?")
         .bind(name)

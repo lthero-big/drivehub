@@ -9,6 +9,10 @@ export type ListResp = Schemas["ListResp"];
 export type SearchHit = Schemas["SearchHitDto"];
 export type TaskInfo = Schemas["TaskInfo"];
 export type MountConfig = Schemas["MountConfig"];
+export type MountSpace = Schemas["MountSpace"];
+export type MountHealthItem = Schemas["MountHealthItem"];
+export type MountTestReq = Schemas["MountTestReq"];
+export type MountTestResp = Schemas["MountTestResp"];
 export type VersionInfo = Schemas["VersionInfo"];
 export type UploadSession = Schemas["UploadSession"];
 

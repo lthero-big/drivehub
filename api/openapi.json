@@ -4101,7 +4101,7 @@
         "tags": [
           "fs_api"
         ],
-        "summary": "Creates or updates a mount point, then indexes it in the background.",
+        "summary": "Creates or updates a mount point, then indexes it in the background when `enabled && auto_index`.",
         "operationId": "add_mount",
         "requestBody": {
           "content": {
@@ -4125,6 +4125,91 @@
             }
           },
           "400": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/mounts/health": {
+      "get": {
+        "tags": [
+          "fs_api"
+        ],
+        "summary": "Returns the latest cached health status and space quota for all mounts.",
+        "operationId": "mounts_health",
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/MountHealthItem"
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/mounts/test": {
+      "post": {
+        "tags": [
+          "fs_api"
+        ],
+        "summary": "Tests connectivity and optional storage capacity for a draft or saved mount configuration.\nNever persists the mount, never creates missing local directories, and never echoes secrets.",
+        "operationId": "test_mount",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/MountTestReq"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MountTestResp"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "403": {
             "description": "",
             "content": {
               "application/json": {
@@ -4161,6 +4246,57 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/OkResp"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/mounts/{name}/check": {
+      "post": {
+        "tags": [
+          "fs_api"
+        ],
+        "summary": "Triggers an immediate connectivity and space probe for a single mount point.",
+        "operationId": "check_mount",
+        "parameters": [
+          {
+            "name": "name",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MountHealthItem"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
                 }
               }
             }
@@ -6988,16 +7124,63 @@
           "kind"
         ],
         "properties": {
+          "auto_index": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "Automatically run recursive background indexing on save/changes (default: true for `fs`, false for remote drives)."
+          },
           "enabled": {
             "type": "boolean",
             "description": "When false the mount keeps its config but is omitted from listings and cannot be accessed."
           },
+          "health_checked_at": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Read-only runtime field: Unix timestamp (seconds) of the last health check."
+          },
+          "health_error": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Read-only runtime field: redacted diagnostic error from the last health check."
+          },
+          "health_latency_ms": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Read-only runtime field: round-trip latency in milliseconds from the last health check.",
+            "minimum": 0
+          },
+          "health_status": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Read-only runtime field: last health status (`ok` | `error` | `unknown`)."
+          },
           "hidden": {
             "type": "boolean"
           },
+          "index_rate_limit": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Optional max directory-list requests per second during recursive indexing (0 or omitted = unlimited).",
+            "minimum": 0
+          },
           "kind": {
             "type": "string",
-            "description": "Driver kind: fs | s3 | webdav (rclone / OpenList bridge via webdav)."
+            "description": "Driver kind: fs | s3 | webdav | p115 | pikpak."
           },
           "name": {
             "type": "string",
@@ -7020,9 +7203,168 @@
             "type": "integer",
             "format": "int64"
           },
+          "space": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/MountSpace",
+                "description": "Read-only runtime field: storage capacity / quota when supported by the driver."
+              }
+            ]
+          },
           "transfer_mode": {
             "type": "string",
             "description": "direct | proxy | auto"
+          }
+        }
+      },
+      "MountHealthItem": {
+        "type": "object",
+        "description": "Mount health summary returned by `GET /api/mounts/health` and `POST /api/mounts/{name}/check`.",
+        "required": [
+          "name",
+          "kind",
+          "enabled",
+          "health_status"
+        ],
+        "properties": {
+          "enabled": {
+            "type": "boolean"
+          },
+          "health_checked_at": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
+          },
+          "health_error": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "health_status": {
+            "type": "string",
+            "description": "ok | error | unknown"
+          },
+          "kind": {
+            "type": "string"
+          },
+          "latency_ms": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "minimum": 0
+          },
+          "name": {
+            "type": "string"
+          },
+          "space": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/MountSpace"
+              }
+            ]
+          }
+        }
+      },
+      "MountSpace": {
+        "type": "object",
+        "description": "Storage capacity / quota in bytes.",
+        "properties": {
+          "free": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "minimum": 0
+          },
+          "total": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "minimum": 0
+          },
+          "used": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "minimum": 0
+          }
+        }
+      },
+      "MountTestReq": {
+        "type": "object",
+        "properties": {
+          "kind": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Driver kind (`fs` | `s3` | `webdav` | `p115` | `pikpak`). Optional when `name` refers to a saved mount."
+          },
+          "name": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Optional saved mount name; when matched, `\"***\"` or omitted secrets reuse stored credentials."
+          },
+          "options": {
+            "type": "object",
+            "description": "Driver options to test (merged with saved secrets when `name` matches an existing mount).",
+            "additionalProperties": {
+              "type": "string"
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          }
+        }
+      },
+      "MountTestResp": {
+        "type": "object",
+        "required": [
+          "ok",
+          "latency_ms"
+        ],
+        "properties": {
+          "error": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "latency_ms": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "ok": {
+            "type": "boolean"
+          },
+          "space": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/MountSpace"
+              }
+            ]
           }
         }
       },

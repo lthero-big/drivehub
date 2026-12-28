@@ -3,7 +3,7 @@
 use crate::auth::{Principal, CH_API};
 use crate::error::{ApiError, ApiResult, ErrorBody};
 use crate::tasks::TaskInfo;
-use crate::vfs::{MountConfig, Resolved};
+use crate::vfs::{collect_secret_values, MountConfig, MountHealthItem, MountSpace, Resolved};
 use crate::AppState;
 use axum::{
     body::Body,
@@ -13,10 +13,12 @@ use axum::{
     Extension, Json,
 };
 use drivehub_core::acl::{COPY, CREATE, DELETE, DOWNLOAD, EDIT, MOVE, READ, RENAME, UPLOAD};
-use drivehub_storage::{ByteRange, Entry, TransferMode};
+use drivehub_core::crypto::{is_secret_option_key, redact_secrets};
+use drivehub_storage::{build_driver, ByteRange, Entry, TransferMode};
 use futures::TryStreamExt;
 use serde::{Deserialize, Serialize};
-use std::time::Duration;
+use std::collections::HashMap;
+use std::time::{Duration, Instant};
 use utoipa::{IntoParams, ToSchema};
 
 #[derive(Debug, Serialize, ToSchema)]
@@ -666,24 +668,50 @@ pub async fn delete(
     }))
 }
 
-fn secret_opt_key(k: &str) -> bool {
-    let l = k.to_ascii_lowercase();
-    ["secret", "password", "token", "cookie"]
-        .iter()
-        .any(|s| l.contains(s))
-        || matches!(l.as_str(), "uid" | "cid" | "seid" | "kid")
-}
-
 /// Accept split 115 fields, persist only the composed cookie, and drop the
 /// split keys so they are not stored in cleartext next to the cookie.
-fn normalize_p115_options(cfg: &mut MountConfig) {
-    if cfg.kind != "p115" && cfg.kind != "115" {
+fn normalize_p115_options_map(kind: &str, options: &mut HashMap<String, String>) {
+    if kind != "p115" && kind != "115" {
         return;
     }
-    if let Ok(cookie) = drivehub_storage::drivers::p115::cookie_from_options(&cfg.options) {
-        cfg.options.insert("cookie".into(), cookie);
+    if let Ok(cookie) = drivehub_storage::drivers::p115::cookie_from_options(options) {
+        options.insert("cookie".into(), cookie);
         for k in ["uid", "cid", "seid", "kid", "UID", "CID", "SEID", "KID"] {
-            cfg.options.remove(k);
+            options.remove(k);
+        }
+    }
+}
+
+/// Merges stored secret options when the caller sends `"***"` or omits an existing secret key
+/// while editing/testing a saved mount of the same kind.
+fn merge_saved_secrets(old: &MountConfig, kind: &str, options: &mut HashMap<String, String>) {
+    let same_kind = old.kind == kind
+        || ((old.kind == "p115" || old.kind == "115") && (kind == "p115" || kind == "115"));
+    if !same_kind {
+        return;
+    }
+    for (k, old_v) in &old.options {
+        match options.get(k) {
+            Some(v) if v == "***" => {
+                options.insert(k.clone(), old_v.clone());
+            }
+            None if is_secret_option_key(k) => {
+                // For 115, only reuse stored cookie if the caller did not supply split UID/CID/SEID/KID fields.
+                if (kind == "p115" || kind == "115") && k == "cookie" {
+                    let has_split = ["uid", "cid", "seid", "kid", "UID", "CID", "SEID", "KID"]
+                        .iter()
+                        .any(|sk| {
+                            options
+                                .get(*sk)
+                                .is_some_and(|v| !v.trim().is_empty() && v != "***")
+                        });
+                    if has_split {
+                        continue;
+                    }
+                }
+                options.insert(k.clone(), old_v.clone());
+            }
+            _ => {}
         }
     }
 }
@@ -701,17 +729,205 @@ pub async fn mounts(
             .map(|m| {
                 let mut c = m.cfg.clone();
                 for (k, v) in c.options.iter_mut() {
-                    if secret_opt_key(k) {
+                    if is_secret_option_key(k) {
                         *v = "***".into(); // never echo credentials
                     }
                 }
+                let h = st.vfs.health_of(&m.cfg.name);
+                c.health_status = Some(h.status);
+                c.health_error = h.error;
+                c.health_checked_at = h.checked_at;
+                c.health_latency_ms = h.latency_ms;
+                c.space = h.space;
                 c
             })
             .collect(),
     ))
 }
 
-/// Creates or updates a mount point, then indexes it in the background.
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct MountTestReq {
+    /// Optional saved mount name; when matched, `"***"` or omitted secrets reuse stored credentials.
+    #[serde(default)]
+    pub name: Option<String>,
+    /// Driver kind (`fs` | `s3` | `webdav` | `p115` | `pikpak`). Optional when `name` refers to a saved mount.
+    #[serde(default)]
+    pub kind: Option<String>,
+    /// Driver options to test (merged with saved secrets when `name` matches an existing mount).
+    #[serde(default)]
+    pub options: HashMap<String, String>,
+}
+
+#[derive(Debug, Serialize, Deserialize, ToSchema)]
+pub struct MountTestResp {
+    pub ok: bool,
+    pub latency_ms: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub space: Option<MountSpace>,
+}
+
+/// Tests connectivity and optional storage capacity for a draft or saved mount configuration.
+/// Never persists the mount, never creates missing local directories, and never echoes secrets.
+#[utoipa::path(
+    post,
+    path = "/api/mounts/test",
+    request_body = MountTestReq,
+    responses((status = 200, body = MountTestResp), (status = 400, body = ErrorBody), (status = 403, body = ErrorBody))
+)]
+pub async fn test_mount(
+    State(st): State<AppState>,
+    Extension(p): Extension<Principal>,
+    Json(req): Json<MountTestReq>,
+) -> ApiResult<Json<MountTestResp>> {
+    st.require_cap(&p, drivehub_core::acl::ADMIN_MOUNTS)?;
+    let existing = req
+        .name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|n| st.vfs.get(n));
+
+    let kind = match req.kind.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(k) => k.to_string(),
+        None => existing
+            .as_ref()
+            .map(|m| m.cfg.kind.clone())
+            .ok_or_else(|| ApiError::bad("missing mount kind or saved mount name"))?,
+    };
+
+    let mut raw_secrets = collect_secret_values(&req.options);
+    let mut options: HashMap<String, String> = if req.options.is_empty() && req.kind.is_none() {
+        existing
+            .as_ref()
+            .map(|m| m.cfg.options.clone())
+            .unwrap_or_default()
+    } else {
+        req.options
+            .into_iter()
+            .filter(|(_, v)| !v.trim().is_empty())
+            .collect()
+    };
+    if let Some(old) = &existing {
+        merge_saved_secrets(&old.cfg, &kind, &mut options);
+    }
+    normalize_p115_options_map(&kind, &mut options);
+    raw_secrets.extend(collect_secret_values(&options));
+    let secret_refs: Vec<&str> = raw_secrets.iter().map(String::as_str).collect();
+
+    let t0 = Instant::now();
+
+    // For local fs, verify the directory exists BEFORE build_driver (which calls create_dir_all).
+    if kind == "fs" {
+        let Some(root) = options
+            .get("root")
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+        else {
+            return Ok(Json(MountTestResp {
+                ok: false,
+                latency_ms: t0.elapsed().as_millis() as u64,
+                error: Some("fs: missing 'root'".into()),
+                space: None,
+            }));
+        };
+        let path = std::path::Path::new(root);
+        if !path.exists() {
+            return Ok(Json(MountTestResp {
+                ok: false,
+                latency_ms: t0.elapsed().as_millis() as u64,
+                error: Some(format!("目录不存在：{root}")),
+                space: None,
+            }));
+        }
+        if !path.is_dir() {
+            return Ok(Json(MountTestResp {
+                ok: false,
+                latency_ms: t0.elapsed().as_millis() as u64,
+                error: Some(format!("路径不是目录：{root}")),
+                space: None,
+            }));
+        }
+    }
+
+    let driver = match build_driver(&kind, &options) {
+        Ok(d) => d,
+        Err(e) => {
+            return Ok(Json(MountTestResp {
+                ok: false,
+                latency_ms: t0.elapsed().as_millis() as u64,
+                error: Some(redact_secrets(&e.to_string(), &secret_refs)),
+                space: None,
+            }));
+        }
+    };
+
+    let probe = tokio::time::timeout(Duration::from_secs(15), driver.list("")).await;
+    let latency_ms = t0.elapsed().as_millis() as u64;
+
+    match probe {
+        Ok(Ok(_)) => {
+            let space = tokio::time::timeout(Duration::from_secs(5), driver.space())
+                .await
+                .ok()
+                .and_then(|r| r.ok())
+                .flatten()
+                .map(MountSpace::from);
+            Ok(Json(MountTestResp {
+                ok: true,
+                latency_ms,
+                error: None,
+                space,
+            }))
+        }
+        Ok(Err(e)) => Ok(Json(MountTestResp {
+            ok: false,
+            latency_ms,
+            error: Some(redact_secrets(&e.to_string(), &secret_refs)),
+            space: None,
+        })),
+        Err(_) => Ok(Json(MountTestResp {
+            ok: false,
+            latency_ms,
+            error: Some("连接超时（15s）".into()),
+            space: None,
+        })),
+    }
+}
+
+/// Returns the latest cached health status and space quota for all mounts.
+#[utoipa::path(
+    get,
+    path = "/api/mounts/health",
+    responses((status = 200, body = Vec<MountHealthItem>), (status = 403, body = ErrorBody))
+)]
+pub async fn mounts_health(
+    State(st): State<AppState>,
+    Extension(p): Extension<Principal>,
+) -> ApiResult<Json<Vec<MountHealthItem>>> {
+    st.require_cap(&p, drivehub_core::acl::ADMIN_MOUNTS)?;
+    Ok(Json(st.vfs.health_snapshot()))
+}
+
+/// Triggers an immediate connectivity and space probe for a single mount point.
+#[utoipa::path(
+    post,
+    path = "/api/mounts/{name}/check",
+    params(("name" = String, Path)),
+    responses((status = 200, body = MountHealthItem), (status = 403, body = ErrorBody), (status = 404, body = ErrorBody))
+)]
+pub async fn check_mount(
+    State(st): State<AppState>,
+    Extension(p): Extension<Principal>,
+    Path(name): Path<String>,
+) -> ApiResult<Json<MountHealthItem>> {
+    st.require_cap(&p, drivehub_core::acl::ADMIN_MOUNTS)?;
+    let item = st.vfs.check_mount(&name).await?;
+    Ok(Json(item))
+}
+
+/// Creates or updates a mount point, then indexes it in the background when `enabled && auto_index`.
 #[utoipa::path(post, path = "/api/mounts", request_body = MountConfig, responses((status = 200, body = OkResp), (status = 400, body = ErrorBody)))]
 pub async fn add_mount(
     State(st): State<AppState>,
@@ -719,22 +935,22 @@ pub async fn add_mount(
     Json(mut cfg): Json<MountConfig>,
 ) -> ApiResult<Json<OkResp>> {
     st.require_cap(&p, drivehub_core::acl::ADMIN_MOUNTS)?;
-    // Editing from the UI echoes masked credentials back as "***": keep the stored value.
-    if let Some(old) = st.vfs.mounts().iter().find(|m| m.cfg.name == cfg.name) {
-        for (k, v) in cfg.options.iter_mut() {
-            if v == "***" {
-                if let Some(o) = old.cfg.options.get(k) {
-                    *v = o.clone();
-                }
-            }
-        }
+    // Editing from the UI echoes masked credentials back as "***" or leaves secret inputs blank: keep the stored value.
+    if let Some(old) = st.vfs.get(&cfg.name) {
+        merge_saved_secrets(&old.cfg, &cfg.kind, &mut cfg.options);
     }
-    normalize_p115_options(&mut cfg);
+    normalize_p115_options_map(&cfg.kind, &mut cfg.options);
     let name = cfg.name.clone();
     let enabled = cfg.enabled;
+    let auto_index = cfg.should_auto_index();
     let summary = format!(
-        "kind={} read_only={} enabled={} mode={:?}",
-        cfg.kind, cfg.read_only, enabled, cfg.transfer_mode
+        "kind={} read_only={} enabled={} auto_index={} rate_limit={} mode={:?}",
+        cfg.kind,
+        cfg.read_only,
+        enabled,
+        auto_index,
+        cfg.rate_limit(),
+        cfg.transfer_mode
     );
     st.vfs.add(cfg).await?;
     st.audit(
