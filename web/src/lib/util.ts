@@ -92,7 +92,14 @@ export function errMsg(e: unknown): string {
     "file exists": "文件已存在",
     "is a directory": "这是一个文件夹",
     "bad credentials": "用户名或密码错误",
+    "invalid credentials": "用户名、密码或验证码不正确",
     "bad totp": "两步验证码不正确",
+    "invalid code": "验证码或恢复码不正确",
+    "totp not enabled": "尚未开启两步验证",
+    "ticket expired": "验证会话已过期，请重新登录",
+    "invalid ticket": "验证会话无效，请重新登录",
+    "too many failed logins": "失败次数过多，请稍后再试",
+    "too many attempts": "尝试次数过多，请稍后再试",
   };
   for (const [k, v] of Object.entries(map)) if (m.startsWith(k)) return v;
   if (m.startsWith("permission denied")) return `没有权限（${m.replace("permission denied: ", "")}）`;

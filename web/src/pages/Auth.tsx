@@ -47,33 +47,90 @@ export function AuthPage({ status, onDone, totpTicket }: { status: AuthStatus; o
   const [email, setEmail] = useState("");
   const [pw, setPw] = useState("");
   const [code, setCode] = useState("");
+  const [recoveryCode, setRecoveryCode] = useState("");
+  const [useRecovery, setUseRecovery] = useState(false);
   const [needTotp, setNeedTotp] = useState(!!totpTicket);
   const [msg, setMsg] = useState<{ text: string; ok?: boolean } | null>(null);
   const [phase, setPhase] = useState<Phase>("idle");
   const [otp, setOtp] = useState<OtpStatus>("idle");
   const form = useRef<HTMLFormElement>(null);
+  const recoveryRef = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    if (totpTicket) {
+      setNeedTotp(true);
+      setUseRecovery(false);
+      setCode("");
+      setRecoveryCode("");
+      setOtp("idle");
+      setMsg(null);
+    }
+  }, [totpTicket]);
+
+  const switchTab = (next: "login" | "register" | "forgot") => {
+    setTab(next);
+    setNeedTotp(false);
+    setUseRecovery(false);
+    setCode("");
+    setRecoveryCode("");
+    setOtp("idle");
+    setMsg(null);
+  };
+
+  const toggleRecovery = () => {
+    const next = !useRecovery;
+    setUseRecovery(next);
+    setCode("");
+    setRecoveryCode("");
+    setOtp("idle");
+    setMsg(null);
+    if (next) setTimeout(() => recoveryRef.current?.focus(), 0);
+  };
 
   const submit = async (e: FormEvent) => {
     e.preventDefault();
     if (phase !== "idle") return;
+    const rec = recoveryCode.trim();
+    if (needTotp && useRecovery && !rec) {
+      setMsg({ text: "请输入恢复码" });
+      recoveryRef.current?.focus();
+      return;
+    }
+    if (totpTicket && !useRecovery && code.length < 6) {
+      setMsg({ text: "请输入 6 位两步验证码" });
+      return;
+    }
     setMsg(null);
     setPhase("run");
     const t0 = Date.now();
-    if (needTotp && code.length === 6) setOtp("checking");
+    if (needTotp && !useRecovery && code.length === 6) setOtp("checking");
     try {
       type Session = Parameters<typeof tokens.set>[0];
       let session: Session | undefined;
       let stay: string | undefined;
       if (init) session = await call("POST", "/api/auth/init", { username: login, email: email || null, password: pw });
-      else if (totpTicket) session = await call("POST", "/api/auth/login/totp", { ticket: totpTicket, code });
-      else if (tab === "register") {
+      else if (totpTicket) {
+        session = await call(
+          "POST",
+          "/api/auth/login/totp",
+          useRecovery ? { ticket: totpTicket, recovery_code: rec } : { ticket: totpTicket, code },
+        );
+      } else if (tab === "register") {
         const r = await call("POST", "/api/auth/register", { username: login || null, email, password: pw });
         if (r.verification_required) stay = "注册成功，请查收验证邮件后登录";
         else session = r.tokens;
       } else if (tab === "forgot") {
         await call("POST", "/api/auth/password/forgot", { email });
         stay = "如果该邮箱已注册，重置邮件已发送";
-      } else session = await call("POST", "/api/auth/login", { login, password: pw, totp_code: code || null });
+      } else {
+        session = await call(
+          "POST",
+          "/api/auth/login",
+          needTotp && useRecovery
+            ? { login, password: pw, recovery_code: rec }
+            : { login, password: pw, totp_code: code || null },
+        );
+      }
       await afterRun(t0);
       setPhase("done");
       if (stay) {
@@ -82,7 +139,7 @@ export function AuthPage({ status, onDone, totpTicket }: { status: AuthStatus; o
         setPhase("idle");
         return;
       }
-      if (needTotp) setOtp("ok");
+      if (needTotp && !useRecovery) setOtp("ok");
       await holdDone();
       if (session) tokens.set(session);
       if (totpTicket) location.hash = "";
@@ -92,12 +149,28 @@ export function AuthPage({ status, onDone, totpTicket }: { status: AuthStatus; o
       await afterRun(t0);
       if (a.body?.totp_required && !needTotp) {
         setNeedTotp(true);
-        setMsg({ text: "请输入两步验证码" });
+        setUseRecovery(false);
+        setMsg({ text: "请输入两步验证码，或切换使用恢复码" });
         setPhase("idle");
         return;
       }
-      if (needTotp && code) (setOtp("wrong"), setMsg({ text: a.status === 429 ? "失败次数过多，请稍后再试" : "验证码不正确，请检查验证器 App 中最新的验证码" }));
-      else setMsg({ text: a.status === 429 ? "失败次数过多，请稍后再试" : errMsg(err) });
+      if (a.status === 429) {
+        if (needTotp && !useRecovery && code) setOtp("wrong");
+        setMsg({ text: "失败次数过多，请稍后再试" });
+      } else if (totpTicket && (a.message === "ticket expired" || a.message === "invalid ticket")) {
+        setMsg({ text: errMsg(err) });
+      } else if (needTotp && useRecovery && rec) {
+        setMsg({
+          text: totpTicket
+            ? "恢复码无效或已使用，请核对后重试"
+            : "恢复码无效或已使用（或账号密码有误），请核对后重试",
+        });
+      } else if (needTotp && !useRecovery && code) {
+        setOtp("wrong");
+        setMsg({ text: "验证码不正确，请检查验证器 App 中最新的验证码" });
+      } else {
+        setMsg({ text: errMsg(err) });
+      }
       setPhase("error");
       await wait(reducedMotion() ? 400 : ERR_HOLD_MS);
       setPhase("idle");
@@ -105,7 +178,13 @@ export function AuthPage({ status, onDone, totpTicket }: { status: AuthStatus; o
   };
 
   const title = init ? "欢迎使用 DriveHub" : totpTicket ? "两步验证" : tab === "register" ? "创建账号" : tab === "forgot" ? "找回密码" : "登录";
-  const sub = init ? "首次启动：创建唯一的管理员账号" : totpTicket ? "输入验证器 App 中的 6 位验证码" : undefined;
+  const sub = init
+    ? "首次启动：创建唯一的管理员账号"
+    : totpTicket
+      ? useRecovery
+        ? "输入一个未使用的 16 位恢复码完成登录"
+        : "输入验证器 App 中的 6 位验证码"
+      : undefined;
   return (
     <Shell title={title} sub={sub}>
       <form ref={form} onSubmit={submit} className="space-y-3.5">
@@ -125,9 +204,38 @@ export function AuthPage({ status, onDone, totpTicket }: { status: AuthStatus; o
           </Field>
         )}
         {needTotp && (
-          <Field label="两步验证码" hint="输满 6 位自动验证；支持粘贴与短信 / 密码管理器自动填充">
-            <OtpField value={code} onChange={(v) => (setCode(v), otp === "wrong" && setOtp("idle"))} onComplete={() => setTimeout(() => form.current?.requestSubmit(), 0)} status={otp} label="两步验证码" autoFocus />
-          </Field>
+          <div className="space-y-2">
+            {useRecovery ? (
+              <Field label="恢复码" hint="输入 16 位一次性恢复码（如 XXXX-XXXX-XXXX-XXXX），不区分大小写，忽略空格与连字符">
+                <Input
+                  ref={recoveryRef}
+                  autoComplete="one-time-code"
+                  autoCapitalize="characters"
+                  spellCheck={false}
+                  placeholder="XXXX-XXXX-XXXX-XXXX"
+                  value={recoveryCode}
+                  onChange={(e) => setRecoveryCode(e.target.value)}
+                  className="font-mono tracking-wider uppercase"
+                  autoFocus
+                  required
+                />
+              </Field>
+            ) : (
+              <Field label="两步验证码" hint="输满 6 位自动验证；支持粘贴与短信 / 密码管理器自动填充">
+                <OtpField value={code} onChange={(v) => (setCode(v), otp === "wrong" && setOtp("idle"))} onComplete={() => setTimeout(() => form.current?.requestSubmit(), 0)} status={otp} label="两步验证码" autoFocus />
+              </Field>
+            )}
+            <div className="flex justify-end">
+              <button
+                type="button"
+                onClick={toggleRecovery}
+                data-auth-recovery-toggle=""
+                className="rounded-md px-1 py-0.5 text-xs font-medium text-accent hover:underline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent"
+              >
+                {useRecovery ? "改用验证器 6 位验证码" : "无法访问验证器？使用恢复码"}
+              </button>
+            </div>
+          </div>
         )}
         {msg && <p className={msg.ok ? "text-[13px] text-ok" : "text-[13px] text-danger"} role="alert">{msg.text}</p>}
         <Button type="submit" variant="primary" className="lb-center w-full" phase={phase} data-auth-submit>
@@ -151,9 +259,9 @@ export function AuthPage({ status, onDone, totpTicket }: { status: AuthStatus; o
             </>
           )}
           <div className="mt-5 flex justify-center gap-4 text-[13px] text-muted">
-            {tab !== "login" && <Button variant="ghost" size="sm" onClick={() => setTab("login")}>返回登录</Button>}
-            {tab === "login" && status.open_registration && <Button variant="ghost" size="sm" onClick={() => setTab("register")}>注册账号</Button>}
-            {tab === "login" && <Button variant="ghost" size="sm" onClick={() => setTab("forgot")}>忘记密码</Button>}
+            {tab !== "login" && <Button variant="ghost" size="sm" onClick={() => switchTab("login")}>返回登录</Button>}
+            {tab === "login" && status.open_registration && <Button variant="ghost" size="sm" onClick={() => switchTab("register")}>注册账号</Button>}
+            {tab === "login" && <Button variant="ghost" size="sm" onClick={() => switchTab("forgot")}>忘记密码</Button>}
           </div>
         </>
       )}
