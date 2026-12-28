@@ -47,6 +47,8 @@ pub const HDR_API: &str = "x-drivehub-api"; // client's API major
 #[derive(Clone)]
 pub struct AppState {
     pub db: SqlitePool,
+    /// Application-layer AES-256-GCM master key for SQLite-stored credentials.
+    pub crypto: Arc<drivehub_core::crypto::MasterKey>,
     pub vfs: Arc<vfs::Vfs>,
     pub tasks: Arc<tasks::Tasks>,
     pub search: Arc<SearchIndex>,
@@ -77,7 +79,15 @@ impl AppState {
             .ok()
             .and_then(|v| v.parse().ok())
             .unwrap_or(30);
-        let vfs = Arc::new(vfs::Vfs::load(db.clone(), std::time::Duration::from_secs(ttl)).await?);
+        let crypto = Arc::new(drivehub_core::crypto::MasterKey::load(data_dir)?);
+        let vfs = Arc::new(
+            vfs::Vfs::load(
+                db.clone(),
+                std::time::Duration::from_secs(ttl),
+                crypto.clone(),
+            )
+            .await?,
+        );
         let search = Arc::new(SearchIndex::open(
             data_dir.map(|d| d.join("index")).as_deref(),
         )?);
@@ -105,6 +115,7 @@ impl AppState {
             upload_dir,
             tasks: tasks::Tasks::new(db.clone()),
             db,
+            crypto,
             vfs: vfs.clone(),
             search,
             embedder: Arc::new(NoopEmbedder),
@@ -116,8 +127,7 @@ impl AppState {
             .start(
                 vfs,
                 Arc::new(move |m: String| {
-                    st2.gallery.invalidate_manifest_for_mount(&m);
-                    st2.reindex_later(&m);
+                    st2.after_change(&m);
                 }),
             )
             .await?;
@@ -126,6 +136,20 @@ impl AppState {
         }
         st.sweep_uploads();
         if data_dir.is_some() {
+            let health_interval = std::env::var("DRIVEHUB_HEALTH_INTERVAL_SECS")
+                .ok()
+                .and_then(|v| v.parse::<u64>().ok())
+                .unwrap_or(300);
+            if health_interval > 0 {
+                let vfs_health = st.vfs.clone();
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_secs(3)).await;
+                    loop {
+                        vfs_health.check_all_enabled().await;
+                        tokio::time::sleep(Duration::from_secs(health_interval)).await;
+                    }
+                });
+            }
             let st3 = st.clone();
             tokio::spawn(async move {
                 loop {
@@ -153,11 +177,18 @@ impl AppState {
         Ok(st)
     }
 
-    /// Invalidates the listing & gallery manifest caches and re-indexes the mount in the background.
+    /// Invalidates the listing & gallery manifest caches and re-indexes the mount in the
+    /// background only when `auto_index` is enabled on the mount.
     pub fn after_change(&self, mount: &str) {
         self.vfs.invalidate(mount);
         self.gallery.invalidate_manifest_for_mount(mount);
-        self.reindex_later(mount);
+        if self
+            .vfs
+            .get(mount)
+            .is_some_and(|m| m.cfg.enabled && m.cfg.should_auto_index())
+        {
+            self.reindex_later(mount);
+        }
     }
 
     pub fn reindex_later(&self, mount: &str) {
@@ -236,6 +267,9 @@ impl AppState {
         fs_api::mounts,
         fs_api::add_mount,
         fs_api::remove_mount,
+        fs_api::test_mount,
+        fs_api::mounts_health,
+        fs_api::check_mount,
         fs_api::tasks,
         fs_api::task,
         search_api::search,
@@ -368,7 +402,11 @@ impl AppState {
         fs_api::OkResp,
         fs_api::RenameBody,
         fs_api::SrcDst,
+        fs_api::MountTestReq,
+        fs_api::MountTestResp,
         vfs::MountConfig,
+        vfs::MountSpace,
+        vfs::MountHealthItem,
         tasks::TaskInfo,
         search_api::SearchResp,
         search_api::SearchHitDto,
@@ -535,7 +573,10 @@ pub fn router(mut state: AppState, web_dir: Option<PathBuf>) -> Router {
         .route("/fs/uploads/{id}/complete", post(transfer_api::complete))
         .route("/fs/zip", get(transfer_api::zip))
         .route("/mounts", get(fs_api::mounts).post(fs_api::add_mount))
+        .route("/mounts/test", post(fs_api::test_mount))
+        .route("/mounts/health", get(fs_api::mounts_health))
         .route("/mounts/{name}", delete(fs_api::remove_mount))
+        .route("/mounts/{name}/check", post(fs_api::check_mount))
         .route("/tasks", get(fs_api::tasks))
         .route("/tasks/{id}", get(fs_api::task))
         .route("/search", get(search_api::search))

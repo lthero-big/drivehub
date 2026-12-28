@@ -1,15 +1,22 @@
 import { useEffect, useMemo, useState } from "react";
 import {
+  Activity,
+  AlertCircle,
   ArrowLeftRight,
   ArrowUpDown,
   Check,
+  CheckCircle2,
+  Clock,
   Cloud,
+  Database,
   Eye,
   EyeOff,
   Folder,
   FolderOpen,
+  Gauge,
   Globe,
   HardDrive,
+  Loader2,
   Lock,
   Pencil,
   PencilLine,
@@ -22,10 +29,18 @@ import {
   User,
   Zap,
 } from "lucide-react";
-import { call, client, ok, type MountConfig } from "../../lib/api";
+import {
+  call,
+  client,
+  ok,
+  type MountConfig,
+  type MountHealthItem,
+  type MountSpace,
+  type MountTestResp,
+} from "../../lib/api";
 import { useApp } from "../../lib/app";
 import { filesHref, go } from "../../lib/router";
-import { cx, errMsg } from "../../lib/util";
+import { cx, errMsg, fmtSize, fmtTime } from "../../lib/util";
 import {
   Button,
   ConfirmButton,
@@ -237,6 +252,52 @@ function fieldAutoComplete(f: { key: string; secret?: boolean }) {
   return "off";
 }
 
+function formatSpaceSummary(space?: MountSpace | null): string | null {
+  if (!space || space.total == null || space.total <= 0) return null;
+  const used = space.used ?? (space.free != null ? Math.max(0, space.total - space.free) : null);
+  const free = space.free ?? (used != null ? Math.max(0, space.total - used) : null);
+  if (used != null && free != null) {
+    return `已用 ${fmtSize(used)} / ${fmtSize(space.total)}（可用 ${fmtSize(free)}）`;
+  }
+  return `总容量 ${fmtSize(space.total)}`;
+}
+
+function SpaceBar({ space }: { space?: MountSpace | null }) {
+  if (!space || space.total == null || space.total <= 0) return null;
+  const total = space.total;
+  const used = space.used ?? (space.free != null ? Math.max(0, total - space.free) : 0);
+  const free = space.free ?? Math.max(0, total - used);
+  const ratio = Math.min(1, Math.max(0, used / total));
+  const pct = Math.round(ratio * 100);
+  const barTone = ratio >= 0.92 ? "bg-danger" : ratio >= 0.8 ? "bg-warn" : "bg-accent";
+
+  return (
+    <div className="mx-4 mb-3.5 space-y-1.5 sm:mx-5" data-mount-space="">
+      <div className="flex flex-wrap items-baseline justify-between gap-2 text-[12px] tabular-nums">
+        <span className="text-fg-3">
+          已用 <strong className="font-medium text-fg-2">{fmtSize(used)}</strong> / {fmtSize(total)}
+        </span>
+        <span className="text-fg-4">
+          可用 {fmtSize(free)} · {pct}%
+        </span>
+      </div>
+      <div
+        className="h-1.5 w-full overflow-hidden rounded-full bg-surface-2"
+        role="progressbar"
+        aria-label="存储空间使用率"
+        aria-valuenow={pct}
+        aria-valuemin={0}
+        aria-valuemax={100}
+      >
+        <div
+          className={cx("h-full w-full origin-left rounded-full transition-transform duration-300", barTone)}
+          style={{ transform: `scaleX(${ratio})` }}
+        />
+      </div>
+    </div>
+  );
+}
+
 const blank = (): MountConfig & { ui: Kind } => ({
   ui: "fs",
   name: "",
@@ -247,6 +308,8 @@ const blank = (): MountConfig & { ui: Kind } => ({
   enabled: true,
   sort_order: 0,
   transfer_mode: "auto",
+  auto_index: true,
+  index_rate_limit: 0,
 });
 
 export function MountsPage() {
@@ -258,6 +321,10 @@ export function MountsPage() {
   const [isNew, setIsNew] = useState(false);
   const [busy, setBusy] = useState(false);
   const [reindexing, setReindexing] = useState(false);
+  const [reindexingMount, setReindexingMount] = useState<string | null>(null);
+  const [checkingMount, setCheckingMount] = useState<string | null>(null);
+  const [testing, setTesting] = useState(false);
+  const [testRes, setTestRes] = useState<MountTestResp | null>(null);
 
   const load = () => ok(client.GET("/api/mounts")).then(setMounts).catch((e) => toast.err(errMsg(e)));
   const refresh = () => {
@@ -298,10 +365,10 @@ export function MountsPage() {
     }
   };
 
-  const reindex = async () => {
+  const reindexAll = async () => {
     setReindexing(true);
     try {
-      const r = await call("POST", "/api/search/reindex");
+      const r = await call<{ files: number }>("POST", "/api/search/reindex");
       toast.ok(`索引已重建：${r.files} 个文件`);
     } catch (e) {
       toast.err(errMsg(e));
@@ -310,19 +377,117 @@ export function MountsPage() {
     }
   };
 
+  const reindexOne = async (name: string) => {
+    setReindexingMount(name);
+    try {
+      const r = await call<{ files: number }>("POST", `/api/search/reindex?mount=${encodeURIComponent(name)}`);
+      toast.ok(`「${name}」索引已重建：${r.files} 个文件`);
+    } catch (e) {
+      toast.err(errMsg(e));
+    } finally {
+      setReindexingMount(null);
+    }
+  };
+
+  const checkOne = async (name: string) => {
+    setCheckingMount(name);
+    try {
+      const res: MountHealthItem = await ok(
+        client.POST("/api/mounts/{name}/check", { params: { path: { name } } }),
+      );
+      setMounts((prev) =>
+        prev
+          ? prev.map((m) =>
+              m.name === name
+                ? {
+                    ...m,
+                    health_status: res.health_status,
+                    health_error: res.health_error ?? null,
+                    health_checked_at: res.health_checked_at ?? null,
+                    health_latency_ms: res.latency_ms ?? null,
+                    space: res.space ?? null,
+                  }
+                : m,
+            )
+          : prev,
+      );
+      if (res.health_status === "ok") {
+        const lat = res.latency_ms != null ? `（${res.latency_ms} ms）` : "";
+        toast.ok(`「${name}」连接正常${lat}`);
+      } else {
+        toast.err(`「${name}」检测异常：${res.health_error || "未知错误"}`);
+      }
+    } catch (e) {
+      toast.err(errMsg(e));
+    } finally {
+      setCheckingMount(null);
+    }
+  };
+
+  const prepareOptions = (draft: MountConfig & { ui: Kind }, creating: boolean): Record<string, string> => {
+    let options = { ...(draft.options ?? {}) } as Record<string, string>;
+    if (draft.ui === "p115" || draft.kind === "p115" || draft.kind === "115") {
+      options = assembleP115(options, creating);
+    }
+    return Object.fromEntries(Object.entries(options).filter(([, v]) => v !== ""));
+  };
+
+  const runTest = async () => {
+    if (!edit) return;
+    setTesting(true);
+    setTestRes(null);
+    try {
+      const options = prepareOptions(edit, isNew);
+      const res = await ok(
+        client.POST("/api/mounts/test", {
+          body: {
+            name: isNew ? undefined : edit.name,
+            kind: edit.kind,
+            options,
+          },
+        }),
+      );
+      setTestRes(res);
+    } catch (e) {
+      setTestRes({
+        ok: false,
+        latency_ms: 0,
+        error: errMsg(e),
+      });
+    } finally {
+      setTesting(false);
+    }
+  };
+
   const save = async () => {
     if (!edit) return;
     setBusy(true);
     try {
-      const { ui, ...cfg } = edit;
-      let options = { ...(cfg.options ?? {}) } as Record<string, string>;
-      if (ui === "p115" || cfg.kind === "p115" || cfg.kind === "115") {
-        options = assembleP115(options, isNew);
+      const { ui: _ui, ...cfg } = edit;
+      const options = prepareOptions(edit, isNew);
+      const autoIndex = cfg.auto_index ?? cfg.kind === "fs";
+      const rateLimit = Math.max(0, Math.min(1000, Math.floor(Number(cfg.index_rate_limit ?? 0) || 0)));
+      await ok(
+        client.POST("/api/mounts", {
+          body: {
+            ...cfg,
+            options,
+            auto_index: autoIndex,
+            index_rate_limit: rateLimit,
+          },
+        }),
+      );
+      if (isNew) {
+        toast.ok(
+          cfg.enabled !== false && autoIndex
+            ? "挂载点已添加，正在后台建立索引"
+            : "挂载点已添加（已关闭自动索引，可随时手动建索引）",
+        );
+      } else {
+        toast.ok("已保存");
       }
-      options = Object.fromEntries(Object.entries(options).filter(([, v]) => v !== ""));
-      await ok(client.POST("/api/mounts", { body: { ...cfg, options } }));
-      toast.ok(isNew ? "挂载点已添加，正在后台建立索引" : "已保存");
       setEdit(null);
+      setTestRes(null);
       refresh();
     } catch (e) {
       toast.err(errMsg(e));
@@ -332,16 +497,36 @@ export function MountsPage() {
   };
 
   const opts = (edit?.options ?? {}) as Record<string, string>;
-  const setOpt = (k: string, v: string) => edit && setEdit({ ...edit, options: { ...opts, [k]: v } });
+  const setOpt = (k: string, v: string) => {
+    if (!edit) return;
+    setTestRes(null);
+    setEdit({ ...edit, options: { ...opts, [k]: v } });
+  };
 
   const openEdit = (m: MountConfig) => {
     setIsNew(false);
+    setTestRes(null);
     const brand = detectMountBrand(m);
+    const rawOpts = splitP115Options(m.kind, (m.options ?? {}) as Record<string, string>);
+    // Clear server-masked "***" in secret fields so "leave blank to keep" works intuitively.
+    const secretKeys = new Set(fieldsOf(brand).filter((f) => f.secret).map((f) => f.key));
+    const formOpts: Record<string, string> = {};
+    for (const [k, v] of Object.entries(rawOpts)) {
+      formOpts[k] = secretKeys.has(k) && v === "***" ? "" : v;
+    }
     setEdit({
       ...m,
       ui: brand,
-      options: splitP115Options(m.kind, (m.options ?? {}) as Record<string, string>),
+      auto_index: m.auto_index ?? m.kind === "fs",
+      index_rate_limit: m.index_rate_limit ?? 0,
+      options: formOpts,
     });
+  };
+
+  const openCreate = () => {
+    setIsNew(true);
+    setTestRes(null);
+    setEdit(blank());
   };
 
   const editFields = edit ? fieldsOf(edit.ui) : [];
@@ -364,24 +549,24 @@ export function MountsPage() {
         desc="统一连接本地磁盘、对象存储与多网盘后端"
         actions={
           <>
-            <div className="relative">
+            <div className="relative w-full sm:w-48">
               <Search
                 className="pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2 text-fg-4"
                 aria-hidden="true"
               />
               <Input
                 ctl="sm"
-                className="w-48 !pl-8"
+                className="w-full !pl-8"
                 placeholder="筛选挂载点"
                 aria-label="筛选挂载点"
                 value={mq}
                 onChange={(e) => setMq(e.target.value)}
               />
             </div>
-            <Button size="sm" loading={reindexing} onClick={reindex}>
+            <Button size="sm" loading={reindexing} onClick={reindexAll}>
               <RefreshCw className="size-3.5" /> 重建索引
             </Button>
-            <Button size="sm" variant="primary" onClick={() => (setIsNew(true), setEdit(blank()))}>
+            <Button size="sm" variant="primary" onClick={openCreate}>
               <Plus className="size-3.5" /> 添加存储
             </Button>
           </>
@@ -421,7 +606,7 @@ export function MountsPage() {
             })}
           </div>
           <span className="text-[12px] text-fg-4">
-            凭证均由服务端安全保管，卡片仅展示非敏感连接摘要
+            凭据经 AES-256-GCM 加密保管，卡片仅展示非敏感连接摘要
           </span>
         </div>
       )}
@@ -447,6 +632,9 @@ export function MountsPage() {
           const brand = detectMountBrand(m);
           const brandMeta = KINDS.find((k) => k.k === brand);
           const enabled = m.enabled !== false;
+          const autoIndex = m.auto_index ?? m.kind === "fs";
+          const rateLimit = m.index_rate_limit ?? 0;
+          const healthStatus = m.health_status ?? "unknown";
           const src = summarizeMountSource(m, brand);
           const mode = ((m.transfer_mode as TransferMode) || "auto") in TRANSFER_META
             ? (m.transfer_mode as TransferMode)
@@ -455,45 +643,72 @@ export function MountsPage() {
           const TransferIcon = tm.icon;
           const SrcIcon =
             src.icon === "path" ? Folder : src.icon === "url" ? Globe : src.icon === "account" ? User : Cloud;
+          const isChecking = checkingMount === m.name;
+          const isReindexingOne = reindexingMount === m.name;
 
           return (
             <article
               key={m.name}
               data-mount-card={m.name}
               data-mount-kind={brand}
-              className="dh-st-panel card-lift flex flex-col overflow-hidden"
+              data-mount-health={healthStatus}
+              className="dh-st-panel card-lift flex min-w-0 flex-col overflow-hidden"
             >
               {/* Main header row: brand icon + name + clean source summary + status & quick actions */}
-              <div className="flex flex-wrap items-start gap-3.5 p-4 sm:px-5">
-                <ProviderIcon
-                  kind={brand}
-                  size="lg"
-                  className={cx(!enabled && "opacity-60 saturate-50")}
-                />
+              <div className="flex flex-col gap-3 p-4 sm:flex-row sm:items-start sm:gap-3.5 sm:px-5">
+                <div className="flex min-w-0 flex-1 items-start gap-3.5">
+                  <ProviderIcon
+                    kind={brand}
+                    size="lg"
+                    className={cx(!enabled && "opacity-60 saturate-50")}
+                  />
 
-                <div className="min-w-0 flex-1 space-y-1">
-                  <div className="flex flex-wrap items-center gap-2">
-                    <h2 className={cx("truncate text-[15px] font-semibold tracking-tight", enabled ? "text-fg" : "text-fg-3")}>
-                      {m.name}
-                    </h2>
-                    <span className="rounded-md bg-surface-2 px-1.5 py-0.5 text-[11px] font-medium text-fg-3">
-                      {brandMeta?.shortLabel ?? m.kind}
-                    </span>
+                  <div className="min-w-0 flex-1 space-y-1">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <h2 className={cx("truncate text-[15px] font-semibold tracking-tight", enabled ? "text-fg" : "text-fg-3")}>
+                        {m.name}
+                      </h2>
+                      <span className="shrink-0 whitespace-nowrap rounded-md bg-surface-2 px-1.5 py-0.5 text-[11px] font-medium text-fg-3">
+                        {brandMeta?.shortLabel ?? m.kind}
+                      </span>
+                    </div>
+
+                    <p className="flex min-w-0 items-center gap-1.5 text-[12.5px] text-fg-3" title={src.text}>
+                      <SrcIcon className="size-3.5 shrink-0 text-fg-4" aria-hidden="true" />
+                      <span className={cx("truncate", (src.icon === "path" || src.icon === "url") && "font-mono text-[12px]")}>
+                        {src.text}
+                      </span>
+                    </p>
                   </div>
-
-                  <p className="flex items-center gap-1.5 text-[12.5px] text-fg-3" title={src.text}>
-                    <SrcIcon className="size-3.5 shrink-0 text-fg-4" aria-hidden="true" />
-                    <span className={cx("truncate", (src.icon === "path" || src.icon === "url") && "font-mono text-[12px]")}>
-                      {src.text}
-                    </span>
-                  </p>
                 </div>
 
-                <div className="flex shrink-0 flex-col items-end gap-2">
+                <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 sm:flex-col sm:items-end">
                   <div className="flex flex-wrap items-center justify-end gap-1.5">
-                    <StatusPill tone={enabled ? "ok" : "warn"}>
-                      {enabled ? "已启用" : "已停用"}
-                    </StatusPill>
+                    {!enabled ? (
+                      <StatusPill tone="warn">已停用</StatusPill>
+                    ) : healthStatus === "ok" ? (
+                      <StatusPill
+                        tone="ok"
+                        title={
+                          m.health_latency_ms != null
+                            ? `最近检测延迟 ${m.health_latency_ms} ms`
+                            : "最近一次连通性检测正常"
+                        }
+                      >
+                        运行正常
+                      </StatusPill>
+                    ) : healthStatus === "error" ? (
+                      <StatusPill tone="danger" title={m.health_error ?? "连接异常"}>
+                        连接异常
+                      </StatusPill>
+                    ) : (
+                      <>
+                        <StatusPill tone="ok">已启用</StatusPill>
+                        <StatusPill tone="neutral" dot={false}>
+                          未检测
+                        </StatusPill>
+                      </>
+                    )}
                     {m.read_only && (
                       <StatusPill tone="warn" dot={false}>
                         只读
@@ -514,6 +729,24 @@ export function MountsPage() {
                       label={enabled ? `停用挂载点 ${m.name}` : `启用挂载点 ${m.name}`}
                       className="mr-1"
                     />
+                    <IconButton
+                      size="sm"
+                      label={`检测 ${m.name} 连通性`}
+                      disabled={isChecking}
+                      onClick={() => checkOne(m.name)}
+                      data-testid={`mount-check-${m.name}`}
+                    >
+                      {isChecking ? <Loader2 className="size-4 animate-spin" /> : <Activity className="size-4" />}
+                    </IconButton>
+                    <IconButton
+                      size="sm"
+                      label={enabled ? `重建 ${m.name} 索引` : "已停用，无法重建索引"}
+                      disabled={!enabled || isReindexingOne}
+                      onClick={() => reindexOne(m.name)}
+                      data-testid={`mount-reindex-${m.name}`}
+                    >
+                      <Database className={cx("size-4", isReindexingOne && "animate-spin")} />
+                    </IconButton>
                     <IconButton
                       size="sm"
                       label={enabled ? `打开目录 /${m.name}` : "已停用，无法打开目录"}
@@ -541,11 +774,38 @@ export function MountsPage() {
                 </div>
               </div>
 
+              {/* Health error diagnostics when last check failed */}
+              {healthStatus === "error" && m.health_error && (
+                <InlineNote tone="danger" className="mx-4 mb-3 break-words sm:mx-5">
+                  <div className="flex items-start gap-2" data-mount-health-error="">
+                    <AlertCircle className="mt-0.5 size-3.5 shrink-0 text-danger" aria-hidden="true" />
+                    <span className="min-w-0 break-words">{m.health_error}</span>
+                  </div>
+                </InlineNote>
+              )}
+
+              {/* Storage capacity bar (gracefully hidden when unsupported) */}
+              <SpaceBar space={m.space} />
+
               {/* Compact iconified metadata footer */}
               <footer className="mt-auto flex flex-wrap items-center gap-x-4 gap-y-1.5 border-t border-line-1 bg-surface-0/70 px-4 py-2.5 text-[12px] text-fg-3 sm:px-5">
                 <span className="inline-flex items-center gap-1.5" title={`传输方式：${tm.label}`}>
                   <TransferIcon className="size-3.5 text-fg-4" aria-hidden="true" />
                   <span>{tm.label}</span>
+                </span>
+                <span
+                  className="inline-flex items-center gap-1.5"
+                  title={
+                    autoIndex
+                      ? "挂载保存或文件变更时自动后台建立索引"
+                      : "已关闭自动全盘扫描，请按需点击单盘建索引"
+                  }
+                >
+                  <Gauge className="size-3.5 text-fg-4" aria-hidden="true" />
+                  <span className="tabular-nums">
+                    {autoIndex ? "自动索引" : "手动索引"}
+                    {rateLimit > 0 ? ` · ${rateLimit}/s` : ""}
+                  </span>
                 </span>
                 <span className="inline-flex items-center gap-1.5 tabular-nums" title="侧栏与根目录排序权重（越小越靠前）">
                   <ArrowUpDown className="size-3.5 text-fg-4" aria-hidden="true" />
@@ -566,7 +826,7 @@ export function MountsPage() {
                     </>
                   )}
                 </span>
-                <span className="ml-auto inline-flex items-center gap-1 text-fg-4">
+                <span className="inline-flex items-center gap-1 text-fg-4">
                   {m.hidden ? (
                     <>
                       <EyeOff className="size-3.5" aria-hidden="true" />
@@ -579,6 +839,13 @@ export function MountsPage() {
                     </>
                   )}
                 </span>
+                <span
+                  className="ml-auto inline-flex items-center gap-1 text-fg-4 tabular-nums"
+                  title={m.health_checked_at ? `最近检测时间戳：${m.health_checked_at}` : "尚未执行连通性检测"}
+                >
+                  <Clock className="size-3.5" aria-hidden="true" />
+                  <span>{m.health_checked_at ? `检测 ${fmtTime(m.health_checked_at)}` : "尚未检测"}</span>
+                </span>
               </footer>
             </article>
           );
@@ -590,16 +857,35 @@ export function MountsPage() {
       {/* Create / Edit Mount Modal */}
       <Modal
         open={!!edit}
-        onClose={() => setEdit(null)}
+        onClose={() => {
+          setEdit(null);
+          setTestRes(null);
+        }}
         title={isNew ? "添加存储挂载点" : `编辑挂载点「${edit?.name}」`}
         wide
         footer={
-          <>
-            <Button onClick={() => setEdit(null)}>取消</Button>
-            <Button variant="primary" loading={busy} onClick={save}>
-              {isNew ? "添加挂载点" : "保存更改"}
+          <div className="flex w-full flex-wrap items-center justify-between gap-2">
+            <Button
+              loading={testing}
+              onClick={runTest}
+              data-testid="mount-test-btn"
+            >
+              <Activity className="size-3.5" /> 测试连接
             </Button>
-          </>
+            <div className="flex items-center gap-2">
+              <Button
+                onClick={() => {
+                  setEdit(null);
+                  setTestRes(null);
+                }}
+              >
+                取消
+              </Button>
+              <Button variant="primary" loading={busy} onClick={save} data-testid="mount-save-btn">
+                {isNew ? "添加挂载点" : "保存更改"}
+              </Button>
+            </div>
+          </div>
         }
       >
         {edit && (
@@ -618,21 +904,23 @@ export function MountsPage() {
                         role="radio"
                         aria-checked={selected}
                         data-mount-kind-opt={k}
-                        onClick={() =>
+                        onClick={() => {
+                          setTestRes(null);
                           setEdit({
                             ...edit,
                             ui: k,
                             kind: k === "fs" || k === "s3" || k === "pikpak" || k === "p115" ? k : "webdav",
+                            auto_index: k === "fs",
                             options:
                               k === "rclone"
                                 ? { endpoint: "http://127.0.0.1:8090/" }
                                 : k === "openlist"
                                   ? { endpoint: "http://127.0.0.1:8471/dav/" }
                                   : {},
-                          })
-                        }
+                          });
+                        }}
                         className={cx(
-                          "group relative flex items-start gap-2.5 rounded-xl border p-2.5 text-left transition-all",
+                          "group relative flex items-start gap-2.5 rounded-xl border p-2.5 text-left transition-colors",
                           selected
                             ? "border-accent/55 bg-accent-soft/65 shadow-elev-1 ring-1 ring-accent/25"
                             : "border-line-1 bg-surface-0/75 hover:border-line-2 hover:bg-surface-2/60",
@@ -689,7 +977,7 @@ export function MountsPage() {
 
             {edit.ui === "p115" && (
               <InlineNote tone="info">
-                填写 115 网页端 Cookie 中的四段核心字段（UID / CID / SEID / KID），提交时将自动拼装加密保存{!isNew ? "；编辑时全部留空则保持原凭据不变" : ""}。
+                填写 115 网页端 Cookie 中的四段核心字段（UID / CID / SEID / KID），提交时将自动拼装并经 AES-256-GCM 加密保存{!isNew ? "；编辑时全部留空则保持原凭据不变" : ""}。
               </InlineNote>
             )}
 
@@ -725,7 +1013,7 @@ export function MountsPage() {
                     <SettingInput
                       name={"mount-opt-" + f.key}
                       type={f.secret ? "password" : "text"}
-                      placeholder={f.ph}
+                      placeholder={f.secret && !isNew ? "已加密保存，留空保持不变" : f.ph}
                       value={opts[f.key] ?? ""}
                       onChange={(e) => setOpt(f.key, e.target.value)}
                       required={!!f.req && isNew}
@@ -735,6 +1023,41 @@ export function MountsPage() {
                 ))}
               </div>
             </SectionPanel>
+
+            {/* Live connectivity test feedback */}
+            {testing && (
+              <InlineNote tone="info">
+                <div className="flex items-center gap-2" data-testid="mount-test-result">
+                  <Loader2 className="size-4 shrink-0 animate-spin text-accent" aria-hidden="true" />
+                  <span>正在测试连通性与权限...</span>
+                </div>
+              </InlineNote>
+            )}
+            {!testing && testRes && (
+              <InlineNote tone={testRes.ok ? "ok" : "danger"}>
+                <div className="flex items-start gap-2" data-testid="mount-test-result">
+                  {testRes.ok ? (
+                    <CheckCircle2 className="mt-0.5 size-4 shrink-0 text-ok" aria-hidden="true" />
+                  ) : (
+                    <AlertCircle className="mt-0.5 size-4 shrink-0 text-danger" aria-hidden="true" />
+                  )}
+                  <div className="min-w-0 flex-1 space-y-0.5">
+                    <p className="font-medium text-fg tabular-nums">
+                      {testRes.ok ? "连接测试成功" : "连接测试失败"}
+                      {` · 延迟 ${testRes.latency_ms} ms`}
+                    </p>
+                    {testRes.ok && formatSpaceSummary(testRes.space) && (
+                      <p className="text-[12px] text-fg-2 tabular-nums">
+                        空间容量：{formatSpaceSummary(testRes.space)}
+                      </p>
+                    )}
+                    {!testRes.ok && testRes.error && (
+                      <p className="break-words text-[12px] text-fg-2">{testRes.error}</p>
+                    )}
+                  </div>
+                </div>
+              </InlineNote>
+            )}
 
             {/* Section 2: Collapsible advanced driver options */}
             {advancedFields.length > 0 && (
@@ -766,7 +1089,7 @@ export function MountsPage() {
                         <SettingInput
                           name={"mount-opt-" + f.key}
                           type={f.secret ? "password" : "text"}
-                          placeholder={f.ph}
+                          placeholder={f.secret && !isNew ? "已加密保存，留空保持不变" : f.ph}
                           value={opts[f.key] ?? ""}
                           onChange={(e) => setOpt(f.key, e.target.value)}
                           autoComplete={fieldAutoComplete(f)}
@@ -778,10 +1101,10 @@ export function MountsPage() {
               </SectionPanel>
             )}
 
-            {/* Section 3: Transfer & visibility behavior */}
-            <SectionPanel title="传输与访问控制">
+            {/* Section 3: Transfer, indexing & visibility behavior */}
+            <SectionPanel title="传输、索引与访问控制">
               <div className="space-y-4">
-                <div className="grid gap-3.5 sm:grid-cols-2">
+                <div className="grid gap-3.5 sm:grid-cols-3">
                   <SettingField
                     label="传输方式"
                     hint="自动：有直链时浏览器直连，否则服务器中转；直链：始终直连；中转：始终经服务器转发。"
@@ -801,15 +1124,40 @@ export function MountsPage() {
                       onChange={(e) => setEdit({ ...edit, sort_order: Number(e.target.value) })}
                     />
                   </SettingField>
+                  <SettingField
+                    label="索引限流（请求/秒）"
+                    hint="限制递归扫描索引时的目录请求速率，0 表示不限速；接入远端网盘建议设为 2–5 以防风控。"
+                  >
+                    <SettingInput
+                      type="number"
+                      min={0}
+                      max={1000}
+                      placeholder="0 表示不限速"
+                      value={edit.index_rate_limit ?? 0}
+                      onChange={(e) =>
+                        setEdit({
+                          ...edit,
+                          index_rate_limit: Math.max(0, Math.min(1000, Number(e.target.value) || 0)),
+                        })
+                      }
+                    />
+                  </SettingField>
                 </div>
 
-                <div className="grid gap-2.5 sm:grid-cols-3">
+                <div className="grid gap-2.5 sm:grid-cols-2">
                   <SettingSwitch
                     variant="card"
                     label="启用挂载点"
                     description="关闭后保留配置但不可访问"
                     checked={edit.enabled !== false}
                     onChange={(v) => setEdit({ ...edit, enabled: v })}
+                  />
+                  <SettingSwitch
+                    variant="card"
+                    label="自动索引"
+                    description="保存或文件变更时自动递归扫描（云盘建议关闭防限流）"
+                    checked={edit.auto_index ?? edit.kind === "fs"}
+                    onChange={(v) => setEdit({ ...edit, auto_index: v })}
                   />
                   <SettingSwitch
                     variant="card"

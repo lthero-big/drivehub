@@ -608,9 +608,9 @@ pub async fn public_get(
             PublicAccess::Denied(r) => return *r,
         };
     let include_hidden = can_edit && q.include_hidden.unwrap_or(false);
-    let ai_cfg = match ResolvedAiConfig::load(&st.db).await {
+    let ai_cfg = match ResolvedAiConfig::load(&st.db, &st.crypto).await {
         Ok(c) => c,
-        Err(e) => return ApiError::from(e).into_response(),
+        Err(e) => return e.into_response(),
     };
     let embed_paths = match load_gallery_embedding_paths(
         &st.db,
@@ -1422,7 +1422,7 @@ pub async fn admin_patch_photo_meta(
         .bind(&real)
         .fetch_optional(&st.db)
         .await?;
-    let ai_cfg = ResolvedAiConfig::load(&st.db).await?;
+    let ai_cfg = ResolvedAiConfig::load(&st.db, &st.crypto).await?;
     let has_emb: bool = sqlx::query_scalar::<_, i64>(
         "SELECT COUNT(*) FROM photo_embeddings WHERE path = ? AND model = ? AND dim = ?",
     )
@@ -1490,9 +1490,9 @@ pub async fn public_search(
         .into_response();
     }
 
-    let ai_cfg = match ResolvedAiConfig::load(&st.db).await {
+    let ai_cfg = match ResolvedAiConfig::load(&st.db, &st.crypto).await {
         Ok(c) => c,
-        Err(e) => return ApiError::from(e).into_response(),
+        Err(e) => return e.into_response(),
     };
     let embeddings =
         match load_gallery_embeddings(&st.db, &g.root_path, &ai_cfg.embed_model, ai_cfg.embed_dim)
@@ -1610,9 +1610,9 @@ pub async fn public_similar(
         return e.into_response();
     }
 
-    let ai_cfg = match ResolvedAiConfig::load(&st.db).await {
+    let ai_cfg = match ResolvedAiConfig::load(&st.db, &st.crypto).await {
         Ok(c) => c,
-        Err(e) => return ApiError::from(e).into_response(),
+        Err(e) => return e.into_response(),
     };
     let embeddings =
         match load_gallery_embeddings(&st.db, &g.root_path, &ai_cfg.embed_model, ai_cfg.embed_dim)
@@ -1656,7 +1656,7 @@ pub async fn admin_ai_get_settings(
     Extension(p): Extension<Principal>,
 ) -> ApiResult<Json<AiSettingsView>> {
     st.require_cap(&p, acl::ADMIN_SETTINGS)?;
-    let cfg = ResolvedAiConfig::load(&st.db).await?;
+    let cfg = ResolvedAiConfig::load(&st.db, &st.crypto).await?;
     Ok(Json(cfg.to_view()))
 }
 
@@ -1678,7 +1678,7 @@ pub async fn admin_ai_put_settings(
     Json(b): Json<AiSettingsPatch>,
 ) -> ApiResult<Json<AiSettingsView>> {
     st.require_cap(&p, acl::ADMIN_SETTINGS)?;
-    let cfg = ResolvedAiConfig::apply(&st.db, &b).await?;
+    let cfg = ResolvedAiConfig::apply(&st.db, &st.crypto, &b).await?;
     st.gallery.ai.clear_query_cache();
     let view = cfg.to_view();
     st.audit(
@@ -1714,7 +1714,7 @@ pub async fn admin_ai_test(
     Extension(p): Extension<Principal>,
 ) -> ApiResult<Json<AiTestResp>> {
     st.require_cap(&p, acl::ADMIN_SETTINGS)?;
-    let cfg = ResolvedAiConfig::load(&st.db).await?;
+    let cfg = ResolvedAiConfig::load(&st.db, &st.crypto).await?;
     let resp = st.gallery.ai.test_connectivity(&cfg).await;
     st.audit(
         &p,
@@ -1759,7 +1759,7 @@ pub async fn admin_ai_caption(
 
     let clean_rel = validate_rel_path(&b.rel)?;
     let photo = resolve_gallery_photo(&st, &g, &clean_rel, true).await?;
-    let cfg = ResolvedAiConfig::load(&st.db).await?;
+    let cfg = ResolvedAiConfig::load(&st.db, &st.crypto).await?;
 
     if let Some(style) = b.style.as_deref() {
         validate_enum(style.trim(), ALLOWED_VISION_STYLES, "style")?;
@@ -1855,7 +1855,7 @@ pub async fn admin_ai_caption_batch(
     let g = load_gallery_by_id(&st, id).await?;
     require_manage_gallery(&st, &p, &g)?;
 
-    let cfg = ResolvedAiConfig::load(&st.db).await?;
+    let cfg = ResolvedAiConfig::load(&st.db, &st.crypto).await?;
     if !cfg.vision_configured() {
         return Err(ApiError::bad("AI vision provider is not configured"));
     }
@@ -1904,7 +1904,7 @@ pub async fn admin_ai_embed_batch(
     let g = load_gallery_by_id(&st, id).await?;
     require_manage_gallery(&st, &p, &g)?;
 
-    let cfg = ResolvedAiConfig::load(&st.db).await?;
+    let cfg = ResolvedAiConfig::load(&st.db, &st.crypto).await?;
     if !cfg.embedding_configured() {
         return Err(ApiError::bad("AI embedding provider is not configured"));
     }
@@ -1937,7 +1937,7 @@ pub async fn admin_ai_jobs(
     let g = load_gallery_by_id(&st, id).await?;
     require_manage_gallery(&st, &p, &g)?;
 
-    let cfg = ResolvedAiConfig::load(&st.db).await?;
+    let cfg = ResolvedAiConfig::load(&st.db, &st.crypto).await?;
     let embed_paths =
         load_gallery_embedding_paths(&st.db, &g.root_path, &cfg.embed_model, cfg.embed_dim).await?;
     let items = collect_items_for_gallery(&st, &g, false, Some(&embed_paths), None).await?;

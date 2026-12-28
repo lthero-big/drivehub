@@ -7,10 +7,14 @@
 use crate::auth::now;
 use crate::error::{ApiError, ApiResult};
 use crate::gallery::types::*;
-use crate::settings::{delete_meta, get_meta, set_meta};
+use crate::settings::{
+    delete_meta, get_meta, get_secret_meta, set_meta, set_secret_meta,
+    upgrade_secret_meta_if_plaintext,
+};
 use crate::AppState;
 use axum::http::StatusCode;
 use base64::Engine as _;
+use drivehub_core::crypto::MasterKey;
 use drivehub_storage::Entry;
 use futures::{stream, StreamExt};
 use image::{Rgb, RgbImage};
@@ -154,17 +158,14 @@ fn validate_base_url(raw: &str, field: &str) -> ApiResult<String> {
 }
 
 impl ResolvedAiConfig {
-    pub async fn load(db: &SqlitePool) -> sqlx::Result<Self> {
+    pub async fn load(db: &SqlitePool, crypto: &MasterKey) -> ApiResult<Self> {
         let vision_provider = get_meta(db, K_VISION_PROVIDER)
             .await?
             .map(|s| s.trim().to_string())
             .filter(|s| ALLOWED_VISION_PROVIDERS.contains(&s.as_str()))
             .unwrap_or_else(|| DEFAULT_VISION_PROVIDER.to_string());
 
-        let db_gemini = get_meta(db, K_GEMINI_API_KEY)
-            .await?
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
+        let db_gemini = get_secret_meta(db, crypto, K_GEMINI_API_KEY).await?;
         let (gemini_api_key, gemini_key_source) = if let Some(k) = db_gemini {
             (Some(k), "db".to_string())
         } else if let Some(k) = non_empty_env(&["DRIVEHUB_GEMINI_API_KEY", "GEMINI_API_KEY"]) {
@@ -222,10 +223,7 @@ impl ResolvedAiConfig {
             .map(|s| s.trim().trim_end_matches('/').to_string())
             .unwrap_or_default();
 
-        let db_openai = get_meta(db, K_OPENAI_API_KEY)
-            .await?
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
+        let db_openai = get_secret_meta(db, crypto, K_OPENAI_API_KEY).await?;
         let (openai_api_key, openai_key_source) = if let Some(k) = db_openai {
             (Some(k), "db".to_string())
         } else if let Some(k) = non_empty_env(&["DRIVEHUB_OPENAI_API_KEY", "OPENAI_API_KEY"]) {
@@ -257,7 +255,11 @@ impl ResolvedAiConfig {
         })
     }
 
-    pub async fn apply(db: &SqlitePool, p: &AiSettingsPatch) -> ApiResult<Self> {
+    pub async fn apply(
+        db: &SqlitePool,
+        crypto: &MasterKey,
+        p: &AiSettingsPatch,
+    ) -> ApiResult<Self> {
         if let Some(vp) = &p.vision_provider {
             let v = vp.trim();
             if !ALLOWED_VISION_PROVIDERS.contains(&v) {
@@ -273,8 +275,12 @@ impl ResolvedAiConfig {
         } else if let Some(k) = &p.gemini_api_key {
             let trimmed = k.trim();
             if !trimmed.is_empty() {
-                set_meta(db, K_GEMINI_API_KEY, trimmed).await?;
+                set_secret_meta(db, crypto, K_GEMINI_API_KEY, trimmed).await?;
+            } else {
+                upgrade_secret_meta_if_plaintext(db, crypto, K_GEMINI_API_KEY).await?;
             }
+        } else {
+            upgrade_secret_meta_if_plaintext(db, crypto, K_GEMINI_API_KEY).await?;
         }
         if let Some(u) = &p.gemini_base_url {
             let trimmed = u.trim();
@@ -344,8 +350,12 @@ impl ResolvedAiConfig {
         } else if let Some(k) = &p.openai_api_key {
             let trimmed = k.trim();
             if !trimmed.is_empty() {
-                set_meta(db, K_OPENAI_API_KEY, trimmed).await?;
+                set_secret_meta(db, crypto, K_OPENAI_API_KEY, trimmed).await?;
+            } else {
+                upgrade_secret_meta_if_plaintext(db, crypto, K_OPENAI_API_KEY).await?;
             }
+        } else {
+            upgrade_secret_meta_if_plaintext(db, crypto, K_OPENAI_API_KEY).await?;
         }
         if let Some(m) = &p.openai_vision_model {
             let trimmed = m.trim();
@@ -356,7 +366,7 @@ impl ResolvedAiConfig {
                 set_meta(db, K_OPENAI_VISION_MODEL, &valid).await?;
             }
         }
-        Ok(Self::load(db).await?)
+        Self::load(db, crypto).await
     }
 
     pub fn vision_configured(&self) -> bool {

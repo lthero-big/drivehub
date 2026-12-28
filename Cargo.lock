@@ -948,9 +948,13 @@ name = "drivehub-core"
 version = "0.1.9"
 dependencies = [
  "anyhow",
+ "base64 0.22.1",
+ "hex",
+ "ring",
  "semver",
  "serde",
  "serde_json",
+ "tempfile",
  "toml",
  "utoipa",
 ]
@@ -981,6 +985,7 @@ dependencies = [
  "bytes",
  "cbc",
  "crc32fast",
+ "fs4",
  "futures",
  "hmac 0.12.1",
  "httpdate",

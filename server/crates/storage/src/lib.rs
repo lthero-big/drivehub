@@ -28,6 +28,14 @@ pub struct Entry {
     pub modified_unix: Option<i64>,
 }
 
+/// Storage capacity / quota reported by a driver (all fields in bytes).
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub struct DriveSpace {
+    pub total: Option<u64>,
+    pub used: Option<u64>,
+    pub free: Option<u64>,
+}
+
 /// How file bytes reach the client.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "snake_case")]
@@ -121,6 +129,10 @@ pub trait StorageDriver: Send + Sync {
     async fn delete(&self, path: &str) -> Result<()>;
     /// Direct (presigned) link if the backend supports one.
     async fn link(&self, path: &str, expire: Duration) -> Result<Option<String>>;
+    /// Storage capacity / quota information when supported by the backend.
+    async fn space(&self) -> Result<Option<DriveSpace>> {
+        Ok(None)
+    }
     /// Registers a callback for option values the driver rotates at runtime (e.g. a
     /// refreshed `refresh_token`) so the mount config can persist them. Default: ignored.
     fn set_option_sink(&self, _sink: OptionSink) {}
@@ -463,6 +475,28 @@ impl StorageDriver for OpendalDriver {
         let req = self.op.presign_read(&norm(path)?, expire).await?;
         Ok(Some(req.uri().to_string()))
     }
+
+    async fn space(&self) -> Result<Option<DriveSpace>> {
+        let Some(root) = self.fs_root.clone() else {
+            return Ok(None);
+        };
+        tokio::task::spawn_blocking(move || {
+            let total = fs4::total_space(&root).map_err(|e| {
+                StorageError::Backend(format!("space total {}: {e}", root.display()))
+            })?;
+            let free = fs4::available_space(&root).map_err(|e| {
+                StorageError::Backend(format!("space avail {}: {e}", root.display()))
+            })?;
+            let used = total.saturating_sub(free);
+            Ok(Some(DriveSpace {
+                total: Some(total),
+                used: Some(used),
+                free: Some(free),
+            }))
+        })
+        .await
+        .map_err(|e| StorageError::Backend(e.to_string()))?
+    }
 }
 
 #[cfg(test)]
@@ -568,6 +602,29 @@ mod tests {
                 .unwrap(),
             None
         );
+    }
+
+    #[tokio::test]
+    async fn fs_space_returns_real_capacity_and_remote_returns_none() {
+        let (_d, drv) = fs_driver();
+        let sp = drv
+            .space()
+            .await
+            .unwrap()
+            .expect("fs driver must report space");
+        let total = sp.total.expect("total bytes");
+        let used = sp.used.expect("used bytes");
+        let free = sp.free.expect("free bytes");
+        assert!(total > 0, "total bytes should be positive");
+        assert!(free <= total);
+        assert_eq!(used + free, total);
+
+        let dav = build_driver(
+            "webdav",
+            &HashMap::from([("endpoint".into(), "http://127.0.0.1:5005".into())]),
+        )
+        .unwrap();
+        assert_eq!(dav.space().await.unwrap(), None);
     }
 
     #[tokio::test]

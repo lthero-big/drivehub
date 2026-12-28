@@ -1541,8 +1541,45 @@ export interface paths {
         };
         get: operations["mounts"];
         put?: never;
-        /** Creates or updates a mount point, then indexes it in the background. */
+        /** Creates or updates a mount point, then indexes it in the background when `enabled && auto_index`. */
         post: operations["add_mount"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/mounts/health": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Returns the latest cached health status and space quota for all mounts. */
+        get: operations["mounts_health"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/mounts/test": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Tests connectivity and optional storage capacity for a draft or saved mount configuration.
+         *     Never persists the mount, never creates missing local directories, and never echoes secrets.
+         */
+        post: operations["test_mount"];
         delete?: never;
         options?: never;
         head?: never;
@@ -1561,6 +1598,23 @@ export interface paths {
         post?: never;
         /** Removes a mount point (files on the backend are untouched). */
         delete: operations["remove_mount"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/mounts/{name}/check": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Triggers an immediate connectivity and space probe for a single mount point. */
+        post: operations["check_mount"];
+        delete?: never;
         options?: never;
         head?: never;
         patch?: never;
@@ -2398,10 +2452,31 @@ export interface components {
         };
         /** @description Mount point definition (stored in SQLite `mounts`). */
         MountConfig: {
+            /** @description Automatically run recursive background indexing on save/changes (default: true for `fs`, false for remote drives). */
+            auto_index?: boolean | null;
             /** @description When false the mount keeps its config but is omitted from listings and cannot be accessed. */
             enabled?: boolean;
+            /**
+             * Format: int64
+             * @description Read-only runtime field: Unix timestamp (seconds) of the last health check.
+             */
+            health_checked_at?: number | null;
+            /** @description Read-only runtime field: redacted diagnostic error from the last health check. */
+            health_error?: string | null;
+            /**
+             * Format: int64
+             * @description Read-only runtime field: round-trip latency in milliseconds from the last health check.
+             */
+            health_latency_ms?: number | null;
+            /** @description Read-only runtime field: last health status (`ok` | `error` | `unknown`). */
+            health_status?: string | null;
             hidden?: boolean;
-            /** @description Driver kind: fs | s3 | webdav (rclone / OpenList bridge via webdav). */
+            /**
+             * Format: int32
+             * @description Optional max directory-list requests per second during recursive indexing (0 or omitted = unlimited).
+             */
+            index_rate_limit?: number | null;
+            /** @description Driver kind: fs | s3 | webdav | p115 | pikpak. */
             kind: string;
             /** @description Top-level folder name in the virtual tree (no '/'). */
             name: string;
@@ -2412,8 +2487,49 @@ export interface components {
             read_only?: boolean;
             /** Format: int64 */
             sort_order?: number;
+            space?: null | components["schemas"]["MountSpace"];
             /** @description direct | proxy | auto */
             transfer_mode?: string;
+        };
+        /** @description Mount health summary returned by `GET /api/mounts/health` and `POST /api/mounts/{name}/check`. */
+        MountHealthItem: {
+            enabled: boolean;
+            /** Format: int64 */
+            health_checked_at?: number | null;
+            health_error?: string | null;
+            /** @description ok | error | unknown */
+            health_status: string;
+            kind: string;
+            /** Format: int64 */
+            latency_ms?: number | null;
+            name: string;
+            space?: null | components["schemas"]["MountSpace"];
+        };
+        /** @description Storage capacity / quota in bytes. */
+        MountSpace: {
+            /** Format: int64 */
+            free?: number | null;
+            /** Format: int64 */
+            total?: number | null;
+            /** Format: int64 */
+            used?: number | null;
+        };
+        MountTestReq: {
+            /** @description Driver kind (`fs` | `s3` | `webdav` | `p115` | `pikpak`). Optional when `name` refers to a saved mount. */
+            kind?: string | null;
+            /** @description Optional saved mount name; when matched, `"***"` or omitted secrets reuse stored credentials. */
+            name?: string | null;
+            /** @description Driver options to test (merged with saved secrets when `name` matches an existing mount). */
+            options?: {
+                [key: string]: string;
+            };
+        };
+        MountTestResp: {
+            error?: string | null;
+            /** Format: int64 */
+            latency_ms: number;
+            ok: boolean;
+            space?: null | components["schemas"]["MountSpace"];
         };
         NameBody: {
             name: string;
@@ -5298,6 +5414,8 @@ export interface operations {
                 size?: string | null;
                 /** @description Guest access token (for `password` visibility galleries). */
                 t?: string | null;
+                /** @description Optional content version fingerprint enabling immutable caching on public galleries. */
+                v?: string | null;
             };
             header?: never;
             path: {
@@ -5862,6 +5980,72 @@ export interface operations {
             };
         };
     };
+    mounts_health: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MountHealthItem"][];
+                };
+            };
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
+    test_mount: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["MountTestReq"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MountTestResp"];
+                };
+            };
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
     remove_mount: {
         parameters: {
             query?: never;
@@ -5879,6 +6063,43 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["OkResp"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
+    check_mount: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                name: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MountHealthItem"];
+                };
+            };
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
                 };
             };
             404: {
@@ -6082,6 +6303,8 @@ export interface operations {
                 q: string;
                 /** @description keyword | semantic | hybrid (semantic/hybrid not enabled in M1) */
                 mode?: string | null;
+                /** @description Optional virtual path prefix to scope results to a mount or folder (e.g. `/local/Photos`) */
+                prefix?: string | null;
                 limit?: number | null;
                 offset?: number | null;
             };
