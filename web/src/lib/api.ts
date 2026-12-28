@@ -19,6 +19,8 @@ export type OneDriveOAuthConfigResp = Schemas["OneDriveOAuthConfigResp"];
 export type OneDriveOAuthStartResp = Schemas["OneDriveOAuthStartResp"];
 export type VersionInfo = Schemas["VersionInfo"];
 export type UploadSession = Schemas["UploadSession"];
+export type RecoveryCodesResp = Schemas["RecoveryCodesResp"];
+export type TotpVerifyBody = Schemas["TotpVerifyBody"];
 
 export const WEB_VERSION = __WEB_VERSION__;
 export const API_MAJOR = 1;
@@ -181,6 +183,8 @@ export type Me = {
   disabled: boolean;
   email_verified: boolean;
   totp_enabled: boolean;
+  totp_recovery_codes_remaining: number;
+  totp_recovery_codes_total: number;
   root_path: string;
   visible_mounts: string[] | null;
   quota_bytes: number | null;
@@ -193,6 +197,12 @@ export type Me = {
   identities: string[];
 };
 export type AuthStatus = Omit<Schemas["AuthStatus"], "me"> & { me: Me | null };
+export const totpApi = {
+  setup: () => call<{ secret: string; otpauth_url: string }>("POST", "/api/auth/totp/setup"),
+  enable: (code: string) => ok(client.POST("/api/auth/totp/enable", { body: { code } })),
+  disable: (body: TotpVerifyBody) => ok(client.POST("/api/auth/totp/disable", { body })),
+  regenerateRecoveryCodes: (body: TotpVerifyBody) => ok(client.POST("/api/auth/totp/recovery-codes/regenerate", { body })),
+};
 export type Role = { id: number; name: string; description: string; permissions: string[]; builtin: boolean; created_at: number; users: number; groups: number; level?: string | null };
 export type Group = { id: number; name: string; members: number; member_list?: { id: number; username: string }[]; roles?: { id: number; name: string }[] };
 export type RoleBody = Schemas["RoleBody"];

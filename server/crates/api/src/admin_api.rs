@@ -283,10 +283,13 @@ pub async fn patch_user(
             .await?;
     }
     if b.reset_totp == Some(true) {
+        let mut tx = st.db.begin_with("BEGIN IMMEDIATE").await?;
         sqlx::query("UPDATE users SET totp_secret = NULL, totp_pending = NULL WHERE id = ?")
             .bind(id)
-            .execute(&st.db)
+            .execute(&mut *tx)
             .await?;
+        clear_recovery_codes(&mut *tx, id).await?;
+        tx.commit().await?;
     }
     st.auth.forget_basic();
     st.audit(&p, CH_AUTH, "user_update", "", true, &format!("id={id}"));
@@ -311,6 +314,7 @@ pub async fn delete_user(
         "DELETE FROM sessions WHERE user_id = ?",
         "DELETE FROM api_tokens WHERE user_id = ?",
         "DELETE FROM app_passwords WHERE user_id = ?",
+        "DELETE FROM totp_recovery_codes WHERE user_id = ?",
         "DELETE FROM identities WHERE user_id = ?",
         "DELETE FROM user_groups WHERE user_id = ?",
         "DELETE FROM user_roles WHERE user_id = ?",

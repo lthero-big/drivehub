@@ -11,6 +11,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.*
@@ -19,6 +20,8 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
@@ -36,14 +39,40 @@ fun LoginScreen(vm: AppViewModel, s: Stage.Login) {
     val c = Dh.c
     var user by remember { mutableStateOf(vm.prefs.username ?: "") }
     var pw by remember { mutableStateOf("") }
-    var code by remember { mutableStateOf("") }
+    var code by remember(s.totpPending, s.ticket) { mutableStateOf("") }
+    var recoveryCode by remember(s.totpPending, s.ticket) { mutableStateOf("") }
+    var useRecovery by remember(s.totpPending, s.ticket) { mutableStateOf(false) }
+    var localError by remember(s.totpPending, s.ticket, useRecovery) { mutableStateOf<String?>(null) }
     var oauth by remember { mutableStateOf<String?>(null) }
     oauth?.let { p -> OAuthScreen(vm, p) { oauth = null }; return }
     val submit = {
-        when {
-            s.totpPending && s.ticket != null -> vm.totpTicket(code)
-            s.totpPending -> vm.login(user, pw, code)
-            else -> vm.login(user, pw, null)
+        if (!s.busy) {
+            when {
+                !s.totpPending -> {
+                    localError = null
+                    vm.login(user, pw)
+                }
+                useRecovery -> {
+                    val rec = recoveryCode.trim()
+                    if (rec.isEmpty()) {
+                        localError = "请输入恢复码"
+                    } else {
+                        localError = null
+                        if (s.ticket != null) vm.totpTicket(recoveryCode = rec)
+                        else vm.login(user, pw, recoveryCode = rec)
+                    }
+                }
+                else -> {
+                    val totp = code.trim()
+                    if (totp.length < 6) {
+                        localError = "请输入 6 位验证码"
+                    } else {
+                        localError = null
+                        if (s.ticket != null) vm.totpTicket(code = totp)
+                        else vm.login(user, pw, totp = totp)
+                    }
+                }
+            }
         }
     }
     AuthColumn {
@@ -59,19 +88,71 @@ fun LoginScreen(vm: AppViewModel, s: Stage.Login) {
                     DhTextField(
                         pw, { pw = it }, "密码", Modifier.fillMaxWidth(), leading = Icons.Default.Lock,
                         visualTransformation = PasswordVisualTransformation(),
-                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, imeAction = ImeAction.Done),
+                        keyboardActions = KeyboardActions(onDone = { submit() }),
                     )
                 } else {
-                    Text("该账号已启用两步验证，请输入身份验证器中的 6 位验证码", color = c.fg2, style = MaterialTheme.typography.bodyMedium)
-                    DhTextField(code, { code = it.filter(Char::isDigit).take(6) }, "6 位验证码", Modifier.fillMaxWidth(), leading = Icons.Default.Pin,
-                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword))
+                    if (useRecovery) {
+                        Text(
+                            "请输入一个未使用的一次性恢复码（如 XXXX-XXXX-XXXX-XXXX），不区分大小写，忽略空格与连字符",
+                            color = c.fg2,
+                            style = MaterialTheme.typography.bodyMedium,
+                        )
+                        DhTextField(
+                            value = recoveryCode,
+                            onValueChange = { recoveryCode = it; localError = null },
+                            label = "恢复码",
+                            modifier = Modifier.fillMaxWidth(),
+                            leading = Icons.Default.Key,
+                            placeholder = "XXXX-XXXX-XXXX-XXXX",
+                            keyboardOptions = KeyboardOptions(
+                                keyboardType = KeyboardType.Ascii,
+                                autoCorrectEnabled = false,
+                                capitalization = KeyboardCapitalization.Characters,
+                                imeAction = ImeAction.Done,
+                            ),
+                            keyboardActions = KeyboardActions(onDone = { submit() }),
+                        )
+                    } else {
+                        Text("该账号已启用两步验证，请输入身份验证器中的 6 位验证码", color = c.fg2, style = MaterialTheme.typography.bodyMedium)
+                        DhTextField(
+                            value = code,
+                            onValueChange = { code = it.filter(Char::isDigit).take(6); localError = null },
+                            label = "6 位验证码",
+                            modifier = Modifier.fillMaxWidth(),
+                            leading = Icons.Default.Pin,
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword, imeAction = ImeAction.Done),
+                            keyboardActions = KeyboardActions(onDone = { submit() }),
+                        )
+                    }
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                        TextButton(
+                            onClick = {
+                                useRecovery = !useRecovery
+                                code = ""
+                                recoveryCode = ""
+                                localError = null
+                                vm.clearLoginError()
+                            },
+                            contentPadding = PaddingValues(horizontal = 4.dp, vertical = 0.dp),
+                        ) {
+                            Text(
+                                if (useRecovery) "改用验证器 6 位验证码" else "无法访问验证器？使用恢复码",
+                                color = c.accent,
+                                style = MaterialTheme.typography.labelMedium,
+                            )
+                        }
+                    }
                 }
-                s.error?.let { Text(it, color = c.danger, style = MaterialTheme.typography.bodySmall) }
+                (localError ?: s.error)?.let { Text(it, color = c.danger, style = MaterialTheme.typography.bodySmall) }
                 MorphStatusButton(
                     if (s.busy) MorphState.Busy() else MorphState.Idle(if (s.totpPending) "验证" else "登录"),
                     Modifier.fillMaxWidth(),
                 ) { submit() }
             }
+        }
+        if (s.totpPending) {
+            TextButton({ vm.cancelTotp() }, Modifier.padding(top = 6.dp)) { Text("返回登录", color = c.fg2) }
         }
         if (!s.totpPending) {
             if (s.providers.isNotEmpty()) {

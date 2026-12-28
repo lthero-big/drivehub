@@ -1,13 +1,20 @@
 import { OtpField, type OtpStatus } from "../ui/r5";
 import { prefs, usePrefs } from "../lib/prefs";
 import { useCallback, useEffect, useState, type ReactNode } from "react";
-import { Copy, HardDrive, KeyRound, LogOut, Monitor, Plus, ShieldCheck, SlidersHorizontal, Trash2, User as UserIcon, Users as UsersIcon } from "lucide-react";
-import { call, tokens } from "../lib/api";
+import { AlertTriangle, Copy, HardDrive, KeyRound, LogOut, Monitor, Plus, RefreshCw, ShieldCheck, SlidersHorizontal, Trash2, User as UserIcon, Users as UsersIcon } from "lucide-react";
+import { ApiError, call, tokens, totpApi } from "../lib/api";
 import { useApp } from "../lib/app";
 import { go } from "../lib/router";
 import { errMsg, fmtSize, fmtTime } from "../lib/util";
 import { BentoFocusGrid, type BentoFocusTile } from "../components/BentoFocusGrid";
 import { AppearancePanel } from "../components/SkinSwitcher";
+import {
+  buildTotpVerifyBody,
+  isVerifyFactorReady,
+  RecoveryCodesModal,
+  TotpSecondFactorField,
+  type VerifyFactorMode,
+} from "../components/TotpRecovery";
 import { SKINS, useSkin } from "../lib/theme";
 import { DisclosureRow, SectionPanel, SettingRow, SettingSwitch } from "../ui/settings-ui";
 import { ConfirmButton, Badge, Button, Card, Field, IconButton, Input, PageHeader, Pager, Progress, Select, StatCard, toast, usePaged } from "../ui/ui";
@@ -42,24 +49,118 @@ export function AccountPage({ tab }: { tab: string }) {
   const [totp, setTotp] = useState<{ secret: string; otpauth_url: string; qr?: string } | null>(null);
   const [code, setCode] = useState("");
   const [otp, setOtp] = useState<OtpStatus>("idle");
+  const [enableErr, setEnableErr] = useState<string | null>(null);
+  const [recoveryModal, setRecoveryModal] = useState<{ codes: string[]; reason: "enable" | "regenerate" } | null>(null);
+
+  const [regenOpen, setRegenOpen] = useState(false);
+  const [regenMode, setRegenMode] = useState<VerifyFactorMode>("totp");
+  const [regenCode, setRegenCode] = useState("");
+  const [regenRecovery, setRegenRecovery] = useState("");
+  const [regenOtp, setRegenOtp] = useState<OtpStatus>("idle");
+  const [regenBusy, setRegenBusy] = useState(false);
+  const [regenErr, setRegenErr] = useState<string | null>(null);
+
+  const [disableMode, setDisableMode] = useState<VerifyFactorMode>("totp");
+  const [disableCode, setDisableCode] = useState("");
+  const [disableRecovery, setDisableRecovery] = useState("");
+  const [disableOtp, setDisableOtp] = useState<OtpStatus>("idle");
+  const [disableBusy, setDisableBusy] = useState(false);
+  const [disableErr, setDisableErr] = useState<string | null>(null);
+
   const pf = usePrefs();
   const [skin] = useSkin();
   const skinLabel = SKINS.find((s) => s.id === skin)?.shortLabel ?? "暖纸";
-  const totpAct = async (url: string, msg: string, after?: () => void) => {
+
+  const formatTotpErr = (e: unknown, mode: VerifyFactorMode) => {
+    const a = e as ApiError;
+    if (a?.status === 429) return "尝试次数过多，请稍后再试";
+    if (a?.message === "invalid code") {
+      return mode === "recovery" ? "恢复码无效或已使用，请核对后重试" : "验证码不正确，请检查验证器 App";
+    }
+    return errMsg(e);
+  };
+
+  const enableTotp = async (overrideCode?: string) => {
+    const submitCode = overrideCode ?? code;
+    if (submitCode.length < 6 || otp === "checking") return;
+    setEnableErr(null);
     setOtp("checking");
     try {
-      await call("POST", url, { code });
+      const res = await totpApi.enable(submitCode);
       setOtp("ok");
-      await new Promise((r) => setTimeout(r, 450));
-      toast.ok(msg);
-      after?.();
+      await new Promise((r) => setTimeout(r, 350));
+      toast.ok("两步验证已开启，请妥善保存恢复码");
+      setTotp(null);
       setCode("");
       setOtp("idle");
+      setRecoveryModal({ codes: res.recovery_codes, reason: "enable" });
       await load();
       reload();
     } catch (e) {
       setOtp("wrong");
-      toast.err(errMsg(e));
+      const m = formatTotpErr(e, "totp");
+      setEnableErr(m);
+      toast.err(m);
+    }
+  };
+
+  const regenerateCodes = async (overrideCode?: string) => {
+    const submitCode = overrideCode ?? regenCode;
+    if (regenBusy || !isVerifyFactorReady(regenMode, submitCode, regenRecovery)) return;
+    setRegenErr(null);
+    setRegenBusy(true);
+    if (regenMode === "totp") setRegenOtp("checking");
+    try {
+      const res = await totpApi.regenerateRecoveryCodes(buildTotpVerifyBody(regenMode, submitCode, regenRecovery));
+      if (regenMode === "totp") {
+        setRegenOtp("ok");
+        await new Promise((r) => setTimeout(r, 350));
+      }
+      toast.ok("已生成新的恢复码，旧恢复码已作废");
+      setRegenOpen(false);
+      setRegenCode("");
+      setRegenRecovery("");
+      setRegenOtp("idle");
+      setRecoveryModal({ codes: res.recovery_codes, reason: "regenerate" });
+      await load();
+      reload();
+    } catch (e) {
+      if (regenMode === "totp") setRegenOtp("wrong");
+      const m = formatTotpErr(e, regenMode);
+      setRegenErr(m);
+      toast.err(m);
+    } finally {
+      setRegenBusy(false);
+    }
+  };
+
+  const disableTotp = async (overrideCode?: string) => {
+    const submitCode = overrideCode ?? disableCode;
+    if (disableBusy || !isVerifyFactorReady(disableMode, submitCode, disableRecovery)) return;
+    setDisableErr(null);
+    setDisableBusy(true);
+    if (disableMode === "totp") setDisableOtp("checking");
+    try {
+      await totpApi.disable(buildTotpVerifyBody(disableMode, submitCode, disableRecovery));
+      if (disableMode === "totp") {
+        setDisableOtp("ok");
+        await new Promise((r) => setTimeout(r, 350));
+      }
+      toast.ok("两步验证已关闭");
+      setRegenOpen(false);
+      setDisableCode("");
+      setDisableRecovery("");
+      setDisableOtp("idle");
+      setDisableMode("totp");
+      await load();
+      reload();
+    } catch (e) {
+      if (disableMode === "totp") setDisableOtp("wrong");
+      const m = formatTotpErr(e, disableMode);
+      setDisableErr(m);
+      toast.err(m);
+    } finally {
+      setDisableBusy(false);
     }
   };
   const [pw, setPw] = useState({ old: "", next: "" });
@@ -90,11 +191,28 @@ export function AccountPage({ tab }: { tab: string }) {
     }
   };
   const startTotp = async () => {
-    const t = await call<{ secret: string; otpauth_url: string }>("POST", "/api/auth/totp/setup");
+    const t = await totpApi.setup();
     const QR = await import("qrcode");
     const qr = await QR.toDataURL(t.otpauth_url, { margin: 1, width: 180 });
+    setEnableErr(null);
+    setCode("");
+    setOtp("idle");
     setTotp({ ...t, qr });
   };
+  const recTotal = me.totp_recovery_codes_total ?? 0;
+  const recRem = me.totp_recovery_codes_remaining ?? 0;
+  const recLegacy = me.totp_enabled && recTotal === 0;
+  const recExhausted = me.totp_enabled && recTotal > 0 && recRem === 0;
+  const recLow = me.totp_enabled && recTotal > 0 && recRem > 0 && recRem <= 3;
+  const recShortHint = !me.totp_enabled
+    ? null
+    : recLegacy
+      ? "未生成恢复码"
+      : recExhausted
+        ? "恢复码已用尽"
+        : recLow
+          ? `恢复码仅剩 ${recRem}/${recTotal}`
+          : `恢复码剩余 ${recRem}/${recTotal}`;
   const link = async (p: string) => {
     try {
       const r = await call<{ url: string }>("GET", `/api/auth/oauth/${p}/start?link=true&format=json`);
@@ -202,11 +320,11 @@ export function AccountPage({ tab }: { tab: string }) {
       id: "security",
       label: "安全",
       icon: <ShieldCheck className="size-4" />,
-      hint: me.totp_enabled ? "两步验证已开启" : "两步验证未开启",
+      hint: me.totp_enabled ? `两步验证已开启${recShortHint ? ` · ${recShortHint}` : ""}` : "两步验证未开启",
       home: (
         <>
           <p className="dh-set-stat">{me.totp_enabled ? "已开启" : "未开启"}</p>
-          <p className="dh-set-hint">两步验证{me.has_password ? " · 已设置密码" : ""}</p>
+          <p className="dh-set-hint">两步验证{recShortHint ? ` · ${recShortHint}` : me.has_password ? " · 已设置密码" : ""}</p>
         </>
       ),
       full: (
@@ -225,26 +343,182 @@ export function AccountPage({ tab }: { tab: string }) {
         </form>
       </Card>
 
-      <Card title={<span className="flex items-center gap-2"><ShieldCheck className="size-4" /> 两步验证 (TOTP) {me.totp_enabled ? <Badge tone="ok">已开启</Badge> : <Badge>未开启</Badge>}</span>}>
-        {!me.totp_enabled && !totp && <Button onClick={() => startTotp().catch((e) => toast.err(errMsg(e)))}>开启两步验证</Button>}
+      <Card title={<span className="flex flex-wrap items-center gap-2"><ShieldCheck className="size-4" /> 两步验证 (TOTP) {me.totp_enabled ? <Badge tone="ok">已开启</Badge> : <Badge>未开启</Badge>}</span>}>
+        {!me.totp_enabled && !totp && (
+          <div className="space-y-3">
+            <p className="text-[13px] text-muted">开启两步验证后，登录需提供验证器 App 的 6 位验证码，系统同时会生成 10 个一次性恢复码用于应急登录。</p>
+            <Button onClick={() => startTotp().catch((e) => toast.err(errMsg(e)))}>开启两步验证</Button>
+          </div>
+        )}
         {totp && (
           <div className="flex flex-col gap-4 sm:flex-row">
-            {totp.qr && <img src={totp.qr} alt="TOTP 二维码" width={180} height={180} className="rounded-lg border border-line bg-white" />}
-            <div className="flex-1 space-y-3 text-[13px]">
+            {totp.qr && <img src={totp.qr} alt="TOTP 二维码" width={180} height={180} className="shrink-0 rounded-lg border border-line bg-white" />}
+            <div className="min-w-0 flex-1 space-y-3 text-[13px]">
               <p className="text-muted">用 Google Authenticator / 1Password 等扫码，或手动输入密钥：</p>
               <Secret value={totp.secret} />
-              <form className="flex flex-wrap items-center gap-3" onSubmit={(e) => (e.preventDefault(), totpAct("/api/auth/totp/enable", "两步验证已开启", () => setTotp(null)))}>
-                <OtpField value={code} onChange={(v) => (setCode(v), otp === "wrong" && setOtp("idle"))} onComplete={() => totpAct("/api/auth/totp/enable", "两步验证已开启", () => setTotp(null))} status={otp} label="验证码" />
-                <Button type="submit" variant="primary" disabled={code.length < 6}>确认开启</Button>
+              <form className="space-y-2.5" onSubmit={(e) => (e.preventDefault(), enableTotp())}>
+                <div className="flex flex-wrap items-center gap-3">
+                  <OtpField
+                    value={code}
+                    onChange={(v) => (setCode(v), enableErr && setEnableErr(null), otp === "wrong" && setOtp("idle"))}
+                    onComplete={(v) => enableTotp(v)}
+                    status={otp}
+                    label="开启两步验证 6 位验证码"
+                  />
+                  <Button type="submit" variant="primary" loading={otp === "checking"} disabled={code.length < 6}>确认开启</Button>
+                  <Button type="button" variant="ghost" onClick={() => (setTotp(null), setCode(""), setEnableErr(null), setOtp("idle"))}>取消</Button>
+                </div>
+                {enableErr && <p className="text-xs text-danger" role="alert">{enableErr}</p>}
               </form>
             </div>
           </div>
         )}
         {me.totp_enabled && (
-          <form className="flex flex-wrap items-center gap-3" onSubmit={(e) => (e.preventDefault(), totpAct("/api/auth/totp/disable", "两步验证已关闭"))}>
-            <OtpField value={code} onChange={(v) => (setCode(v), otp === "wrong" && setOtp("idle"))} status={otp} label="关闭验证码" />
-            <Button type="submit" variant="danger" disabled={code.length < 6}>关闭</Button>
-          </form>
+          <div className="space-y-5">
+            <div className="space-y-3" data-recovery-section="">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center gap-2">
+                  <KeyRound className="size-4 text-muted" aria-hidden />
+                  <span className="text-sm font-medium">一次性恢复码</span>
+                  {recLegacy && <Badge tone="warn">未生成</Badge>}
+                  {recExhausted && <Badge tone="danger">已用尽（0 / {recTotal}）</Badge>}
+                  {recLow && <Badge tone="warn">仅剩 {recRem} / {recTotal}</Badge>}
+                  {!recLegacy && !recExhausted && !recLow && <Badge tone="ok">剩余 {recRem} / {recTotal}</Badge>}
+                </div>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant={recLegacy || recExhausted ? "primary" : "outline"}
+                  data-recovery-regen-toggle=""
+                  onClick={() => {
+                    const next = !regenOpen;
+                    setRegenOpen(next);
+                    setRegenMode("totp");
+                    setRegenCode("");
+                    setRegenRecovery("");
+                    setRegenOtp("idle");
+                    setRegenErr(null);
+                  }}
+                >
+                  <RefreshCw className="size-3.5" />
+                  {regenOpen ? "收起" : recLegacy ? "生成恢复码" : "重新生成恢复码"}
+                </Button>
+              </div>
+
+              {recLegacy && (
+                <div role="status" className="flex items-start gap-2.5 rounded-xl border border-warn/35 bg-warn/10 px-3 py-2.5 text-[13px]">
+                  <AlertTriangle className="mt-0.5 size-4 shrink-0 text-warn" aria-hidden />
+                  <p className="min-w-0">
+                    当前账号尚未生成恢复码。若验证器设备丢失，您将无法自行登录，建议立即点击「生成恢复码」并妥善保存。
+                  </p>
+                </div>
+              )}
+
+              {recExhausted && (
+                <div role="alert" className="flex items-start gap-2.5 rounded-xl border border-danger/35 bg-danger/10 px-3 py-2.5 text-[13px] text-danger">
+                  <AlertTriangle className="mt-0.5 size-4 shrink-0" aria-hidden />
+                  <p className="min-w-0">
+                    所有恢复码已用尽（剩余 0 / {recTotal}）。请尽快使用验证器验证码重新生成一组新的恢复码，以免设备丢失后无法找回访问。
+                  </p>
+                </div>
+              )}
+
+              {recLow && (
+                <div role="status" className="flex items-start gap-2.5 rounded-xl border border-warn/35 bg-warn/10 px-3 py-2.5 text-[13px]">
+                  <AlertTriangle className="mt-0.5 size-4 shrink-0 text-warn" aria-hidden />
+                  <p className="min-w-0">
+                    恢复码剩余仅 {recRem} 个（不足 4 个），建议尽快重新生成。重新生成后，当前未使用的旧恢复码将立即作废。
+                  </p>
+                </div>
+              )}
+
+              {!recLegacy && !recExhausted && !recLow && (
+                <p className="text-[13px] text-muted">
+                  每个恢复码只能使用一次，可在验证器设备丢失时用于登录或关闭两步验证。重新生成将立即作废全部旧恢复码。
+                </p>
+              )}
+
+              {regenOpen && (
+                <form
+                  data-recovery-regen-form=""
+                  className="space-y-3 rounded-xl border border-line bg-hover/30 p-3 sm:p-4"
+                  onSubmit={(e) => (e.preventDefault(), regenerateCodes())}
+                >
+                  <p className="text-[13px] text-muted">
+                    {recLegacy
+                      ? "请输入当前 6 位验证码（或有效恢复码）确认生成 10 个一次性恢复码："
+                      : "重新生成后，之前的全部恢复码将立即失效。请输入当前 6 位验证码或一个未使用的恢复码确认："}
+                  </p>
+                  <TotpSecondFactorField
+                    mode={regenMode}
+                    onModeChange={(m) => (setRegenMode(m), setRegenErr(null), setRegenOtp("idle"))}
+                    code={regenCode}
+                    onCodeChange={(v) => (setRegenCode(v), regenErr && setRegenErr(null), regenOtp === "wrong" && setRegenOtp("idle"))}
+                    recoveryCode={regenRecovery}
+                    onRecoveryCodeChange={(v) => (setRegenRecovery(v), regenErr && setRegenErr(null))}
+                    otpStatus={regenOtp}
+                    onCompleteTotp={(v) => regenerateCodes(v)}
+                    label="重新生成恢复码"
+                    disabled={regenBusy}
+                    autoFocus
+                    recoveryHint={recRem === 0 ? "当前没有可用的旧恢复码，请切换使用 6 位验证码确认。" : undefined}
+                  />
+                  {regenErr && <p className="text-xs text-danger" role="alert">{regenErr}</p>}
+                  <div className="flex flex-wrap items-center gap-2">
+                    <Button
+                      type="submit"
+                      variant="primary"
+                      size="sm"
+                      loading={regenBusy}
+                      disabled={!isVerifyFactorReady(regenMode, regenCode, regenRecovery)}
+                    >
+                      {recLegacy ? "确认生成" : "确认重新生成"}
+                    </Button>
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="sm"
+                      disabled={regenBusy}
+                      onClick={() => (setRegenOpen(false), setRegenErr(null))}
+                    >
+                      取消
+                    </Button>
+                  </div>
+                </form>
+              )}
+            </div>
+
+            <div className="space-y-3 border-t border-line pt-4" data-totp-disable-section="">
+              <div>
+                <h3 className="text-sm font-medium">关闭两步验证</h3>
+                <p className="mt-0.5 text-[13px] text-muted">关闭后将同时清除全部恢复码。可使用验证器 6 位验证码或一个有效恢复码确认。</p>
+              </div>
+              <form className="space-y-3" onSubmit={(e) => (e.preventDefault(), disableTotp())}>
+                <TotpSecondFactorField
+                  mode={disableMode}
+                  onModeChange={(m) => (setDisableMode(m), setDisableErr(null), setDisableOtp("idle"))}
+                  code={disableCode}
+                  onCodeChange={(v) => (setDisableCode(v), disableErr && setDisableErr(null), disableOtp === "wrong" && setDisableOtp("idle"))}
+                  recoveryCode={disableRecovery}
+                  onRecoveryCodeChange={(v) => (setDisableRecovery(v), disableErr && setDisableErr(null))}
+                  otpStatus={disableOtp}
+                  label="关闭两步验证"
+                  disabled={disableBusy}
+                  recoveryHint={recRem === 0 ? "当前没有可用的恢复码，请使用验证器 6 位验证码关闭。" : undefined}
+                />
+                {disableErr && <p className="text-xs text-danger" role="alert">{disableErr}</p>}
+                <Button
+                  type="submit"
+                  variant="danger"
+                  size="sm"
+                  loading={disableBusy}
+                  disabled={!isVerifyFactorReady(disableMode, disableCode, disableRecovery)}
+                >
+                  关闭两步验证
+                </Button>
+              </form>
+            </div>
+          </div>
         )}
       </Card>
 
@@ -382,6 +656,11 @@ export function AccountPage({ tab }: { tab: string }) {
         onFocus={(id) => go(id ? `#/account/${id}` : "#/account")}
         cols={3}
         label="账户设置"
+      />
+      <RecoveryCodesModal
+        codes={recoveryModal?.codes ?? null}
+        reason={recoveryModal?.reason ?? "enable"}
+        onClose={() => setRecoveryModal(null)}
       />
     </div>
   );

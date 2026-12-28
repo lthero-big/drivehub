@@ -302,6 +302,7 @@ impl AppState {
         auth_api::totp_setup,
         auth_api::totp_enable,
         auth_api::totp_disable,
+        auth_api::totp_recovery_regenerate,
         auth_api::list_tokens,
         auth_api::create_token,
         auth_api::delete_token,
@@ -441,6 +442,8 @@ impl AppState {
         auth_api::ResetBody,
         auth_api::TokenBody,
         auth_api::CodeBody,
+        auth_api::TotpVerifyBody,
+        auth_api::RecoveryCodesResp,
         auth_api::NewTokenBody,
         auth_api::NameBody,
         admin_api::NewUserBody,
@@ -630,6 +633,10 @@ pub fn router(mut state: AppState, web_dir: Option<PathBuf>) -> Router {
         .route("/auth/totp/setup", post(auth_api::totp_setup))
         .route("/auth/totp/enable", post(auth_api::totp_enable))
         .route("/auth/totp/disable", post(auth_api::totp_disable))
+        .route(
+            "/auth/totp/recovery-codes/regenerate",
+            post(auth_api::totp_recovery_regenerate),
+        )
         .route(
             "/auth/tokens",
             get(auth_api::list_tokens).post(auth_api::create_token),

@@ -68,7 +68,70 @@ class ApiClientTest {
         srv.enqueue(json("""{"access_token":"A2","refresh_token":"R2","token_type":"Bearer","expires_in":1,"session_id":"s"}"""))
         assertTrue(api.login("alice", "pw", "123456") is LoginResult.Success)
         srv.takeRequest()
-        assertTrue(srv.takeRequest().body.readUtf8().contains(""""totp_code":"123456""""))
+        val body = srv.takeRequest().body.readUtf8()
+        assertTrue(body.contains(""""totp_code":"123456""""))
+        assertFalse(body.contains("recovery_code"))
+    }
+
+    @Test fun loginWithRecoveryCodeSendsRecoveryCodeOnly() {
+        srv.enqueue(json("""{"access_token":"A3","refresh_token":"R3","token_type":"Bearer","expires_in":900,"session_id":"s3"}"""))
+        val r = api.login("alice", "pw", recoveryCode = "  ABCD-EFGH-JKLM-NPQR  ")
+        assertTrue(r is LoginResult.Success)
+        assertEquals("A3", tokens.accessToken)
+        assertEquals("R3", tokens.refreshToken)
+        val req = srv.takeRequest()
+        assertEquals("/api/auth/login", req.path)
+        val body = req.body.readUtf8()
+        assertEquals("""{"login":"alice","password":"pw","recovery_code":"ABCD-EFGH-JKLM-NPQR"}""", body)
+        assertFalse(body.contains("totp_code"))
+    }
+
+    @Test fun loginRejectsBothTotpAndRecoveryCode() {
+        val e = runCatching { api.login("alice", "pw", totp = "123456", recoveryCode = "ABCD-EFGH-JKLM-NPQR") }.exceptionOrNull()
+        assertTrue(e is IllegalArgumentException)
+        assertEquals(0, srv.requestCount)
+    }
+
+    @Test fun loginTotpWithCodeSendsCodeOnly() {
+        srv.enqueue(json("""{"access_token":"OA1","refresh_token":"OR1","token_type":"Bearer","expires_in":900,"session_id":"so1"}"""))
+        val tp = api.loginTotp("ticket-1", "123456")
+        assertEquals("OA1", tp.accessToken)
+        assertEquals("OA1", tokens.accessToken)
+        assertEquals("OR1", tokens.refreshToken)
+        val req = srv.takeRequest()
+        assertEquals("/api/auth/login/totp", req.path)
+        val body = req.body.readUtf8()
+        assertEquals("""{"ticket":"ticket-1","code":"123456"}""", body)
+        assertFalse(body.contains("recovery_code"))
+    }
+
+    @Test fun loginTotpWithRecoveryCodeSendsRecoveryCodeOnly() {
+        srv.enqueue(json("""{"access_token":"OA2","refresh_token":"OR2","token_type":"Bearer","expires_in":900,"session_id":"so2"}"""))
+        val tp = api.loginTotp("ticket-2", recoveryCode = "  ab23-cd45-ef67-gh89  ")
+        assertEquals("OA2", tp.accessToken)
+        assertEquals("OA2", tokens.accessToken)
+        assertEquals("OR2", tokens.refreshToken)
+        val req = srv.takeRequest()
+        assertEquals("/api/auth/login/totp", req.path)
+        val body = req.body.readUtf8()
+        assertEquals("""{"ticket":"ticket-2","recovery_code":"ab23-cd45-ef67-gh89"}""", body)
+        assertFalse(body.contains(""""code""""))
+    }
+
+    @Test fun loginTotpRejectsMissingOrBothFactors() {
+        assertTrue(runCatching { api.loginTotp("ticket-3") }.exceptionOrNull() is IllegalArgumentException)
+        assertTrue(runCatching { api.loginTotp("ticket-3", code = "   ", recoveryCode = "") }.exceptionOrNull() is IllegalArgumentException)
+        assertTrue(runCatching { api.loginTotp("ticket-3", code = "123456", recoveryCode = "ABCD-EFGH-JKLM-NPQR") }.exceptionOrNull() is IllegalArgumentException)
+        assertEquals(0, srv.requestCount)
+    }
+
+    @Test fun loginRecoveryCodePropagates401And429() {
+        srv.enqueue(json("""{"error":"invalid credentials"}""", 401))
+        val e1 = runCatching { api.login("alice", "pw", recoveryCode = "BAD0-0000-0000-0000") }.exceptionOrNull()
+        assertTrue(e1 is ApiException && e1.status == 401)
+        srv.enqueue(json("""{"error":"too many attempts"}""", 429))
+        val e2 = runCatching { api.loginTotp("ticket-4", recoveryCode = "BAD0-0000-0000-0000") }.exceptionOrNull()
+        assertTrue(e2 is ApiException && e2.status == 429)
     }
 
     @Test fun loginBadPasswordAndUpgradeRequired() {

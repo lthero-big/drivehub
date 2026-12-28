@@ -36,8 +36,17 @@ data class TokenPair(
     @SerialName("session_id") val sessionId: String = "",
 )
 
-@Serializable data class LoginBody(val login: String, val password: String, @SerialName("totp_code") val totpCode: String? = null)
-@Serializable data class TicketBody(val ticket: String, val code: String)
+@Serializable data class LoginBody(
+    val login: String,
+    val password: String,
+    @SerialName("totp_code") val totpCode: String? = null,
+    @SerialName("recovery_code") val recoveryCode: String? = null,
+)
+@Serializable data class TicketBody(
+    val ticket: String,
+    val code: String? = null,
+    @SerialName("recovery_code") val recoveryCode: String? = null,
+)
 @Serializable data class RefreshBody(@SerialName("refresh_token") val refreshToken: String)
 @Serializable data class PathBody(val path: String)
 @Serializable data class RenameBody(val path: String, @SerialName("new_name") val newName: String)

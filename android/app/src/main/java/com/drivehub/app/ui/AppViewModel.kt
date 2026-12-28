@@ -271,31 +271,41 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     fun changeServer() { stage.value = Stage.Setup() }
 
     // ------------------------------------------------------------------ auth
-    fun login(user: String, pw: String, totp: String?) {
+    fun login(user: String, pw: String, totp: String? = null, recoveryCode: String? = null) {
         val c = api ?: return
         val cur = stage.value as? Stage.Login ?: return
         stage.value = cur.copy(busy = true, error = null)
         viewModelScope.launch {
-            val r = withContext(Dispatchers.IO) { runCatching { c.login(user, pw, totp) } }
+            val r = withContext(Dispatchers.IO) { runCatching { c.login(user, pw, totp = totp, recoveryCode = recoveryCode) } }
             r.onSuccess {
                 when (it) {
                     is LoginResult.Success -> { prefs.username = user; enterMain() }
-                    LoginResult.TotpRequired -> stage.value = cur.copy(totpPending = true, busy = false, error = null)
+                    LoginResult.TotpRequired -> stage.value = cur.copy(totpPending = true, ticket = null, busy = false, error = null)
                 }
             }.onFailure { stage.value = cur.copy(busy = false, error = errText(it)) }
         }
     }
 
-    fun totpTicket(code: String) {
+    fun totpTicket(code: String? = null, recoveryCode: String? = null) {
         val c = api ?: return
         val cur = stage.value as? Stage.Login ?: return
         val t = cur.ticket ?: return
-        stage.value = cur.copy(busy = true)
+        stage.value = cur.copy(busy = true, error = null)
         viewModelScope.launch {
-            runCatching { withContext(Dispatchers.IO) { c.loginTotp(t, code) } }
+            runCatching { withContext(Dispatchers.IO) { c.loginTotp(t, code = code, recoveryCode = recoveryCode) } }
                 .onSuccess { enterMain() }
                 .onFailure { stage.value = cur.copy(busy = false, error = errText(it)) }
         }
+    }
+
+    fun clearLoginError() {
+        val cur = stage.value as? Stage.Login ?: return
+        if (cur.error != null) stage.value = cur.copy(error = null)
+    }
+
+    fun cancelTotp() {
+        val cur = stage.value as? Stage.Login ?: return
+        stage.value = cur.copy(totpPending = false, ticket = null, error = null, busy = false)
     }
 
     /** Result of the OAuth WebView: tokens, a 2FA ticket, or an error. */

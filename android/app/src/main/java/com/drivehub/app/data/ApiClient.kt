@@ -30,7 +30,7 @@ class UpgradeRequiredException(val compat: Compat) : IOException(VersionNegotiat
 
 sealed interface LoginResult {
     data class Success(val tokens: TokenPair) : LoginResult
-    /** Account has 2FA: call [ApiClient.login] again with `totpCode`. */
+    /** Account has 2FA: call [ApiClient.login] again with `totp` or `recoveryCode`. */
     data object TotpRequired : LoginResult
 }
 
@@ -162,8 +162,13 @@ class ApiClient(
     fun authStatus(): AuthStatus = getJson(url("api/auth/status"))
 
     // ------------------------------------------------------------------ auth
-    fun login(login: String, password: String, totp: String? = null): LoginResult {
-        val body = json.encodeToString(LoginBody(login, password, totp?.ifBlank { null })).toRequestBody(jsonMt)
+    fun login(login: String, password: String, totp: String? = null, recoveryCode: String? = null): LoginResult {
+        val totpTrimmed = totp?.trim()?.ifBlank { null }
+        val recoveryTrimmed = recoveryCode?.trim()?.ifBlank { null }
+        require(totpTrimmed == null || recoveryTrimmed == null) {
+            "provide either totp or recoveryCode, not both"
+        }
+        val body = json.encodeToString(LoginBody(login, password, totpTrimmed, recoveryTrimmed)).toRequestBody(jsonMt)
         val r = http.newCall(builder(url("api/auth/login"), auth = false).post(body).build()).execute()
         r.use {
             val text = it.body?.string().orEmpty()
@@ -174,8 +179,18 @@ class ApiClient(
     }
 
     /** Second step for OAuth logins on 2FA accounts (`ticket` from the OAuth redirect). */
-    fun loginTotp(ticket: String, code: String): TokenPair =
-        postJson<TicketBody, TokenPair>(url("api/auth/login/totp"), TicketBody(ticket, code), auth = false).also(::store)
+    fun loginTotp(ticket: String, code: String? = null, recoveryCode: String? = null): TokenPair {
+        val codeTrimmed = code?.trim()?.ifBlank { null }
+        val recoveryTrimmed = recoveryCode?.trim()?.ifBlank { null }
+        require((codeTrimmed != null) xor (recoveryTrimmed != null)) {
+            "provide either code or recoveryCode"
+        }
+        return postJson<TicketBody, TokenPair>(
+            url("api/auth/login/totp"),
+            TicketBody(ticket, code = codeTrimmed, recoveryCode = recoveryTrimmed),
+            auth = false,
+        ).also(::store)
+    }
 
     fun store(tp: TokenPair) { tokens.accessToken = tp.accessToken; tokens.refreshToken = tp.refreshToken }
 

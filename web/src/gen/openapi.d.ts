@@ -673,7 +673,7 @@ export interface paths {
         put?: never;
         /**
          * Password login. Rate limited per account and per IP (429). With TOTP enabled the first
-         *     call without `totp_code` answers 401 `{"totp_required": true}`.
+         *     call without `totp_code` or `recovery_code` answers 401 `{"totp_required": true}`.
          */
         post: operations["login"];
         delete?: never;
@@ -691,7 +691,7 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** Second step for OAuth logins on TOTP-enabled accounts. */
+        /** Second step for OAuth logins on TOTP-enabled accounts (accepts TOTP `code` or `recovery_code`). */
         post: operations["login_totp"];
         delete?: never;
         options?: never;
@@ -956,7 +956,10 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** Disables TOTP (requires a current code). */
+        /**
+         * Disables TOTP and clears all recovery codes (requires a valid TOTP `code` or an unused
+         *     `recovery_code`).
+         */
         post: operations["totp_disable"];
         delete?: never;
         options?: never;
@@ -973,8 +976,31 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** Confirms enrolment with a valid code and enables TOTP 2FA. */
+        /**
+         * Confirms enrolment with a valid code, enables TOTP 2FA, and returns 10 single-use
+         *     recovery codes (shown only once).
+         */
         post: operations["totp_enable"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/auth/totp/recovery-codes/regenerate": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Regenerates the 10 single-use recovery codes (requires a valid TOTP `code` or an unused
+         *     `recovery_code`; invalidates all previous recovery codes atomically).
+         */
+        post: operations["totp_recovery_regenerate"];
         delete?: never;
         options?: never;
         head?: never;
@@ -2527,6 +2553,9 @@ export interface components {
             /** @description username or e-mail */
             login: string;
             password: string;
+            /** @description Single-use recovery code (alternative to `totp_code`; case/space/hyphen insensitive). */
+            recovery_code?: string | null;
+            /** @description 6-digit TOTP code (legacy clients keep using this field). */
             totp_code?: string | null;
         };
         Manifest: {
@@ -2917,6 +2946,11 @@ export interface components {
             /** Format: int64 */
             width?: number | null;
         };
+        /** @description Returned once when enabling TOTP or regenerating recovery codes. */
+        RecoveryCodesResp: {
+            ok: boolean;
+            recovery_codes: string[];
+        };
         RefreshBody: {
             refresh_token: string;
         };
@@ -3028,7 +3062,10 @@ export interface components {
             updated_at: number;
         };
         TicketBody: {
-            code: string;
+            /** @description 6-digit TOTP code (legacy clients keep sending this field). */
+            code?: string | null;
+            /** @description Single-use recovery code (alternative to `code`; case/space/hyphen insensitive). */
+            recovery_code?: string | null;
             ticket: string;
         };
         TokenBody: {
@@ -3041,6 +3078,16 @@ export interface components {
             refresh_token: string;
             session_id: string;
             token_type: string;
+        };
+        /**
+         * @description Second-factor confirmation body accepting either a 6-digit TOTP `code`
+         *     or a single-use `recovery_code` (exactly one must be provided).
+         */
+        TotpVerifyBody: {
+            /** @description 6-digit TOTP code (legacy clients keep sending this field). */
+            code?: string | null;
+            /** @description Single-use recovery code (case/space/hyphen insensitive). */
+            recovery_code?: string | null;
         };
         /** @description Request body for `POST /api/g/{slug}/unlock`. */
         UnlockBody: {
@@ -4402,6 +4449,20 @@ export interface operations {
                     "application/json": components["schemas"]["TokenPair"];
                 };
             };
+            /** @description invalid ticket or code */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description rate limited */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
         };
     };
     logout: {
@@ -4739,12 +4800,26 @@ export interface operations {
         };
         requestBody: {
             content: {
-                "application/json": components["schemas"]["CodeBody"];
+                "application/json": components["schemas"]["TotpVerifyBody"];
             };
         };
         responses: {
             /** @description disabled */
             200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description totp not enabled or invalid code */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description rate limited */
+            429: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -4765,8 +4840,46 @@ export interface operations {
             };
         };
         responses: {
-            /** @description enabled */
             200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RecoveryCodesResp"];
+                };
+            };
+        };
+    };
+    totp_recovery_regenerate: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["TotpVerifyBody"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RecoveryCodesResp"];
+                };
+            };
+            /** @description totp not enabled or invalid code */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description rate limited */
+            429: {
                 headers: {
                     [name: string]: unknown;
                 };
