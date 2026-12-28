@@ -536,6 +536,16 @@ pub struct OAuthState {
     pub created: Instant,
 }
 
+#[derive(Clone)]
+pub struct TotpTicket {
+    pub user_id: i64,
+    pub method: String,
+    pub created: Instant,
+    /// Serializes concurrent second-factor attempts on the same ticket so two concurrent
+    /// valid recovery codes cannot both be consumed while only one login succeeds.
+    pub verify_lock: Arc<tokio::sync::Mutex<()>>,
+}
+
 // ---------------------------------------------------------------- Auth service
 
 pub struct Auth {
@@ -546,8 +556,8 @@ pub struct Auth {
     pub mailer: RwLock<Arc<dyn Mailer>>,
     pub oauth: RwLock<HashMap<String, OAuthProvider>>,
     pub oauth_states: Mutex<HashMap<String, OAuthState>>,
-    /// short-lived "password/OAuth ok, TOTP pending" tickets → user id
-    pub totp_tickets: Mutex<HashMap<String, (i64, String, Instant)>>,
+    /// short-lived "password/OAuth ok, TOTP pending" tickets → ticket state
+    pub totp_tickets: Mutex<HashMap<String, TotpTicket>>,
     pub public_url: Option<String>,
     pub initialized: AtomicBool,
     pub acl: RwLock<Arc<Acl>>,

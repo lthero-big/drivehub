@@ -646,45 +646,27 @@ pub async fn login(
     .bind(login_key)
     .fetch_optional(&st.db)
     .await?;
-    let uid_key = row.as_ref().map(|r| format!("uid:{}", r.0));
-    if let Some(uk) = uid_key.as_deref() {
-        if st.auth.limiter.blocked_any(&[login_key, uk], &ip) {
-            st.audit(
-                &p,
-                CH_AUTH,
-                "login",
-                "",
-                false,
-                &format!("rate limited login={login_key}"),
-            );
-            return Err(ApiError(
-                StatusCode::TOO_MANY_REQUESTS,
-                "too many failed logins, try again later".into(),
-            ));
-        }
-    }
     let ok = row
         .as_ref()
         .and_then(|r| r.2.as_deref())
         .is_some_and(|h| verify_password(&b.password, h));
-    let fail = |why: &str| {
-        if let Some(uk) = uid_key.as_deref() {
-            st.auth.limiter.fail_keys(&[login_key, uk], &ip);
-        } else {
-            st.auth.limiter.fail(login_key, &ip);
-        }
+    let Some((uid, username, _, disabled, verified, totp)) = row.filter(|_| ok) else {
+        // Password stage only keys on the submitted login identifier + IP so failed attempts
+        // on one alias (e.g. username) never reveal via 429 whether another alias (e.g. email)
+        // belongs to the same account.
+        st.auth.limiter.fail(login_key, &ip);
         st.audit(
             &p,
             CH_AUTH,
             "login",
             "",
             false,
-            &format!("{why} login={login_key}"),
+            &format!("bad password login={login_key}"),
         );
-        ApiError(StatusCode::UNAUTHORIZED, "invalid credentials".into())
-    };
-    let Some((uid, username, _, disabled, verified, totp)) = row.filter(|_| ok) else {
-        return Err(fail("bad password"));
+        return Err(ApiError(
+            StatusCode::UNAUTHORIZED,
+            "invalid credentials".into(),
+        ));
     };
     if disabled != 0 {
         return Err(ApiError::forbidden("account disabled"));
@@ -692,6 +674,7 @@ pub async fn login(
     if verified == 0 && Settings::load(&st.db).await?.require_email_verification {
         return Err(ApiError::forbidden("email not verified"));
     }
+    let uid_key = format!("uid:{uid}");
     let mut method = "password";
     let mut recovery_remaining: Option<i64> = None;
     if let Some(secret) = totp {
@@ -712,26 +695,50 @@ pub async fn login(
                     "provide either totp_code or recovery_code, not both",
                 ));
             }
-            (Some(c), None) => {
-                if !totp_check(&secret, c) {
-                    return Err(fail("bad totp"));
-                }
+            _ => {}
+        }
+        // Password is verified: share `uid:{uid}` rate limit across TOTP, recovery codes,
+        // login aliases, and OAuth 2FA attempts so switching factors cannot bypass 429.
+        if st.auth.limiter.blocked_any(&[login_key, &uid_key], &ip) {
+            st.audit(
+                &p,
+                CH_AUTH,
+                "login",
+                "",
+                false,
+                &format!("rate limited login={login_key}"),
+            );
+            return Err(ApiError(
+                StatusCode::TOO_MANY_REQUESTS,
+                "too many failed logins, try again later".into(),
+            ));
+        }
+        let fail_2fa = |why: &str| {
+            st.auth.limiter.fail_keys(&[login_key, &uid_key], &ip);
+            st.audit(
+                &p,
+                CH_AUTH,
+                "login",
+                "",
+                false,
+                &format!("{why} login={login_key}"),
+            );
+            ApiError(StatusCode::UNAUTHORIZED, "invalid credentials".into())
+        };
+        if let Some(c) = totp_in {
+            if !totp_check(&secret, c) {
+                return Err(fail_2fa("bad totp"));
             }
-            (None, Some(rc)) => {
-                if !consume_recovery_code(&st.db, uid, rc).await? {
-                    return Err(fail("bad recovery code"));
-                }
-                let (rem, _) = recovery_code_counts(&st.db, uid).await?;
-                recovery_remaining = Some(rem);
-                method = "password+recovery";
+        } else if let Some(rc) = rec_in {
+            if !consume_recovery_code(&st.db, uid, rc).await? {
+                return Err(fail_2fa("bad recovery code"));
             }
+            let (rem, _) = recovery_code_counts(&st.db, uid).await?;
+            recovery_remaining = Some(rem);
+            method = "password+recovery";
         }
     }
-    if let Some(uk) = uid_key.as_deref() {
-        st.auth.limiter.success_keys(&[login_key, uk]);
-    } else {
-        st.auth.limiter.success(login_key);
-    }
+    st.auth.limiter.success_keys(&[login_key, &uid_key]);
     if let Some(rem) = recovery_remaining {
         audit_recovery_login(&st, &p, uid, &username, "password", rem);
     }
@@ -756,13 +763,30 @@ pub async fn login_totp(
     headers: HeaderMap,
     Json(b): Json<TicketBody>,
 ) -> ApiResult<Json<TokenPair>> {
-    let entry = st.auth.totp_tickets.lock().unwrap().get(&b.ticket).cloned();
-    let (uid, method, t) =
-        entry.ok_or_else(|| ApiError(StatusCode::UNAUTHORIZED, "invalid ticket".into()))?;
-    if t.elapsed() > Duration::from_secs(300) {
-        st.auth.totp_tickets.lock().unwrap().remove(&b.ticket);
-        return Err(ApiError(StatusCode::UNAUTHORIZED, "ticket expired".into()));
-    }
+    let entry = st
+        .auth
+        .totp_tickets
+        .lock()
+        .unwrap()
+        .get(&b.ticket)
+        .cloned()
+        .ok_or_else(|| ApiError(StatusCode::UNAUTHORIZED, "invalid ticket".into()))?;
+    // Serialize concurrent verification attempts on the same ticket so two concurrent
+    // submissions with different valid recovery codes consume at most one code, while a
+    // wrong code still leaves the ticket valid for retry.
+    let _ticket_guard = entry.verify_lock.lock().await;
+    let ticket = {
+        let mut map = st.auth.totp_tickets.lock().unwrap();
+        let Some(cur) = map.get(&b.ticket).cloned() else {
+            return Err(ApiError(StatusCode::UNAUTHORIZED, "invalid ticket".into()));
+        };
+        if cur.created.elapsed() > Duration::from_secs(300) {
+            map.remove(&b.ticket);
+            return Err(ApiError(StatusCode::UNAUTHORIZED, "ticket expired".into()));
+        }
+        cur
+    };
+    let (uid, method) = (ticket.user_id, ticket.method);
     let key = format!("uid:{uid}");
     if st.auth.limiter.blocked(&key, &p.ip) {
         st.audit(
@@ -850,6 +874,7 @@ pub async fn login_totp(
     {
         return Err(ApiError(StatusCode::UNAUTHORIZED, "invalid ticket".into()));
     }
+    drop(_ticket_guard);
     st.auth.limiter.success(&key);
     if let Some(rem) = recovery_remaining {
         audit_recovery_login(&st, &p, uid, &username, &method, rem);
@@ -1005,11 +1030,14 @@ pub async fn totp_setup(
 ) -> ApiResult<Json<Value>> {
     let u = p.require_user()?;
     let secret = totp_new_secret();
-    sqlx::query("UPDATE users SET totp_pending = ? WHERE id = ?")
+    let r = sqlx::query("UPDATE users SET totp_pending = ? WHERE id = ? AND totp_secret IS NULL")
         .bind(&secret)
         .bind(u.id)
         .execute(&st.db)
         .await?;
+    if r.rows_affected() == 0 {
+        return Err(ApiError::bad("totp already enabled"));
+    }
     let label = u.email.clone().unwrap_or_else(|| u.username.clone());
     let url = format!(
         "otpauth://totp/DriveHub:{}?secret={secret}&issuer=DriveHub&algorithm=SHA1&digits=6&period=30",
@@ -1072,18 +1100,24 @@ pub async fn totp_enable(
 ) -> ApiResult<Json<RecoveryCodesResp>> {
     let u = p.require_user()?;
     let mut tx = st.db.begin_with("BEGIN IMMEDIATE").await?;
-    let pending: Option<String> = sqlx::query_scalar("SELECT totp_pending FROM users WHERE id = ?")
-        .bind(u.id)
-        .fetch_one(&mut *tx)
-        .await?;
+    let (existing, pending): (Option<String>, Option<String>) =
+        sqlx::query_as("SELECT totp_secret, totp_pending FROM users WHERE id = ?")
+            .bind(u.id)
+            .fetch_one(&mut *tx)
+            .await?;
+    if existing.is_some() {
+        return Err(ApiError::bad("totp already enabled"));
+    }
     let s = pending.ok_or_else(|| ApiError::bad("call /api/auth/totp/setup first"))?;
     if !totp_check(&s, &b.code) {
         return Err(ApiError::bad("invalid code"));
     }
-    sqlx::query("UPDATE users SET totp_secret = totp_pending, totp_pending = NULL WHERE id = ?")
-        .bind(u.id)
-        .execute(&mut *tx)
-        .await?;
+    sqlx::query(
+        "UPDATE users SET totp_secret = totp_pending, totp_pending = NULL WHERE id = ? AND totp_secret IS NULL",
+    )
+    .bind(u.id)
+    .execute(&mut *tx)
+    .await?;
     let recovery_codes = replace_recovery_codes(&mut tx, u.id).await?;
     tx.commit().await?;
     st.auth.forget_basic();
@@ -1738,11 +1772,17 @@ pub async fn oauth_callback(
     let method = format!("oauth:{provider}");
     if row.1.is_some() {
         let t = random_token(24);
-        st.auth
-            .totp_tickets
-            .lock()
-            .unwrap()
-            .insert(t.clone(), (uid, method, Instant::now()));
+        let mut tickets = st.auth.totp_tickets.lock().unwrap();
+        tickets.retain(|_, v| v.created.elapsed() <= Duration::from_secs(300));
+        tickets.insert(
+            t.clone(),
+            TotpTicket {
+                user_id: uid,
+                method,
+                created: Instant::now(),
+                verify_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
+            },
+        );
         return Ok(front_redirect(&st, &headers, &format!("totp_ticket={t}")));
     }
     let tp = create_session(&st, uid, &ua(&headers), &p.ip, &method).await?;

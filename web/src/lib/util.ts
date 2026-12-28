@@ -96,6 +96,7 @@ export function errMsg(e: unknown): string {
     "bad totp": "两步验证码不正确",
     "invalid code": "验证码或恢复码不正确",
     "totp not enabled": "尚未开启两步验证",
+    "totp already enabled": "两步验证已开启",
     "ticket expired": "验证会话已过期，请重新登录",
     "invalid ticket": "验证会话无效，请重新登录",
     "too many failed logins": "失败次数过多，请稍后再试",
