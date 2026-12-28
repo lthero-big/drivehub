@@ -7,8 +7,8 @@ use axum::{
     Json, Router,
 };
 use base64::Engine;
-use drivehub_storage::drivers::p115::{self, ec115, UA_DEFAULT};
-use drivehub_storage::{build_driver, drivers::p115::m115, ByteRange, StorageError};
+use drivehub_storage::drivers::p115::{self, ec115, qr, UA_DEFAULT};
+use drivehub_storage::{build_driver, drivers::p115::m115, ByteRange, DriveSpace, StorageError};
 use futures::StreamExt;
 use num_bigint::BigUint;
 use serde_json::{json, Value};
@@ -39,6 +39,11 @@ struct Mock {
     sign_checks: u32,
     oss_puts: u32,
     completes: u32,
+    expire_files_mode: Option<u16>, // Some(401) -> HTTP 401; Some(99) -> JSON errno 99
+    fail_oss_callback_mode: Option<u16>, // Some(203) -> HTTP 203; Some(200) -> JSON state:false
+    fail_part_once: bool,
+    part_retries_seen: u32,
+    qr_statuses: std::collections::VecDeque<(i64, i64, i64)>, // (state, code, data.status)
 }
 type S = Arc<Mutex<Mock>>;
 
@@ -111,9 +116,15 @@ async fn files(
     State(s): State<S>,
     h: HeaderMap,
     Query(q): Query<HashMap<String, String>>,
-) -> Json<Value> {
+) -> impl IntoResponse {
     assert!(ok_cookie(&h));
     let m = s.lock().unwrap();
+    if let Some(mode) = m.expire_files_mode {
+        if mode == 401 {
+            return (StatusCode::UNAUTHORIZED, Json(json!({"state": false}))).into_response();
+        }
+        return Json(json!({"state": false, "errno": 99, "error": "请重新登录"})).into_response();
+    }
     let cid = q["cid"].clone();
     let off: usize = q["offset"].parse().unwrap();
     let lim: usize = q["limit"].parse().unwrap();
@@ -126,6 +137,72 @@ async fn files(
     Json(
         json!({"state": true, "cid": if known { cid.as_str() } else { "0" }, "count": all.len(), "offset": off, "data": page}),
     )
+    .into_response()
+}
+
+async fn index_info(State(s): State<S>, h: HeaderMap) -> impl IntoResponse {
+    assert!(ok_cookie(&h));
+    let m = s.lock().unwrap();
+    if m.expire_files_mode == Some(99) {
+        return Json(json!({"state": false, "errno": 99, "error": "请重新登录"})).into_response();
+    }
+    Json(json!({
+        "state": true,
+        "data": {
+            "space_info": {
+                "all_total": { "size": 5_000_000_000_000u64, "size_format": "4.55 TB" },
+                "all_use": { "size": 1_250_000_000_000u64, "size_format": "1.14 TB" },
+                "all_remain": { "size": 3_750_000_000_000u64, "size_format": "3.41 TB" }
+            }
+        }
+    }))
+    .into_response()
+}
+
+async fn qr_token() -> Json<Value> {
+    Json(json!({
+        "state": 1,
+        "code": 0,
+        "message": "",
+        "data": {
+            "uid": "qr-uid-001",
+            "time": 1763520000,
+            "sign": "qr-sign-abc",
+            "qrcode": "https://115.com/scan/dg-qr-uid-001"
+        }
+    }))
+}
+
+async fn qr_status(State(s): State<S>) -> Json<Value> {
+    let mut m = s.lock().unwrap();
+    let (state, code, status) = m.qr_statuses.pop_front().unwrap_or((1, 0, 0));
+    if state == 0 {
+        Json(json!({"state": 0, "code": code, "message": "二维码已过期"}))
+    } else {
+        Json(json!({"state": 1, "code": 0, "data": {"status": status}}))
+    }
+}
+
+async fn qr_login_app(
+    Path(app): Path<String>,
+    Form(f): Form<HashMap<String, String>>,
+) -> Json<Value> {
+    assert_eq!(f.get("account").map(String::as_str), Some("qr-uid-001"));
+    assert_eq!(f.get("app").map(String::as_str), Some(app.as_str()));
+    Json(json!({
+        "state": 1,
+        "code": 0,
+        "data": {
+            "user_id": 8888,
+            "user_name": "Test115User",
+            "cookie": {
+                "UID": "8888_A1_1",
+                "CID": "cid_qr",
+                "SEID": "seid_qr",
+                "KID": "kid_qr"
+            }
+        }
+    }))
 }
 
 fn subtree(m: &Mock, id: &str) -> Vec<Obj> {
@@ -402,13 +479,45 @@ async fn oss_put(
     let mut m = s.lock().unwrap();
     oss_verify("PUT", &h, &bucket, &key, &q);
     if let (Some(no), Some(uid)) = (q.get("partNumber"), q.get("uploadId")) {
+        if m.fail_part_once {
+            m.fail_part_once = false;
+            m.part_retries_seen += 1;
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                [("etag", String::new())],
+                "transient 500".to_string(),
+            );
+        }
         let no: u32 = no.parse().unwrap();
         m.parts.get_mut(uid).unwrap().insert(no, body.to_vec());
-        return (StatusCode::OK, [("etag", format!("\"p{no}\""))]);
+        return (
+            StatusCode::OK,
+            [("etag", format!("\"p{no}\""))],
+            String::new(),
+        );
+    }
+    if let Some(mode) = m.fail_oss_callback_mode {
+        m.pending.remove(&key);
+        if mode == 203 {
+            return (
+                StatusCode::NON_AUTHORITATIVE_INFORMATION,
+                [("etag", "\"x\"".to_string())],
+                "<Error><Code>CallbackFailed</Code></Error>".to_string(),
+            );
+        }
+        return (
+            StatusCode::OK,
+            [("etag", "\"x\"".to_string())],
+            json!({"state": false, "message": "callback rejected"}).to_string(),
+        );
     }
     m.oss_puts += 1;
     finish(&mut m, &key, &h, body.to_vec());
-    (StatusCode::OK, [("etag", "\"x\"".to_string())])
+    (
+        StatusCode::OK,
+        [("etag", "\"x\"".to_string())],
+        String::new(),
+    )
 }
 
 async fn oss_post(
@@ -417,13 +526,16 @@ async fn oss_post(
     Query(q): Query<HashMap<String, String>>,
     h: HeaderMap,
     body: axum::body::Bytes,
-) -> String {
+) -> impl IntoResponse {
     let mut m = s.lock().unwrap();
     oss_verify("POST", &h, &bucket, &key, &q);
     if q.contains_key("uploads") {
         let uid = format!("up{}", m.parts.len() + 1);
         m.parts.insert(uid.clone(), Default::default());
-        return format!("<InitiateMultipartUploadResult><UploadId>{uid}</UploadId></InitiateMultipartUploadResult>");
+        return (
+            StatusCode::OK,
+            format!("<InitiateMultipartUploadResult><UploadId>{uid}</UploadId></InitiateMultipartUploadResult>"),
+        );
     }
     let parts = m.parts.remove(&q["uploadId"]).unwrap();
     let xml = String::from_utf8(body.to_vec()).unwrap();
@@ -432,9 +544,22 @@ async fn oss_post(
             "<PartNumber>{no}</PartNumber><ETag>\"p{no}\"</ETag>"
         )));
     }
+    if let Some(mode) = m.fail_oss_callback_mode {
+        m.pending.remove(&key);
+        if mode == 203 {
+            return (
+                StatusCode::NON_AUTHORITATIVE_INFORMATION,
+                "<Error><Code>CallbackFailed</Code></Error>".to_string(),
+            );
+        }
+        return (
+            StatusCode::OK,
+            json!({"state": false, "message": "multipart callback rejected"}).to_string(),
+        );
+    }
     m.completes += 1;
     finish(&mut m, &key, &h, parts.into_values().flatten().collect());
-    String::new()
+    (StatusCode::OK, String::new())
 }
 
 async fn start() -> (S, String) {
@@ -449,7 +574,11 @@ async fn start() -> (S, String) {
     });
     let app = Router::new()
         .route("/app/1.0/web/1.0/check/sso", get(sso))
+        .route("/api/1.0/web/1.0/token/", get(qr_token))
+        .route("/get/status/", get(qr_status))
+        .route("/app/1.0/{app}/1.0/login/qrcode", post(qr_login_app))
         .route("/files", get(files))
+        .route("/files/index_info", get(index_info))
         .route("/files/{op}", post(op))
         .route("/rb/delete", post(rb_delete))
         .route("/app/chrome/downurl", post(downurl))
@@ -489,6 +618,7 @@ fn opts(base: &str, cookie: &str) -> HashMap<String, String> {
         ("oss_endpoint", oss.as_str()),
         ("ec_remote_pubkey", ec.as_str()),
         ("upload_part_size", "6"),
+        ("retry_base_ms", "1"),
         ("cookie", cookie),
         ("webapi_endpoint", base),
         ("proapi_endpoint", base),
@@ -660,8 +790,126 @@ async fn p115_conformance_against_mock() {
 async fn p115_bad_cookie_and_missing_cookie() {
     let (_s, base) = start().await;
     let drv = build_driver("115", &opts(&base, "UID=bad")).unwrap();
-    assert!(matches!(drv.list("").await, Err(StorageError::Config(_))));
+    let err = drv.list("").await.unwrap_err();
+    assert!(matches!(err, StorageError::Config(_)));
+    assert!(
+        err.to_string().contains("99"),
+        "expected cookie expiry code 99 diagnostic, got: {err}"
+    );
     assert!(build_driver("p115", &HashMap::new()).is_err());
+}
+
+#[tokio::test]
+async fn p115_qr_state_machine_space_expiry_and_callback_errors() {
+    let (s, base) = start().await;
+    let http = reqwest::Client::new();
+
+    // 1. QR start + full state machine: waiting -> scanned -> confirmed -> exchange, plus expired & cancelled.
+    let sess = qr::start(&http, &base, "tv").await.unwrap();
+    assert_eq!(sess.uid, "qr-uid-001");
+    assert_eq!(sess.app, "tv");
+    assert!(sess.qr_content.contains("qr-uid-001"));
+    assert!(qr::normalize_app(Some("unknown_app")).is_err());
+
+    {
+        let mut m = s.lock().unwrap();
+        m.qr_statuses.push_back((1, 0, 0)); // waiting
+        m.qr_statuses.push_back((1, 0, 1)); // scanned
+        m.qr_statuses.push_back((1, 0, 2)); // confirmed
+        m.qr_statuses.push_back((0, 40199002, 0)); // expired via code
+        m.qr_statuses.push_back((1, 0, -2)); // cancelled
+    }
+    assert_eq!(
+        qr::poll(&http, &base, &sess.uid, sess.time, &sess.sign)
+            .await
+            .unwrap(),
+        qr::QrStatus::Waiting
+    );
+    assert_eq!(
+        qr::poll(&http, &base, &sess.uid, sess.time, &sess.sign)
+            .await
+            .unwrap(),
+        qr::QrStatus::Scanned
+    );
+    assert_eq!(
+        qr::poll(&http, &base, &sess.uid, sess.time, &sess.sign)
+            .await
+            .unwrap(),
+        qr::QrStatus::Confirmed
+    );
+    assert_eq!(
+        qr::poll(&http, &base, &sess.uid, sess.time, &sess.sign)
+            .await
+            .unwrap(),
+        qr::QrStatus::Expired
+    );
+    assert_eq!(
+        qr::poll(&http, &base, &sess.uid, sess.time, &sess.sign)
+            .await
+            .unwrap(),
+        qr::QrStatus::Cancelled
+    );
+
+    let creds = qr::exchange(&http, &base, &sess.uid, "tv").await.unwrap();
+    assert_eq!(
+        creds.cookie,
+        "UID=8888_A1_1; CID=cid_qr; SEID=seid_qr; KID=kid_qr"
+    );
+    assert_eq!(creds.user_name.as_deref(), Some("Test115User"));
+    assert!(
+        !format!("{creds:?}").contains("seid_qr"),
+        "Debug must redact cookie"
+    );
+
+    // 2. space() returns real quota from /files/index_info.
+    let drv = build_driver("p115", &opts(&base, COOKIE)).unwrap();
+    let sp = drv.space().await.unwrap().expect("115 space info");
+    assert_eq!(
+        sp,
+        DriveSpace {
+            total: Some(5_000_000_000_000),
+            used: Some(1_250_000_000_000),
+            free: Some(3_750_000_000_000),
+        }
+    );
+
+    // 3. Multipart upload transient 500 part retry recovers cleanly.
+    s.lock().unwrap().fail_part_once = true;
+    drv.write("retry/multi.bin", bytes::Bytes::from(vec![b'z'; 15]))
+        .await
+        .unwrap();
+    assert_eq!(s.lock().unwrap().part_retries_seen, 1);
+
+    // 4. OSS callback failure (HTTP 203 CallbackFailed & JSON state:false) surfaces clear diagnostic.
+    s.lock().unwrap().fail_oss_callback_mode = Some(203);
+    let err203 = drv
+        .write("cb/fail203.txt", bytes::Bytes::from_static(b"abc"))
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err203.contains("oss callback failed") && err203.contains("203"),
+        "{err203}"
+    );
+    s.lock().unwrap().fail_oss_callback_mode = Some(200);
+    let err_json = drv
+        .write("cb/fail_multi.bin", bytes::Bytes::from(vec![b'q'; 14]))
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(err_json.contains("oss callback failed"), "{err_json}");
+    s.lock().unwrap().fail_oss_callback_mode = None;
+
+    // 5. Runtime Cookie expiry detection (HTTP 401 and JSON errno 99).
+    s.lock().unwrap().expire_files_mode = Some(401);
+    let err401 = drv.list("").await.unwrap_err();
+    assert!(matches!(err401, StorageError::Config(_)));
+    assert!(err401.to_string().contains("401"));
+
+    s.lock().unwrap().expire_files_mode = Some(99);
+    let err99 = drv.space().await.unwrap_err();
+    assert!(matches!(err99, StorageError::Config(_)));
+    assert!(err99.to_string().contains("99"));
 }
 
 /// Live 115 test; runs only with DRIVEHUB_TEST_115_COOKIE.

@@ -650,6 +650,7 @@ export type ProviderKind =
   | "openlist"
   | "pikpak"
   | "p115"
+  | "onedrive"
   | "admin"
   | "editor"
   | "user"
@@ -676,6 +677,7 @@ export const PROVIDER_META: Record<ProviderKind, ProviderMeta> = {
   openlist: { label: "OpenList 桥接", icon: Server, color: "#4f46e5" },
   pikpak: { label: "PikPak", icon: Zap, color: "#2563eb" },
   p115: { label: "115 网盘", icon: Cloud, color: "#059669", monogram: "115" },
+  onedrive: { label: "OneDrive", icon: Cloud, color: "#0078d4" },
   admin: { label: "管理员", icon: Shield, color: "#d0021b" },
   editor: { label: "编辑", icon: PenLine, color: "#2563eb" },
   user: { label: "成员", icon: User, color: "#0d9488" },

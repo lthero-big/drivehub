@@ -13,6 +13,10 @@ export type MountSpace = Schemas["MountSpace"];
 export type MountHealthItem = Schemas["MountHealthItem"];
 export type MountTestReq = Schemas["MountTestReq"];
 export type MountTestResp = Schemas["MountTestResp"];
+export type P115QrStartResp = Schemas["P115QrStartResp"];
+export type P115QrPollResp = Schemas["P115QrPollResp"];
+export type OneDriveOAuthConfigResp = Schemas["OneDriveOAuthConfigResp"];
+export type OneDriveOAuthStartResp = Schemas["OneDriveOAuthStartResp"];
 export type VersionInfo = Schemas["VersionInfo"];
 export type UploadSession = Schemas["UploadSession"];
 

@@ -1,4 +1,5 @@
-//! Native cloud-drive drivers (DEPTAI-481), ported from OpenList (AGPL-3.0, see NOTICE).
+//! Native cloud-drive drivers (DEPTAI-481 / RHEA-777), referencing OpenList (AGPL-3.0, see NOTICE).
+pub mod onedrive;
 pub mod p115;
 pub mod pikpak;
 

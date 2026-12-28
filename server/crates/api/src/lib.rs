@@ -8,6 +8,7 @@ pub mod error;
 pub mod fs_api;
 pub mod gallery;
 pub mod geoip;
+pub mod mount_auth_api;
 pub mod roles_api;
 pub mod search_api;
 pub mod settings;
@@ -69,6 +70,8 @@ pub struct AppState {
     pub updater: Arc<update::Updater>,
     /// Public gallery thumbnail / EXIF / warmup engine (RHEA-325).
     pub gallery: Arc<gallery::GalleryEngine>,
+    /// Ephemeral state for 115 QR login and OneDrive OAuth2 authorization (RHEA-777).
+    pub mount_auth: Arc<mount_auth_api::MountAuthState>,
 }
 
 impl AppState {
@@ -104,9 +107,11 @@ impl AppState {
         let updater =
             update::Updater::new(db.clone(), data_dir, audit_log.clone(), auth.clone()).await;
         let gallery = Arc::new(gallery::GalleryEngine::new(data_dir));
+        let mount_auth = Arc::new(mount_auth_api::MountAuthState::new());
         let st = Self {
             updater,
             gallery,
+            mount_auth,
             data_dir: data_dir.map(|d| d.to_path_buf()),
             audit_log,
             share_guard: Arc::new(share_api::ShareGuard::from_env()),
@@ -270,6 +275,11 @@ impl AppState {
         fs_api::test_mount,
         fs_api::mounts_health,
         fs_api::check_mount,
+        mount_auth_api::p115_qr_start,
+        mount_auth_api::p115_qr_poll,
+        mount_auth_api::onedrive_oauth_config,
+        mount_auth_api::onedrive_oauth_start,
+        mount_auth_api::onedrive_oauth_callback,
         fs_api::tasks,
         fs_api::task,
         search_api::search,
@@ -404,6 +414,12 @@ impl AppState {
         fs_api::SrcDst,
         fs_api::MountTestReq,
         fs_api::MountTestResp,
+        mount_auth_api::P115QrStartReq,
+        mount_auth_api::P115QrStartResp,
+        mount_auth_api::P115QrPollResp,
+        mount_auth_api::OneDriveOAuthConfigResp,
+        mount_auth_api::OneDriveOAuthStartReq,
+        mount_auth_api::OneDriveOAuthStartResp,
         vfs::MountConfig,
         vfs::MountSpace,
         vfs::MountHealthItem,
@@ -575,6 +591,20 @@ pub fn router(mut state: AppState, web_dir: Option<PathBuf>) -> Router {
         .route("/mounts", get(fs_api::mounts).post(fs_api::add_mount))
         .route("/mounts/test", post(fs_api::test_mount))
         .route("/mounts/health", get(fs_api::mounts_health))
+        .route("/mounts/p115/qr/start", post(mount_auth_api::p115_qr_start))
+        .route("/mounts/p115/qr/poll", get(mount_auth_api::p115_qr_poll))
+        .route(
+            "/mounts/onedrive/oauth/config",
+            get(mount_auth_api::onedrive_oauth_config),
+        )
+        .route(
+            "/mounts/onedrive/oauth/start",
+            post(mount_auth_api::onedrive_oauth_start),
+        )
+        .route(
+            "/mounts/onedrive/callback",
+            get(mount_auth_api::onedrive_oauth_callback),
+        )
         .route("/mounts/{name}", delete(fs_api::remove_mount))
         .route("/mounts/{name}/check", post(fs_api::check_mount))
         .route("/tasks", get(fs_api::tasks))

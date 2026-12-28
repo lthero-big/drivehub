@@ -76,7 +76,7 @@ pub struct MountHealthItem {
 pub struct MountConfig {
     /// Top-level folder name in the virtual tree (no '/').
     pub name: String,
-    /// Driver kind: fs | s3 | webdav | p115 | pikpak.
+    /// Driver kind: fs | s3 | webdav | p115 | pikpak | onedrive.
     pub kind: String,
     /// Driver options, e.g. {"root": "/srv/files"} for fs.
     #[serde(default)]
