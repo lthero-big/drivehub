@@ -4,6 +4,8 @@
 //! - Anonymous public endpoints `/api/g/*` and admin endpoints `/api/galleries/*`, `/api/admin/ai/*` (`api`)
 //! - VFS rename/move/delete hooks keeping `photo_meta`, `photo_embeddings`, and `galleries.root_path` in sync.
 pub mod ai;
+pub mod ai_catalog;
+pub mod ai_usage;
 pub mod api;
 pub mod media;
 pub mod types;

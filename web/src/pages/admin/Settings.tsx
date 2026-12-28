@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
-import { ArrowUpCircle, Mail, ShieldCheck, Sparkles } from "lucide-react";
+import { ArrowUpCircle, Cpu, Mail, ShieldCheck } from "lucide-react";
+import { AiProviderIcon } from "../../components/AiProviderIcon";
 import { BentoFocusGrid, type BentoFocusTile } from "../../components/BentoFocusGrid";
 import { call } from "../../lib/api";
 import { useApp } from "../../lib/app";
@@ -105,13 +106,13 @@ export function SettingsPage({ tab }: { tab?: string }) {
     },
     {
       id: "ai",
-      label: "AI 模型",
-      icon: <Sparkles className="size-4" />,
+      label: "AI 中心",
+      icon: aiView ? <AiProviderIcon provider={aiView.vision_provider} size={16} /> : <Cpu className="size-4" />,
       hint: aiView
         ? aiView.vision_configured || aiView.embedding_configured
           ? `${aiView.vision_model} · ${aiView.embed_model}`
           : "未配置 API Key"
-        : "相册 AI 解读与文搜图",
+        : "相册 AI 解读、向量检索与预算监控",
       home: (
         <>
           <p className="dh-set-stat">
@@ -146,7 +147,7 @@ export function SettingsPage({ tab }: { tab?: string }) {
       <BentoFocusGrid
         tiles={tiles}
         focus={focus}
-        onFocus={(id) => go(id ? `#/admin/settings/${id}` : "#/admin/settings")}
+        onFocus={(id) => go(id === "ai" ? "#/admin/ai" : id ? `#/admin/settings/${id}` : "#/admin/settings")}
         cols={tiles.length === 4 ? 2 : 3}
         label="后台设置"
       />

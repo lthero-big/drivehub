@@ -1,27 +1,46 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Activity,
   AlertCircle,
+  AlertTriangle,
   CheckCircle2,
-  ChevronDown,
+  Coins,
+  ExternalLink,
   KeyRound,
   Loader2,
+  RotateCcw,
   Save,
-  Sparkles,
   Trash2,
 } from "lucide-react";
+import { AiProviderIcon } from "../../components/AiProviderIcon";
+import { ModelPicker, type ModelPickerOption } from "../../components/ModelPicker";
 import {
   AI_KEY_SOURCE_LABELS,
   AI_STYLE_OPTIONS,
   aiAdmin,
   type AiCaptionStyle,
+  type AiModelPriceOverride,
+  type AiModelsResp,
+  type AiProviderConfigView,
+  type AiProviderPatch,
   type AiSettingsPatch,
   type AiSettingsView,
   type AiTestResp,
 } from "../../lib/gallery";
-import { errMsg } from "../../lib/util";
+import { go } from "../../lib/router";
+import { cx, errMsg } from "../../lib/util";
 import { Sk } from "../../ui/r6";
-import { Badge, Button, Card, Checkbox, Field, Input, Select, toast } from "../../ui/ui";
+import {
+  DisclosureRow,
+  InlineNote,
+  SectionPanel,
+  SettingField,
+  SettingInput,
+  SettingSelect,
+  SettingTextarea,
+  StatusPill,
+} from "../../ui/settings-ui";
+import { Button, Checkbox, toast } from "../../ui/ui";
 
 function keySourceTone(source: string): "ok" | "accent" | "warn" {
   if (source === "env") return "ok";
@@ -29,10 +48,22 @@ function keySourceTone(source: string): "ok" | "accent" | "warn" {
   return "warn";
 }
 
+interface ProviderDraft {
+  base_url: string;
+  api_key: string;
+  clear_api_key: boolean;
+}
+
+interface ModelListState {
+  loading: boolean;
+  source?: string;
+  warning?: string | null;
+  models: ModelPickerOption[];
+}
+
 /**
- * Admin AI Model Configuration Panel (`#/admin/settings/ai`).
- * Manages Gemini Vision + Multimodal Embedding (`gemini-embedding-2`), optional OpenAI-compatible fallback,
- * masked API key lifecycle (leave blank to preserve, explicit clear switch), and live connectivity tests.
+ * Multi-provider AI Model & Channel configuration panel.
+ * Embedded in AI Center (`#/admin/ai/models`) and kept backward-compatible under `#/admin/settings/ai`.
  */
 export function AiSettingsPanel({
   onChangeView,
@@ -46,6 +77,28 @@ export function AiSettingsPanel({
   const [testResult, setTestResult] = useState<AiTestResp | null>(null);
   const testResultRef = useRef<HTMLDivElement>(null);
 
+  // Active channel selections
+  const [visionProvider, setVisionProvider] = useState("gemini");
+  const [visionModel, setVisionModel] = useState("gemini-2.5-flash");
+  const [visionStyle, setVisionStyle] = useState<AiCaptionStyle>("editorial");
+  const [visionCustomPrompt, setVisionCustomPrompt] = useState("");
+  const [embedProvider, setEmbedProvider] = useState("gemini");
+  const [embedModel, setEmbedModel] = useState("gemini-embedding-2");
+  const [embedDim, setEmbedDim] = useState("768");
+
+  // Per-provider credential pool drafts
+  const [drafts, setDrafts] = useState<Record<string, ProviderDraft>>({});
+  const [dirtyProviders, setDirtyProviders] = useState<Set<string>>(() => new Set());
+
+  // Live model discovery cache per `${provider}:${capability}`
+  const [modelStates, setModelStates] = useState<Record<string, ModelListState>>({});
+
+  // Custom pricing override form
+  const [priceModel, setPriceModel] = useState("");
+  const [priceInput, setPriceInput] = useState("");
+  const [priceOutput, setPriceOutput] = useState("");
+  const [savingPrice, setSavingPrice] = useState(false);
+
   useEffect(() => {
     if (testResult) {
       requestAnimationFrame(() => {
@@ -54,46 +107,37 @@ export function AiSettingsPanel({
     }
   }, [testResult]);
 
-  // Form fields
-  const [visionProvider, setVisionProvider] = useState("gemini");
-  const [geminiApiKey, setGeminiApiKey] = useState("");
-  const [clearGeminiKey, setClearGeminiKey] = useState(false);
-  const [geminiBaseUrl, setGeminiBaseUrl] = useState("https://generativelanguage.googleapis.com");
-  const [visionModel, setVisionModel] = useState("gemini-2.5-flash");
-  const [visionStyle, setVisionStyle] = useState<AiCaptionStyle>("editorial");
-  const [visionCustomPrompt, setVisionCustomPrompt] = useState("");
-  const [embedModel, setEmbedModel] = useState("gemini-embedding-2");
-  const [embedDim, setEmbedDim] = useState("768");
+  const syncFromView = useCallback(
+    (v: AiSettingsView) => {
+      setView(v);
+      onChangeView?.(v);
+      setVisionProvider(v.vision_provider || "gemini");
+      const activeVisModel =
+        v.vision_provider === "openai_compatible" && v.openai_vision_model
+          ? v.openai_vision_model
+          : v.vision_model || "gemini-2.5-flash";
+      setVisionModel(activeVisModel);
+      setVisionStyle(
+        v.vision_style === "diary" || v.vision_style === "concise" ? v.vision_style : "editorial",
+      );
+      setVisionCustomPrompt(v.vision_custom_prompt || "");
+      setEmbedProvider(v.embed_provider || "gemini");
+      setEmbedModel(v.embed_model || "gemini-embedding-2");
+      setEmbedDim(String(v.embed_dim || 768));
 
-  // Collapsible OpenAI-compatible fallback channel
-  const [openaiExpanded, setOpenaiExpanded] = useState(false);
-  const [openaiBaseUrl, setOpenaiBaseUrl] = useState("");
-  const [openaiApiKey, setOpenaiApiKey] = useState("");
-  const [clearOpenaiKey, setClearOpenaiKey] = useState(false);
-  const [openaiVisionModel, setOpenaiVisionModel] = useState("");
-
-  const syncFromView = (v: AiSettingsView) => {
-    setView(v);
-    onChangeView?.(v);
-    setVisionProvider(v.vision_provider || "gemini");
-    setGeminiApiKey("");
-    setClearGeminiKey(false);
-    setGeminiBaseUrl(v.gemini_base_url || "https://generativelanguage.googleapis.com");
-    setVisionModel(v.vision_model || "gemini-2.5-flash");
-    setVisionStyle(
-      v.vision_style === "diary" || v.vision_style === "concise" ? v.vision_style : "editorial",
-    );
-    setVisionCustomPrompt(v.vision_custom_prompt || "");
-    setEmbedModel(v.embed_model || "gemini-embedding-2");
-    setEmbedDim(String(v.embed_dim || 768));
-    setOpenaiBaseUrl(v.openai_base_url || "");
-    setOpenaiApiKey("");
-    setClearOpenaiKey(false);
-    setOpenaiVisionModel(v.openai_vision_model || "");
-    if (v.vision_provider === "openai_compatible" || v.has_openai_api_key || v.openai_base_url) {
-      setOpenaiExpanded(true);
-    }
-  };
+      const nextDrafts: Record<string, ProviderDraft> = {};
+      for (const p of v.providers) {
+        nextDrafts[p.id] = {
+          base_url: p.base_url || p.default_base_url || "",
+          api_key: "",
+          clear_api_key: false,
+        };
+      }
+      setDrafts(nextDrafts);
+      setDirtyProviders(new Set());
+    },
+    [onChangeView],
+  );
 
   useEffect(() => {
     setLoading(true);
@@ -102,48 +146,168 @@ export function AiSettingsPanel({
       .then(syncFromView)
       .catch((e) => toast.err(errMsg(e)))
       .finally(() => setLoading(false));
+  }, [syncFromView]);
+
+  const providersById = useMemo(() => {
+    const map: Record<string, AiProviderConfigView> = {};
+    for (const p of view?.providers ?? []) map[p.id] = p;
+    return map;
+  }, [view]);
+
+  const visionProviders = useMemo(
+    () => (view?.providers ?? []).filter((p) => p.supports_vision),
+    [view],
+  );
+  const embedProviders = useMemo(
+    () => (view?.providers ?? []).filter((p) => p.supports_embedding),
+    [view],
+  );
+
+  const loadModels = useCallback(
+    async (providerId: string, capability: "vision" | "embedding", forceRefresh = false) => {
+      const key = `${providerId}:${capability}`;
+      setModelStates((prev) => ({
+        ...prev,
+        [key]: {
+          loading: true,
+          source: prev[key]?.source,
+          warning: prev[key]?.warning,
+          models: prev[key]?.models ?? [],
+        },
+      }));
+      const draft = drafts[providerId];
+      try {
+        const resp: AiModelsResp = await aiAdmin.fetchModels({
+          provider: providerId,
+          base_url: draft?.base_url?.trim() || undefined,
+          api_key: draft?.api_key?.trim() || undefined,
+          capability,
+          force_refresh: forceRefresh,
+        });
+        setModelStates((prev) => ({
+          ...prev,
+          [key]: {
+            loading: false,
+            source: resp.source,
+            warning: resp.warning ?? null,
+            models: resp.models,
+          },
+        }));
+      } catch (err) {
+        setModelStates((prev) => ({
+          ...prev,
+          [key]: {
+            loading: false,
+            source: "fallback",
+            warning: errMsg(err),
+            models: prev[key]?.models ?? [],
+          },
+        }));
+      }
+    },
+    [drafts],
+  );
+
+  // Auto-populate model options (cached or fallback) when active provider changes
+  useEffect(() => {
+    if (!view) return;
+    const vk = `${visionProvider}:vision`;
+    if (!modelStates[vk]) {
+      void loadModels(visionProvider, "vision", false);
+    }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+  }, [view, visionProvider]);
+
+  useEffect(() => {
+    if (!view) return;
+    const ek = `${embedProvider}:embedding`;
+    if (!modelStates[ek]) {
+      void loadModels(embedProvider, "embedding", false);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [view, embedProvider]);
+
+  const updateDraft = (providerId: string, patch: Partial<ProviderDraft>) => {
+    setDrafts((prev) => ({
+      ...prev,
+      [providerId]: {
+        base_url: prev[providerId]?.base_url ?? providersById[providerId]?.base_url ?? "",
+        api_key: prev[providerId]?.api_key ?? "",
+        clear_api_key: prev[providerId]?.clear_api_key ?? false,
+        ...patch,
+      },
+    }));
+    setDirtyProviders((prev) => {
+      const next = new Set(prev);
+      next.add(providerId);
+      return next;
+    });
+  };
+
+  const handleSelectVisionProvider = (pid: string) => {
+    setVisionProvider(pid);
+    const meta = providersById[pid];
+    if (meta && meta.default_vision_model) {
+      // Only auto-switch model if switching to a different provider
+      if (pid !== visionProvider) {
+        setVisionModel(meta.default_vision_model);
+      }
+    }
+  };
+
+  const handleSelectEmbedProvider = (pid: string) => {
+    setEmbedProvider(pid);
+    const meta = providersById[pid];
+    if (meta && meta.default_embed_model) {
+      if (pid !== embedProvider) {
+        setEmbedModel(meta.default_embed_model);
+      }
+    }
+  };
 
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (saving) return;
+    if (saving || !view) return;
     const parsedDim = Number.parseInt(embedDim, 10);
     if (!Number.isFinite(parsedDim) || parsedDim < 256 || parsedDim > 3072) {
       toast.err("向量维度须在 256 – 3072 之间（推荐 768）");
       return;
     }
 
+    const providersPatch: Record<string, AiProviderPatch> = {};
+    const touched = new Set<string>([...dirtyProviders, visionProvider, embedProvider]);
+    for (const pid of touched) {
+      const d = drafts[pid];
+      if (!d) continue;
+      const item: AiProviderPatch = { base_url: d.base_url.trim() };
+      if (d.clear_api_key) {
+        item.clear_api_key = true;
+      } else if (d.api_key.trim()) {
+        item.api_key = d.api_key.trim();
+      }
+      providersPatch[pid] = item;
+    }
+
     const patch: AiSettingsPatch = {
       vision_provider: visionProvider,
-      gemini_base_url: geminiBaseUrl.trim(),
       vision_model: visionModel.trim(),
       vision_style: visionStyle,
       vision_custom_prompt: visionCustomPrompt,
-      embed_provider: "gemini",
+      embed_provider: embedProvider,
       embed_model: embedModel.trim(),
       embed_dim: parsedDim,
-      openai_base_url: openaiBaseUrl.trim(),
-      openai_vision_model: openaiVisionModel.trim(),
+      providers: providersPatch,
     };
 
-    if (clearGeminiKey) {
-      patch.clear_gemini_api_key = true;
-    } else if (geminiApiKey.trim()) {
-      patch.gemini_api_key = geminiApiKey.trim();
-    }
-
-    if (clearOpenaiKey) {
-      patch.clear_openai_api_key = true;
-    } else if (openaiApiKey.trim()) {
-      patch.openai_api_key = openaiApiKey.trim();
+    if (visionProvider === "openai_compatible") {
+      patch.openai_vision_model = visionModel.trim();
     }
 
     setSaving(true);
     try {
       const next = await aiAdmin.putSettings(patch);
       syncFromView(next);
-      toast.ok("AI 模型配置已保存");
+      toast.ok("AI 模型与通道配置已保存");
     } catch (err) {
       toast.err(errMsg(err));
     } finally {
@@ -161,7 +325,7 @@ export function AiSettingsPanel({
       if (resp.vision.ok && resp.embedding.ok) {
         toast.ok("Vision 与 Embedding 均连通正常");
       } else if (resp.vision.ok || resp.embedding.ok) {
-        toast.info("部分通道连通成功，请查看下方详情");
+        toast.info("部分通道连通成功，请查看下方诊断结果");
       } else {
         toast.err("连通性探测未通过，请检查 Key 与接口地址");
       }
@@ -172,259 +336,473 @@ export function AiSettingsPanel({
     }
   };
 
+  const handleSavePriceOverride = async () => {
+    const m = priceModel.trim();
+    const inVal = Number.parseFloat(priceInput);
+    const outVal = Number.parseFloat(priceOutput || "0");
+    if (!m) {
+      toast.err("请填写模型 ID");
+      return;
+    }
+    if (!Number.isFinite(inVal) || inVal < 0 || !Number.isFinite(outVal) || outVal < 0) {
+      toast.err("单价须为非负数字（美元 / 1M Tokens）");
+      return;
+    }
+    setSavingPrice(true);
+    try {
+      const overrides: Record<string, AiModelPriceOverride> = {
+        [m]: { input_per_1m_usd: inVal, output_per_1m_usd: outVal },
+      };
+      const next = await aiAdmin.putSettings({ model_price_overrides: overrides });
+      syncFromView(next);
+      setPriceModel("");
+      setPriceInput("");
+      setPriceOutput("");
+      toast.ok(`已更新 ${m} 参考单价`);
+    } catch (err) {
+      toast.err(errMsg(err));
+    } finally {
+      setSavingPrice(false);
+    }
+  };
+
+  const handleResetPrices = async () => {
+    setSavingPrice(true);
+    try {
+      const next = await aiAdmin.putSettings({ reset_model_price_overrides: true });
+      syncFromView(next);
+      toast.ok("已恢复所有内置参考单价");
+    } catch (err) {
+      toast.err(errMsg(err));
+    } finally {
+      setSavingPrice(false);
+    }
+  };
+
   if (loading || !view) {
     return (
-      <Card title="AI 模型配置">
+      <SectionPanel title="AI 模型与通道">
         <div className="space-y-3">
           <Sk className="h-10 w-full rounded-xl" />
-          <Sk className="h-10 w-full rounded-xl" />
+          <Sk className="h-24 w-full rounded-xl" />
           <Sk className="h-10 w-2/3 rounded-xl" />
         </div>
-      </Card>
+      </SectionPanel>
     );
   }
 
-  const geminiPlaceholder = view.has_gemini_api_key
-    ? `已配置（${view.gemini_key_hint ?? "••••"}），留空保存不覆盖`
-    : "输入 Gemini API Key（AIza...）";
+  const activeVisionInfo = providersById[visionProvider];
+  const activeEmbedInfo = providersById[embedProvider];
+  const visionDraft = drafts[visionProvider] ?? {
+    base_url: activeVisionInfo?.base_url ?? "",
+    api_key: "",
+    clear_api_key: false,
+  };
+  const embedDraft = drafts[embedProvider] ?? {
+    base_url: activeEmbedInfo?.base_url ?? "",
+    api_key: "",
+    clear_api_key: false,
+  };
+  const visionModelState = modelStates[`${visionProvider}:vision`];
+  const embedModelState = modelStates[`${embedProvider}:embedding`];
+  const sameProvider = visionProvider === embedProvider;
 
-  const openaiPlaceholder = view.has_openai_api_key
-    ? `已配置（${view.openai_key_hint ?? "••••"}），留空保存不覆盖`
-    : "输入 OpenAI-compatible API Key（sk-...）";
+  const renderCredFields = (
+    info: AiProviderConfigView | undefined,
+    draft: ProviderDraft,
+    channel: "vision" | "embed",
+  ) => {
+    if (!info) return null;
+    const isGemini = info.id === "gemini";
+    const isOpenaiCompat = info.id === "openai_compatible";
+    const keyPlaceholder = info.has_api_key
+      ? `已配置（${info.key_hint ?? "••••"}），留空保存不覆盖`
+      : info.requires_api_key
+        ? `输入 ${info.display_name} API Key`
+        : "本地服务通常无需 API Key（可选）";
+
+    return (
+      <div className="space-y-3.5 rounded-xl border border-line-1 bg-surface-0/70 p-3.5 sm:p-4">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <AiProviderIcon provider={info.id} size={18} />
+            <span className="text-[13.5px] font-semibold text-fg">{info.display_name} 通道凭据</span>
+          </div>
+          <span
+            data-ai-key-source={isGemini && channel === "vision" ? info.key_source : undefined}
+            data-ai-provider-key-source={`${info.id}:${info.key_source}`}
+          >
+            <StatusPill tone={info.requires_api_key ? keySourceTone(info.key_source) : "ok"}>
+              {!info.requires_api_key && !info.has_api_key
+                ? "本地免密可用"
+                : `${AI_KEY_SOURCE_LABELS[info.key_source] ?? info.key_source}${info.key_hint ? ` · ${info.key_hint}` : ""}`}
+            </StatusPill>
+          </span>
+        </div>
+
+        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+          <SettingField
+            label="接口地址 (Base URL)"
+            caption={info.default_base_url ? `默认 ${info.default_base_url}` : "必填，例如 https://api.example.com/v1"}
+          >
+            <SettingInput
+              value={draft.base_url}
+              onChange={(e) => updateDraft(info.id, { base_url: e.target.value })}
+              placeholder={info.default_base_url || "https://api.openai.com/v1"}
+              data-ai-gemini-base-url={isGemini ? "" : undefined}
+              data-ai-openai-base-url={isOpenaiCompat ? "" : undefined}
+              data-ai-base-url={info.id}
+            />
+          </SettingField>
+
+          <SettingField
+            label={
+              <span className="inline-flex items-center gap-1">
+                <KeyRound className="size-3.5" />
+                API Key{!info.requires_api_key ? "（可选）" : ""}
+              </span>
+            }
+            caption="留空保存绝不覆盖既有 Key；已启用 AES-256-GCM 加密落库"
+          >
+            <SettingInput
+              type="password"
+              autoComplete="new-password"
+              disabled={draft.clear_api_key}
+              value={draft.api_key}
+              onChange={(e) => updateDraft(info.id, { api_key: e.target.value })}
+              placeholder={keyPlaceholder}
+              aria-label={`${info.display_name} API Key`}
+              data-ai-gemini-key={isGemini ? "" : undefined}
+              data-ai-openai-key={isOpenaiCompat ? "" : undefined}
+              data-ai-provider-key={info.id}
+            />
+          </SettingField>
+        </div>
+
+        {info.key_source === "db" && (
+          <div className="flex items-center justify-end">
+            <Checkbox
+              checked={draft.clear_api_key}
+              onChange={(checked) => updateDraft(info.id, { clear_api_key: checked })}
+              label={`清除数据库已保存的 ${info.display_name} API Key`}
+              className="min-h-8 text-xs text-danger"
+            >
+              <span
+                className="inline-flex items-center gap-1 text-xs text-danger"
+                data-ai-clear-gemini-key={isGemini ? "" : undefined}
+              >
+                <Trash2 className="size-3" />
+                清除已保存 Key
+              </span>
+            </Checkbox>
+          </div>
+        )}
+      </div>
+    );
+  };
 
   return (
     <form onSubmit={handleSave} data-ai-settings-panel className="space-y-4">
-      {/* Main Gemini Configuration Card */}
-      <Card
-        title={
-          <span className="inline-flex items-center gap-2">
-            <Sparkles className="size-4 text-accent" />
-            Gemini 视觉与多模态向量
-          </span>
-        }
-        actions={
-          <div className="flex items-center gap-1.5">
-            <Badge tone={view.vision_configured ? "ok" : "warn"}>
-              Vision {view.vision_configured ? "已就绪" : "未配置"}
-            </Badge>
-            <Badge tone={view.embedding_configured ? "ok" : "warn"}>
-              Embedding {view.embedding_configured ? "已就绪" : "未配置"}
-            </Badge>
+      {/* Stale Embedding Index Alert */}
+      {view.stale_embedding_count > 0 && (
+        <div
+          data-ai-stale-banner
+          className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-warn/30 bg-warn-soft px-4 py-3 text-[13px] text-fg"
+        >
+          <div className="flex min-w-0 items-start gap-2.5">
+            <AlertTriangle className="mt-0.5 size-4 shrink-0 text-warn" />
+            <div className="min-w-0">
+              <p className="font-medium text-fg">
+                检测到 <span className="font-mono font-semibold tabular-nums">{view.stale_embedding_count}</span> 条旧向量索引与当前模型/维度（
+                <code className="font-mono text-[12px]">
+                  {view.embed_model} · {view.embed_dim}d
+                </code>
+                ）不一致
+              </p>
+              <p className="mt-0.5 text-[12px] text-fg-3">
+                语义搜索会自动跳过不匹配的旧向量。请前往公开相册重新运行「建立文搜图索引」以完成重建。
+              </p>
+            </div>
           </div>
+          <Button size="sm" variant="outline" type="button" onClick={() => go("#/galleries")}>
+            <ExternalLink className="size-3.5" />
+            前往相册重建索引
+          </Button>
+        </div>
+      )}
+
+      {/* Vision Channel Section */}
+      <SectionPanel
+        title="Vision 视觉解读通道"
+        description="负责生成相册照片标题、策展画面说明与检索关键词标签，支持任意多模态服务商。"
+        icon={<AiProviderIcon provider={visionProvider} size={18} />}
+        badge={
+          <StatusPill tone={view.vision_configured ? "ok" : "warn"}>
+            {view.vision_configured ? "已就绪" : "待配置"}
+          </StatusPill>
         }
       >
         <div className="space-y-4">
-          {/* Gemini API Key + Source Badge + Explicit Clear */}
+          {/* Provider preset picker grid */}
           <div className="space-y-2">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <span className="inline-flex items-center gap-1.5 text-[13px] font-medium text-muted">
-                <KeyRound className="size-3.5" />
-                Gemini API Key
-              </span>
-              <span data-ai-key-source={view.gemini_key_source}>
-                <Badge tone={keySourceTone(view.gemini_key_source)}>
-                  {AI_KEY_SOURCE_LABELS[view.gemini_key_source] ?? view.gemini_key_source}
-                  {view.gemini_key_hint ? ` · ${view.gemini_key_hint}` : ""}
-                </Badge>
-              </span>
-            </div>
-
-            <Input
-              type="password"
-              autoComplete="new-password"
-              disabled={clearGeminiKey}
-              value={geminiApiKey}
-              onChange={(e) => setGeminiApiKey(e.target.value)}
-              placeholder={geminiPlaceholder}
-              aria-label="Gemini API Key"
-              data-ai-gemini-key
-            />
-
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <span className="text-xs text-faint">
-                留空保存不会覆盖已有 Key；支持通过环境变量 GEMINI_API_KEY / DRIVEHUB_GEMINI_API_KEY 注入。
-              </span>
-              {view.gemini_key_source === "db" && (
-                <Checkbox
-                  checked={clearGeminiKey}
-                  onChange={setClearGeminiKey}
-                  label="清除数据库已保存的 Gemini API Key"
-                  className="min-h-8 text-xs text-danger"
-                >
-                  <span className="inline-flex items-center gap-1 text-xs text-danger" data-ai-clear-gemini-key>
-                    <Trash2 className="size-3" />
-                    清除已保存 Key
-                  </span>
-                </Checkbox>
-              )}
+            <span className="block text-[12.5px] font-medium text-fg-2">选择视觉服务商</span>
+            <div className="grid grid-cols-2 gap-2 sm:grid-cols-3 lg:grid-cols-5" data-vision-provider-grid>
+              {visionProviders.map((p) => {
+                const selected = p.id === visionProvider;
+                return (
+                  <button
+                    key={p.id}
+                    type="button"
+                    data-vision-provider={p.id}
+                    aria-pressed={selected}
+                    onClick={() => handleSelectVisionProvider(p.id)}
+                    className={cx(
+                      "flex min-w-0 items-center gap-2 rounded-xl border px-3 py-2 text-left transition-colors",
+                      selected
+                        ? "border-accent bg-accent-soft text-fg shadow-[inset_0_0_0_1px_color-mix(in_oklab,var(--accent)_20%,transparent)]"
+                        : "border-line-2 bg-surface-0 text-fg-2 hover:border-line-3 hover:bg-surface-2 hover:text-fg",
+                    )}
+                  >
+                    <AiProviderIcon provider={p.id} size={18} />
+                    <div className="min-w-0 flex-1">
+                      <p className="truncate text-[12.5px] font-medium">{p.display_name}</p>
+                      <p className="truncate text-[11px] text-fg-4">
+                        {p.has_api_key || !p.requires_api_key ? "凭据就绪" : "未配 Key"}
+                      </p>
+                    </div>
+                  </button>
+                );
+              })}
             </div>
           </div>
 
-          <div className="grid grid-cols-1 gap-3.5 sm:grid-cols-2">
-            <Field label="Vision 视觉说明模型" hint="默认 gemini-2.5-flash，负责画面标题、故事与标签解读">
-              <Input
-                value={visionModel}
-                onChange={(e) => setVisionModel(e.target.value)}
-                placeholder="gemini-2.5-flash"
-                data-ai-vision-model
-              />
-            </Field>
+          {renderCredFields(activeVisionInfo, visionDraft, "vision")}
 
-            <Field label="默认说明风格" hint="可在单张原地解读时按需切换">
-              <Select
+          <div className="grid grid-cols-1 gap-3.5 sm:grid-cols-2">
+            <SettingField
+              label="Vision 视觉模型"
+              caption="点击「刷新模型」从上游实时拉取最新模型，或直接输入任意自定义 ID"
+            >
+              <ModelPicker
+                provider={visionProvider}
+                value={visionModel}
+                onChange={setVisionModel}
+                models={visionModelState?.models ?? []}
+                source={visionModelState?.source}
+                warning={visionModelState?.warning}
+                loading={Boolean(visionModelState?.loading)}
+                onRefresh={() => void loadModels(visionProvider, "vision", true)}
+                placeholder={activeVisionInfo?.default_vision_model || "gemini-2.5-flash"}
+                inputAttr={{
+                  "data-ai-vision-model": true,
+                  ...(visionProvider === "openai_compatible" ? { "data-ai-openai-model": true } : {}),
+                }}
+              />
+            </SettingField>
+
+            <SettingField label="默认说明风格" caption="可在单张照片原地解读时按需临时切换">
+              <SettingSelect
                 value={visionStyle}
                 onChange={(e) => setVisionStyle(e.target.value as AiCaptionStyle)}
                 aria-label="默认说明风格"
-                className="w-full"
               >
                 {AI_STYLE_OPTIONS.map((opt) => (
                   <option key={opt.value} value={opt.value}>
                     {opt.label}（{opt.value}）
                   </option>
                 ))}
-              </Select>
-            </Field>
-
-            <Field label="Embedding 多模态向量模型" hint="默认 gemini-embedding-2，支持中文自然语言文搜图与以图找相似">
-              <Input
-                value={embedModel}
-                onChange={(e) => setEmbedModel(e.target.value)}
-                placeholder="gemini-embedding-2"
-                data-ai-embed-model
-              />
-            </Field>
-
-            <Field label="向量维度（256 – 3072）" hint="推荐 768（~3 KB/张，兼顾检索精度与 SQLite 体积）">
-              <Input
-                type="number"
-                min={256}
-                max={3072}
-                value={embedDim}
-                onChange={(e) => setEmbedDim(e.target.value)}
-                placeholder="768"
-                data-ai-embed-dim
-              />
-            </Field>
+              </SettingSelect>
+            </SettingField>
           </div>
 
-          <Field label="Gemini 接口地址（可选中转）" hint="留空自动使用官方 https://generativelanguage.googleapis.com">
-            <Input
-              value={geminiBaseUrl}
-              onChange={(e) => setGeminiBaseUrl(e.target.value)}
-              placeholder="https://generativelanguage.googleapis.com"
-              data-ai-gemini-base-url
-            />
-          </Field>
-
-          <Field label="自定义视觉提示词补充（可选）" hint="附加在默认画册提示词后，最多 2000 字">
-            <textarea
+          <SettingField label="自定义视觉提示词补充（可选）" caption="附加在默认画册提示词后，最多 2000 字">
+            <SettingTextarea
               rows={2}
               maxLength={2000}
               value={visionCustomPrompt}
               onChange={(e) => setVisionCustomPrompt(e.target.value)}
               placeholder="例如：偏爱胶片摄影语调，注意描述光线方向与城市氛围…"
               data-ai-custom-prompt
-              className="field-input w-full resize-y rounded-xl border border-line bg-panel px-3 py-2 text-sm outline-none placeholder:text-faint hover:border-faint/60 focus:border-accent"
             />
-          </Field>
+          </SettingField>
         </div>
-      </Card>
+      </SectionPanel>
 
-      {/* Collapsible OpenAI-compatible Vision Fallback Channel */}
-      <section className="rounded-2xl border border-line bg-panel shadow-card" data-ai-openai-section>
-        <button
-          type="button"
-          data-ai-openai-toggle
-          aria-expanded={openaiExpanded}
-          onClick={() => setOpenaiExpanded((v) => !v)}
-          className="flex w-full items-center justify-between gap-3 px-5 py-3.5 text-left transition hover:bg-panel-2/50"
-        >
-          <div className="min-w-0">
-            <div className="flex flex-wrap items-center gap-2">
-              <h3 className="text-[14.5px] font-semibold tracking-tight">OpenAI-compatible 视觉备用通道（可选）</h3>
-              <Badge tone={visionProvider === "openai_compatible" ? "accent" : "neutral"}>
-                {visionProvider === "openai_compatible" ? "当前启用为 Vision 主通道" : "备用未启用"}
-              </Badge>
+      {/* Embedding Channel Section */}
+      <SectionPanel
+        title="Embedding 向量检索通道"
+        description="支持独立于 Vision 选择向量服务商（Google Gemini 原生图文向量、OpenAI-compatible 或本地 Ollama）。"
+        icon={<AiProviderIcon provider={embedProvider} size={18} />}
+        badge={
+          <StatusPill tone={view.embedding_configured ? "ok" : "warn"}>
+            {view.embedding_configured ? "已就绪" : "待配置"}
+          </StatusPill>
+        }
+      >
+        <div className="space-y-4">
+          <div className="space-y-2">
+            <span className="block text-[12.5px] font-medium text-fg-2">选择向量服务商</span>
+            <div className="grid grid-cols-2 gap-2 sm:grid-cols-4" data-embed-provider-grid>
+              {embedProviders.map((p) => {
+                const selected = p.id === embedProvider;
+                return (
+                  <button
+                    key={p.id}
+                    type="button"
+                    data-embed-provider={p.id}
+                    aria-pressed={selected}
+                    onClick={() => handleSelectEmbedProvider(p.id)}
+                    className={cx(
+                      "flex min-w-0 items-center gap-2 rounded-xl border px-3 py-2 text-left transition-colors",
+                      selected
+                        ? "border-accent bg-accent-soft text-fg shadow-[inset_0_0_0_1px_color-mix(in_oklab,var(--accent)_20%,transparent)]"
+                        : "border-line-2 bg-surface-0 text-fg-2 hover:border-line-3 hover:bg-surface-2 hover:text-fg",
+                    )}
+                  >
+                    <AiProviderIcon provider={p.id} size={18} />
+                    <div className="min-w-0 flex-1">
+                      <p className="truncate text-[12.5px] font-medium">{p.display_name}</p>
+                      <p className="truncate text-[11px] text-fg-4">
+                        {p.id === "gemini" ? "多模态图文" : p.id === "ollama" ? "本地免费" : "文本向量"}
+                      </p>
+                    </div>
+                  </button>
+                );
+              })}
             </div>
-            <p className="mt-0.5 text-xs text-muted">
-              支持接入兼容 OpenAI Chat Completions 视觉格式的第三方模型（多模态向量检索仍使用 Gemini Embedding）。
-            </p>
           </div>
-          <ChevronDown
-            className={`size-4 shrink-0 text-muted transition-transform duration-200 ${openaiExpanded ? "rotate-180" : ""}`}
-          />
-        </button>
 
-        {openaiExpanded && (
-          <div className="space-y-3.5 border-t border-line px-5 py-4">
-            <Field label="Vision 图像说明提供方">
-              <Select
-                value={visionProvider}
-                onChange={(e) => setVisionProvider(e.target.value)}
-                aria-label="Vision 提供方"
-                className="w-full"
-              >
-                <option value="gemini">Gemini（默认推荐）</option>
-                <option value="openai_compatible">OpenAI-compatible 视觉通道</option>
-              </Select>
-            </Field>
+          {sameProvider ? (
+            <InlineNote tone="info">
+              当前与 Vision 通道共用 <strong>{activeEmbedInfo?.display_name ?? embedProvider}</strong> 的接口地址与 API Key，无需重复填写。
+            </InlineNote>
+          ) : (
+            renderCredFields(activeEmbedInfo, embedDraft, "embed")
+          )}
 
-            <div className="grid grid-cols-1 gap-3.5 sm:grid-cols-2">
-              <Field label="Base URL" hint="例如 https://api.openai.com/v1">
-                <Input
-                  value={openaiBaseUrl}
-                  onChange={(e) => setOpenaiBaseUrl(e.target.value)}
-                  placeholder="https://api.openai.com/v1"
-                  data-ai-openai-base-url
-                />
-              </Field>
-              <Field label="视觉模型名" hint="例如 gpt-4o-mini / qwen2.5-vl-72b">
-                <Input
-                  value={openaiVisionModel}
-                  onChange={(e) => setOpenaiVisionModel(e.target.value)}
-                  placeholder="gpt-4o-mini"
-                  data-ai-openai-model
-                />
-              </Field>
-            </div>
+          {embedProvider !== "gemini" && (
+            <InlineNote tone="info">
+              非 Gemini 向量模型将自动汇总照片标题、AI/手写说明、标签、地点与目录章节生成语义向量；不会在建索引时静默触发 Vision 扣费。
+            </InlineNote>
+          )}
 
-            <div className="space-y-1.5">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <span className="text-[13px] font-medium text-muted">OpenAI-compatible API Key</span>
-                <Badge tone={keySourceTone(view.openai_key_source)}>
-                  {AI_KEY_SOURCE_LABELS[view.openai_key_source] ?? view.openai_key_source}
-                  {view.openai_key_hint ? ` · ${view.openai_key_hint}` : ""}
-                </Badge>
-              </div>
-              <Input
-                type="password"
-                autoComplete="new-password"
-                disabled={clearOpenaiKey}
-                value={openaiApiKey}
-                onChange={(e) => setOpenaiApiKey(e.target.value)}
-                placeholder={openaiPlaceholder}
-                aria-label="OpenAI-compatible API Key"
-                data-ai-openai-key
+          <div className="grid grid-cols-1 gap-3.5 sm:grid-cols-3">
+            <SettingField label="Embedding 向量模型" className="sm:col-span-2">
+              <ModelPicker
+                provider={embedProvider}
+                value={embedModel}
+                onChange={setEmbedModel}
+                models={embedModelState?.models ?? []}
+                source={embedModelState?.source}
+                warning={embedModelState?.warning}
+                loading={Boolean(embedModelState?.loading)}
+                onRefresh={() => void loadModels(embedProvider, "embedding", true)}
+                placeholder={activeEmbedInfo?.default_embed_model || "gemini-embedding-2"}
+                inputAttr={{ "data-ai-embed-model": true }}
               />
-              {view.openai_key_source === "db" && (
-                <Checkbox
-                  checked={clearOpenaiKey}
-                  onChange={setClearOpenaiKey}
-                  label="清除已保存的 OpenAI API Key"
-                  className="min-h-8 text-xs text-danger"
-                >
-                  <span className="inline-flex items-center gap-1 text-xs text-danger">
-                    <Trash2 className="size-3" />
-                    清除已保存 Key
-                  </span>
-                </Checkbox>
-              )}
-            </div>
-          </div>
-        )}
-      </section>
+            </SettingField>
 
-      {/* Action Buttons */}
+            <SettingField label="向量维度（256 – 3072）" caption="推荐 768（~3 KB/张），更改后需重建索引">
+              <SettingInput
+                type="number"
+                min={256}
+                max={3072}
+                value={embedDim}
+                onChange={(e) => setEmbedDim(e.target.value)}
+                placeholder="768"
+                className="font-mono tabular-nums"
+                data-ai-embed-dim
+              />
+            </SettingField>
+          </div>
+        </div>
+      </SectionPanel>
+
+      {/* Model Reference Pricing Overrides */}
+      <SectionPanel flush>
+        <DisclosureRow
+          title="模型参考单价与自定义覆盖"
+          summary={`已内置 ${view.model_prices.length} 个主流模型每百万 Token 单价（USD），用于费用估算与预算熔断`}
+          icon={<Coins className="size-4" />}
+        >
+          <div className="space-y-3">
+            <div className="grid grid-cols-1 gap-2 sm:grid-cols-[1fr_8rem_8rem_auto]">
+              <SettingInput
+                value={priceModel}
+                onChange={(e) => setPriceModel(e.target.value)}
+                placeholder="模型 ID，如 gpt-4o-mini"
+                aria-label="单价覆盖模型 ID"
+              />
+              <SettingInput
+                type="number"
+                step="0.01"
+                min="0"
+                value={priceInput}
+                onChange={(e) => setPriceInput(e.target.value)}
+                placeholder="输入 $/1M"
+                className="font-mono tabular-nums"
+                aria-label="输入每百万 Token 美元单价"
+              />
+              <SettingInput
+                type="number"
+                step="0.01"
+                min="0"
+                value={priceOutput}
+                onChange={(e) => setPriceOutput(e.target.value)}
+                placeholder="输出 $/1M"
+                className="font-mono tabular-nums"
+                aria-label="输出每百万 Token 美元单价"
+              />
+              <Button type="button" size="md" variant="outline" disabled={savingPrice} onClick={() => void handleSavePriceOverride()}>
+                覆盖单价
+              </Button>
+            </div>
+
+            <div className="max-h-56 overflow-x-auto overflow-y-auto rounded-lg border border-line-1 bg-surface-1">
+              <table className="w-full text-left text-[12.5px]">
+                <thead className="border-b border-line-1 bg-surface-2/60 text-[11.5px] text-fg-3">
+                  <tr>
+                    <th className="px-3 py-2 font-medium">模型</th>
+                    <th className="px-3 py-2 text-right font-medium">输入 ($/1M)</th>
+                    <th className="px-3 py-2 text-right font-medium">输出 ($/1M)</th>
+                    <th className="px-3 py-2 text-right font-medium">来源</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-line-1">
+                  {view.model_prices.map((row) => (
+                    <tr key={row.model} className="hover:bg-surface-2/40">
+                      <td className="px-3 py-1.5">
+                        <span className="inline-flex items-center gap-1.5 font-mono text-[12px]">
+                          <AiProviderIcon provider={row.provider} size={16} />
+                          {row.model}
+                        </span>
+                      </td>
+                      <td className="px-3 py-1.5 text-right font-mono tabular-nums">${row.input_per_1m_usd.toFixed(3)}</td>
+                      <td className="px-3 py-1.5 text-right font-mono tabular-nums">${row.output_per_1m_usd.toFixed(3)}</td>
+                      <td className="px-3 py-1.5 text-right">
+                        <StatusPill dot={false} tone={row.is_override ? "accent" : "neutral"}>
+                          {row.is_override ? "自定义" : "内置"}
+                        </StatusPill>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+
+            {view.model_prices.some((p) => p.is_override) && (
+              <div className="flex justify-end">
+                <Button type="button" size="sm" variant="ghost" disabled={savingPrice} onClick={() => void handleResetPrices()}>
+                  <RotateCcw className="size-3.5" />
+                  恢复全部内置参考价
+                </Button>
+              </div>
+            )}
+          </div>
+        </DisclosureRow>
+      </SectionPanel>
+
+      {/* Action Footer */}
       <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
         <Button
           type="button"
@@ -451,13 +829,12 @@ export function AiSettingsPanel({
           className="grid grid-cols-1 gap-3 sm:grid-cols-2"
           aria-live="polite"
         >
-          {/* Vision Probe */}
           <div
             data-ai-test-vision={testResult.vision.ok ? "ok" : "fail"}
-            className="rounded-2xl border border-line bg-panel p-4 shadow-elev-1"
+            className="rounded-2xl border border-line-2 bg-surface-1 p-4 shadow-elev-1"
           >
             <div className="flex items-center justify-between gap-2">
-              <span className="inline-flex items-center gap-1.5 text-[13.5px] font-semibold">
+              <span className="inline-flex items-center gap-2 text-[13.5px] font-semibold">
                 {testResult.vision.ok ? (
                   <CheckCircle2 className="size-4 text-ok" />
                 ) : (
@@ -465,57 +842,62 @@ export function AiSettingsPanel({
                 )}
                 Vision 图像解读
               </span>
-              <Badge tone={testResult.vision.ok ? "ok" : "danger"}>
+              <StatusPill tone={testResult.vision.ok ? "ok" : "danger"}>
                 {testResult.vision.ok ? "连通正常" : "连接失败"}
-              </Badge>
+              </StatusPill>
             </div>
             <dl className="mt-2.5 grid grid-cols-[4.5rem_1fr] gap-y-1 text-xs">
-              <dt className="text-faint">模型</dt>
-              <dd className="truncate font-mono text-fg-2">
-                {testResult.vision.provider} / {testResult.vision.model}
+              <dt className="text-fg-4">通道</dt>
+              <dd className="inline-flex min-w-0 items-center gap-1.5 truncate font-mono text-fg-2">
+                <AiProviderIcon provider={testResult.vision.provider} size={16} />
+                <span className="truncate">
+                  {testResult.vision.provider} / {testResult.vision.model}
+                </span>
               </dd>
-              <dt className="text-faint">耗时</dt>
+              <dt className="text-fg-4">耗时</dt>
               <dd className="font-mono tabular-nums text-fg-2">{testResult.vision.latency_ms} ms</dd>
             </dl>
             {testResult.vision.error && (
-              <p className="mt-2 rounded-lg bg-danger/10 px-2.5 py-1.5 text-xs text-danger">
+              <p className="mt-2 rounded-lg bg-danger-soft px-2.5 py-1.5 text-xs text-danger">
                 {testResult.vision.error}
               </p>
             )}
           </div>
 
-          {/* Embedding Probe */}
           <div
             data-ai-test-embed={testResult.embedding.ok ? "ok" : "fail"}
-            className="rounded-2xl border border-line bg-panel p-4 shadow-elev-1"
+            className="rounded-2xl border border-line-2 bg-surface-1 p-4 shadow-elev-1"
           >
             <div className="flex items-center justify-between gap-2">
-              <span className="inline-flex items-center gap-1.5 text-[13.5px] font-semibold">
+              <span className="inline-flex items-center gap-2 text-[13.5px] font-semibold">
                 {testResult.embedding.ok ? (
                   <CheckCircle2 className="size-4 text-ok" />
                 ) : (
                   <AlertCircle className="size-4 text-danger" />
                 )}
-                Embedding 文搜图向量
+                Embedding 向量检索
               </span>
-              <Badge tone={testResult.embedding.ok ? "ok" : "danger"}>
+              <StatusPill tone={testResult.embedding.ok ? "ok" : "danger"}>
                 {testResult.embedding.ok ? "连通正常" : "连接失败"}
-              </Badge>
+              </StatusPill>
             </div>
             <dl className="mt-2.5 grid grid-cols-[4.5rem_1fr] gap-y-1 text-xs">
-              <dt className="text-faint">模型</dt>
-              <dd className="truncate font-mono text-fg-2">
-                {testResult.embedding.provider} / {testResult.embedding.model}
+              <dt className="text-fg-4">通道</dt>
+              <dd className="inline-flex min-w-0 items-center gap-1.5 truncate font-mono text-fg-2">
+                <AiProviderIcon provider={testResult.embedding.provider} size={16} />
+                <span className="truncate">
+                  {testResult.embedding.provider} / {testResult.embedding.model}
+                </span>
               </dd>
-              <dt className="text-faint">向量维度</dt>
+              <dt className="text-fg-4">向量维度</dt>
               <dd className="font-mono tabular-nums text-fg-2">
                 {testResult.embedding.dim != null ? `${testResult.embedding.dim} 维` : "—"}
               </dd>
-              <dt className="text-faint">耗时</dt>
+              <dt className="text-fg-4">耗时</dt>
               <dd className="font-mono tabular-nums text-fg-2">{testResult.embedding.latency_ms} ms</dd>
             </dl>
             {testResult.embedding.error && (
-              <p className="mt-2 rounded-lg bg-danger/10 px-2.5 py-1.5 text-xs text-danger">
+              <p className="mt-2 rounded-lg bg-danger-soft px-2.5 py-1.5 text-xs text-danger">
                 {testResult.embedding.error}
               </p>
             )}

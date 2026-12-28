@@ -5,8 +5,12 @@ use crate::auth::{hash_password, now, verify_password, Principal, CH_AI, CH_GALL
 use crate::error::{ApiError, ApiResult, ErrorBody};
 use crate::fs_api::{counts_as_download, serve_entry};
 use crate::gallery::ai::{
-    self, load_gallery_embedding_paths, load_gallery_embeddings, parse_ai_tags, ResolvedAiConfig,
-    ALLOWED_VISION_STYLES,
+    self, build_photo_embed_text, load_gallery_embedding_paths, load_gallery_embedding_sigs,
+    load_gallery_embeddings, parse_ai_tags, source_sig, ResolvedAiConfig, ALLOWED_VISION_STYLES,
+};
+use crate::gallery::ai_usage::{
+    compute_budget_status, count_gallery_stale_embeddings, count_stale_embeddings,
+    estimate_batch_cost, query_usage_logs, query_usage_report,
 };
 use crate::gallery::media::{format_year_month, is_supported_image, thumb_version_tag, ThumbSize};
 use crate::gallery::types::*;
@@ -76,6 +80,36 @@ pub struct PublicSimilarQuery {
     pub limit: Option<usize>,
     /// Guest access token (for `password` visibility galleries).
     pub t: Option<String>,
+}
+
+#[derive(Debug, Deserialize, IntoParams, Default)]
+pub struct AdminAiUsageQuery {
+    /// `today` | `7d` | `30d` (default) | `all`
+    pub range: Option<String>,
+    /// `all` | `caption` | `embed` | `embed_image` | `embed_text` | `test`
+    pub task_type: Option<String>,
+    pub model: Option<String>,
+    pub gallery_id: Option<i64>,
+}
+
+#[derive(Debug, Deserialize, IntoParams, Default)]
+pub struct AdminAiLogsQuery {
+    /// Maximum rows to return (default 50, max 200).
+    pub limit: Option<usize>,
+    /// `all` | `ok` | `error` | `budget_blocked`
+    pub status: Option<String>,
+    pub gallery_id: Option<i64>,
+    pub task_type: Option<String>,
+}
+
+#[derive(Debug, Deserialize, IntoParams, Default)]
+pub struct GalleryAiEstimateQuery {
+    /// `caption` | `embed`
+    pub task: Option<String>,
+    #[serde(default)]
+    pub overwrite: Option<bool>,
+    #[serde(default)]
+    pub force: Option<bool>,
 }
 
 // ---------------------------------------------------------------- helpers
@@ -1535,7 +1569,12 @@ pub async fn public_search(
     let (mode_used, query_vec) = if req_mode == "keyword" || !semantic_available {
         ("keyword".to_string(), None)
     } else {
-        match st.gallery.ai.embed_text_cached(&ai_cfg, &query).await {
+        match st
+            .gallery
+            .ai
+            .embed_text_cached(&st.db, &ai_cfg, Some(g.id), &query)
+            .await
+        {
             Ok(vec) => (req_mode.to_string(), Some(vec)),
             Err(e) => {
                 tracing::warn!(
@@ -1657,7 +1696,8 @@ pub async fn admin_ai_get_settings(
 ) -> ApiResult<Json<AiSettingsView>> {
     st.require_cap(&p, acl::ADMIN_SETTINGS)?;
     let cfg = ResolvedAiConfig::load(&st.db, &st.crypto).await?;
-    Ok(Json(cfg.to_view()))
+    let stale = count_stale_embeddings(&st.db, &cfg.embed_model, cfg.embed_dim).await?;
+    Ok(Json(cfg.to_view(stale)))
 }
 
 /// Updates AI model runtime settings (empty key fields never overwrite existing keys).
@@ -1680,7 +1720,8 @@ pub async fn admin_ai_put_settings(
     st.require_cap(&p, acl::ADMIN_SETTINGS)?;
     let cfg = ResolvedAiConfig::apply(&st.db, &st.crypto, &b).await?;
     st.gallery.ai.clear_query_cache();
-    let view = cfg.to_view();
+    let stale = count_stale_embeddings(&st.db, &cfg.embed_model, cfg.embed_dim).await?;
+    let view = cfg.to_view(stale);
     st.audit(
         &p,
         CH_AI,
@@ -1690,7 +1731,7 @@ pub async fn admin_ai_put_settings(
         &format!(
             "vision={}/{} style={} embed={}/{} dim={} gemini_key={} openai_key={}",
             view.vision_provider,
-            view.vision_model,
+            cfg.active_vision_model(),
             view.vision_style,
             view.embed_provider,
             view.embed_model,
@@ -1700,6 +1741,29 @@ pub async fn admin_ai_put_settings(
         ),
     );
     Ok(Json(view))
+}
+
+/// Fetches live available models from an upstream AI provider (5m cache, 10s timeout, fallback to built-ins).
+#[utoipa::path(
+    operation_id = "admin_ai_models",
+    post,
+    path = "/api/admin/ai/models",
+    request_body = AiModelsReq,
+    responses(
+        (status = 200, body = AiModelsResp),
+        (status = 400, body = ErrorBody),
+        (status = 403, body = ErrorBody)
+    )
+)]
+pub async fn admin_ai_models(
+    State(st): State<AppState>,
+    Extension(p): Extension<Principal>,
+    Json(b): Json<AiModelsReq>,
+) -> ApiResult<Json<AiModelsResp>> {
+    st.require_cap(&p, acl::ADMIN_SETTINGS)?;
+    let cfg = ResolvedAiConfig::load(&st.db, &st.crypto).await?;
+    let resp = st.gallery.ai.fetch_models(&cfg, &b).await?;
+    Ok(Json(resp))
 }
 
 /// Probes live connectivity to the configured Vision and Embedding providers.
@@ -1715,7 +1779,7 @@ pub async fn admin_ai_test(
 ) -> ApiResult<Json<AiTestResp>> {
     st.require_cap(&p, acl::ADMIN_SETTINGS)?;
     let cfg = ResolvedAiConfig::load(&st.db, &st.crypto).await?;
-    let resp = st.gallery.ai.test_connectivity(&cfg).await;
+    let resp = st.gallery.ai.test_connectivity(&st.db, &cfg).await;
     st.audit(
         &p,
         CH_AI,
@@ -1730,9 +1794,383 @@ pub async fn admin_ai_test(
     Ok(Json(resp))
 }
 
+/// Returns aggregated AI usage, token/cost statistics, daily trends, model & gallery breakdowns, and budget progress.
+#[utoipa::path(
+    operation_id = "admin_ai_usage",
+    get,
+    path = "/api/admin/ai/usage",
+    params(AdminAiUsageQuery),
+    responses((status = 200, body = AiUsageResp), (status = 403, body = ErrorBody))
+)]
+pub async fn admin_ai_usage(
+    State(st): State<AppState>,
+    Extension(p): Extension<Principal>,
+    Query(q): Query<AdminAiUsageQuery>,
+) -> ApiResult<Json<AiUsageResp>> {
+    st.require_cap(&p, acl::ADMIN_SETTINGS)?;
+    let cfg = ResolvedAiConfig::load(&st.db, &st.crypto).await?;
+    let range = match q.range.as_deref().unwrap_or("30d").trim() {
+        "today" => "today",
+        "7d" => "7d",
+        "30d" => "30d",
+        "all" => "all",
+        other => {
+            return Err(ApiError::bad(format!(
+                "range must be one of today|7d|30d|all, got '{other}'"
+            )))
+        }
+    };
+    let report = query_usage_report(
+        &st.db,
+        &cfg.budget,
+        range,
+        q.task_type.as_deref(),
+        q.model.as_deref(),
+        q.gallery_id,
+    )
+    .await?;
+    Ok(Json(report))
+}
+
+/// Returns recent AI invocation & error logs with filtering.
+#[utoipa::path(
+    operation_id = "admin_ai_logs",
+    get,
+    path = "/api/admin/ai/logs",
+    params(AdminAiLogsQuery),
+    responses((status = 200, body = AiLogsResp), (status = 403, body = ErrorBody))
+)]
+pub async fn admin_ai_logs(
+    State(st): State<AppState>,
+    Extension(p): Extension<Principal>,
+    Query(q): Query<AdminAiLogsQuery>,
+) -> ApiResult<Json<AiLogsResp>> {
+    st.require_cap(&p, acl::ADMIN_SETTINGS)?;
+    let resp = query_usage_logs(
+        &st.db,
+        q.limit.unwrap_or(50),
+        q.status.as_deref(),
+        q.gallery_id,
+        q.task_type.as_deref(),
+    )
+    .await?;
+    Ok(Json(resp))
+}
+
+/// Retries one or more failed AI photo caption / embedding invocations from `ai_usage_logs`.
+#[utoipa::path(
+    operation_id = "admin_ai_logs_retry",
+    post,
+    path = "/api/admin/ai/logs/retry",
+    request_body = AiRetryLogsReq,
+    responses(
+        (status = 200, body = AiRetryLogsResp),
+        (status = 400, body = ErrorBody),
+        (status = 403, body = ErrorBody)
+    )
+)]
+pub async fn admin_ai_logs_retry(
+    State(st): State<AppState>,
+    Extension(p): Extension<Principal>,
+    Json(b): Json<AiRetryLogsReq>,
+) -> ApiResult<Json<AiRetryLogsResp>> {
+    st.require_cap(&p, acl::ADMIN_SETTINGS)?;
+    if b.log_ids.is_empty() || b.log_ids.len() > 50 {
+        return Err(ApiError::bad("log_ids must contain 1–50 log ids"));
+    }
+    let cfg = ResolvedAiConfig::load(&st.db, &st.crypto).await?;
+    let mut results = Vec::with_capacity(b.log_ids.len());
+    let mut succeeded = 0usize;
+    let mut failed = 0usize;
+
+    for log_id in b.log_ids {
+        let row: Option<(String, Option<i64>, Option<String>)> = sqlx::query_as(
+            "SELECT task_type, gallery_id, photo_rel FROM ai_usage_logs WHERE id = ?",
+        )
+        .bind(log_id)
+        .fetch_optional(&st.db)
+        .await?;
+
+        let Some((task_type, gallery_id, photo_rel)) = row else {
+            failed += 1;
+            results.push(AiRetryLogItemResult {
+                log_id,
+                ok: false,
+                task_type: "unknown".into(),
+                gallery_id: None,
+                photo_rel: None,
+                error: Some("日志记录不存在".into()),
+            });
+            continue;
+        };
+
+        let (Some(gid), Some(rel)) = (gallery_id, photo_rel.clone()) else {
+            failed += 1;
+            results.push(AiRetryLogItemResult {
+                log_id,
+                ok: false,
+                task_type,
+                gallery_id,
+                photo_rel,
+                error: Some("该日志未关联具体展厅照片，无法直接重试".into()),
+            });
+            continue;
+        };
+
+        let res: ApiResult<()> = async {
+            let g = load_gallery_by_id(&st, gid).await?;
+            let clean_rel = validate_rel_path(&rel)?;
+            let photo = resolve_gallery_photo(&st, &g, &clean_rel, true).await?;
+            match task_type.as_str() {
+                "caption" => {
+                    if !cfg.vision_configured() {
+                        return Err(ApiError::bad("AI vision provider is not configured"));
+                    }
+                    let jpeg = st
+                        .gallery
+                        .get_or_create_thumb_jpeg(
+                            &st,
+                            &photo.real_path,
+                            &photo.mount,
+                            &photo.driver_rel,
+                            &photo.entry,
+                        )
+                        .await?;
+                    let cap = st
+                        .gallery
+                        .ai
+                        .caption_photo_logged(
+                            &st.db,
+                            &cfg,
+                            &jpeg,
+                            None,
+                            Some(gid),
+                            Some(&clean_rel),
+                            "caption",
+                            true,
+                        )
+                        .await?;
+                    ai::upsert_ai_caption(
+                        &st.db,
+                        &photo.real_path,
+                        &photo.entry,
+                        cfg.active_vision_model(),
+                        &cap,
+                    )
+                    .await?;
+                    Ok(())
+                }
+                "embed_image" => {
+                    if !cfg.embedding_configured() {
+                        return Err(ApiError::bad("AI embedding provider is not configured"));
+                    }
+                    let jpeg = if cfg.embed_provider == "gemini" {
+                        st.gallery
+                            .get_or_create_thumb_jpeg(
+                                &st,
+                                &photo.real_path,
+                                &photo.mount,
+                                &photo.driver_rel,
+                                &photo.entry,
+                            )
+                            .await?
+                    } else {
+                        Vec::new()
+                    };
+                    let meta: Option<PhotoMetaRow> =
+                        sqlx::query_as("SELECT * FROM photo_meta WHERE path = ?")
+                            .bind(&photo.real_path)
+                            .fetch_optional(&st.db)
+                            .await?;
+                    let fallback_text =
+                        build_photo_embed_text(&clean_rel, &photo.entry.name, meta.as_ref());
+                    let vec = st
+                        .gallery
+                        .ai
+                        .embed_photo_logged(
+                            &st.db,
+                            &cfg,
+                            &jpeg,
+                            &fallback_text,
+                            Some(gid),
+                            Some(&clean_rel),
+                            true,
+                        )
+                        .await?;
+                    let sig = source_sig(&photo.entry);
+                    ai::upsert_embedding(
+                        &st.db,
+                        &photo.real_path,
+                        &cfg.embed_model,
+                        vec.len() as u32,
+                        &vec,
+                        &sig,
+                    )
+                    .await?;
+                    Ok(())
+                }
+                other => Err(ApiError::bad(format!("任务类型 '{other}' 不支持单条重试"))),
+            }
+        }
+        .await;
+
+        match res {
+            Ok(()) => {
+                succeeded += 1;
+                results.push(AiRetryLogItemResult {
+                    log_id,
+                    ok: true,
+                    task_type,
+                    gallery_id,
+                    photo_rel,
+                    error: None,
+                });
+            }
+            Err(e) => {
+                failed += 1;
+                results.push(AiRetryLogItemResult {
+                    log_id,
+                    ok: false,
+                    task_type,
+                    gallery_id,
+                    photo_rel,
+                    error: Some(e.1),
+                });
+            }
+        }
+    }
+
+    st.audit(
+        &p,
+        CH_AI,
+        "ai_logs_retry",
+        "",
+        failed == 0,
+        &format!("total={} ok={} fail={}", results.len(), succeeded, failed),
+    );
+    Ok(Json(AiRetryLogsResp {
+        total: results.len(),
+        succeeded,
+        failed,
+        results,
+    }))
+}
+
 // ================================================================
 // Gallery AI Caption & Embedding Management API (`/api/galleries/{id}/ai/*`)
 // ================================================================
+
+/// Estimates pending photos, token volume, and USD cost before starting a gallery batch AI job.
+#[utoipa::path(
+    operation_id = "galleries_ai_estimate",
+    get,
+    path = "/api/galleries/{id}/ai/estimate",
+    params(("id" = i64, Path), GalleryAiEstimateQuery),
+    responses(
+        (status = 200, body = AiEstimateResp),
+        (status = 400, body = ErrorBody),
+        (status = 404, body = ErrorBody)
+    )
+)]
+pub async fn admin_ai_estimate(
+    State(st): State<AppState>,
+    Extension(p): Extension<Principal>,
+    Path(id): Path<i64>,
+    Query(q): Query<GalleryAiEstimateQuery>,
+) -> ApiResult<Json<AiEstimateResp>> {
+    let g = load_gallery_by_id(&st, id).await?;
+    require_manage_gallery(&st, &p, &g)?;
+
+    let task = match q.task.as_deref().unwrap_or("caption").trim() {
+        "caption" => "caption",
+        "embed" => "embed",
+        other => {
+            return Err(ApiError::bad(format!(
+                "task must be caption or embed, got '{other}'"
+            )))
+        }
+    };
+
+    let cfg = ResolvedAiConfig::load(&st.db, &st.crypto).await?;
+    let entries = scan_gallery_entries(&st, &g).await?;
+    let meta_map = load_meta_map(&st, &g.root_path).await?;
+    let root_trim = g.root_path.trim_end_matches('/');
+
+    let visible: Vec<(&String, &Entry)> = entries
+        .iter()
+        .filter(|(rel, _)| {
+            let real = format!("{root_trim}/{rel}");
+            meta_map.get(&real).is_none_or(|m| m.hidden == 0)
+        })
+        .map(|(r, e)| (r, e))
+        .collect();
+    let total_photos = visible.len();
+
+    let uncaptioned_photos = visible
+        .iter()
+        .filter(|(rel, _)| {
+            let real = format!("{root_trim}/{rel}");
+            meta_map
+                .get(&real)
+                .and_then(|m| m.ai_caption.as_deref())
+                .is_none_or(|c| c.trim().is_empty())
+        })
+        .count();
+
+    let stale_embedding_count =
+        count_gallery_stale_embeddings(&st.db, &g.root_path, &cfg.embed_model, cfg.embed_dim)
+            .await?;
+
+    let (provider, model, pending_photos) = if task == "caption" {
+        let pending = if q.overwrite.unwrap_or(false) {
+            total_photos
+        } else {
+            uncaptioned_photos
+        };
+        (
+            cfg.vision_provider.as_str(),
+            cfg.active_vision_model(),
+            pending,
+        )
+    } else {
+        let force = q.force.unwrap_or(false);
+        let pending = if force {
+            total_photos
+        } else {
+            let sigs =
+                load_gallery_embedding_sigs(&st.db, &g.root_path, &cfg.embed_model, cfg.embed_dim)
+                    .await?;
+            visible
+                .iter()
+                .filter(|(rel, entry)| {
+                    let real = format!("{root_trim}/{rel}");
+                    let sig = source_sig(entry);
+                    sigs.get(&real)
+                        .is_none_or(|old| old.as_deref() != Some(sig.as_str()))
+                })
+                .count()
+        };
+        (
+            cfg.embed_provider.as_str(),
+            cfg.embed_model.as_str(),
+            pending,
+        )
+    };
+
+    let budget = compute_budget_status(&st.db, &cfg.budget).await?;
+    let resp = estimate_batch_cost(
+        task,
+        provider,
+        model,
+        pending_photos,
+        total_photos,
+        uncaptioned_photos,
+        stale_embedding_count,
+        &cfg.price_overrides,
+        budget,
+    );
+    Ok(Json(resp))
+}
 
 /// Generates an AI title, caption, and tags for a single photo (never overwrites user_title/user_caption).
 #[utoipa::path(
@@ -1744,6 +2182,7 @@ pub async fn admin_ai_test(
     responses(
         (status = 200, body = PublicPhotoItem),
         (status = 400, body = ErrorBody),
+        (status = 402, body = ErrorBody),
         (status = 404, body = ErrorBody),
         (status = 502, body = ErrorBody)
     )
@@ -1793,7 +2232,16 @@ pub async fn admin_ai_caption(
         let cap = st
             .gallery
             .ai
-            .generate_caption(&cfg, &jpeg, b.style.as_deref())
+            .caption_photo_logged(
+                &st.db,
+                &cfg,
+                &jpeg,
+                b.style.as_deref(),
+                Some(id),
+                Some(&clean_rel),
+                "caption",
+                true,
+            )
             .await?;
         ai::upsert_ai_caption(
             &st.db,
@@ -1833,7 +2281,7 @@ pub async fn admin_ai_caption(
     Ok(Json(item))
 }
 
-/// Starts an asynchronous batch AI captioning job for a gallery (concurrency 2).
+/// Starts an asynchronous batch AI captioning job for a gallery.
 #[utoipa::path(
     operation_id = "galleries_ai_caption_batch",
     post,
@@ -1882,7 +2330,7 @@ pub async fn admin_ai_caption_batch(
     Ok(Json(status))
 }
 
-/// Starts an asynchronous batch multimodal embedding job for a gallery (concurrency 3).
+/// Starts an asynchronous batch embedding job for a gallery.
 #[utoipa::path(
     operation_id = "galleries_ai_embed_batch",
     post,
@@ -1921,7 +2369,7 @@ pub async fn admin_ai_embed_batch(
     Ok(Json(status))
 }
 
-/// Returns AI caption/embedding coverage summary and current batch job progress for a gallery.
+/// Returns AI caption/embedding coverage summary, stale embedding count, and current batch job progress for a gallery.
 #[utoipa::path(
     operation_id = "galleries_ai_jobs",
     get,
@@ -1940,6 +2388,9 @@ pub async fn admin_ai_jobs(
     let cfg = ResolvedAiConfig::load(&st.db, &st.crypto).await?;
     let embed_paths =
         load_gallery_embedding_paths(&st.db, &g.root_path, &cfg.embed_model, cfg.embed_dim).await?;
+    let stale_embedding_count =
+        count_gallery_stale_embeddings(&st.db, &g.root_path, &cfg.embed_model, cfg.embed_dim)
+            .await?;
     let items = collect_items_for_gallery(&st, &g, false, Some(&embed_paths), None).await?;
     let total_photos = items.len();
     let captioned_count = items.iter().filter(|it| it.ai_caption.is_some()).count();
@@ -1949,6 +2400,7 @@ pub async fn admin_ai_jobs(
         total_photos,
         captioned_count,
         embedded_count,
+        stale_embedding_count,
         ai_configured: AiConfiguredFlags {
             vision: cfg.vision_configured(),
             embedding: cfg.embedding_configured(),

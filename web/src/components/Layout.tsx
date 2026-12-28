@@ -6,6 +6,7 @@ import {
   ChevronRight,
   ChevronsUpDown,
   Cloud,
+  Cpu,
   FolderLock,
   FolderOpen,
   HardDrive,
@@ -498,7 +499,29 @@ export function Layout({
               </NavLink>
             )}
             {can("admin_settings") && (
-              <NavLink mini={mini} href="#/admin/settings" icon={<Settings />} active={route.name === "admin" && route.rest.startsWith("settings")}>
+              <NavLink
+                mini={mini}
+                href="#/admin/ai"
+                icon={<Cpu />}
+                active={
+                  route.name === "admin" &&
+                  (route.rest === "ai" || route.rest.startsWith("ai/") || route.rest === "settings/ai")
+                }
+              >
+                AI 中心
+              </NavLink>
+            )}
+            {can("admin_settings") && (
+              <NavLink
+                mini={mini}
+                href="#/admin/settings"
+                icon={<Settings />}
+                active={
+                  route.name === "admin" &&
+                  route.rest.startsWith("settings") &&
+                  route.rest !== "settings/ai"
+                }
+              >
                 后台设置
               </NavLink>
             )}

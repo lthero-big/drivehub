@@ -394,7 +394,12 @@ impl AppState {
         gallery::api::admin_patch_photo_meta,
         gallery::api::admin_ai_get_settings,
         gallery::api::admin_ai_put_settings,
+        gallery::api::admin_ai_models,
         gallery::api::admin_ai_test,
+        gallery::api::admin_ai_usage,
+        gallery::api::admin_ai_logs,
+        gallery::api::admin_ai_logs_retry,
+        gallery::api::admin_ai_estimate,
         gallery::api::admin_ai_caption,
         gallery::api::admin_ai_caption_batch,
         gallery::api::admin_ai_embed_batch,
@@ -482,8 +487,29 @@ impl AppState {
         gallery::types::PatchGalleryBody,
         gallery::types::PatchPhotoMetaBody,
         gallery::types::WarmupStatus,
+        gallery::types::AiProviderConfigView,
+        gallery::types::AiProviderPatch,
+        gallery::types::AiBudgetConfig,
+        gallery::types::AiBudgetPatch,
+        gallery::types::AiModelPriceOverride,
+        gallery::types::AiModelPriceEntry,
         gallery::types::AiSettingsView,
         gallery::types::AiSettingsPatch,
+        gallery::types::AiModelsReq,
+        gallery::types::AiModelItem,
+        gallery::types::AiModelsResp,
+        gallery::types::AiBudgetStatus,
+        gallery::types::AiUsageSummary,
+        gallery::types::AiUsageDailyPoint,
+        gallery::types::AiUsageByModel,
+        gallery::types::AiUsageByGallery,
+        gallery::types::AiUsageResp,
+        gallery::types::AiUsageLogItem,
+        gallery::types::AiLogsResp,
+        gallery::types::AiRetryLogsReq,
+        gallery::types::AiRetryLogItemResult,
+        gallery::types::AiRetryLogsResp,
+        gallery::types::AiEstimateResp,
         gallery::types::AiVisionTestResult,
         gallery::types::AiEmbedTestResult,
         gallery::types::AiTestResp,
@@ -754,12 +780,19 @@ pub fn router(mut state: AppState, web_dir: Option<PathBuf>) -> Router {
         .route("/admin/update/check", post(update_api::check))
         .route("/admin/update/apply", post(update_api::apply))
         .route("/admin/update/settings", put(update_api::put_settings))
-        // Admin AI model settings & connectivity probe (RHEA-334)
+        // Admin AI model settings, live discovery, usage/budget & logs (RHEA-334 / RHEA-778)
         .route(
             "/admin/ai/settings",
             get(gallery::api::admin_ai_get_settings).put(gallery::api::admin_ai_put_settings),
         )
+        .route("/admin/ai/models", post(gallery::api::admin_ai_models))
         .route("/admin/ai/test", post(gallery::api::admin_ai_test))
+        .route("/admin/ai/usage", get(gallery::api::admin_ai_usage))
+        .route("/admin/ai/logs", get(gallery::api::admin_ai_logs))
+        .route(
+            "/admin/ai/logs/retry",
+            post(gallery::api::admin_ai_logs_retry),
+        )
         // Public gallery admin & inline edit API (RHEA-325 / RHEA-334)
         .route(
             "/galleries",
@@ -778,6 +811,10 @@ pub fn router(mut state: AppState, web_dir: Option<PathBuf>) -> Router {
         .route(
             "/galleries/{id}/photo-meta",
             axum::routing::patch(gallery::api::admin_patch_photo_meta),
+        )
+        .route(
+            "/galleries/{id}/ai/estimate",
+            get(gallery::api::admin_ai_estimate),
         )
         .route(
             "/galleries/{id}/ai/caption",

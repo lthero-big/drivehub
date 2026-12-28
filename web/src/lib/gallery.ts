@@ -18,8 +18,29 @@ export type GallerySearchHit = Schemas["GallerySearchHit"];
 export type GallerySearchResp = Schemas["GallerySearchResp"];
 export type GallerySimilarHit = Schemas["GallerySimilarHit"];
 export type GallerySimilarResp = Schemas["GallerySimilarResp"];
+export type AiProviderConfigView = Schemas["AiProviderConfigView"];
+export type AiProviderPatch = Schemas["AiProviderPatch"];
+export type AiBudgetConfig = Schemas["AiBudgetConfig"];
+export type AiBudgetPatch = Schemas["AiBudgetPatch"];
+export type AiModelPriceOverride = Schemas["AiModelPriceOverride"];
+export type AiModelPriceEntry = Schemas["AiModelPriceEntry"];
 export type AiSettingsView = Schemas["AiSettingsView"];
 export type AiSettingsPatch = Schemas["AiSettingsPatch"];
+export type AiModelsReq = Schemas["AiModelsReq"];
+export type AiModelItem = Schemas["AiModelItem"];
+export type AiModelsResp = Schemas["AiModelsResp"];
+export type AiBudgetStatus = Schemas["AiBudgetStatus"];
+export type AiUsageSummary = Schemas["AiUsageSummary"];
+export type AiUsageDailyPoint = Schemas["AiUsageDailyPoint"];
+export type AiUsageByModel = Schemas["AiUsageByModel"];
+export type AiUsageByGallery = Schemas["AiUsageByGallery"];
+export type AiUsageResp = Schemas["AiUsageResp"];
+export type AiUsageLogItem = Schemas["AiUsageLogItem"];
+export type AiLogsResp = Schemas["AiLogsResp"];
+export type AiRetryLogsReq = Schemas["AiRetryLogsReq"];
+export type AiRetryLogItemResult = Schemas["AiRetryLogItemResult"];
+export type AiRetryLogsResp = Schemas["AiRetryLogsResp"];
+export type AiEstimateResp = Schemas["AiEstimateResp"];
 export type AiTestResp = Schemas["AiTestResp"];
 export type AiVisionTestResult = Schemas["AiVisionTestResult"];
 export type AiEmbedTestResult = Schemas["AiEmbedTestResult"];
@@ -350,13 +371,53 @@ export const galleryAdmin = {
     call<AiJobStatus>("POST", `/api/galleries/${id}/ai/caption-batch`, body),
   aiEmbedBatch: (id: number, body: AiEmbedBatchBody = {}) =>
     call<AiJobStatus>("POST", `/api/galleries/${id}/ai/embed-batch`, body),
+  aiEstimate: (
+    id: number,
+    params: { task: "caption" | "embed"; overwrite?: boolean; force?: boolean },
+  ) => {
+    const q = new URLSearchParams({ task: params.task });
+    if (params.overwrite) q.set("overwrite", "true");
+    if (params.force) q.set("force", "true");
+    return call<AiEstimateResp>("GET", `/api/galleries/${id}/ai/estimate?${q.toString()}`);
+  },
   aiJobs: (id: number) => call<GalleryAiJobsResp>("GET", `/api/galleries/${id}/ai/jobs`),
 };
 
 export const aiAdmin = {
   getSettings: () => call<AiSettingsView>("GET", "/api/admin/ai/settings"),
   putSettings: (patch: AiSettingsPatch) => call<AiSettingsView>("PUT", "/api/admin/ai/settings", patch),
+  fetchModels: (body: AiModelsReq) => call<AiModelsResp>("POST", "/api/admin/ai/models", body),
   test: () => call<AiTestResp>("POST", "/api/admin/ai/test"),
+  getUsage: (params: {
+    range?: "today" | "7d" | "30d" | "all";
+    task_type?: string;
+    model?: string;
+    gallery_id?: number;
+  } = {}) => {
+    const q = new URLSearchParams();
+    if (params.range) q.set("range", params.range);
+    if (params.task_type && params.task_type !== "all") q.set("task_type", params.task_type);
+    if (params.model && params.model !== "all") q.set("model", params.model);
+    if (params.gallery_id != null) q.set("gallery_id", String(params.gallery_id));
+    const qs = q.toString();
+    return call<AiUsageResp>("GET", `/api/admin/ai/usage${qs ? `?${qs}` : ""}`);
+  },
+  getLogs: (params: {
+    limit?: number;
+    status?: string;
+    gallery_id?: number;
+    task_type?: string;
+  } = {}) => {
+    const q = new URLSearchParams();
+    if (params.limit != null) q.set("limit", String(params.limit));
+    if (params.status && params.status !== "all") q.set("status", params.status);
+    if (params.gallery_id != null) q.set("gallery_id", String(params.gallery_id));
+    if (params.task_type && params.task_type !== "all") q.set("task_type", params.task_type);
+    const qs = q.toString();
+    return call<AiLogsResp>("GET", `/api/admin/ai/logs${qs ? `?${qs}` : ""}`);
+  },
+  retryLogs: (logIds: number[]) =>
+    call<AiRetryLogsResp>("POST", "/api/admin/ai/logs/retry", { log_ids: logIds }),
 };
 
 // ---- Display & Formatting Helpers ----
