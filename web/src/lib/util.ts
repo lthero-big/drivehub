@@ -107,5 +107,6 @@ export function errMsg(e: unknown): string {
   };
   for (const [k, v] of Object.entries(map)) if (m.startsWith(k)) return v;
   if (m.startsWith("permission denied")) return `没有权限（${m.replace("permission denied: ", "")}）`;
+  if (/^mount ['"].+['"] is read-only$/i.test(m) || m.includes("read-only")) return "没有写入权限（目标存储为只读）";
   return m;
 }

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type DragEvent, type MouseEvent as RMouseEvent, type ReactNode } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type DragEvent, type MouseEvent as RMouseEvent, type PointerEvent as RPointerEvent, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import {
   ArrowDownAZ, Check, CheckSquare, ChevronRight, ClipboardCopy, Copy, Download, ExternalLink, Eye, FileArchive, FolderInput, FolderPlus, FolderUp, Grid2x2, Images, Info, KeyRound, Link2, List,
@@ -10,11 +10,28 @@ import { appLink, copyText } from "../lib/links";
 import { tabs } from "../lib/tabs";
 import { fsTrash as trash, undoableDelete } from "../lib/trash";
 import { SkFileGrid, SkFileRows, TagRow } from "../ui/r6";
-import { liftEnd, liftOutcome, liftStart } from "../lib/dragGhost";
+import { ghostAbort, ghostEnd, ghostHint, ghostMove, ghostStart, type GhostTone } from "../lib/dragGhost";
+import {
+  canHoverEnterFolder,
+  computeAutoScrollVelocity,
+  computeRowClickSelection,
+  computeScrollDelta,
+  DRAG_THRESHOLD_PX,
+  getCrumbSegments,
+  HOVER_ENTER_MS,
+  HOVER_PAGE_MS,
+  invalidDropMessage,
+  isSameListQuery,
+  resolveNextPage,
+  validateDropTarget,
+  type DropInvalidReason,
+  type ListQueryKey,
+} from "../lib/dragLogic";
+import { moveQueue, useMoveQueue } from "../lib/moveQueue";
 import { useApp } from "../lib/app";
 import { filesHref, go } from "../lib/router";
 import { fromDataTransfer, fromFileList, uploads, useUploads } from "../lib/uploads";
-import { hasExternalFiles, INTERNAL_MIME, isInternalDrag, PhCard, PhRow, placeholdersFor, setUploadOrigin, TrashZone } from "./DragUpload";
+import { binSpot, hasExternalFiles, isInternalDrag, isOverBin, PhCard, PhRow, placeholdersFor, setUploadOrigin, TrashZone } from "./DragUpload";
 import { baseName, cx, errMsg, fmtSize, fmtTime, joinPath, kindOf } from "../lib/util";
 import { ask, Button, Checkbox, ConfirmButton, confirmDlg, ContextMenu, Empty, IconButton, Input, Menu, MenuItem, MenuSep, Pager, toast } from "../ui/ui";
 import { SegmentedDrag } from "../ui/motion";
@@ -42,6 +59,53 @@ function scroller(el: HTMLElement | null): HTMLElement {
   return (document.scrollingElement as HTMLElement) ?? document.documentElement;
 }
 
+/** Nearest overflow-y scroll container (works even before content overflows, e.g. across folder navigation). */
+function findScrollContainer(el: HTMLElement | null): HTMLElement {
+  for (let n = el?.parentElement; n; n = n.parentElement) {
+    const o = getComputedStyle(n).overflowY;
+    if (o === "auto" || o === "scroll") return n;
+  }
+  return (document.scrollingElement as HTMLElement) ?? document.documentElement;
+}
+
+type DragTarget =
+  | { kind: "none" }
+  | { kind: "trash" }
+  | { kind: "crumb"; path: string; label: string }
+  | { kind: "folder"; path: string; label: string }
+  | { kind: "current-dir"; path: string; label: string }
+  | { kind: "pager"; action: string; nextPage: number }
+  | { kind: "invalid"; reason: DropInvalidReason; label?: string };
+
+type DragSession = {
+  pointerId: number;
+  x0: number;
+  y0: number;
+  x: number;
+  y: number;
+  active: boolean;
+  inViewport: boolean;
+  isAutoScrolling: boolean;
+  originPath: string;
+  originPage: number;
+  item: FsItem;
+  srcEl: HTMLElement;
+  items: FsItem[];
+  paths: string[];
+  trashSpot: { x: number; y: number } | null;
+  target: DragTarget;
+  scrollEl: HTMLElement | null;
+  rafId: number;
+  lastFrameTs: number;
+  scrollCarry: number;
+  hoverEnterTimer: number;
+  hoverEnterPath: string | null;
+  hoverPageTimer: number;
+  hoverPageKey: string | null;
+  awaitingDirLoad: boolean;
+  awaitingPageLoad: boolean;
+};
+
 type View = "list" | "grid" | "gallery";
 type Sort = { by: "name" | "size" | "modified"; desc: boolean };
 const PAGE_SIZES = [30, 60, 100, 200];
@@ -59,19 +123,41 @@ function useStored<T>(key: string, init: T): [T, (v: T) => void] {
   return [v, (x: T) => (set(x), localStorage.setItem(key, JSON.stringify(x)))];
 }
 
-function Crumbs({ path }: { path: string }) {
-  const parts = path.split("/").filter(Boolean);
+function Crumbs({ path, dropCrumb }: { path: string; dropCrumb?: string | null }) {
+  const segs = getCrumbSegments(path);
   return (
     <nav aria-label="路径" className="flex min-w-0 items-center gap-0.5 text-sm">
-      <a href="#/files" className="rounded-md px-1.5 py-1 text-muted hover:bg-hover hover:text-fg">全部</a>
-      {parts.map((p, i) => {
-        const href = filesHref("/" + parts.slice(0, i + 1).join("/"));
-        const last = i === parts.length - 1;
+      {segs.map((seg) => {
+        const href = seg.isVirtualRoot ? "#/files" : filesHref(seg.path);
+        const active = dropCrumb === seg.path;
+        if (seg.isVirtualRoot) {
+          return (
+            <a
+              key="/"
+              href={href}
+              data-drop-crumb="/"
+              data-virtual-root="true"
+              className="rounded-md px-1.5 py-1 text-muted hover:bg-hover hover:text-fg"
+            >
+              {seg.label}
+            </a>
+          );
+        }
         return (
-          <span key={href} className={cx("flex min-w-0 items-center gap-0.5", !last && "hidden sm:flex")}>
+          <span key={seg.path} className={cx("flex min-w-0 items-center gap-0.5", !seg.isCurrent && "hidden sm:flex")}>
             <ChevronRight className="size-3.5 shrink-0 text-faint" />
-            <a href={href} aria-current={last ? "page" : undefined} className={cx("truncate rounded-md px-1.5 py-1 hover:bg-hover", last ? "font-semibold" : "text-muted")}>
-              {p}
+            <a
+              href={href}
+              aria-current={seg.isCurrent ? "page" : undefined}
+              data-drop-crumb={seg.path}
+              data-drop-active={active ? "true" : undefined}
+              className={cx(
+                "truncate rounded-md px-1.5 py-1 hover:bg-hover",
+                seg.isCurrent ? "font-semibold" : "text-muted",
+                active && "drop-crumb",
+              )}
+            >
+              {seg.label}
             </a>
           </span>
         );
@@ -159,6 +245,8 @@ export function FileBrowser({ path, hidden }: { path: string; hidden?: boolean }
   const [cols, setCols] = useStored<number>("dh_gallery_cols", 4);
   const [sel, setSel] = useState<Set<string>>(new Set());
   const anchor = useRef<number>(-1);
+  const lastClickRef = useRef<{ path: string; time: number; prevSel: Set<string>; prevAnchor: number } | null>(null);
+  const moveState = useMoveQueue();
   const [ctxMenu, setCtxMenu] = useState<{ x: number; y: number; item: FsItem | null } | null>(null);
   const closeCtx = useCallback(() => setCtxMenu(null), []);
   const [sharing, setSharing] = useState<FsItem[]>([]);
@@ -171,11 +259,34 @@ export function FileBrowser({ path, hidden }: { path: string; hidden?: boolean }
   const [pw, setPw] = useState("");
   const [dragPaths, setDragPaths] = useState<string[] | null>(null);
   const [dragSrc, setDragSrc] = useState<string | null>(null);
-  const [dragHome, setDragHome] = useState<DOMRect | null>(null);
-  const [dropTarget, setDropTarget] = useState<string | null>(null);
+  const [trashSpot, setTrashSpot] = useState<{ x: number; y: number } | null>(null);
+  const [trashHot, setTrashHot] = useState(false);
+  const [trashGulp, setTrashGulp] = useState<{ x: number; y: number; n: number } | null>(null);
+  const [dropFolder, setDropFolder] = useState<string | null>(null);
+  const [hoverEnterFolder, setHoverEnterFolder] = useState<string | null>(null);
+  const [hoverEnterSeq, setHoverEnterSeq] = useState(0);
+  const [dropCrumb, setDropCrumb] = useState<string | null>(null);
+  const [dropCurrentDir, setDropCurrentDir] = useState(false);
+  const [hoverPageKey, setHoverPageKey] = useState<string | null>(null);
+  const [hoverPageSeq, setHoverPageSeq] = useState(0);
+  const [dragBanner, setDragBanner] = useState<{ text: string; tone: GhostTone } | null>(null);
   const [band, setBand] = useState<{ l: number; t: number; w: number; h: number } | null>(null);
   const bandRef = useRef<{ x0: number; y0: number; lx: number; ly: number; base: Set<string>; mode: "new" | "add" | "toggle"; moved: boolean; sc: HTMLElement } | null>(null);
   const areaRef = useRef<HTMLDivElement>(null);
+  const toolbarRef = useRef<HTMLDivElement>(null);
+  const pendingPageRef = useRef<number | null>(null);
+  const loadSeqRef = useRef<number>(0);
+  const pathRef = useRef(path);
+  pathRef.current = path;
+  const pageRef = useRef(page);
+  const queryRef = useRef<ListQueryKey>({ path, page, perPage: PAGE, sortBy: sort.by, sortDesc: sort.desc });
+  const viewRef = useRef<View>(view);
+  viewRef.current = view;
+  const galleryDirtyRef = useRef(false);
+  const gallerySeqRef = useRef(0);
+  const dragSessionRef = useRef<DragSession | null>(null);
+  const dragCleanupRef = useRef<(() => void) | null>(null);
+  const trashGulpTimerRef = useRef<number>(0);
   const ups = useUploads();
   const [tick, setTick] = useState(0);
   const fileInput = useRef<HTMLInputElement>(null);
@@ -184,14 +295,33 @@ export function FileBrowser({ path, hidden }: { path: string; hidden?: boolean }
 
   const load = useCallback(
     async (refresh = false, pg = 1) => {
+      const seq = ++loadSeqRef.current;
+      const req: ListQueryKey = { path, page: pg, perPage: PAGE, sortBy: sort.by, sortDesc: sort.desc };
+      queryRef.current = req;
+      pageRef.current = pg;
       setErr(null);
       try {
         const r = await ok(client.GET("/api/fs/list", { params: { query: { path, page: pg, per_page: PAGE, sort: sort.by, order: sort.desc ? "desc" : "asc", refresh } } }));
-        setTotal(r.total);
-        setPage(pg);
-        setItems(r.items);
+        if (loadSeqRef.current !== seq || !isSameListQuery(req, queryRef.current)) return;
+        const maxPg = Math.max(1, Math.ceil(r.total / PAGE));
+        if (pg > maxPg) {
+          const req2: ListQueryKey = { ...req, page: maxPg };
+          queryRef.current = req2;
+          pageRef.current = maxPg;
+          const r2 = await ok(client.GET("/api/fs/list", { params: { query: { path, page: maxPg, per_page: PAGE, sort: sort.by, order: sort.desc ? "desc" : "asc", refresh } } }));
+          if (loadSeqRef.current !== seq || !isSameListQuery(req2, queryRef.current)) return;
+          setTotal(r2.total);
+          setPage(maxPg);
+          setItems(r2.items);
+        } else {
+          setTotal(r.total);
+          setPage(pg);
+          setItems(r.items);
+        }
         if (me) tagStore.ofDir(path).then(setTagMap, () => setTagMap({}));
+        if (!moveQueue.hasPending()) moveQueue.acknowledgeDone();
       } catch (e) {
+        if (loadSeqRef.current !== seq) return;
         setErr({ msg: errMsg(e), status: e instanceof ApiError ? e.status : 0 });
         setItems([]);
       }
@@ -203,7 +333,9 @@ export function FileBrowser({ path, hidden }: { path: string; hidden?: boolean }
     setItems(null);
     setSel(new Set());
     anchor.current = -1;
-    load();
+    const pg = pendingPageRef.current ?? 1;
+    pendingPageRef.current = null;
+    load(false, pg);
   }, [load]);
   useEffect(() => {
     if (fsVersion) load(true);
@@ -221,9 +353,143 @@ export function FileBrowser({ path, hidden }: { path: string; hidden?: boolean }
     reloadTimer.current = window.setTimeout(() => load(true), 400);
   };
 
+  const fetchGalleryItems = useCallback(
+    async (targetPath: string, sortBy: Sort["by"], sortDesc: boolean, refresh: boolean): Promise<FsItem[]> => {
+      const acc: FsItem[] = [];
+      let pg = 1;
+      let expected = Infinity;
+      while (acc.length < expected) {
+        const r = await ok(
+          client.GET("/api/fs/list", {
+            params: {
+              query: {
+                path: targetPath,
+                page: pg,
+                per_page: 1000,
+                sort: sortBy,
+                order: sortDesc ? "desc" : "asc",
+                refresh,
+              },
+            },
+          }),
+        );
+        expected = r.total;
+        acc.push(...r.items);
+        if (!r.items.length || acc.length >= expected) break;
+        pg += 1;
+      }
+      return acc;
+    },
+    [],
+  );
+
+  /**
+   * Silently refreshes the active view after background moves settle:
+   * - Preserves the user's current scroll position (never rewrites stale pre-request scrollTop).
+   * - Checks path, page, perPage, sort, view, and loadSeq; if any changed mid-flight (including
+   *   switching list/grid <-> gallery in either direction), discards stale data and retries for
+   *   the latest query and view.
+   * - Syncs `galleryAll` when in gallery view (or invalidates it when in list/grid view).
+   * - Returns `true` only when fresh server data was applied, so failed refreshes never unhide moved files.
+   */
+  const silentRefresh = useCallback(async (attempt = 0): Promise<boolean> => {
+    const startView = viewRef.current;
+    const req: ListQueryKey = { ...queryRef.current, view: startView };
+    const startSeq = loadSeqRef.current;
+    const isGallery = startView === "gallery";
+    const gallerySeq = isGallery ? ++gallerySeqRef.current : 0;
+    const isStillCurrent = () =>
+      loadSeqRef.current === startSeq &&
+      isSameListQuery(req, { ...queryRef.current, view: viewRef.current });
+
+    try {
+      const listPromise = ok(
+        client.GET("/api/fs/list", {
+          params: {
+            query: {
+              path: req.path,
+              page: req.page,
+              per_page: req.perPage,
+              sort: req.sortBy as Sort["by"],
+              order: req.sortDesc ? "desc" : "asc",
+              refresh: true,
+            },
+          },
+        }),
+      );
+      const galleryPromise = isGallery
+        ? fetchGalleryItems(req.path, req.sortBy as Sort["by"], req.sortDesc, true)
+        : Promise.resolve<FsItem[] | null>(null);
+
+      const [r, freshGallery] = await Promise.all([listPromise, galleryPromise]);
+
+      if (!isStillCurrent()) {
+        return attempt < 6 ? silentRefresh(attempt + 1) : false;
+      }
+
+      const maxPg = Math.max(1, Math.ceil(r.total / req.perPage));
+      if (req.page > maxPg) {
+        const req2: ListQueryKey = { path: req.path, page: maxPg, perPage: req.perPage, sortBy: req.sortBy, sortDesc: req.sortDesc };
+        const r2 = await ok(
+          client.GET("/api/fs/list", {
+            params: {
+              query: {
+                path: req2.path,
+                page: req2.page,
+                per_page: req2.perPage,
+                sort: req2.sortBy as Sort["by"],
+                order: req2.sortDesc ? "desc" : "asc",
+                refresh: true,
+              },
+            },
+          }),
+        );
+        if (!isStillCurrent()) {
+          return attempt < 6 ? silentRefresh(attempt + 1) : false;
+        }
+        queryRef.current = req2;
+        pageRef.current = maxPg;
+        setTotal(r2.total);
+        setPage(maxPg);
+        setItems(r2.items);
+      } else {
+        setTotal(r.total);
+        setItems(r.items);
+      }
+
+      if (isGallery && freshGallery !== null) {
+        if (gallerySeqRef.current === gallerySeq) {
+          galleryDirtyRef.current = false;
+          setGalleryAll(freshGallery);
+        }
+      } else {
+        galleryDirtyRef.current = true;
+        setGalleryAll(null);
+      }
+
+      if (me) tagStore.ofDir(req.path).then(setTagMap, () => setTagMap({}));
+      return true;
+    } catch {
+      return false;
+    }
+  }, [fetchGalleryItems, me]);
+
+  useEffect(
+    () =>
+      moveQueue.onSettled((ev) => {
+        silentRefresh().then((applied) => {
+          if (applied) moveQueue.acknowledgeDone(ev.succeeded);
+        });
+      }),
+    [silentRefresh],
+  );
+
   const [q, setQ] = useState("");
   useEffect(() => setQ(""), [path]);
-  const all = useMemo(() => (items ?? []).filter((i) => !gone.has(i.path)), [items, gone]);
+  const all = useMemo(
+    () => (items ?? []).filter((i) => !gone.has(i.path) && !moveState.hiddenPaths.has(i.path)),
+    [items, gone, moveState.hiddenPaths],
+  );
   const list = useMemo(() => {
     let l = q.trim() ? all.filter((i) => i.name.toLowerCase().includes(q.trim().toLowerCase())) : all;
     if (tagFilter.length) {
@@ -254,22 +520,14 @@ export function FileBrowser({ path, hidden }: { path: string; hidden?: boolean }
   useEffect(() => {
     if (view !== "gallery") return;
     let live = true;
-    (async () => {
-      const acc: FsItem[] = [];
-      let pg = 1, total = Infinity;
-      while (live && acc.length < total) {
-        const r = await ok(client.GET("/api/fs/list", { params: { query: { path, page: pg, per_page: 1000, sort: sort.by, order: sort.desc ? "desc" : "asc" } } }));
-        total = r.total;
-        acc.push(...r.items);
-        if (!r.items.length || acc.length >= total) break;
-        pg += 1;
-      }
-      if (live) setGalleryAll(acc);
-    })().catch(() => { if (live) setGalleryAll([]); });
+    const seq = ++gallerySeqRef.current;
+    fetchGalleryItems(path, sort.by, sort.desc, galleryDirtyRef.current)
+      .then((acc) => { if (live && gallerySeqRef.current === seq) (galleryDirtyRef.current = false, setGalleryAll(acc)); })
+      .catch(() => { if (live && gallerySeqRef.current === seq) setGalleryAll([]); });
     return () => { live = false; };
-  }, [view, path, sort.by, sort.desc, fsVersion]);
+  }, [view, path, sort.by, sort.desc, fsVersion, fetchGalleryItems]);
   const galleryItems = useMemo(() => {
-    const src = (galleryAll ?? all).filter((i) => !gone.has(i.path) && isMedia(i));
+    const src = (galleryAll ?? all).filter((i) => !gone.has(i.path) && !moveState.hiddenPaths.has(i.path) && isMedia(i));
     let l = q.trim() ? src.filter((i) => i.name.toLowerCase().includes(q.trim().toLowerCase())) : src;
     if (tagFilter.length) {
       const want = tagFilter.map(Number);
@@ -279,7 +537,7 @@ export function FileBrowser({ path, hidden }: { path: string; hidden?: boolean }
       });
     }
     return l;
-  }, [galleryAll, all, gone, q, tagFilter, tagMode, tagMap]);
+  }, [galleryAll, all, gone, moveState.hiddenPaths, q, tagFilter, tagMode, tagMap]);
   const galleryImages = galleryItems.filter((i) => kindOf(i.name) === "image");
   const galleryVideos = galleryItems.filter((i) => kindOf(i.name) === "video");
   const pageMedia = useMemo(() => list.filter(isMedia).slice(0, 3), [list]);
@@ -303,24 +561,36 @@ export function FileBrowser({ path, hidden }: { path: string; hidden?: boolean }
   const copy = async (text: string, what: string) => ((await copyText(text)) ? toast.ok(`${what}已复制`) : toast.err("复制失败"));
 
   const click = (e: RMouseEvent, i: FsItem, idx: number) => {
-    if (e.shiftKey && anchor.current >= 0) {
-      const [a, b] = [Math.min(anchor.current, idx), Math.max(anchor.current, idx)];
-      setSel(new Set(list.slice(a, b + 1).map((x) => x.path)));
+    const target = e.target as HTMLElement;
+    if (target.closest("button,[role=menu],[role=checkbox],input,[data-no-row-select]")) return;
+    // Second click of a double-click: let onDoubleClick restore pre-dblclick selection and open without flicker
+    if (e.detail >= 2 && lastClickRef.current?.path === i.path && Date.now() - lastClickRef.current.time < 700) {
       return;
     }
-    if (e.metaKey || e.ctrlKey) {
-      const n = new Set(sel);
-      if (n.has(i.path)) n.delete(i.path);
-      else n.add(i.path);
-      setSel(n);
-      anchor.current = idx;
-      return;
+    lastClickRef.current = { path: i.path, time: Date.now(), prevSel: new Set(sel), prevAnchor: anchor.current };
+    const res = computeRowClickSelection({
+      sel,
+      anchor: anchor.current,
+      listPaths: list.map((x) => x.path),
+      clickedPath: i.path,
+      clickedIdx: idx,
+      shiftKey: e.shiftKey,
+      metaOrCtrlKey: e.metaKey || e.ctrlKey,
+      isCoarsePointer: window.matchMedia("(pointer: coarse)").matches,
+    });
+    if (res.action === "open") return open(i);
+    setSel(res.sel);
+    anchor.current = res.anchor;
+  };
+  const onItemDoubleClick = (e: RMouseEvent, i: FsItem) => {
+    const target = e.target as HTMLElement;
+    if (target.closest("button,[role=menu],[role=checkbox],input,label,[data-no-row-select]")) return;
+    if (lastClickRef.current && lastClickRef.current.path === i.path && Date.now() - lastClickRef.current.time < 700) {
+      setSel(lastClickRef.current.prevSel);
+      anchor.current = lastClickRef.current.prevAnchor;
+      lastClickRef.current = null;
     }
-    // touch / narrow screens: a tap opens; desktop: click selects, double-click opens
-    if (window.matchMedia("(pointer: coarse)").matches && sel.size === 0) return open(i);
-    if (sel.size > 0 && window.matchMedia("(pointer: coarse)").matches) return toggle(i);
-    setSel(new Set([i.path]));
-    anchor.current = idx;
+    open(i);
   };
   const toggle = (i: FsItem) => {
     const n = new Set(sel);
@@ -377,21 +647,42 @@ export function FileBrowser({ path, hidden }: { path: string; hidden?: boolean }
     const yes = await confirmDlg(its.length === 1 ? `删除「${its[0].name}」？` : `删除 ${its.length} 项？`, { label: "文件夹会连同内容一起删除。5 秒内可以撤销。", confirm: "删除", danger: true });
     if (yes) scheduleDelete(its);
   };
+  const enqueueMove = useCallback((paths: string[], dst: string) => {
+    const check = validateDropTarget(paths, dst);
+    if (!check.valid) {
+      if (check.reason === "read_only") toast.err(invalidDropMessage(check.reason, baseName(dst)));
+      return;
+    }
+    const added = moveQueue.enqueue(check.movablePaths, dst);
+    if (!added.length) return;
+    const movedSet = new Set(added.map((j) => j.src));
+    setSel((prev) => {
+      let changed = false;
+      const next = new Set(prev);
+      for (const p of movedSet) if (next.delete(p)) changed = true;
+      return changed ? next : prev;
+    });
+  }, []);
+
   const transfer = async (kind: "move" | "copy", dst: string) => {
     setPicker(null);
+    if (kind === "move") {
+      const pathsToMove = view === "gallery" ? [...sel] : selected.map((i) => i.path);
+      enqueueMove(pathsToMove, dst);
+      return;
+    }
     let tasks = 0;
     for (const i of selected) {
       try {
-        const r = await ok(client.POST(kind === "move" ? "/api/fs/move" : "/api/fs/copy", { body: { src: i.path, dst: joinPath(dst, i.name) } }));
+        const r = await ok(client.POST("/api/fs/copy", { body: { src: i.path, dst: joinPath(dst, i.name) } }));
         if (r.task_id) tasks++;
       } catch (e) {
         toast.err(`${i.name}：${errMsg(e)}`);
       }
     }
-    if (kind === "move") (tabs.forget(selected.map((i) => i.path)), favorites.forget(selected.map((i) => i.path)));
-    toast.ok(tasks ? `已创建 ${tasks} 个后台任务（任务中心可看进度）` : kind === "move" ? "已移动" : "已复制");
+    toast.ok(tasks ? `已创建 ${tasks} 个后台任务（任务中心可看进度）` : "已复制");
     setSel(new Set());
-    load(true);
+    load(true, pageRef.current);
     bumpFs();
   };
   const download = (its: FsItem[]) => {
@@ -419,7 +710,9 @@ export function FileBrowser({ path, hidden }: { path: string; hidden?: boolean }
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "a") {
         e.preventDefault();
         setSel(new Set(list.map((i) => i.path)));
-      } else if (e.key === "Escape") setSel(new Set());
+      } else if (e.key === "Escape") {
+        if (!document.querySelector("[role=dialog],[role=menu]")) setSel(new Set());
+      }
       else if ((e.key === "Delete" || (e.key === "Backspace" && e.metaKey)) && selected.length) remove(selected);
       else if (e.key === "F2" && selected.length === 1) rename(selected[0]);
       else if (e.key === "Enter" && selected.length === 1) open(selected[0]);
@@ -451,71 +744,557 @@ export function FileBrowser({ path, hidden }: { path: string; hidden?: boolean }
     addFiles(await fromDataTransfer(e.dataTransfer, path), from);
   };
 
-  // ---- internal drag (move into folder / drag to bin) ---------------------------
-  const onItemDragStart = (e: DragEvent, i: FsItem) => {
-    const paths = sel.has(i.path) ? selected.map((x) => x.path) : [i.path];
-    if (!sel.has(i.path)) setSel(new Set([i.path]));
-    e.dataTransfer.setData(INTERNAL_MIME, JSON.stringify(paths));
-    e.dataTransfer.setData("text/plain", paths.map(baseName).join("\n"));
-    e.dataTransfer.effectAllowed = "copyMove";
-    // the whole card / row lifts and follows the pointer (not just a name chip)
-    const home = liftStart(e, paths.length);
-    setTimeout(() => (setDragHome(home), setDragPaths(paths), setDragSrc(i.path)), 0); // changing the DOM inside dragstart can cancel the drag
+  // ---- internal drag (Pointer Events: zero-jitter ghost, edge auto-scroll, crumbs, hover-enter, hover-page, trash) ----
+  const totalPagesRef = useRef(1);
+  totalPagesRef.current = Math.max(1, Math.ceil(total / PAGE));
+  const itemsRef = useRef(items);
+  itemsRef.current = items;
+  const allRef = useRef(all);
+  allRef.current = all;
+  const selRef = useRef(sel);
+  selRef.current = sel;
+  const selectedRef = useRef(selected);
+  selectedRef.current = selected;
+  const loadRef = useRef(load);
+  loadRef.current = load;
+  const scheduleDeleteRef = useRef(scheduleDelete);
+  scheduleDeleteRef.current = scheduleDelete;
+
+  const moveIntoRef = useRef(enqueueMove);
+  moveIntoRef.current = enqueueMove;
+
+  const clearDragTimers = (s: DragSession) => {
+    if (s.hoverEnterTimer) {
+      window.clearTimeout(s.hoverEnterTimer);
+      s.hoverEnterTimer = 0;
+    }
+    if (s.hoverEnterPath) {
+      s.hoverEnterPath = null;
+      setHoverEnterFolder(null);
+    }
+    if (s.hoverPageTimer) {
+      window.clearTimeout(s.hoverPageTimer);
+      s.hoverPageTimer = 0;
+    }
+    if (s.hoverPageKey) {
+      s.hoverPageKey = null;
+      setHoverPageKey(null);
+    }
   };
-  const onItemDragEnd = (e: DragEvent) => (liftEnd(e.dataTransfer?.dropEffect ?? "none"), setDragPaths(null), setDragSrc(null), setDragHome(null), setDropTarget(null));
-  const moveInto = async (paths: string[], dst: string) => {
-    const todo = paths.filter((p) => p !== dst && p.slice(0, p.lastIndexOf("/")) !== dst && !dst.startsWith(p + "/"));
-    if (!todo.length) return;
-    let tasks = 0;
-    for (const p of todo) {
-      try {
-        const r = await ok(client.POST("/api/fs/move", { body: { src: p, dst: joinPath(dst, baseName(p)) } }));
-        if (r.task_id) tasks++;
-      } catch (e) {
-        toast.err(`${baseName(p)}：${errMsg(e)}`);
+
+  const evaluateDragHit = useCallback((s: DragSession) => {
+    if (!s.active) return;
+    const { x, y } = s;
+
+    const setBannerAndHint = (text: string, tone: GhostTone) => {
+      ghostHint(text, tone);
+      setDragBanner((prev) => (prev?.text === text && prev?.tone === tone ? prev : { text, tone }));
+    };
+
+    const clearHoverEnter = () => {
+      if (s.hoverEnterTimer) {
+        window.clearTimeout(s.hoverEnterTimer);
+        s.hoverEnterTimer = 0;
+      }
+      if (s.hoverEnterPath !== null) {
+        s.hoverEnterPath = null;
+        setHoverEnterFolder(null);
+      }
+    };
+    const clearHoverPage = () => {
+      if (s.hoverPageTimer) {
+        window.clearTimeout(s.hoverPageTimer);
+        s.hoverPageTimer = 0;
+      }
+      if (s.hoverPageKey !== null) {
+        s.hoverPageKey = null;
+        setHoverPageKey(null);
+      }
+    };
+
+    const sameMountReadOnly = (targetPath: string) => {
+      const srcItem = s.items[0];
+      if (!srcItem?.read_only) return false;
+      const srcMount = srcItem.path.split("/").filter(Boolean)[0];
+      const dstMount = targetPath.split("/").filter(Boolean)[0];
+      return !!srcMount && srcMount === dstMount;
+    };
+
+    // 1. Trash bin has highest priority (z-index 66)
+    if (isOverBin(x, y, s.trashSpot)) {
+      s.target = { kind: "trash" };
+      clearHoverEnter();
+      clearHoverPage();
+      setTrashHot(true);
+      setDropCrumb(null);
+      setDropFolder(null);
+      setDropCurrentDir(false);
+      setBannerAndHint(s.paths.length > 1 ? `松手删除 ${s.paths.length} 项` : "松手删除", "danger");
+      return;
+    }
+    setTrashHot(false);
+
+    const el = document.elementFromPoint(x, y) as HTMLElement | null;
+
+    // 2. Breadcrumb segment
+    const crumbEl = el?.closest<HTMLElement>("[data-drop-crumb]");
+    if (crumbEl) {
+      clearHoverEnter();
+      clearHoverPage();
+      setDropFolder(null);
+      setDropCurrentDir(false);
+      const crumbPath = crumbEl.dataset.dropCrumb!;
+      const label = crumbPath === "/" ? "全部" : baseName(crumbPath);
+      const check = validateDropTarget(s.paths, crumbPath, { readOnly: sameMountReadOnly(crumbPath) });
+      if (check.valid) {
+        s.target = { kind: "crumb", path: crumbPath, label };
+        setDropCrumb(crumbPath);
+        setBannerAndHint(`松手移动到「${label}」`, "accent");
+      } else {
+        s.target = { kind: "invalid", reason: check.reason, label };
+        setDropCrumb(null);
+        setBannerAndHint(invalidDropMessage(check.reason, label), "muted");
+      }
+      return;
+    }
+    setDropCrumb(null);
+
+    // 3. Pager button (hover to turn page continuously)
+    const pagerEl = el?.closest<HTMLElement>("[data-drag-page]");
+    if (pagerEl) {
+      clearHoverEnter();
+      setDropFolder(null);
+      setDropCurrentDir(false);
+      const action = pagerEl.dataset.dragPage!;
+      const nextPage = resolveNextPage(action, pageRef.current, totalPagesRef.current);
+      if (nextPage !== null) {
+        s.target = { kind: "pager", action, nextPage };
+        const hint = action === "prev" ? "停留翻到上一页…" : action === "next" ? "停留翻到下一页…" : `停留翻到第 ${nextPage} 页…`;
+        setBannerAndHint(hint, "neutral");
+        if (!s.awaitingPageLoad && s.hoverPageKey !== action) {
+          clearHoverPage();
+          s.hoverPageKey = action;
+          setHoverPageKey(action);
+          setHoverPageSeq((n) => n + 1);
+          s.hoverPageTimer = window.setTimeout(() => {
+            s.hoverPageTimer = 0;
+            if (!s.active) return;
+            const targetPg = resolveNextPage(action, pageRef.current, totalPagesRef.current);
+            if (targetPg === null) {
+              s.hoverPageKey = null;
+              setHoverPageKey(null);
+              return;
+            }
+            s.awaitingPageLoad = true;
+            s.hoverPageKey = null;
+            setHoverPageKey(null);
+            loadRef.current(false, targetPg).finally(() => {
+              if (dragSessionRef.current === s) s.awaitingPageLoad = false;
+            });
+          }, HOVER_PAGE_MS);
+        }
+      } else {
+        s.target = { kind: "none" };
+        clearHoverPage();
+        setBannerAndHint("拖到文件夹、路径栏或分页按钮", "neutral");
+      }
+      return;
+    }
+    clearHoverPage();
+
+    // 4. Folder row or grid card
+    const folderEl = el?.closest<HTMLElement>("[data-drop-folder-path]");
+    if (folderEl) {
+      setDropCurrentDir(false);
+      const folderPath = folderEl.dataset.dropFolderPath!;
+      const folderName = folderEl.dataset.dropFolderName || baseName(folderPath);
+      const folderRo = folderEl.dataset.dropFolderReadonly === "1";
+      const check = validateDropTarget(s.paths, folderPath, { readOnly: folderRo });
+      if (check.valid) {
+        s.target = { kind: "folder", path: folderPath, label: folderName };
+        setDropFolder(folderPath);
+        const canEnter =
+          !s.isAutoScrolling &&
+          !s.awaitingDirLoad &&
+          itemsRef.current !== null &&
+          canHoverEnterFolder(s.paths, folderPath, { readOnly: folderRo });
+        if (canEnter) {
+          setBannerAndHint(`移动到「${folderName}」· 停留进入`, "accent");
+          if (s.hoverEnterPath !== folderPath) {
+            clearHoverEnter();
+            s.hoverEnterPath = folderPath;
+            setHoverEnterFolder(folderPath);
+            setHoverEnterSeq((n) => n + 1);
+            s.hoverEnterTimer = window.setTimeout(() => {
+              s.hoverEnterTimer = 0;
+              if (!s.active || s.hoverEnterPath !== folderPath) return;
+              s.hoverEnterPath = null;
+              s.awaitingDirLoad = true;
+              setHoverEnterFolder(null);
+              setDropFolder(null);
+              go(filesHref(folderPath));
+            }, HOVER_ENTER_MS);
+          }
+        } else {
+          if (s.isAutoScrolling) clearHoverEnter();
+          setBannerAndHint(`松手移动到「${folderName}」`, "accent");
+        }
+      } else {
+        s.target = { kind: "invalid", reason: check.reason, label: folderName };
+        setDropFolder(null);
+        clearHoverEnter();
+        setBannerAndHint(invalidDropMessage(check.reason, folderName), "muted");
+      }
+      return;
+    }
+    setDropFolder(null);
+    clearHoverEnter();
+
+    // 5. Blank or non-folder area inside a navigated valid directory
+    const areaEl = el?.closest<HTMLElement>("[data-testid='file-area']");
+    if (areaEl) {
+      const curPath = pathRef.current;
+      const curReadOnly = sameMountReadOnly(curPath) || allRef.current.some((x) => x.read_only);
+      const check = validateDropTarget(s.paths, curPath, { readOnly: curReadOnly });
+      if (check.valid) {
+        const label = baseName(curPath);
+        s.target = { kind: "current-dir", path: curPath, label };
+        setDropCurrentDir(true);
+        setBannerAndHint(`松手移动到当前目录「${label}」`, "accent");
+        return;
       }
     }
-    tabs.forget(todo);
-    favorites.forget(todo);
-    toast.ok(tasks ? `已创建 ${tasks} 个后台任务` : `已移动 ${todo.length} 项到 ${baseName(dst)}`);
-    setSel(new Set());
-    load(true);
-    bumpFs();
+
+    setDropCurrentDir(false);
+    s.target = { kind: "none" };
+    setBannerAndHint("拖到文件夹、路径栏或分页按钮", "neutral");
+  }, []);
+
+  // Re-evaluate hit target after directory or page finishes loading during an active drag
+  // (enables continuous hover-paging and multi-level hover-enter).
+  useEffect(() => {
+    const s = dragSessionRef.current;
+    if (!s?.active || items === null) return;
+    s.awaitingDirLoad = false;
+    s.awaitingPageLoad = false;
+    const raf = requestAnimationFrame(() => {
+      if (dragSessionRef.current === s && s.active) evaluateDragHit(s);
+    });
+    return () => cancelAnimationFrame(raf);
+  }, [items, path, page, evaluateDragHit]);
+
+  // Clean up any active drag on unmount or when FileBrowser is hidden (e.g. tab opened)
+  useEffect(() => {
+    if (hidden) dragCleanupRef.current?.();
+  }, [hidden]);
+  useEffect(() => () => {
+    dragCleanupRef.current?.();
+    if (trashGulpTimerRef.current) window.clearTimeout(trashGulpTimerRef.current);
+  }, []);
+
+  const onItemPointerDown = (e: RPointerEvent<HTMLElement>, i: FsItem) => {
+    if (isRoot || e.button !== 0 || e.pointerType === "touch") return;
+    const t = e.target as HTMLElement;
+    if (t.closest("button,input,textarea,select,label,[role=checkbox],[role=menu]")) return;
+
+    // Clean up any stray prior session
+    dragCleanupRef.current?.();
+
+    const srcEl = e.currentTarget;
+    const session: DragSession = {
+      pointerId: e.pointerId,
+      x0: e.clientX,
+      y0: e.clientY,
+      x: e.clientX,
+      y: e.clientY,
+      active: false,
+      inViewport: true,
+      isAutoScrolling: false,
+      originPath: pathRef.current,
+      originPage: pageRef.current,
+      item: i,
+      srcEl,
+      items: [],
+      paths: [],
+      trashSpot: null,
+      target: { kind: "none" },
+      scrollEl: null,
+      rafId: 0,
+      lastFrameTs: 0,
+      scrollCarry: 0,
+      hoverEnterTimer: 0,
+      hoverEnterPath: null,
+      hoverPageTimer: 0,
+      hoverPageKey: null,
+      awaitingDirLoad: false,
+      awaitingPageLoad: false,
+    };
+    dragSessionRef.current = session;
+
+    const resetVisualState = () => {
+      document.body.classList.remove("dh-dragging");
+      setDragPaths(null);
+      setDragSrc(null);
+      setTrashSpot(null);
+      setTrashHot(false);
+      setDropFolder(null);
+      setHoverEnterFolder(null);
+      setDropCrumb(null);
+      setDropCurrentDir(false);
+      setHoverPageKey(null);
+      setDragBanner(null);
+    };
+
+    const detachListeners = () => {
+      window.removeEventListener("pointermove", onMove, true);
+      window.removeEventListener("pointerup", onUp, true);
+      window.removeEventListener("pointercancel", onCancel, true);
+      window.removeEventListener("keydown", onKeyDown, true);
+      window.removeEventListener("blur", onWindowBlur);
+      document.documentElement.removeEventListener("pointerleave", onLeaveViewport);
+      if (session.rafId) {
+        cancelAnimationFrame(session.rafId);
+        session.rafId = 0;
+      }
+      clearDragTimers(session);
+      if (dragSessionRef.current === session) dragSessionRef.current = null;
+      if (dragCleanupRef.current === abortAll) dragCleanupRef.current = null;
+    };
+
+    const suppressNextClick = () => {
+      const stopClick = (ev: MouseEvent) => {
+        ev.preventDefault();
+        ev.stopPropagation();
+        window.removeEventListener("click", stopClick, true);
+      };
+      window.addEventListener("click", stopClick, true);
+      window.setTimeout(() => window.removeEventListener("click", stopClick, true), 120);
+    };
+
+    const abortAll = () => {
+      const wasActive = session.active;
+      session.active = false;
+      detachListeners();
+      if (wasActive) {
+        ghostAbort();
+        resetVisualState();
+      }
+    };
+    dragCleanupRef.current = abortAll;
+
+    const tickAutoScroll = (now: number) => {
+      if (!session.active) return;
+      const dt = session.lastFrameTs ? now - session.lastFrameTs : 16.7;
+      session.lastFrameTs = now;
+
+      const sc = session.scrollEl;
+      const pausedByTarget =
+        session.target.kind === "trash" ||
+        session.target.kind === "crumb" ||
+        session.target.kind === "pager";
+
+      let vel = 0;
+      if (sc && session.inViewport && !pausedByTarget) {
+        const rc =
+          sc === document.scrollingElement || sc === document.documentElement
+            ? { top: 0, bottom: window.innerHeight, left: 0, right: window.innerWidth }
+            : sc.getBoundingClientRect();
+        const stickyBottom = toolbarRef.current?.getBoundingClientRect().bottom;
+        vel = computeAutoScrollVelocity(session.x, session.y, {
+          top: Math.max(0, rc.top),
+          bottom: Math.min(window.innerHeight, rc.bottom),
+          left: Math.max(0, rc.left),
+          right: Math.min(window.innerWidth, rc.right),
+          scrollTop: sc.scrollTop,
+          scrollHeight: sc.scrollHeight,
+          clientHeight: sc.clientHeight,
+          stickyBottom,
+        });
+      }
+
+      const wasScrolling = session.isAutoScrolling;
+      if (vel !== 0 && sc) {
+        session.isAutoScrolling = true;
+        session.scrollCarry += computeScrollDelta(vel, dt);
+        const step = Math.trunc(session.scrollCarry);
+        if (step !== 0) {
+          const prev = sc.scrollTop;
+          sc.scrollTop = prev + step;
+          session.scrollCarry -= step;
+          if (sc.scrollTop !== prev) {
+            evaluateDragHit(session);
+          } else {
+            session.isAutoScrolling = false;
+            session.scrollCarry = 0;
+            if (wasScrolling) evaluateDragHit(session);
+          }
+        }
+      } else {
+        session.scrollCarry = 0;
+        session.isAutoScrolling = false;
+        if (wasScrolling) evaluateDragHit(session);
+      }
+
+      session.rafId = requestAnimationFrame(tickAutoScroll);
+    };
+
+    const activateDrag = (ev: PointerEvent) => {
+      session.active = true;
+      const dragItems = selRef.current.has(i.path) ? selectedRef.current : [i];
+      const safeItems = dragItems.length ? dragItems : [i];
+      if (!selRef.current.has(i.path)) setSel(new Set([i.path]));
+      session.items = safeItems;
+      session.paths = safeItems.map((x) => x.path);
+      const home = srcEl.getBoundingClientRect();
+      session.trashSpot = binSpot(home);
+      session.scrollEl = findScrollContainer(areaRef.current);
+
+      document.body.classList.add("dh-dragging");
+      (document.activeElement as HTMLElement | null)?.blur?.();
+
+      const iconEl = srcEl.querySelector("[data-drag-icon]");
+      ghostStart({
+        x: ev.clientX,
+        y: ev.clientY,
+        name: safeItems[0].name,
+        count: safeItems.length,
+        isDir: safeItems[0].is_dir,
+        iconEl,
+      });
+
+      setDragPaths(session.paths);
+      setDragSrc(i.path);
+      setTrashSpot(session.trashSpot);
+
+      evaluateDragHit(session);
+      session.lastFrameTs = performance.now();
+      session.rafId = requestAnimationFrame(tickAutoScroll);
+    };
+
+    const onMove = (ev: PointerEvent) => {
+      if (ev.pointerId !== session.pointerId) return;
+      session.x = ev.clientX;
+      session.y = ev.clientY;
+      session.inViewport =
+        ev.clientX >= 0 &&
+        ev.clientY >= 0 &&
+        ev.clientX <= window.innerWidth &&
+        ev.clientY <= window.innerHeight;
+
+      if (!session.active) {
+        if (Math.hypot(ev.clientX - session.x0, ev.clientY - session.y0) < DRAG_THRESHOLD_PX) return;
+        activateDrag(ev);
+        return;
+      }
+
+      ghostMove(ev.clientX, ev.clientY);
+      evaluateDragHit(session);
+    };
+
+    const onLeaveViewport = () => {
+      session.inViewport = false;
+    };
+
+    const onUp = (ev: PointerEvent) => {
+      if (ev.pointerId !== session.pointerId) return;
+      if (!session.active) {
+        detachListeners();
+        return;
+      }
+      session.x = ev.clientX;
+      session.y = ev.clientY;
+      evaluateDragHit(session);
+
+      const finalTarget = session.target;
+      const finalItems = session.items;
+      const finalPaths = session.paths;
+      const spot = session.trashSpot;
+
+      session.active = false;
+      detachListeners();
+      resetVisualState();
+      suppressNextClick();
+
+      if (finalTarget.kind === "trash") {
+        ghostEnd("delete");
+        if (spot) {
+          setTrashGulp({ x: spot.x, y: spot.y, n: finalItems.length });
+          if (trashGulpTimerRef.current) window.clearTimeout(trashGulpTimerRef.current);
+          trashGulpTimerRef.current = window.setTimeout(() => setTrashGulp(null), 800);
+        }
+        if (finalItems.length) scheduleDeleteRef.current(finalItems);
+      } else if (
+        finalTarget.kind === "folder" ||
+        finalTarget.kind === "crumb" ||
+        finalTarget.kind === "current-dir"
+      ) {
+        ghostEnd("drop");
+        moveIntoRef.current(finalPaths, finalTarget.path);
+      } else if (finalTarget.kind === "invalid" && finalTarget.reason === "read_only") {
+        ghostEnd("cancel");
+        toast.err(invalidDropMessage("read_only", finalTarget.label));
+      } else {
+        ghostEnd("cancel");
+      }
+    };
+
+    const onCancel = () => {
+      const wasActive = session.active;
+      const originPath = session.originPath;
+      const originPage = session.originPage;
+      session.active = false;
+      detachListeners();
+      if (!wasActive) return;
+      ghostEnd("cancel");
+      resetVisualState();
+      if (pathRef.current !== originPath) {
+        pendingPageRef.current = originPage;
+        go(filesHref(originPath));
+      } else if (pageRef.current !== originPage) {
+        loadRef.current(false, originPage);
+      }
+    };
+
+    const onKeyDown = (ev: KeyboardEvent) => {
+      if (ev.key !== "Escape" || !session.active) return;
+      ev.preventDefault();
+      ev.stopPropagation();
+      onCancel();
+    };
+
+    const onWindowBlur = (ev: FocusEvent) => {
+      if (ev.target !== window) return;
+      onCancel();
+    };
+
+    window.addEventListener("pointermove", onMove, true);
+    window.addEventListener("pointerup", onUp, true);
+    window.addEventListener("pointercancel", onCancel, true);
+    window.addEventListener("keydown", onKeyDown, true);
+    window.addEventListener("blur", onWindowBlur);
+    document.documentElement.addEventListener("pointerleave", onLeaveViewport);
   };
+
   const dragProps = (i: FsItem) => ({
     "data-sel-path": i.path,
-    draggable: !isRoot,
-    onDragStart: (e: DragEvent) => onItemDragStart(e, i),
-    onDragEnd: onItemDragEnd,
+    draggable: false as const,
+    onDragStart: (e: DragEvent) => e.preventDefault(),
+    onPointerDown: (e: RPointerEvent<HTMLElement>) => onItemPointerDown(e, i),
     ...(i.is_dir && !isRoot
       ? {
-          onDragOver: (e: DragEvent) => {
-            if (!isInternalDrag(e.dataTransfer) || dragPaths?.includes(i.path)) return;
-            e.preventDefault();
-            e.stopPropagation();
-            e.dataTransfer.dropEffect = "move";
-            if (dropTarget !== i.path) setDropTarget(i.path);
-          },
-          onDragLeave: () => setDropTarget((t) => (t === i.path ? null : t)),
-          onDrop: (e: DragEvent) => {
-            if (!isInternalDrag(e.dataTransfer)) return;
-            e.preventDefault();
-            e.stopPropagation();
-            setDropTarget(null);
-            liftOutcome("drop");
-            setDragPaths(null);
-            setDragSrc(null);
-            setDragHome(null);
-            try {
-              moveInto(JSON.parse(e.dataTransfer.getData(INTERNAL_MIME)), i.path);
-            } catch {
-              /* ignore */
-            }
-          },
+          "data-drop-folder-path": i.path,
+          "data-drop-folder-name": i.name,
+          "data-drop-folder-readonly": i.read_only ? "1" : undefined,
+          "data-drop-hover": dropFolder === i.path ? "true" : undefined,
+          "data-drop-entering": hoverEnterFolder === i.path ? "true" : undefined,
         }
       : {}),
   });
-  const dragCls = (i: FsItem) => cx(dragSrc === i.path ? "drag-slot" : dragPaths?.includes(i.path) && "drag-ghost-src", dropTarget === i.path && "drop-folder");
+  const dragCls = (i: FsItem) =>
+    cx(
+      dragSrc === i.path ? "drag-slot" : dragPaths?.includes(i.path) && "drag-ghost-src",
+      dropFolder === i.path && "drop-folder",
+    );
 
   // ---- rubber-band selection (desktop-style marquee) ------------------------------
   const updateBand = () => {
@@ -640,10 +1419,10 @@ export function FileBrowser({ path, hidden }: { path: string; hidden?: boolean }
   };
 
   return (
-    <div className={cx("relative flex flex-1 flex-col", hidden && "hidden", selected.length > 0 && "pb-20")} onContextMenu={onBlankContext} onDragOver={(e) => hasExternalFiles(e.dataTransfer) && (e.preventDefault(), !isRoot && setDragging(true))} onDragLeave={(e) => e.currentTarget === e.target && setDragging(false)} onDrop={onDrop}>
-      <div className="dh-glass-bar sticky top-[var(--tabs-h,0px)] z-10 -mx-4 flex flex-wrap items-center gap-2 px-4 py-2 sm:-mx-8 sm:px-8">
+    <div data-has-dock={selected.length > 0 || !!dragPaths ? "true" : undefined} className={cx("dh-file-browser relative flex flex-1 flex-col", hidden && "hidden", (selected.length > 0 || !!dragPaths) && "pb-20")} onContextMenu={onBlankContext} onDragOver={(e) => hasExternalFiles(e.dataTransfer) && (e.preventDefault(), !isRoot && setDragging(true))} onDragLeave={(e) => e.currentTarget === e.target && setDragging(false)} onDrop={onDrop}>
+      <div ref={toolbarRef} data-file-toolbar className="dh-glass-bar sticky top-[var(--tabs-h,0px)] z-10 -mx-4 flex flex-wrap items-center gap-2 px-4 py-2 sm:-mx-8 sm:px-8">
         <div className="min-w-0 basis-full sm:flex-1 sm:basis-auto">
-          <Crumbs path={path} />
+          <Crumbs path={path} dropCrumb={dropCrumb} />
         </div>
         <div className="ml-auto flex items-center gap-1">
           <Input className="hidden !h-9 w-40 sm:block" placeholder="筛选本页…" aria-label="筛选文件" value={q} onChange={(e) => setQ(e.target.value)} />
@@ -712,7 +1491,7 @@ export function FileBrowser({ path, hidden }: { path: string; hidden?: boolean }
         <input ref={dirInput} type="file" hidden {...({ webkitdirectory: "" } as object)} onChange={(e) => (e.target.files && addFiles(fromFileList(e.target.files, path)), (e.target.value = ""))} />
       </div>
 
-      <div ref={areaRef} onMouseDown={onAreaDown} data-testid="file-area" className={cx("min-h-[55vh] flex-1 py-3", band && "sel-none")}>
+      <div ref={areaRef} onMouseDown={onAreaDown} data-testid="file-area" data-drop-current-dir={dropCurrentDir ? "true" : undefined} className={cx("min-h-[55vh] flex-1 py-3", band && "sel-none", dropCurrentDir && "drop-area-active")}>
         <div className="mb-6 flex items-end justify-between gap-4" data-folder-hero>
           <div className="min-w-0">
             <h1 className="truncate text-[36px] leading-none font-semibold tracking-tight">{isRoot ? "全部文件" : path.split("/").filter(Boolean).slice(-1)[0]}</h1>
@@ -771,26 +1550,28 @@ export function FileBrowser({ path, hidden }: { path: string; hidden?: boolean }
                 key={i.path}
                 data-path={i.path}
                 onClick={(e) => click(e, i, idx)}
-                onDoubleClick={() => open(i)}
+                onDoubleClick={(e) => onItemDoubleClick(e, i)}
                 onContextMenu={(e) => onItemContext(e, i)}
-                {...hover.bind(pf.hoverPreview && !i.is_dir && (kindOf(i.name) === "image" || kindOf(i.name) === "video") ? fileUrl(i.path) : null, { blur: isBlurred(tagMap[i.path]) })}
-                className={cx("group grid cursor-default grid-cols-[2.75rem_1fr_2.5rem] items-center gap-2 border-b border-line/70 px-3 py-2.5 last:border-b-0 sm:grid-cols-[2.75rem_1fr_7rem_10rem_2.5rem]", sel.has(i.path) ? "bg-accent-soft" : "hover:bg-hover", dragCls(i))}
+                {...hover.bind(!dragPaths && pf.hoverPreview && !i.is_dir && (kindOf(i.name) === "image" || kindOf(i.name) === "video") ? fileUrl(i.path) : null, { blur: isBlurred(tagMap[i.path]) })}
+                className={cx("group relative grid grid-cols-[2.75rem_1fr_2.5rem] items-center gap-2 border-b border-line/70 px-3 py-2.5 last:border-b-0 sm:grid-cols-[2.75rem_1fr_7rem_10rem_2.5rem]", sel.size > 0 ? "cursor-pointer" : "cursor-default", sel.has(i.path) ? "bg-accent-soft" : "hover:bg-hover", dragCls(i))}
               >
                 <span role="gridcell" onClick={(e) => e.stopPropagation()}>
-                  <Checkbox label={`选择 ${i.name}`} checked={sel.has(i.path)} onChange={() => toggle(i)} stopClick className={cx(!sel.has(i.path) && "sm:opacity-0 sm:group-hover:opacity-100 sm:focus-within:opacity-100")} />
+                  <Checkbox label={`选择 ${i.name}`} checked={sel.has(i.path)} onChange={() => toggle(i)} stopClick className={cx(!sel.has(i.path) && (sel.size > 0 ? "opacity-75 group-hover:opacity-100" : "sm:opacity-0 sm:group-hover:opacity-100 sm:focus-within:opacity-100"))} />
                 </span>
                 <span role="gridcell" className="flex min-w-0 items-center gap-2.5">
-                  {i.mount_kind ? (
-                    <MountBadge name={i.name} kind={i.mount_kind} brand={i.mount_brand} coverUrl={i.cover_url} size="md" />
-                  ) : i.is_dir ? (
-                    <FolderIcon size={22} open={opening === i.path} />
-                  ) : hasCover(i) ? (
-                    <MediaCover path={i.path} name={i.name} tags={tagMap[i.path]} className="size-8 shrink-0 rounded-md" iconClass="size-6" />
-                  ) : (
-                    <FileIcon name={i.name} isDir={i.is_dir} mountKind={i.mount_kind} className="size-6" />
-                  )}
+                  <span data-drag-icon className="inline-flex shrink-0 items-center justify-center">
+                    {i.mount_kind ? (
+                      <MountBadge name={i.name} kind={i.mount_kind} brand={i.mount_brand} coverUrl={i.cover_url} size="md" />
+                    ) : i.is_dir ? (
+                      <FolderIcon size={22} open={opening === i.path || hoverEnterFolder === i.path} />
+                    ) : hasCover(i) ? (
+                      <MediaCover path={i.path} name={i.name} tags={tagMap[i.path]} className="size-8 shrink-0 rounded-md" iconClass="size-6" />
+                    ) : (
+                      <FileIcon name={i.name} isDir={i.is_dir} mountKind={i.mount_kind} className="size-6" />
+                    )}
+                  </span>
                   <span className="min-w-0">
-                    <a data-row-link href={i.is_dir ? filesHref(i.path) : undefined} onClick={(e) => { if (!i.is_dir) return; if (e.metaKey || e.ctrlKey || e.shiftKey) e.preventDefault(); }} className="block truncate text-sm">
+                    <a data-row-link draggable={false} href={i.is_dir ? filesHref(i.path) : undefined} onClick={(e) => { if (!i.is_dir) return; if (sel.size > 0 || e.metaKey || e.ctrlKey || e.shiftKey) e.preventDefault(); }} className="block truncate text-sm">
                       {i.name}
                     </a>
                     <span className="block text-xs text-faint sm:hidden">{i.is_dir ? (i.mount_kind ? i.mount_kind.toUpperCase() : "文件夹") : `${fmtSize(i.size)} · ${fmtTime(i.modified_unix)}`}</span>
@@ -804,6 +1585,14 @@ export function FileBrowser({ path, hidden }: { path: string; hidden?: boolean }
                 <span role="gridcell" className="flex justify-end opacity-100 sm:opacity-0 sm:group-hover:opacity-100 sm:group-aria-selected:opacity-100">
                   <ItemMenu i={i} />
                 </span>
+                {hoverEnterFolder === i.path && (
+                  <span
+                    key={`${i.path}-${hoverEnterSeq}`}
+                    aria-hidden
+                    className="drop-dwell-bar"
+                    style={{ "--dwell-ms": `${HOVER_ENTER_MS}ms` } as CSSProperties}
+                  />
+                )}
               </div>
             ))}
           </div>
@@ -816,14 +1605,14 @@ export function FileBrowser({ path, hidden }: { path: string; hidden?: boolean }
               const cover = isMedia(i);
               const pdfCover = isPdf(i);
               return (
-                <li key={i.path} {...dragProps(i)} aria-selected={sel.has(i.path)} onClick={(e) => click(e, i, idx)} onDoubleClick={() => open(i)} onContextMenu={(e) => onItemContext(e, i)} className={cx("dh-file-tile group relative flex cursor-default flex-col overflow-hidden rounded-[20px] bg-panel", cover && "dh-file-tile-media", sel.has(i.path) ? "ring-2 ring-accent/35" : "ring-1 ring-line/80", dragCls(i))}>
+                <li key={i.path} {...dragProps(i)} aria-selected={sel.has(i.path)} onClick={(e) => click(e, i, idx)} onDoubleClick={(e) => onItemDoubleClick(e, i)} onContextMenu={(e) => onItemContext(e, i)} className={cx("dh-file-tile group relative flex flex-col overflow-hidden rounded-[20px] bg-panel", sel.size > 0 ? "cursor-pointer" : "cursor-default", cover && "dh-file-tile-media", sel.has(i.path) ? "ring-2 ring-accent/35" : "ring-1 ring-line/80", dragCls(i))}>
                   <div className={cx("flex items-center justify-center overflow-hidden bg-panel-2", cover ? "aspect-[4/5]" : "aspect-[4/3]")}>
                     {cover || pdfCover ? (
                       <MediaCover path={i.path} name={i.name} tags={tagMap[i.path]} alt={i.name} className="size-full" iconClass="size-14" />
                     ) : i.mount_kind ? (
                       <MountCardCover name={i.name} kind={i.mount_kind} brand={i.mount_brand} coverUrl={i.cover_url} coverFit={i.cover_fit} />
                     ) : i.is_dir ? (
-                      <FolderIcon size={64} open={opening === i.path} className="mt-3" />
+                      <FolderIcon size={64} open={opening === i.path || hoverEnterFolder === i.path} className="mt-3" />
                     ) : (
                       <FileIcon name={i.name} isDir={i.is_dir} mountKind={i.mount_kind} className="size-14" />
                     )}
@@ -851,7 +1640,15 @@ export function FileBrowser({ path, hidden }: { path: string; hidden?: boolean }
                       <ItemMenu i={i} />
                     </span>
                   )}
-                  <Checkbox label={"选择 " + i.name} checked={sel.has(i.path)} onChange={() => toggle(i)} stopClick className={cx("absolute top-1 left-1 bg-panel !min-h-10 !min-w-10 shadow-card", !sel.has(i.path) && "opacity-0 group-hover:opacity-100")} />
+                  <Checkbox label={"选择 " + i.name} checked={sel.has(i.path)} onChange={() => toggle(i)} stopClick className={cx("absolute top-1 left-1 bg-panel !min-h-10 !min-w-10 shadow-card", !sel.has(i.path) && (sel.size > 0 ? "opacity-80 group-hover:opacity-100" : "opacity-0 group-hover:opacity-100"))} />
+                  {hoverEnterFolder === i.path && (
+                    <span
+                      key={`${i.path}-${hoverEnterSeq}`}
+                      aria-hidden
+                      className="drop-dwell-bar"
+                      style={{ "--dwell-ms": `${HOVER_ENTER_MS}ms` } as CSSProperties}
+                    />
+                  )}
                 </li>
               );
             })}
@@ -876,7 +1673,21 @@ export function FileBrowser({ path, hidden }: { path: string; hidden?: boolean }
           </>
         )}
 
-        {items && !err && view !== "gallery" && <Pager page={page} pages={Math.max(1, Math.ceil(total / PAGE))} total={total - (items ? items.length - all.length : 0)} size={PAGE} sizes={PAGE_SIZES} unit="项" setSize={(n) => (localStorage.setItem("dh_pagesize_files", String(n)), setPAGE(n))} setPage={(n) => (setSel(new Set()), load(false, n))} />}
+        {items && !err && view !== "gallery" && (
+          <Pager
+            page={page}
+            pages={Math.max(1, Math.ceil(total / PAGE))}
+            total={total - (items ? items.length - all.length : 0)}
+            size={PAGE}
+            sizes={PAGE_SIZES}
+            unit="项"
+            setSize={(n) => (localStorage.setItem("dh_pagesize_files", String(n)), setPAGE(n))}
+            setPage={(n) => (setSel(new Set()), load(false, n))}
+            dragHoverKey={hoverPageKey}
+            dragHoverSeq={hoverPageSeq}
+            dragHoverDurationMs={HOVER_PAGE_MS}
+          />
+        )}
         {readme && <Readme item={readme} />}
       </div>
 
@@ -886,9 +1697,35 @@ export function FileBrowser({ path, hidden }: { path: string; hidden?: boolean }
         </div>
       )}
       {band && band.w + band.h > 0 && <div className="band" data-testid="band" style={{ left: band.l, top: band.t, width: band.w, height: band.h }} />}
-      <TrashZone active={!!dragPaths && !isRoot} home={dragHome} count={dragPaths?.length ?? 0} onDelete={() => { liftOutcome("delete"); const ps = dragPaths ?? []; setDragPaths(null); setDragSrc(null); setDragHome(null); const its = all.filter((i) => ps.includes(i.path)); if (its.length) scheduleDelete(its); }} />
+      <TrashZone active={!!dragPaths} spot={trashSpot} count={dragPaths?.length ?? 0} hot={trashHot} gulp={trashGulp} />
+      {dragPaths && dragBanner && createPortal(
+        <div
+          role="status"
+          aria-live="polite"
+          data-testid="drag-banner"
+          data-tone={dragBanner.tone}
+          className="dh-glass-capsule pointer-events-none fixed bottom-4 left-1/2 z-50 flex max-w-[calc(100vw-2rem)] -translate-x-1/2 items-center gap-2.5 rounded-full px-4 py-2 text-[13px]"
+        >
+          <span
+            className={cx(
+              "truncate font-medium",
+              dragBanner.tone === "accent"
+                ? "text-accent"
+                : dragBanner.tone === "danger"
+                  ? "text-danger"
+                  : dragBanner.tone === "muted"
+                    ? "text-fg-4"
+                    : "text-fg-2",
+            )}
+          >
+            {dragBanner.text}
+          </span>
+          <span className="shrink-0 text-xs text-fg-4">Esc 取消</span>
+        </div>,
+        document.body,
+      )}
       <DirPicker open={!!picker} title={picker === "move" ? `移动 ${selected.length} 项到…` : `复制 ${selected.length} 项到…`} start={path} onClose={() => setPicker(null)} onPick={(d) => transfer(picker!, d)} />
-      {!hidden && selected.length > 0 && (
+      {!hidden && !dragPaths && selected.length > 0 && (
         <Dock label="批量操作">
           <span className="mr-1 flex h-10 shrink-0 items-center gap-1 rounded-xl bg-accent-soft pr-1 pl-3 text-[13px] font-medium text-accent tabular-nums">
             <span className="max-sm:hidden">已选&nbsp;</span>{selected.length} 项{selected.some((x) => !x.is_dir) && <span className="hidden font-normal sm:inline"> · {fmtSize(selected.reduce((a, b) => a + (b.is_dir ? 0 : b.size), 0))}</span>}
