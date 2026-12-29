@@ -94,6 +94,57 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/admin/ai/logs": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Returns recent AI invocation & error logs with filtering. */
+        get: operations["admin_ai_logs"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/admin/ai/logs/retry": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Retries one or more failed AI photo caption / embedding invocations from `ai_usage_logs`. */
+        post: operations["admin_ai_logs_retry"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/admin/ai/models": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Fetches live available models from an upstream AI provider (5m cache, 10s timeout, fallback to built-ins). */
+        post: operations["admin_ai_models"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/admin/ai/settings": {
         parameters: {
             query?: never;
@@ -123,6 +174,23 @@ export interface paths {
         put?: never;
         /** Probes live connectivity to the configured Vision and Embedding providers. */
         post: operations["admin_ai_test"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/admin/ai/usage": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Returns aggregated AI usage, token/cost statistics, daily trends, model & gallery breakdowns, and budget progress. */
+        get: operations["admin_ai_usage"];
+        put?: never;
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -1481,7 +1549,7 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** Starts an asynchronous batch AI captioning job for a gallery (concurrency 2). */
+        /** Starts an asynchronous batch AI captioning job for a gallery. */
         post: operations["galleries_ai_caption_batch"];
         delete?: never;
         options?: never;
@@ -1498,8 +1566,25 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** Starts an asynchronous batch multimodal embedding job for a gallery (concurrency 3). */
+        /** Starts an asynchronous batch embedding job for a gallery. */
         post: operations["galleries_ai_embed_batch"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/galleries/{id}/ai/estimate": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Estimates pending photos, token volume, and USD cost before starting a gallery batch AI job. */
+        get: operations["galleries_ai_estimate"];
+        put?: never;
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -1513,7 +1598,7 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** Returns AI caption/embedding coverage summary and current batch job progress for a gallery. */
+        /** Returns AI caption/embedding coverage summary, stale embedding count, and current batch job progress for a gallery. */
         get: operations["galleries_ai_jobs"];
         put?: never;
         post?: never;
@@ -2184,6 +2269,62 @@ export interface components {
             updated_at: number;
             visibility: string;
         };
+        /** @description Daily/monthly spend cap & circuit-breaker settings. */
+        AiBudgetConfig: {
+            /**
+             * Format: int32
+             * @description Warning threshold percentage (1–100, default 80).
+             */
+            alert_threshold_pct: number;
+            /** Format: double */
+            daily_limit_usd?: number | null;
+            /** @description Stop incurring paid AI calls when limit is reached (default true). */
+            hard_stop: boolean;
+            /** Format: double */
+            monthly_limit_usd?: number | null;
+        };
+        /** @description Patch payload for budget controls inside `AiSettingsPatch`. */
+        AiBudgetPatch: {
+            /** Format: int32 */
+            alert_threshold_pct?: number | null;
+            clear_daily_limit?: boolean | null;
+            clear_monthly_limit?: boolean | null;
+            /**
+             * Format: double
+             * @description Set to `0` or negative (or `clear_daily_limit: true`) to remove the daily limit.
+             */
+            daily_limit_usd?: number | null;
+            hard_stop?: boolean | null;
+            /**
+             * Format: double
+             * @description Set to `0` or negative (or `clear_monthly_limit: true`) to remove the monthly limit.
+             */
+            monthly_limit_usd?: number | null;
+        };
+        /** @description Live budget progress snapshot returned by usage & estimate endpoints. */
+        AiBudgetStatus: {
+            /** Format: int32 */
+            alert_threshold_pct: number;
+            blocked: boolean;
+            /** Format: double */
+            daily_limit_usd?: number | null;
+            /** Format: double */
+            daily_remaining_usd?: number | null;
+            /** Format: double */
+            daily_spent_usd: number;
+            /** Format: double */
+            daily_used_pct?: number | null;
+            hard_stop: boolean;
+            /** Format: double */
+            monthly_limit_usd?: number | null;
+            /** Format: double */
+            monthly_remaining_usd?: number | null;
+            /** Format: double */
+            monthly_spent_usd: number;
+            /** Format: double */
+            monthly_used_pct?: number | null;
+            warning: boolean;
+        };
         /** @description Request body for `POST /api/galleries/{id}/ai/caption-batch`. */
         AiCaptionBatchBody: {
             /** @description When `false` (default), skips photos that already have an `ai_caption`. */
@@ -2219,6 +2360,26 @@ export interface components {
             ok: boolean;
             provider: string;
         };
+        /** @description Response body for `GET /api/galleries/{id}/ai/estimate`. */
+        AiEstimateResp: {
+            budget: components["schemas"]["AiBudgetStatus"];
+            /** Format: double */
+            estimated_cost_usd: number;
+            /** Format: int64 */
+            estimated_input_tokens: number;
+            /** Format: int64 */
+            estimated_output_tokens: number;
+            /** Format: int64 */
+            estimated_total_tokens: number;
+            model: string;
+            note?: string | null;
+            pending_photos: number;
+            provider: string;
+            /** @description `caption` | `embed` */
+            task: string;
+            total_photos: number;
+            would_exceed_budget: boolean;
+        };
         /** @description Progress snapshot for an asynchronous gallery AI batch job (caption or embed). */
         AiJobStatus: {
             done: number;
@@ -2228,12 +2389,109 @@ export interface components {
             skipped: number;
             total: number;
         };
+        /** @description Response body for `GET /api/admin/ai/logs`. */
+        AiLogsResp: {
+            items: components["schemas"]["AiUsageLogItem"][];
+            /** Format: int64 */
+            total: number;
+        };
+        /** @description Normalized model option returned by `POST /api/admin/ai/models`. */
+        AiModelItem: {
+            capability_hints: string[];
+            /** Format: int64 */
+            context_window?: number | null;
+            display_name: string;
+            id: string;
+            recommended: boolean;
+        };
+        /** @description Effective pricing row returned inside `AiSettingsView`. */
+        AiModelPriceEntry: {
+            /** Format: double */
+            input_per_1m_usd: number;
+            is_override: boolean;
+            model: string;
+            /** Format: double */
+            output_per_1m_usd: number;
+            provider: string;
+        };
+        /** @description Per-1M token USD pricing override supplied in `AiSettingsPatch`. */
+        AiModelPriceOverride: {
+            /** Format: double */
+            input_per_1m_usd: number;
+            /** Format: double */
+            output_per_1m_usd: number;
+        };
+        /** @description Request body for `POST /api/admin/ai/models`. */
+        AiModelsReq: {
+            api_key?: string | null;
+            base_url?: string | null;
+            /** @description `vision` | `embedding` | `all` (default `all`) */
+            capability?: string | null;
+            force_refresh?: boolean;
+            provider: string;
+        };
+        /** @description Response body for `POST /api/admin/ai/models`. */
+        AiModelsResp: {
+            /** Format: int64 */
+            fetched_at: number;
+            models: components["schemas"]["AiModelItem"][];
+            provider: string;
+            /** @description `upstream` | `cache` | `fallback` */
+            source: string;
+            warning?: string | null;
+        };
+        /** @description Per-provider masked channel configuration returned inside `AiSettingsView`. */
+        AiProviderConfigView: {
+            base_url: string;
+            default_base_url: string;
+            default_embed_model: string;
+            default_vision_model: string;
+            display_name: string;
+            has_api_key: boolean;
+            id: string;
+            key_hint?: string | null;
+            /** @description `db` | `env` | `none` */
+            key_source: string;
+            /** @description `gemini` | `anthropic` | `ollama` | `openai_compatible` */
+            protocol: string;
+            requires_api_key: boolean;
+            supports_embedding: boolean;
+            supports_vision: boolean;
+        };
+        /** @description Patch payload for a single provider inside `AiSettingsPatch.providers`. */
+        AiProviderPatch: {
+            api_key?: string | null;
+            base_url?: string | null;
+            clear_api_key?: boolean | null;
+        };
+        /** @description Per-item retry result inside `AiRetryLogsResp`. */
+        AiRetryLogItemResult: {
+            error?: string | null;
+            /** Format: int64 */
+            gallery_id?: number | null;
+            /** Format: int64 */
+            log_id: number;
+            ok: boolean;
+            photo_rel?: string | null;
+            task_type: string;
+        };
+        /** @description Request body for `POST /api/admin/ai/logs/retry`. */
+        AiRetryLogsReq: {
+            log_ids: number[];
+        };
+        /** @description Response body for `POST /api/admin/ai/logs/retry`. */
+        AiRetryLogsResp: {
+            failed: number;
+            results: components["schemas"]["AiRetryLogItemResult"][];
+            succeeded: number;
+            total: number;
+        };
         /**
          * @description Request body for `PUT /api/admin/ai/settings`.
-         *     Empty `gemini_api_key` / `openai_api_key` strings never overwrite stored keys;
-         *     use `clear_gemini_api_key: true` / `clear_openai_api_key: true` to clear explicitly.
+         *     Empty API key strings never overwrite stored keys; use `clear_*` flags to clear explicitly.
          */
         AiSettingsPatch: {
+            budget?: null | components["schemas"]["AiBudgetPatch"];
             clear_gemini_api_key?: boolean | null;
             clear_openai_api_key?: boolean | null;
             /** Format: int32 */
@@ -2242,9 +2500,19 @@ export interface components {
             embed_provider?: string | null;
             gemini_api_key?: string | null;
             gemini_base_url?: string | null;
+            /** @description Custom per-1M token USD pricing overrides keyed by model id. */
+            model_price_overrides?: {
+                [key: string]: components["schemas"]["AiModelPriceOverride"];
+            } | null;
             openai_api_key?: string | null;
             openai_base_url?: string | null;
             openai_vision_model?: string | null;
+            /** @description Per-provider base URL / key updates keyed by provider id. */
+            providers?: {
+                [key: string]: components["schemas"]["AiProviderPatch"];
+            } | null;
+            /** @description When true, clears all custom pricing overrides and restores built-in reference prices. */
+            reset_model_price_overrides?: boolean | null;
             vision_custom_prompt?: string | null;
             vision_model?: string | null;
             vision_provider?: string | null;
@@ -2255,10 +2523,12 @@ export interface components {
          *     Never contains raw API keys.
          */
         AiSettingsView: {
+            /** @description Budget & hard-stop configuration. */
+            budget: components["schemas"]["AiBudgetConfig"];
             /** Format: int32 */
             embed_dim: number;
             embed_model: string;
-            /** @description `gemini` (default) */
+            /** @description Active embedding provider id (`gemini`, `openai`, `deepseek`, `qwen`, `siliconflow`, `openrouter`, `ollama`, `openai_compatible`). */
             embed_provider: string;
             embedding_configured: boolean;
             gemini_base_url: string;
@@ -2267,15 +2537,21 @@ export interface components {
             gemini_key_source: string;
             has_gemini_api_key: boolean;
             has_openai_api_key: boolean;
+            /** @description Built-in & overridden model reference pricing (USD per 1M tokens). */
+            model_prices: components["schemas"]["AiModelPriceEntry"][];
             openai_base_url: string;
             openai_key_hint?: string | null;
             /** @description `db` | `env` | `none` */
             openai_key_source: string;
             openai_vision_model: string;
+            /** @description Per-provider masked channel pool & metadata. */
+            providers: components["schemas"]["AiProviderConfigView"][];
+            /** @description Number of stored `photo_embeddings` rows whose `(model, dim)` no longer matches current config. */
+            stale_embedding_count: number;
             vision_configured: boolean;
             vision_custom_prompt: string;
             vision_model: string;
-            /** @description `gemini` (default) | `openai_compatible` */
+            /** @description Active vision provider id (`gemini`, `openai`, `anthropic`, `deepseek`, `qwen`, `siliconflow`, `openrouter`, `ollama`, `openai_compatible`). */
             vision_provider: string;
             /** @description `editorial` | `diary` | `concise` */
             vision_style: string;
@@ -2284,6 +2560,121 @@ export interface components {
         AiTestResp: {
             embedding: components["schemas"]["AiEmbedTestResult"];
             vision: components["schemas"]["AiVisionTestResult"];
+        };
+        /** @description Per-gallery usage breakdown in `AiUsageResp.by_gallery`. */
+        AiUsageByGallery: {
+            /** Format: double */
+            estimated_cost_usd: number;
+            /** Format: int64 */
+            failed_requests: number;
+            /** Format: int64 */
+            gallery_id: number;
+            gallery_title: string;
+            /** Format: int64 */
+            image_count: number;
+            /** Format: int64 */
+            requests: number;
+            /** Format: int64 */
+            total_tokens: number;
+        };
+        /** @description Per-model usage breakdown in `AiUsageResp.by_model`. */
+        AiUsageByModel: {
+            /** Format: int64 */
+            error_requests: number;
+            /** Format: double */
+            estimated_cost_usd: number;
+            /** Format: int64 */
+            image_count: number;
+            /** Format: int64 */
+            input_tokens: number;
+            model: string;
+            /** Format: int64 */
+            ok_requests: number;
+            /** Format: int64 */
+            output_tokens: number;
+            provider: string;
+            /** Format: int64 */
+            requests: number;
+            /** Format: int64 */
+            total_tokens: number;
+        };
+        /** @description Single day point in `AiUsageResp.daily`. */
+        AiUsageDailyPoint: {
+            day: string;
+            /** Format: double */
+            estimated_cost_usd: number;
+            /** Format: int64 */
+            image_count: number;
+            /** Format: int64 */
+            input_tokens: number;
+            /** Format: int64 */
+            output_tokens: number;
+            /** Format: int64 */
+            requests: number;
+            /** Format: int64 */
+            total_tokens: number;
+        };
+        /** @description Single invocation log row returned by `GET /api/admin/ai/logs`. */
+        AiUsageLogItem: {
+            error_msg?: string | null;
+            /** Format: double */
+            estimated_cost_usd: number;
+            /** Format: int64 */
+            gallery_id?: number | null;
+            gallery_title?: string | null;
+            /** Format: int64 */
+            id: number;
+            /** Format: int32 */
+            image_count: number;
+            /** Format: int64 */
+            input_tokens: number;
+            /** Format: int64 */
+            latency_ms: number;
+            model: string;
+            /** Format: int64 */
+            output_tokens: number;
+            photo_rel?: string | null;
+            provider: string;
+            status: string;
+            task_type: string;
+            /** Format: int64 */
+            total_tokens: number;
+            /** Format: int64 */
+            ts: number;
+        };
+        /** @description Response body for `GET /api/admin/ai/usage`. */
+        AiUsageResp: {
+            budget: components["schemas"]["AiBudgetStatus"];
+            by_gallery: components["schemas"]["AiUsageByGallery"][];
+            by_model: components["schemas"]["AiUsageByModel"][];
+            daily: components["schemas"]["AiUsageDailyPoint"][];
+            range: string;
+            summary: components["schemas"]["AiUsageSummary"];
+        };
+        /** @description Aggregated headline metrics for `GET /api/admin/ai/usage`. */
+        AiUsageSummary: {
+            /** Format: int64 */
+            avg_latency_ms: number;
+            /** Format: int64 */
+            blocked_requests: number;
+            /** Format: int64 */
+            error_requests: number;
+            /** Format: double */
+            estimated_cost_usd: number;
+            /** Format: int64 */
+            image_count: number;
+            /** Format: int64 */
+            input_tokens: number;
+            /** Format: int64 */
+            ok_requests: number;
+            /** Format: int64 */
+            output_tokens: number;
+            /** Format: double */
+            success_rate: number;
+            /** Format: int64 */
+            total_requests: number;
+            /** Format: int64 */
+            total_tokens: number;
         };
         /** @description Connectivity test outcome for Vision in `POST /api/admin/ai/test`. */
         AiVisionTestResult: {
@@ -2478,6 +2869,7 @@ export interface components {
             captioned_count: number;
             embed_job: components["schemas"]["AiJobStatus"];
             embedded_count: number;
+            stale_embedding_count: number;
             total_photos: number;
         };
         /** @description Single search hit returned by `GET /api/g/{slug}/search`. */
@@ -3380,6 +3772,118 @@ export interface operations {
             };
         };
     };
+    admin_ai_logs: {
+        parameters: {
+            query?: {
+                /** @description Maximum rows to return (default 50, max 200). */
+                limit?: number | null;
+                /** @description `all` | `ok` | `error` | `budget_blocked` */
+                status?: string | null;
+                gallery_id?: number | null;
+                task_type?: string | null;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AiLogsResp"];
+                };
+            };
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
+    admin_ai_logs_retry: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AiRetryLogsReq"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AiRetryLogsResp"];
+                };
+            };
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
+    admin_ai_models: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AiModelsReq"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AiModelsResp"];
+                };
+            };
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
     admin_ai_get_settings: {
         parameters: {
             query?: never;
@@ -3461,6 +3965,40 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["AiTestResp"];
+                };
+            };
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
+    admin_ai_usage: {
+        parameters: {
+            query?: {
+                /** @description `today` | `7d` | `30d` (default) | `all` */
+                range?: string | null;
+                /** @description `all` | `caption` | `embed` | `embed_image` | `embed_text` | `test` */
+                task_type?: string | null;
+                model?: string | null;
+                gallery_id?: number | null;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AiUsageResp"];
                 };
             };
             403: {
@@ -5956,6 +6494,14 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorBody"];
                 };
             };
+            402: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
             404: {
                 headers: {
                     [name: string]: unknown;
@@ -6036,6 +6582,48 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["AiJobStatus"];
+                };
+            };
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
+    galleries_ai_estimate: {
+        parameters: {
+            query?: {
+                /** @description `caption` | `embed` */
+                task?: string | null;
+                overwrite?: boolean | null;
+                force?: boolean | null;
+            };
+            header?: never;
+            path: {
+                id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AiEstimateResp"];
                 };
             };
             400: {

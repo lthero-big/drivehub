@@ -30,6 +30,7 @@ const GalleryPublicPage = lazy(() => import("./pages/GalleryPublic").then((m) =>
 const SharePublicPage = lazy(() => import("./pages/SharePublic").then((m) => ({ default: m.SharePublicPage })));
 const PickupBox = lazy(() => import("./pages/SharePublic").then((m) => ({ default: m.PickupBox })));
 const SettingsPage = lazy(() => import("./pages/admin/Settings").then((m) => ({ default: m.SettingsPage })));
+const AiCenterPage = lazy(() => import("./pages/admin/AiCenter").then((m) => ({ default: m.AiCenterPage })));
 
 type Compat = { status: string; min_version?: string; reason?: string };
 
@@ -195,7 +196,7 @@ function DriveHubApp() {
         if (!admin && !(me?.caps?.length)) return <p className="py-10 text-center text-sm text-muted">仅管理员可用</p>;
         return (
           <div className="mx-auto max-w-6xl py-4">
-            {route.rest === "mounts" ? <MountsPage /> : route.rest === "users" ? <UsersPage /> : route.rest === "groups" ? <GroupsPage /> : route.rest === "roles" ? <RolesPage /> : route.rest === "acl" ? <AclPage initialPath={route.q.get("path") ?? "/"} /> : route.rest === "audit" ? <AuditPage /> : route.rest.split("/")[0] === "settings" ? <SettingsPage tab={route.rest.split("/")[1]} /> : route.rest === "update" ? <SettingsPage tab="update" /> : <DashboardPage />}
+            {route.rest === "mounts" ? <MountsPage /> : route.rest === "users" ? <UsersPage /> : route.rest === "groups" ? <GroupsPage /> : route.rest === "roles" ? <RolesPage /> : route.rest === "acl" ? <AclPage initialPath={route.q.get("path") ?? "/"} /> : route.rest === "audit" ? <AuditPage /> : route.rest === "ai" || route.rest.startsWith("ai/") ? <AiCenterPage tab={route.rest.split("/")[1]} /> : route.rest === "settings/ai" ? <AiCenterPage tab="models" /> : route.rest.split("/")[0] === "settings" ? <SettingsPage tab={route.rest.split("/")[1]} /> : route.rest === "update" ? <SettingsPage tab="update" /> : <DashboardPage />}
           </div>
         );
       default:
@@ -210,7 +211,7 @@ function DriveHubApp() {
         <UpdateBanner />
         <div className="min-h-0 flex-1">
           <Layout route={route} theme={theme} setTheme={setTheme} serverVersion={live.current ?? ver?.server_version} updateAvailable={live.updateAvailable}>
-            <Suspense fallback={<PageSkeleton kind={routeSkeleton(route.name, route.rest)} />}><div key={route.name === "admin" ? `admin/${route.rest === "update" || route.rest.split("/")[0] === "settings" ? "settings" : route.rest.split("/")[0]}` : route.name} className="page-in h-full">{page}</div></Suspense>
+            <Suspense fallback={<PageSkeleton kind={routeSkeleton(route.name, route.rest)} />}><div key={route.name === "admin" ? `admin/${route.rest === "update" || (route.rest.split("/")[0] === "settings" && route.rest !== "settings/ai") ? "settings" : route.rest === "settings/ai" ? "ai" : route.rest.split("/")[0]}` : route.name} className="page-in h-full">{page}</div></Suspense>
           </Layout>
         </div>
       </div>

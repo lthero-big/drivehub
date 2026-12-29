@@ -577,11 +577,12 @@ async function main() {
     const initKeySrc = await cdp.eval(`document.querySelector('[data-ai-key-source]').getAttribute('data-ai-key-source')`);
     assert(initKeySrc === "none", "Initial AI key source is none");
 
-    // Verify OpenAI-compatible collapsible toggles cleanly
-    await cdp.click('[data-ai-openai-toggle]');
+    // Verify switching to OpenAI-compatible provider exposes its base URL input, then switch back to Gemini
+    await cdp.click('[data-vision-provider="openai_compatible"]');
     await cdp.waitFor(`document.querySelector('[data-ai-openai-base-url]')`);
-    assert(true, "OpenAI-compatible fallback collapsible expands");
-    await cdp.click('[data-ai-openai-toggle]');
+    assert(true, "OpenAI-compatible provider panel opens cleanly");
+    await cdp.click('[data-vision-provider="gemini"]');
+    await cdp.waitFor(`document.querySelector('[data-ai-gemini-key]')`);
 
     // Configure Gemini API key + mock base URL + models, save
     await cdp.setInputValue('[data-ai-gemini-key]', "AIzaMockSecretKeyForRhea335Test9876");
@@ -610,11 +611,18 @@ async function main() {
     await sleep(200);
     await cdp.shot("01_admin_ai_settings_1440.png");
 
-    // Return to #/galleries -> trigger batch AI captioning & batch embedding and wait for live completion
-    await cdp.navigate(`${baseUrl}/#/galleries`);
+    // Return to #/galleries -> trigger batch AI captioning & batch embedding via estimate confirmation modal
+    await cdp.eval(`window.location.hash = "#/galleries"`);
     await cdp.waitFor(`document.querySelector('[data-ai-caption-batch="kyoto-ai"]')`);
     await cdp.click('[data-ai-caption-batch="kyoto-ai"]');
+    await cdp.waitFor(`document.querySelector('[data-ai-estimate-confirm]') && !document.querySelector('[data-ai-estimate-confirm]').disabled`);
+    await cdp.click('[data-ai-estimate-confirm]');
+    await cdp.waitFor(`!document.querySelector('[data-ai-estimate-modal]')`);
+
     await cdp.click('[data-ai-embed-batch="kyoto-ai"]');
+    await cdp.waitFor(`document.querySelector('[data-ai-estimate-confirm]') && !document.querySelector('[data-ai-estimate-confirm]').disabled`);
+    await cdp.click('[data-ai-estimate-confirm]');
+    await cdp.waitFor(`!document.querySelector('[data-ai-estimate-modal]')`);
 
     await cdp.waitFor(`(() => {
       const cov = document.querySelector('[data-gallery-ai-coverage="kyoto-ai"]')?.textContent || "";
@@ -672,56 +680,76 @@ async function main() {
       hasSemanticBadge: Boolean(document.querySelector('[data-search-semantic-badge]')),
       placeholder: document.querySelector('[data-gallery-search-input]')?.placeholder || ""
     })`);
-    assert(searchMeta.hasSemanticBadge && searchMeta.placeholder.includes("自然语言"), "Semantic search popover opens via '/' with natural-language prompt", searchMeta.placeholder);
+    assert(
+      searchMeta.hasSemanticBadge &&
+        (searchMeta.placeholder.includes("描述你想找的画面") || searchMeta.placeholder.includes("自然语言")),
+      "Semantic search popover opens via '/' with natural-language prompt",
+      searchMeta.placeholder,
+    );
 
     // Run natural-language hybrid search
     await cdp.setInputValue('[data-gallery-search-input]', "红叶日落");
     await cdp.click('[data-gallery-search-submit]');
-    await cdp.waitFor(`document.querySelector('[data-gallery-search-bar]')`);
+    await cdp.waitFor(`document.querySelectorAll('[data-seam-results-panel="search"] [data-seam-result-item]').length > 0`);
     await sleep(350);
+    await cdp.click('[data-seam-filter-toggle]');
+    await cdp.waitFor(`document.querySelector('[data-seam-filter-toggle]')?.getAttribute('data-active') === 'true'`);
+    await sleep(250);
     const searchBarInfo = await cdp.eval(`({
-      mode: document.querySelector('[data-gallery-search-bar]').getAttribute('data-search-mode-used'),
-      hits: Number(document.querySelector('[data-gallery-search-bar]').getAttribute('data-search-hit-count')),
+      hits: document.querySelectorAll('[data-seam-results-panel="search"] [data-seam-result-item]').length,
       wallCards: document.querySelectorAll('[data-wall-card]').length
     })`);
-    assert(searchBarInfo.mode === "hybrid" && searchBarInfo.hits > 0 && searchBarInfo.hits < 9 && searchBarInfo.wallCards > 0 && searchBarInfo.wallCards <= searchBarInfo.hits, "Hybrid search filters Spatial Wall live", JSON.stringify(searchBarInfo));
+    assert(searchBarInfo.hits > 0 && searchBarInfo.hits < 9 && searchBarInfo.wallCards > 0 && searchBarInfo.wallCards <= searchBarInfo.hits, "Hybrid search filters Spatial Wall live", JSON.stringify(searchBarInfo));
     await cdp.shot("04_search_wall_hybrid_1440.png");
 
-    // One-click open search results in Photo Deck
-    await cdp.click('[data-search-open-deck]');
-    await cdp.waitFor(`document.querySelector('[data-photo-deck]')`);
+    // Switch to Photo Deck with active search results preserved in persistent filmstrip
+    await cdp.click('[data-view-tab="deck"]');
+    await cdp.waitFor(`document.querySelector('[data-photo-deck]') && document.querySelector('[data-result-filmstrip="search"]')`);
     await cdp.waitFor(`Array.from(document.querySelectorAll('[data-deck-card] img')).every((i) => i.complete && i.naturalWidth > 0)`);
     await sleep(300);
-    const deckOdo = await cdp.eval(`document.querySelector('[data-deck-odometer]')?.textContent?.trim() || ""`);
-    assert(deckOdo.includes(String(searchBarInfo.hits).padStart(2, "0")), "Search results open directly in Photo Deck", deckOdo);
+    const deckSearchMeta = await cdp.eval(`({
+      odo: document.querySelector('[data-deck-odometer]')?.textContent?.trim() || "",
+      filmstripText: document.querySelector('[data-result-filmstrip="search"]')?.textContent || ""
+    })`);
+    assert(
+      deckSearchMeta.odo.includes(String(searchBarInfo.hits).padStart(2, "0")) && deckSearchMeta.filmstripText.includes("语义+关键词"),
+      "Hybrid search results open directly in Photo Deck with persistent filmstrip",
+      JSON.stringify(deckSearchMeta),
+    );
     await cdp.shot("05_search_deck_results_1440.png");
 
     // Clear search and test empty search state
-    await cdp.click('[data-search-clear]');
-    await cdp.waitFor(`!document.querySelector('[data-gallery-search-bar]')`);
+    await cdp.click('[data-filmstrip-clear]');
+    await cdp.waitFor(`!document.querySelector('[data-result-filmstrip]')`);
     await cdp.click('[data-gallery-search-trigger]');
     await cdp.waitFor(`document.querySelector('[data-gallery-search-input]')`);
     await cdp.setInputValue('[data-gallery-search-input]', "火星陨石坑外星飞船");
     await cdp.click('[data-gallery-search-submit]');
     await cdp.waitFor(`document.querySelector('[data-gallery-search-empty]')`);
     assert(true, "Empty search result renders friendly state cleanly");
-    await cdp.click('[data-search-clear]');
+    await cdp.eval(`(() => {
+      const btn = Array.from(document.querySelectorAll('[data-gallery-search-empty] button')).find((b) => (b.textContent || '').includes('清除'));
+      if (!btn) throw new Error('missing clear button in empty search state');
+      btn.click();
+    })()`);
     await cdp.waitFor(`document.querySelector('[data-photo-deck]')`);
 
-    // Test Similar Photos in Photo Deck + "将这组相似照片切入相纸叠卡"
+    // Test Similar Photos in Photo Deck persistent filmstrip
     await cdp.click('[data-deck-similar-btn]');
-    await cdp.waitFor(`document.querySelector('[data-similar-panel] [data-similar-hit]')`);
+    await cdp.waitFor(`document.querySelectorAll('[data-result-filmstrip="similar"] [data-filmstrip-rel]').length > 1`);
+    await sleep(250);
     const deckSim = await cdp.eval(`({
-      method: document.querySelector('[data-similar-panel]').getAttribute('data-similar-method'),
-      count: document.querySelectorAll('[data-similar-hit]').length,
-      firstScore: document.querySelector('[data-similar-score]')?.textContent || ""
+      text: document.querySelector('[data-result-filmstrip="similar"]')?.textContent || "",
+      count: document.querySelectorAll('[data-result-filmstrip="similar"] [data-filmstrip-rel]').length,
+      secondBadge: document.querySelectorAll('[data-result-filmstrip="similar"] .dh-filmstrip-badge')[1]?.textContent || ""
     })`);
-    assert(deckSim.method === "embedding" && deckSim.count > 0 && deckSim.firstScore.includes("%"), "Photo Deck similar panel shows embedding matches & percentages", JSON.stringify(deckSim));
-    await cdp.click('[data-similar-open-deck]');
-    await cdp.waitFor(`document.querySelector('[data-similar-deck-bar]')`);
-    assert(true, "Similar photos convert into tactile Photo Deck subset");
-    await cdp.click('[data-similar-deck-clear]');
-    await cdp.waitFor(`!document.querySelector('[data-similar-deck-bar]')`);
+    assert(
+      deckSim.text.includes("视觉语义相似") && deckSim.count > 1 && deckSim.secondBadge.includes("%"),
+      "Photo Deck similar filmstrip shows embedding matches & percentages",
+      JSON.stringify(deckSim),
+    );
+    await cdp.click('[data-filmstrip-clear]');
+    await cdp.waitFor(`!document.querySelector('[data-result-filmstrip]')`);
 
     // Switch to Spatial Wall -> verify AI caption badge + clickable AI tag + Similar jump
     await cdp.click('[data-view-tab="wall"]');
@@ -737,23 +765,29 @@ async function main() {
     assert(aiBadgeOnWall, "Spatial Wall shows AI 解读 badge on AI-captioned photo");
 
     await cdp.click('[data-wall-similar-btn]');
-    await cdp.waitFor(`document.querySelector('[data-similar-panel] [data-similar-hit]')`);
+    await cdp.waitFor(`document.querySelectorAll('[data-seam-results-panel="similar"] [data-seam-result-item]').length > 1`);
     await cdp.shot("06_similar_wall_1440.png");
-    const targetHitRel = await cdp.eval(`document.querySelector('[data-similar-hit]').getAttribute('data-similar-hit')`);
-    await cdp.click('[data-similar-hit]');
-    await cdp.waitFor(`!document.querySelector('[data-similar-panel]')`);
-    await cdp.waitFor(`document.querySelector('[data-wall-card=' + JSON.stringify(${JSON.stringify(targetHitRel)}) + ']')?.getAttribute('data-expanded') === 'true'`);
-    assert(true, "Clicking SimilarPanel hit focuses & expands photo on Spatial Wall", targetHitRel);
+    const targetHitRel = await cdp.eval(`(() => {
+      const items = Array.from(document.querySelectorAll('[data-seam-results-panel="similar"] [data-seam-result-item]'));
+      const hit = items.find((el) => el.getAttribute('data-seam-result-item') !== ${JSON.stringify(aiCardRel)}) || items[0];
+      return hit.getAttribute('data-seam-result-item');
+    })()`);
+    await cdp.click(`[data-seam-result-item="${targetHitRel}"]`);
+    await cdp.waitFor(`document.querySelector('[data-seam-result-item=' + JSON.stringify(${JSON.stringify(targetHitRel)}) + ']')?.getAttribute('data-active') === 'true'`);
+    assert(true, "Clicking seam similar result focuses & expands photo on Spatial Wall", targetHitRel);
+    await cdp.click('[data-seam-results-clear]');
+    await cdp.waitFor(`!document.querySelector('[data-seam-results-panel]')`);
 
     // Click an AI tag to trigger search
     const firstTag = await cdp.eval(`document.querySelector('[data-ai-tag]')?.getAttribute('data-ai-tag') || ""`);
     assert(Boolean(firstTag), "AI tag pill rendered on Spatial Wall", firstTag);
     await cdp.click('[data-ai-tag]');
-    await cdp.waitFor(`document.querySelector('[data-gallery-search-bar]')`);
+    await cdp.waitFor(`document.querySelector('[data-seam-results-panel="search"]')`);
     assert(true, "Clicking AI tag triggers search", firstTag);
-    await cdp.click('[data-search-clear]');
+    await cdp.click('[data-seam-results-clear]');
+    await cdp.waitFor(`!document.querySelector('[data-seam-results-panel]')`);
 
-    // Switch to 3D Corridor -> focus & open detail -> verify SimilarPanel over 3D Corridor
+    // Switch to 3D Corridor -> focus & open detail -> verify Similar filmstrip over 3D Corridor
     await cdp.click('[data-view-tab="corridor"]');
     await cdp.waitFor(`document.querySelector('[data-corridor-stage]')`);
     await sleep(500);
@@ -784,12 +818,13 @@ async function main() {
     await cdp.waitFor(`Array.from(document.querySelectorAll('[data-corridor-detail] img')).every((i) => i.complete && i.naturalWidth > 0)`);
     await sleep(380);
     await cdp.click('[data-corridor-similar-btn]');
-    await cdp.waitFor(`document.querySelector('[data-similar-panel] [data-similar-hit]')`);
+    await cdp.waitFor(`document.querySelectorAll('[data-result-filmstrip="similar"] [data-filmstrip-rel]').length > 1`);
     await sleep(220);
     await cdp.shot("07_similar_corridor_1440.png");
-    await cdp.click('[data-similar-hit]');
-    await cdp.waitFor(`!document.querySelector('[data-similar-panel]') && document.querySelector('[data-corridor-detail]')`);
-    assert(true, "3D Corridor similar panel opens and jumps directly to clicked similar photo");
+    const corridorTargetRel = await cdp.eval(`document.querySelectorAll('[data-result-filmstrip="similar"] [data-filmstrip-rel]')[1].getAttribute('data-filmstrip-rel')`);
+    await cdp.click(`[data-filmstrip-rel="${corridorTargetRel}"]`);
+    await cdp.waitFor(`document.querySelector('[data-corridor-detail]') && document.querySelector('[data-filmstrip-rel=' + JSON.stringify(${JSON.stringify(corridorTargetRel)}) + ']')?.getAttribute('data-active') === 'true'`);
+    assert(true, "3D Corridor similar filmstrip opens and jumps directly to clicked similar photo", corridorTargetRel);
 
     // Verify strict anonymous network isolation
     const forbiddenReqs = cdp.requests.filter((r) => {
@@ -812,25 +847,26 @@ async function main() {
     await cdp.click('[data-gallery-password-submit]');
     await cdp.waitFor(`document.querySelector('[data-gallery-exhibit="secret-film"]')`);
 
-    // Open search -> keyword fallback (0 embeddings on secret-film)
+    // Open search -> keyword fallback (0 embeddings on secret-film, default_view is deck)
     await cdp.click('[data-gallery-search-trigger]');
     await cdp.waitFor(`document.querySelector('[data-search-keyword-badge]')`);
     await cdp.setInputValue('[data-gallery-search-input]', "midnight");
     await cdp.click('[data-gallery-search-submit]');
-    await cdp.waitFor(`document.querySelector('[data-gallery-search-bar]')`);
+    await cdp.waitFor(`document.querySelectorAll('[data-result-filmstrip="search"] [data-filmstrip-rel]').length >= 1`);
     const secretSearch = await cdp.eval(`({
-      mode: document.querySelector('[data-gallery-search-bar]').getAttribute('data-search-mode-used'),
-      hits: Number(document.querySelector('[data-gallery-search-bar]').getAttribute('data-search-hit-count'))
+      text: document.querySelector('[data-result-filmstrip="search"]')?.textContent || "",
+      hits: document.querySelectorAll('[data-result-filmstrip="search"] [data-filmstrip-rel]').length
     })`);
-    assert(secretSearch.mode === "keyword" && secretSearch.hits >= 1, "Password gallery search works with guest token & keyword fallback", JSON.stringify(secretSearch));
-    await cdp.click('[data-search-clear]');
+    assert(secretSearch.text.includes("关键词") && secretSearch.hits >= 1, "Password gallery search works with guest token & keyword fallback", JSON.stringify(secretSearch));
+    await cdp.click('[data-filmstrip-clear]');
+    await cdp.waitFor(`!document.querySelector('[data-result-filmstrip]')`);
 
     // Open similar -> color_fallback works with guest token
     await cdp.click('[data-deck-similar-btn]');
-    await cdp.waitFor(`document.querySelector('[data-similar-panel] [data-similar-hit]')`);
-    const secretSimMethod = await cdp.eval(`document.querySelector('[data-similar-panel]').getAttribute('data-similar-method')`);
-    assert(secretSimMethod === "color_fallback", "Un-embedded password gallery similar uses color_fallback with guest token", secretSimMethod);
-    await cdp.click('[data-similar-close]');
+    await cdp.waitFor(`document.querySelectorAll('[data-result-filmstrip="similar"] [data-filmstrip-rel]').length > 1`);
+    const secretSimText = await cdp.eval(`document.querySelector('[data-result-filmstrip="similar"]')?.textContent || ""`);
+    assert(secretSimText.includes("色调相近"), "Un-embedded password gallery similar uses color_fallback with guest token", secretSimText);
+    await cdp.click('[data-filmstrip-clear]');
 
     // =========================================================================
     // 5. Mobile Viewport (390x844) — Zero Horizontal Overflow + Search & Similar
@@ -853,19 +889,19 @@ async function main() {
     await cdp.shot("08_mobile_search_390.png");
 
     await cdp.click('[data-gallery-search-submit]');
-    await cdp.waitFor(`document.querySelector('[data-gallery-search-bar]')`);
+    await cdp.waitFor(`document.querySelector('[data-result-filmstrip="search"]')`);
     const mobileBarOverflow = await cdp.eval(`document.documentElement.scrollWidth - window.innerWidth`);
-    assert(mobileBarOverflow <= 1, "Mobile 390px search results bar zero horizontal overflow", `diff=${mobileBarOverflow}px`);
-    await cdp.click('[data-search-clear]');
+    assert(mobileBarOverflow <= 1, "Mobile 390px search results filmstrip zero horizontal overflow", `diff=${mobileBarOverflow}px`);
+    await cdp.click('[data-filmstrip-clear]');
 
-    // Switch to Deck on 390px & open Similar bottom sheet
+    // Switch to Deck on 390px & open Similar bottom filmstrip
     await cdp.click('[data-view-tab="deck"]');
     await cdp.waitFor(`document.querySelector('[data-deck-similar-btn]')`);
     await cdp.click('[data-deck-similar-btn]');
-    await cdp.waitFor(`document.querySelector('[data-similar-panel] [data-similar-hit]')`);
+    await cdp.waitFor(`document.querySelectorAll('[data-result-filmstrip="similar"] [data-filmstrip-rel]').length > 1`);
     await sleep(250);
     const mobileSimOverflow = await cdp.eval(`document.documentElement.scrollWidth - window.innerWidth`);
-    assert(mobileSimOverflow <= 1, "Mobile 390px Similar drawer zero horizontal overflow", `diff=${mobileSimOverflow}px`);
+    assert(mobileSimOverflow <= 1, "Mobile 390px Similar filmstrip zero horizontal overflow", `diff=${mobileSimOverflow}px`);
     await cdp.shot("09_mobile_similar_390.png");
     assert(cdp.errors.length === 0, "Zero console/page errors on mobile 390px", JSON.stringify(cdp.errors));
 

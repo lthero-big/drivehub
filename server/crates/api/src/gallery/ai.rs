@@ -1,11 +1,19 @@
-//! Phase 2 & Phase 3 AI engine for DriveHub creative galleries (RHEA-334):
-//! - Runtime AI configuration stored in SQLite `meta` (`ai.*`) with env fallback & key masking
-//! - Gemini Vision (`gemini-2.5-flash`) & OpenAI-compatible image captioning (dual-track non-overwrite)
-//! - Native multimodal `gemini-embedding-2` image/text embeddings (L2-normalized LE f32 in SQLite)
-//! - Background batch caption & embedding workers with bounded concurrency and retry backoff
-//! - TTL query embedding cache, per-IP search rate limiting, keyword/hybrid/semantic search, and Lab color fallback.
+//! AI engine for DriveHub creative galleries & AI Center (RHEA-334 / RHEA-778):
+//! - Multi-provider runtime configuration in SQLite `meta` (`ai.*`) with AES-256-GCM encryption & env fallback
+//! - Live upstream model discovery (Gemini, OpenAI-compatible, Anthropic, Ollama) with 5m cache & fallback
+//! - Vision captioning (Gemini, OpenAI-compatible, Anthropic, Ollama) & generic Embeddings (Gemini, OpenAI-compatible, Ollama)
+//! - Token / latency / cost accounting in `ai_usage_logs` with daily & monthly budget circuit breaking
+//! - Background batch caption & embedding workers, query embedding cache, search rate limiting & Lab fallback.
 use crate::auth::now;
 use crate::error::{ApiError, ApiResult};
+use crate::gallery::ai_catalog::{
+    build_price_table_view, estimate_cost_usd, fetch_provider_models, find_provider,
+    is_valid_embed_provider, is_valid_vision_provider, normalize_openai_v1_url, ModelListCache,
+    ProviderProtocol, PROVIDER_TEMPLATES,
+};
+use crate::gallery::ai_usage::{
+    check_budget_block_reason, record_usage_log, NewUsageLog, TokenUsage,
+};
 use crate::gallery::types::*;
 use crate::settings::{
     delete_meta, get_meta, get_secret_meta, set_meta, set_secret_meta,
@@ -23,6 +31,7 @@ use serde_json::{json, Value};
 use sqlx::SqlitePool;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -36,9 +45,28 @@ pub const DEFAULT_EMBED_DIM: u32 = 768;
 pub const MIN_EMBED_DIM: u32 = 256;
 pub const MAX_EMBED_DIM: u32 = 3072;
 
-pub const ALLOWED_VISION_PROVIDERS: &[&str] = &["gemini", "openai_compatible"];
+pub const ALLOWED_VISION_PROVIDERS: &[&str] = &[
+    "gemini",
+    "openai",
+    "anthropic",
+    "deepseek",
+    "qwen",
+    "siliconflow",
+    "openrouter",
+    "ollama",
+    "openai_compatible",
+];
 pub const ALLOWED_VISION_STYLES: &[&str] = &["editorial", "diary", "concise"];
-pub const ALLOWED_EMBED_PROVIDERS: &[&str] = &["gemini"];
+pub const ALLOWED_EMBED_PROVIDERS: &[&str] = &[
+    "gemini",
+    "openai",
+    "deepseek",
+    "qwen",
+    "siliconflow",
+    "openrouter",
+    "ollama",
+    "openai_compatible",
+];
 
 const QUERY_CACHE_MAX: usize = 128;
 const QUERY_CACHE_TTL: Duration = Duration::from_secs(10 * 60);
@@ -61,6 +89,47 @@ const K_OPENAI_BASE_URL: &str = "ai.openai_base_url";
 const K_OPENAI_API_KEY: &str = "ai.openai_api_key";
 const K_OPENAI_VISION_MODEL: &str = "ai.openai_vision_model";
 
+const K_BUDGET_DAILY_USD: &str = "ai.budget_daily_usd";
+const K_BUDGET_MONTHLY_USD: &str = "ai.budget_monthly_usd";
+const K_BUDGET_ALERT_PCT: &str = "ai.budget_alert_pct";
+const K_BUDGET_HARD_STOP: &str = "ai.budget_hard_stop";
+const K_MODEL_PRICES_JSON: &str = "ai.model_prices_json";
+
+fn provider_key_meta(id: &str) -> String {
+    match id {
+        "gemini" => K_GEMINI_API_KEY.to_string(),
+        "openai_compatible" => K_OPENAI_API_KEY.to_string(),
+        other => format!("ai.provider.{other}.api_key"),
+    }
+}
+
+fn provider_base_url_meta(id: &str) -> String {
+    match id {
+        "gemini" => K_GEMINI_BASE_URL.to_string(),
+        "openai_compatible" => K_OPENAI_BASE_URL.to_string(),
+        other => format!("ai.provider.{other}.base_url"),
+    }
+}
+
+#[derive(Clone)]
+pub struct ResolvedProviderCred {
+    pub id: String,
+    pub base_url: String,
+    pub api_key: Option<String>,
+    pub key_source: String,
+}
+
+impl fmt::Debug for ResolvedProviderCred {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ResolvedProviderCred")
+            .field("id", &self.id)
+            .field("base_url", &self.base_url)
+            .field("api_key", &self.api_key.as_ref().map(|_| "[REDACTED]"))
+            .field("key_source", &self.key_source)
+            .finish()
+    }
+}
+
 #[derive(Clone)]
 pub struct ResolvedAiConfig {
     pub vision_provider: String,
@@ -77,6 +146,9 @@ pub struct ResolvedAiConfig {
     pub openai_api_key: Option<String>,
     pub openai_key_source: String,
     pub openai_vision_model: String,
+    pub providers: HashMap<String, ResolvedProviderCred>,
+    pub budget: AiBudgetConfig,
+    pub price_overrides: HashMap<String, AiModelPriceOverride>,
 }
 
 impl fmt::Debug for ResolvedAiConfig {
@@ -101,6 +173,8 @@ impl fmt::Debug for ResolvedAiConfig {
             )
             .field("openai_key_source", &self.openai_key_source)
             .field("openai_vision_model", &self.openai_vision_model)
+            .field("providers", &self.providers)
+            .field("budget", &self.budget)
             .finish()
     }
 }
@@ -142,7 +216,7 @@ fn clean_model_name(raw: &str) -> ApiResult<String> {
     Ok(trimmed.to_string())
 }
 
-fn validate_base_url(raw: &str, field: &str) -> ApiResult<String> {
+pub fn validate_base_url(raw: &str, field: &str) -> ApiResult<String> {
     let trimmed = raw.trim().trim_end_matches('/');
     if !(trimmed.starts_with("http://") || trimmed.starts_with("https://")) {
         return Err(ApiError::bad(format!(
@@ -162,7 +236,7 @@ impl ResolvedAiConfig {
         let vision_provider = get_meta(db, K_VISION_PROVIDER)
             .await?
             .map(|s| s.trim().to_string())
-            .filter(|s| ALLOWED_VISION_PROVIDERS.contains(&s.as_str()))
+            .filter(|s| is_valid_vision_provider(s))
             .unwrap_or_else(|| DEFAULT_VISION_PROVIDER.to_string());
 
         let db_gemini = get_secret_meta(db, crypto, K_GEMINI_API_KEY).await?;
@@ -203,7 +277,7 @@ impl ResolvedAiConfig {
         let embed_provider = get_meta(db, K_EMBED_PROVIDER)
             .await?
             .map(|s| s.trim().to_string())
-            .filter(|s| ALLOWED_EMBED_PROVIDERS.contains(&s.as_str()))
+            .filter(|s| is_valid_embed_provider(s))
             .unwrap_or_else(|| DEFAULT_EMBED_PROVIDER.to_string());
 
         let embed_model = get_meta(db, K_EMBED_MODEL)
@@ -237,6 +311,82 @@ impl ResolvedAiConfig {
             .map(|s| s.trim().to_string())
             .unwrap_or_default();
 
+        // Load per-provider credential pool (backward-compatible with gemini & openai_compatible).
+        let mut providers = HashMap::with_capacity(PROVIDER_TEMPLATES.len());
+        for tmpl in PROVIDER_TEMPLATES {
+            let cred = match tmpl.id {
+                "gemini" => ResolvedProviderCred {
+                    id: "gemini".to_string(),
+                    base_url: gemini_base_url.clone(),
+                    api_key: gemini_api_key.clone(),
+                    key_source: gemini_key_source.clone(),
+                },
+                "openai_compatible" => ResolvedProviderCred {
+                    id: "openai_compatible".to_string(),
+                    base_url: openai_base_url.clone(),
+                    api_key: openai_api_key.clone(),
+                    key_source: openai_key_source.clone(),
+                },
+                id => {
+                    let meta_key = provider_key_meta(id);
+                    let meta_url = provider_base_url_meta(id);
+                    let db_key = get_secret_meta(db, crypto, &meta_key).await?;
+                    let (api_key, key_source) = if let Some(k) = db_key {
+                        (Some(k), "db".to_string())
+                    } else if let Some(k) = non_empty_env(tmpl.env_keys) {
+                        (Some(k), "env".to_string())
+                    } else if id == "openai" && openai_api_key.is_some() {
+                        (openai_api_key.clone(), openai_key_source.clone())
+                    } else {
+                        (None, "none".to_string())
+                    };
+                    let base_url = get_meta(db, &meta_url)
+                        .await?
+                        .map(|s| s.trim().trim_end_matches('/').to_string())
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| tmpl.default_base_url.to_string());
+                    ResolvedProviderCred {
+                        id: id.to_string(),
+                        base_url,
+                        api_key,
+                        key_source,
+                    }
+                }
+            };
+            providers.insert(tmpl.id.to_string(), cred);
+        }
+
+        // Load budget & pricing config.
+        let daily_limit_usd = get_meta(db, K_BUDGET_DAILY_USD)
+            .await?
+            .and_then(|s| s.trim().parse::<f64>().ok())
+            .filter(|v| v.is_finite() && *v > 0.0);
+        let monthly_limit_usd = get_meta(db, K_BUDGET_MONTHLY_USD)
+            .await?
+            .and_then(|s| s.trim().parse::<f64>().ok())
+            .filter(|v| v.is_finite() && *v > 0.0);
+        let alert_threshold_pct = get_meta(db, K_BUDGET_ALERT_PCT)
+            .await?
+            .and_then(|s| s.trim().parse::<u32>().ok())
+            .map(|v| v.clamp(1, 100))
+            .unwrap_or(80);
+        let hard_stop = get_meta(db, K_BUDGET_HARD_STOP)
+            .await?
+            .map(|s| s.trim() != "false")
+            .unwrap_or(true);
+        let budget = AiBudgetConfig {
+            daily_limit_usd,
+            monthly_limit_usd,
+            alert_threshold_pct,
+            hard_stop,
+        };
+
+        let price_overrides: HashMap<String, AiModelPriceOverride> =
+            get_meta(db, K_MODEL_PRICES_JSON)
+                .await?
+                .and_then(|s| serde_json::from_str(&s).ok())
+                .unwrap_or_default();
+
         Ok(Self {
             vision_provider,
             gemini_api_key,
@@ -252,6 +402,9 @@ impl ResolvedAiConfig {
             openai_api_key,
             openai_key_source,
             openai_vision_model,
+            providers,
+            budget,
+            price_overrides,
         })
     }
 
@@ -260,15 +413,22 @@ impl ResolvedAiConfig {
         crypto: &MasterKey,
         p: &AiSettingsPatch,
     ) -> ApiResult<Self> {
+        let mut effective_vision_provider = get_meta(db, K_VISION_PROVIDER)
+            .await?
+            .map(|s| s.trim().to_string())
+            .filter(|s| is_valid_vision_provider(s))
+            .unwrap_or_else(|| DEFAULT_VISION_PROVIDER.to_string());
+
         if let Some(vp) = &p.vision_provider {
             let v = vp.trim();
-            if !ALLOWED_VISION_PROVIDERS.contains(&v) {
+            if !is_valid_vision_provider(v) {
                 return Err(ApiError::bad(format!(
                     "vision_provider must be one of {}",
                     ALLOWED_VISION_PROVIDERS.join("|")
                 )));
             }
             set_meta(db, K_VISION_PROVIDER, v).await?;
+            effective_vision_provider = v.to_string();
         }
         if p.clear_gemini_api_key == Some(true) {
             delete_meta(db, K_GEMINI_API_KEY).await?;
@@ -294,6 +454,9 @@ impl ResolvedAiConfig {
         if let Some(m) = &p.vision_model {
             let valid = clean_model_name(m)?;
             set_meta(db, K_VISION_MODEL, &valid).await?;
+            if effective_vision_provider == "openai_compatible" && p.openai_vision_model.is_none() {
+                set_meta(db, K_OPENAI_VISION_MODEL, &valid).await?;
+            }
         }
         if let Some(s) = &p.vision_style {
             let v = s.trim();
@@ -316,7 +479,7 @@ impl ResolvedAiConfig {
         }
         if let Some(ep) = &p.embed_provider {
             let v = ep.trim();
-            if !ALLOWED_EMBED_PROVIDERS.contains(&v) {
+            if !is_valid_embed_provider(v) {
                 return Err(ApiError::bad(format!(
                     "embed_provider must be one of {}",
                     ALLOWED_EMBED_PROVIDERS.join("|")
@@ -366,34 +529,189 @@ impl ResolvedAiConfig {
                 set_meta(db, K_OPENAI_VISION_MODEL, &valid).await?;
             }
         }
+
+        // Per-provider credential pool patch.
+        if let Some(prov_map) = &p.providers {
+            for (pid, patch) in prov_map {
+                let id = pid.trim();
+                if find_provider(id).is_none() {
+                    return Err(ApiError::bad(format!("unknown AI provider '{id}'")));
+                }
+                let url_key = provider_base_url_meta(id);
+                let secret_key = provider_key_meta(id);
+                if let Some(u) = &patch.base_url {
+                    let trimmed = u.trim();
+                    if trimmed.is_empty() {
+                        delete_meta(db, &url_key).await?;
+                    } else {
+                        let valid =
+                            validate_base_url(trimmed, &format!("providers.{id}.base_url"))?;
+                        set_meta(db, &url_key, &valid).await?;
+                    }
+                }
+                if patch.clear_api_key == Some(true) {
+                    delete_meta(db, &secret_key).await?;
+                } else if let Some(k) = &patch.api_key {
+                    let trimmed = k.trim();
+                    if !trimmed.is_empty() {
+                        set_secret_meta(db, crypto, &secret_key, trimmed).await?;
+                    }
+                }
+            }
+        }
+
+        // Budget patch.
+        if let Some(bp) = &p.budget {
+            if bp.clear_daily_limit == Some(true) {
+                delete_meta(db, K_BUDGET_DAILY_USD).await?;
+            } else if let Some(v) = bp.daily_limit_usd {
+                if !v.is_finite() {
+                    return Err(ApiError::bad("daily_limit_usd must be a finite number"));
+                }
+                if v <= 0.0 {
+                    delete_meta(db, K_BUDGET_DAILY_USD).await?;
+                } else {
+                    set_meta(db, K_BUDGET_DAILY_USD, &format!("{v:.6}")).await?;
+                }
+            }
+            if bp.clear_monthly_limit == Some(true) {
+                delete_meta(db, K_BUDGET_MONTHLY_USD).await?;
+            } else if let Some(v) = bp.monthly_limit_usd {
+                if !v.is_finite() {
+                    return Err(ApiError::bad("monthly_limit_usd must be a finite number"));
+                }
+                if v <= 0.0 {
+                    delete_meta(db, K_BUDGET_MONTHLY_USD).await?;
+                } else {
+                    set_meta(db, K_BUDGET_MONTHLY_USD, &format!("{v:.6}")).await?;
+                }
+            }
+            if let Some(pct) = bp.alert_threshold_pct {
+                if !(1..=100).contains(&pct) {
+                    return Err(ApiError::bad(
+                        "alert_threshold_pct must be between 1 and 100",
+                    ));
+                }
+                set_meta(db, K_BUDGET_ALERT_PCT, &pct.to_string()).await?;
+            }
+            if let Some(hs) = bp.hard_stop {
+                set_meta(db, K_BUDGET_HARD_STOP, if hs { "true" } else { "false" }).await?;
+            }
+        }
+
+        // Pricing overrides patch.
+        if p.reset_model_price_overrides == Some(true) {
+            delete_meta(db, K_MODEL_PRICES_JSON).await?;
+        } else if let Some(ov) = &p.model_price_overrides {
+            let mut merged: HashMap<String, AiModelPriceOverride> =
+                get_meta(db, K_MODEL_PRICES_JSON)
+                    .await?
+                    .and_then(|s| serde_json::from_str(&s).ok())
+                    .unwrap_or_default();
+            for (model, price) in ov {
+                let m = clean_model_name(model)?;
+                if !price.input_per_1m_usd.is_finite()
+                    || !price.output_per_1m_usd.is_finite()
+                    || price.input_per_1m_usd < 0.0
+                    || price.output_per_1m_usd < 0.0
+                {
+                    return Err(ApiError::bad(
+                        "model prices must be non-negative finite numbers",
+                    ));
+                }
+                merged.insert(m, price.clone());
+            }
+            let encoded = serde_json::to_string(&merged).unwrap_or_else(|_| "{}".into());
+            set_meta(db, K_MODEL_PRICES_JSON, &encoded).await?;
+        }
+
         Self::load(db, crypto).await
     }
 
-    pub fn vision_configured(&self) -> bool {
-        if self.vision_provider == "openai_compatible" {
-            !self.openai_base_url.is_empty()
-                && self.openai_api_key.is_some()
-                && !self.openai_vision_model.is_empty()
-        } else {
-            self.gemini_api_key.is_some() && !self.vision_model.is_empty()
-        }
-    }
-
-    pub fn embedding_configured(&self) -> bool {
-        self.embed_provider == "gemini"
-            && self.gemini_api_key.is_some()
-            && !self.embed_model.is_empty()
+    pub fn provider_cred(&self, id: &str) -> Option<&ResolvedProviderCred> {
+        self.providers.get(id)
     }
 
     pub fn active_vision_model(&self) -> &str {
-        if self.vision_provider == "openai_compatible" {
+        if self.vision_provider == "openai_compatible" && !self.openai_vision_model.is_empty() {
             &self.openai_vision_model
         } else {
             &self.vision_model
         }
     }
 
-    pub fn to_view(&self) -> AiSettingsView {
+    pub fn vision_configured(&self) -> bool {
+        let model = self.active_vision_model();
+        if model.is_empty() {
+            return false;
+        }
+        let Some(tmpl) = find_provider(&self.vision_provider) else {
+            return false;
+        };
+        let Some(cred) = self.providers.get(&self.vision_provider) else {
+            return false;
+        };
+        if cred.base_url.is_empty() {
+            return false;
+        }
+        if tmpl.requires_api_key && cred.api_key.is_none() {
+            return false;
+        }
+        true
+    }
+
+    pub fn embedding_configured(&self) -> bool {
+        if self.embed_model.is_empty() {
+            return false;
+        }
+        let Some(tmpl) = find_provider(&self.embed_provider) else {
+            return false;
+        };
+        if !tmpl.supports_embedding {
+            return false;
+        }
+        let Some(cred) = self.providers.get(&self.embed_provider) else {
+            return false;
+        };
+        if cred.base_url.is_empty() {
+            return false;
+        }
+        if tmpl.requires_api_key && cred.api_key.is_none() {
+            return false;
+        }
+        true
+    }
+
+    pub fn to_view(&self, stale_embedding_count: usize) -> AiSettingsView {
+        let providers = PROVIDER_TEMPLATES
+            .iter()
+            .map(|tmpl| {
+                let cred = self.providers.get(tmpl.id);
+                let base_url = cred
+                    .map(|c| c.base_url.clone())
+                    .unwrap_or_else(|| tmpl.default_base_url.to_string());
+                let api_key = cred.and_then(|c| c.api_key.as_deref());
+                let key_source = cred
+                    .map(|c| c.key_source.clone())
+                    .unwrap_or_else(|| "none".to_string());
+                AiProviderConfigView {
+                    id: tmpl.id.to_string(),
+                    display_name: tmpl.display_name.to_string(),
+                    protocol: tmpl.protocol.as_str().to_string(),
+                    default_base_url: tmpl.default_base_url.to_string(),
+                    base_url,
+                    has_api_key: api_key.is_some(),
+                    key_hint: api_key.map(mask_key_hint),
+                    key_source,
+                    requires_api_key: tmpl.requires_api_key,
+                    supports_vision: tmpl.supports_vision,
+                    supports_embedding: tmpl.supports_embedding,
+                    default_vision_model: tmpl.default_vision_model.to_string(),
+                    default_embed_model: tmpl.default_embed_model.to_string(),
+                }
+            })
+            .collect();
+
         AiSettingsView {
             vision_provider: self.vision_provider.clone(),
             has_gemini_api_key: self.gemini_api_key.is_some(),
@@ -413,6 +731,10 @@ impl ResolvedAiConfig {
             openai_vision_model: self.openai_vision_model.clone(),
             vision_configured: self.vision_configured(),
             embedding_configured: self.embedding_configured(),
+            providers,
+            budget: self.budget.clone(),
+            model_prices: build_price_table_view(&self.price_overrides),
+            stale_embedding_count,
         }
     }
 }
@@ -932,9 +1254,117 @@ pub async fn load_gallery_embeddings(
     Ok(out)
 }
 
+/// Builds rich descriptive text for text-only embedding providers (OpenAI-compatible / Ollama).
+pub fn build_photo_embed_text(rel: &str, name: &str, meta: Option<&PhotoMetaRow>) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(m) = meta {
+        if let Some(t) = m
+            .user_title
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            parts.push(t.to_string());
+        } else if let Some(t) = m
+            .ai_title
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            parts.push(t.to_string());
+        }
+        if let Some(c) = m
+            .user_caption
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            parts.push(c.to_string());
+        } else if let Some(c) = m
+            .ai_caption
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            parts.push(c.to_string());
+        }
+        let tags = parse_ai_tags(m.ai_tags.as_deref());
+        if !tags.is_empty() {
+            parts.push(tags.join(", "));
+        }
+        if let Some(loc) = m
+            .location_label
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            parts.push(loc.to_string());
+        }
+    }
+    if let Some((dir, _)) = rel.rsplit_once('/') {
+        if !dir.is_empty() {
+            parts.push(dir.replace('/', " "));
+        }
+    }
+    let clean_name = name
+        .rsplit_once('.')
+        .map(|(base, _)| base)
+        .unwrap_or(name)
+        .replace(['_', '-'], " ");
+    if !clean_name.trim().is_empty() {
+        parts.push(clean_name.trim().to_string());
+    }
+    if parts.is_empty() {
+        name.to_string()
+    } else {
+        parts.join(" | ")
+    }
+}
+
+fn parse_gemini_usage(resp: &Value) -> TokenUsage {
+    let meta = &resp["usageMetadata"];
+    let input = meta["promptTokenCount"].as_u64().unwrap_or(0);
+    let output = meta["candidatesTokenCount"]
+        .as_u64()
+        .unwrap_or(0)
+        .saturating_add(meta["thoughtsTokenCount"].as_u64().unwrap_or(0));
+    let total = meta["totalTokenCount"].as_u64();
+    TokenUsage::from_counts(input, output, total)
+}
+
+fn parse_openai_usage(resp: &Value) -> TokenUsage {
+    let usage = &resp["usage"];
+    let input = usage["prompt_tokens"]
+        .as_u64()
+        .or_else(|| usage["input_tokens"].as_u64())
+        .unwrap_or(0);
+    let output = usage["completion_tokens"]
+        .as_u64()
+        .or_else(|| usage["output_tokens"].as_u64())
+        .unwrap_or(0);
+    let total = usage["total_tokens"].as_u64();
+    TokenUsage::from_counts(input, output, total)
+}
+
+fn parse_anthropic_usage(resp: &Value) -> TokenUsage {
+    let usage = &resp["usage"];
+    let input = usage["input_tokens"].as_u64().unwrap_or(0);
+    let output = usage["output_tokens"].as_u64().unwrap_or(0);
+    TokenUsage::from_counts(input, output, None)
+}
+
+fn parse_ollama_usage(resp: &Value) -> TokenUsage {
+    if resp.get("usage").is_some() {
+        return parse_openai_usage(resp);
+    }
+    let input = resp["prompt_eval_count"].as_u64().unwrap_or(0);
+    let output = resp["eval_count"].as_u64().unwrap_or(0);
+    TokenUsage::from_counts(input, output, None)
+}
+
 // ---------------------------------------------------------------- AiEngine
 
-type QueryCacheKey = (String, u32, String);
+type QueryCacheKey = (String, String, u32, String);
 type QueryCacheMap = HashMap<QueryCacheKey, (Instant, Vec<f32>)>;
 
 pub struct AiEngine {
@@ -943,6 +1373,7 @@ pub struct AiEngine {
     caption_jobs: Arc<Mutex<HashMap<i64, AiJobStatus>>>,
     embed_jobs: Arc<Mutex<HashMap<i64, AiJobStatus>>>,
     query_cache: Arc<Mutex<QueryCacheMap>>,
+    model_cache: ModelListCache,
     search_rl: Arc<Mutex<HashMap<String, VecDeque<Instant>>>>,
     search_rpm: usize,
 }
@@ -977,6 +1408,7 @@ impl AiEngine {
             caption_jobs: Arc::new(Mutex::new(HashMap::new())),
             embed_jobs: Arc::new(Mutex::new(HashMap::new())),
             query_cache: Arc::new(Mutex::new(HashMap::new())),
+            model_cache: ModelListCache::default(),
             search_rl: Arc::new(Mutex::new(HashMap::new())),
             search_rpm,
         }
@@ -1019,6 +1451,46 @@ impl AiEngine {
 
     pub fn clear_query_cache(&self) {
         self.query_cache.lock().unwrap().clear();
+        self.model_cache.clear();
+    }
+
+    /// Fetches live upstream models for `provider` (5m cache, 10s timeout, fallback to built-ins).
+    pub async fn fetch_models(
+        &self,
+        cfg: &ResolvedAiConfig,
+        req: &AiModelsReq,
+    ) -> ApiResult<AiModelsResp> {
+        let provider = req.provider.trim();
+        let stored = cfg.provider_cred(provider);
+        let base_url = match req
+            .base_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(u) => validate_base_url(u, "base_url")?,
+            None => stored.map(|c| c.base_url.clone()).unwrap_or_default(),
+        };
+        let api_key_owned = req
+            .api_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+            .or_else(|| stored.and_then(|c| c.api_key.clone()));
+        let capability = req.capability.as_deref().unwrap_or("all");
+
+        fetch_provider_models(
+            &self.http,
+            &self.http_local,
+            &self.model_cache,
+            provider,
+            &base_url,
+            api_key_owned.as_deref(),
+            capability,
+            req.force_refresh,
+        )
+        .await
     }
 
     pub fn caption_job_status(&self, gallery_id: i64) -> AiJobStatus {
@@ -1042,7 +1514,7 @@ impl AiEngine {
     async fn post_json_with_retry(
         &self,
         url: &str,
-        auth_header: (&str, &str),
+        headers: &[(&str, &str)],
         body: &Value,
         secret_to_redact: Option<&str>,
     ) -> ApiResult<Value> {
@@ -1051,12 +1523,11 @@ impl AiEngine {
         let mut last_err: Option<ApiError> = None;
 
         for attempt in 0..=backoffs_ms.len() {
-            let res = client
-                .post(url)
-                .header(auth_header.0, auth_header.1)
-                .json(body)
-                .send()
-                .await;
+            let mut req = client.post(url);
+            for (k, v) in headers {
+                req = req.header(*k, *v);
+            }
+            let res = req.json(body).send().await;
 
             match res {
                 Ok(resp) => {
@@ -1083,9 +1554,10 @@ impl AiEngine {
                     last_err = Some(err);
                 }
                 Err(e) => {
+                    let msg = sanitize_err_snippet(&e.to_string(), secret_to_redact);
                     let err = ApiError(
                         StatusCode::BAD_GATEWAY,
-                        format!("AI provider request failed: {e}"),
+                        format!("AI provider request failed: {msg}"),
                     );
                     if attempt == backoffs_ms.len() {
                         return Err(err);
@@ -1100,13 +1572,13 @@ impl AiEngine {
         }))
     }
 
-    /// Generates `{ title, caption, tags }` for a 480px JPEG thumbnail using the configured vision provider.
-    pub async fn generate_caption(
+    /// Generates `{ title, caption, tags }` plus token usage for a 480px JPEG thumbnail.
+    pub async fn generate_caption_with_usage(
         &self,
         cfg: &ResolvedAiConfig,
         jpeg_bytes: &[u8],
         style_override: Option<&str>,
-    ) -> ApiResult<VisionCaptionResult> {
+    ) -> ApiResult<(VisionCaptionResult, TokenUsage)> {
         let style = match style_override {
             Some(s) => {
                 let t = s.trim();
@@ -1123,114 +1595,310 @@ impl AiEngine {
         let prompt = build_vision_prompt(style, &cfg.vision_custom_prompt);
         let b64 = base64::engine::general_purpose::STANDARD.encode(jpeg_bytes);
 
-        if cfg.vision_provider == "openai_compatible" {
-            let api_key = cfg.openai_api_key.as_deref().ok_or_else(|| {
-                ApiError::bad("OpenAI-compatible vision API key is not configured")
-            })?;
-            if cfg.openai_base_url.is_empty() || cfg.openai_vision_model.is_empty() {
-                return Err(ApiError::bad(
-                    "OpenAI-compatible base_url and vision_model must be configured",
-                ));
-            }
-            let url = if cfg.openai_base_url.ends_with("/v1") {
-                format!("{}/chat/completions", cfg.openai_base_url)
-            } else {
-                format!("{}/v1/chat/completions", cfg.openai_base_url)
-            };
-            let body = json!({
-                "model": cfg.openai_vision_model,
-                "messages": [{
-                    "role": "user",
-                    "content": [
-                        { "type": "text", "text": prompt },
-                        { "type": "image_url", "image_url": { "url": format!("data:image/jpeg;base64,{b64}") } }
-                    ]
-                }],
-                "response_format": { "type": "json_object" },
-                "temperature": 0.4
-            });
-            let bearer = format!("Bearer {api_key}");
-            let resp = self
-                .post_json_with_retry(&url, ("authorization", &bearer), &body, Some(api_key))
-                .await?;
-            let content = resp["choices"][0]["message"]["content"]
-                .as_str()
-                .map(String::from)
-                .or_else(|| {
-                    resp["choices"][0]["message"]["content"]
-                        .as_array()
-                        .map(|parts| {
-                            parts
-                                .iter()
-                                .filter_map(|p| p["text"].as_str())
-                                .collect::<Vec<_>>()
-                                .join("\n")
-                        })
-                })
-                .ok_or_else(|| {
-                    ApiError(
-                        StatusCode::BAD_GATEWAY,
-                        "OpenAI-compatible vision response missing content".into(),
-                    )
-                })?;
-            return parse_vision_json(&content);
+        let tmpl = find_provider(&cfg.vision_provider).ok_or_else(|| {
+            ApiError::bad(format!("unknown vision provider '{}'", cfg.vision_provider))
+        })?;
+        let cred = cfg
+            .provider_cred(&cfg.vision_provider)
+            .ok_or_else(|| ApiError::bad("vision provider credentials are not configured"))?;
+        let model = cfg.active_vision_model();
+        if model.is_empty() || cred.base_url.is_empty() {
+            return Err(ApiError::bad(
+                "vision provider base_url and model must be configured",
+            ));
+        }
+        if tmpl.requires_api_key && cred.api_key.is_none() {
+            return Err(ApiError::bad(format!(
+                "{} API key is not configured",
+                tmpl.display_name
+            )));
         }
 
-        // Default: Google Gemini API
-        let api_key = cfg
-            .gemini_api_key
-            .as_deref()
-            .ok_or_else(|| ApiError::bad("Gemini API key is not configured"))?;
-        let url = format!(
-            "{}/v1beta/models/{}:generateContent",
-            cfg.gemini_base_url, cfg.vision_model
-        );
-        let body = json!({
-            "contents": [{
-                "parts": [
-                    { "text": prompt },
-                    { "inline_data": { "mime_type": "image/jpeg", "data": b64 } }
-                ]
-            }],
-            "generationConfig": {
-                "responseMimeType": "application/json",
-                "temperature": 0.4
+        match tmpl.protocol {
+            ProviderProtocol::Gemini => {
+                let api_key = cred.api_key.as_deref().unwrap_or("");
+                let url = format!("{}/v1beta/models/{}:generateContent", cred.base_url, model);
+                let body = json!({
+                    "contents": [{
+                        "parts": [
+                            { "text": prompt },
+                            { "inline_data": { "mime_type": "image/jpeg", "data": b64 } }
+                        ]
+                    }],
+                    "generationConfig": {
+                        "responseMimeType": "application/json",
+                        "temperature": 0.4
+                    }
+                });
+                let resp = self
+                    .post_json_with_retry(
+                        &url,
+                        &[("x-goog-api-key", api_key)],
+                        &body,
+                        Some(api_key),
+                    )
+                    .await?;
+                let usage = parse_gemini_usage(&resp);
+                let parts = resp["candidates"][0]["content"]["parts"]
+                    .as_array()
+                    .ok_or_else(|| {
+                        ApiError(
+                            StatusCode::BAD_GATEWAY,
+                            "Gemini vision response missing candidates content parts".into(),
+                        )
+                    })?;
+                let text = parts
+                    .iter()
+                    .filter(|p| p["thought"].as_bool() != Some(true))
+                    .filter_map(|p| p["text"].as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                Ok((parse_vision_json(&text)?, usage))
             }
-        });
-        let resp = self
-            .post_json_with_retry(&url, ("x-goog-api-key", api_key), &body, Some(api_key))
-            .await?;
-
-        let parts = resp["candidates"][0]["content"]["parts"]
-            .as_array()
-            .ok_or_else(|| {
-                ApiError(
-                    StatusCode::BAD_GATEWAY,
-                    "Gemini vision response missing candidates content parts".into(),
-                )
-            })?;
-        let text = parts
-            .iter()
-            .filter(|p| p["thought"].as_bool() != Some(true))
-            .filter_map(|p| p["text"].as_str())
-            .collect::<Vec<_>>()
-            .join("\n");
-        parse_vision_json(&text)
+            ProviderProtocol::Anthropic => {
+                let api_key = cred.api_key.as_deref().unwrap_or("");
+                let url = if cred.base_url.ends_with("/v1") {
+                    format!("{}/messages", cred.base_url)
+                } else {
+                    format!("{}/v1/messages", cred.base_url)
+                };
+                let body = json!({
+                    "model": model,
+                    "max_tokens": 1024,
+                    "messages": [{
+                        "role": "user",
+                        "content": [
+                            {
+                                "type": "image",
+                                "source": {
+                                    "type": "base64",
+                                    "media_type": "image/jpeg",
+                                    "data": b64
+                                }
+                            },
+                            { "type": "text", "text": prompt }
+                        ]
+                    }]
+                });
+                let resp = self
+                    .post_json_with_retry(
+                        &url,
+                        &[("x-api-key", api_key), ("anthropic-version", "2023-06-01")],
+                        &body,
+                        Some(api_key),
+                    )
+                    .await?;
+                let usage = parse_anthropic_usage(&resp);
+                let text = resp["content"]
+                    .as_array()
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|p| p["text"].as_str())
+                            .collect::<Vec<_>>()
+                            .join("\n")
+                    })
+                    .unwrap_or_default();
+                if text.trim().is_empty() {
+                    return Err(ApiError(
+                        StatusCode::BAD_GATEWAY,
+                        "Anthropic vision response missing text content".into(),
+                    ));
+                }
+                Ok((parse_vision_json(&text)?, usage))
+            }
+            ProviderProtocol::OpenAiCompatible | ProviderProtocol::Ollama => {
+                let url = normalize_openai_v1_url(&cred.base_url, "chat/completions");
+                let mut body = json!({
+                    "model": model,
+                    "messages": [{
+                        "role": "user",
+                        "content": [
+                            { "type": "text", "text": prompt },
+                            { "type": "image_url", "image_url": { "url": format!("data:image/jpeg;base64,{b64}") } }
+                        ]
+                    }],
+                    "temperature": 0.4
+                });
+                if tmpl.protocol == ProviderProtocol::OpenAiCompatible {
+                    body["response_format"] = json!({ "type": "json_object" });
+                }
+                let bearer = cred.api_key.as_deref().map(|k| format!("Bearer {k}"));
+                let hdrs: Vec<(&str, &str)> = bearer
+                    .as_deref()
+                    .map(|b| vec![("authorization", b)])
+                    .unwrap_or_default();
+                let resp = self
+                    .post_json_with_retry(&url, &hdrs, &body, cred.api_key.as_deref())
+                    .await?;
+                let usage = if tmpl.protocol == ProviderProtocol::Ollama {
+                    parse_ollama_usage(&resp)
+                } else {
+                    parse_openai_usage(&resp)
+                };
+                let content = resp["choices"][0]["message"]["content"]
+                    .as_str()
+                    .map(String::from)
+                    .or_else(|| {
+                        resp["choices"][0]["message"]["content"]
+                            .as_array()
+                            .map(|parts| {
+                                parts
+                                    .iter()
+                                    .filter_map(|p| p["text"].as_str())
+                                    .collect::<Vec<_>>()
+                                    .join("\n")
+                            })
+                    })
+                    .ok_or_else(|| {
+                        ApiError(
+                            StatusCode::BAD_GATEWAY,
+                            "OpenAI-compatible vision response missing content".into(),
+                        )
+                    })?;
+                Ok((parse_vision_json(&content)?, usage))
+            }
+        }
     }
 
-    fn extract_embedding_vec(resp: &Value) -> ApiResult<Vec<f32>> {
+    /// Generates caption, enforces budget, and records usage/cost/error to `ai_usage_logs`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn caption_photo_logged(
+        &self,
+        db: &SqlitePool,
+        cfg: &ResolvedAiConfig,
+        jpeg_bytes: &[u8],
+        style_override: Option<&str>,
+        gallery_id: Option<i64>,
+        photo_rel: Option<&str>,
+        task_type: &str,
+        enforce_budget: bool,
+    ) -> ApiResult<VisionCaptionResult> {
+        let provider = cfg.vision_provider.as_str();
+        let model = cfg.active_vision_model();
+        if enforce_budget {
+            if let Some(reason) = check_budget_block_reason(db, &cfg.budget).await? {
+                let _ = record_usage_log(
+                    db,
+                    NewUsageLog {
+                        provider,
+                        model,
+                        task_type,
+                        gallery_id,
+                        photo_rel,
+                        usage: TokenUsage::default(),
+                        image_count: 1,
+                        latency_ms: 0,
+                        estimated_cost_usd: 0.0,
+                        status: "budget_blocked",
+                        error_msg: Some(&reason),
+                    },
+                )
+                .await;
+                return Err(ApiError(StatusCode::PAYMENT_REQUIRED, reason));
+            }
+        }
+
+        let t0 = Instant::now();
+        match self
+            .generate_caption_with_usage(cfg, jpeg_bytes, style_override)
+            .await
+        {
+            Ok((cap, usage)) => {
+                let latency_ms = t0.elapsed().as_millis() as u64;
+                let cost = estimate_cost_usd(
+                    provider,
+                    model,
+                    usage.input_tokens,
+                    usage.output_tokens,
+                    &cfg.price_overrides,
+                );
+                let _ = record_usage_log(
+                    db,
+                    NewUsageLog {
+                        provider,
+                        model,
+                        task_type,
+                        gallery_id,
+                        photo_rel,
+                        usage,
+                        image_count: 1,
+                        latency_ms,
+                        estimated_cost_usd: cost,
+                        status: "ok",
+                        error_msg: None,
+                    },
+                )
+                .await;
+                Ok(cap)
+            }
+            Err(e) => {
+                let latency_ms = t0.elapsed().as_millis() as u64;
+                let secret = cfg
+                    .provider_cred(provider)
+                    .and_then(|c| c.api_key.as_deref());
+                let clean_err = sanitize_err_snippet(&e.1, secret);
+                let _ = record_usage_log(
+                    db,
+                    NewUsageLog {
+                        provider,
+                        model,
+                        task_type,
+                        gallery_id,
+                        photo_rel,
+                        usage: TokenUsage::default(),
+                        image_count: 1,
+                        latency_ms,
+                        estimated_cost_usd: 0.0,
+                        status: "error",
+                        error_msg: Some(&clean_err),
+                    },
+                )
+                .await;
+                Err(ApiError(e.0, clean_err))
+            }
+        }
+    }
+
+    fn extract_gemini_embedding_vec(resp: &Value) -> ApiResult<Vec<f32>> {
         let vals = resp["embedding"]["values"].as_array().ok_or_else(|| {
             ApiError(
                 StatusCode::BAD_GATEWAY,
                 "Gemini embedContent response missing embedding.values".into(),
             )
         })?;
+        Self::parse_f32_array(vals, "Gemini embedContent")
+    }
+
+    fn extract_openai_embedding_vec(resp: &Value) -> ApiResult<Vec<f32>> {
+        let vals = resp["data"][0]["embedding"].as_array().ok_or_else(|| {
+            ApiError(
+                StatusCode::BAD_GATEWAY,
+                "OpenAI-compatible embeddings response missing data[0].embedding".into(),
+            )
+        })?;
+        Self::parse_f32_array(vals, "OpenAI-compatible embeddings")
+    }
+
+    fn extract_ollama_embedding_vec(resp: &Value) -> ApiResult<Vec<f32>> {
+        let vals = resp["embeddings"][0]
+            .as_array()
+            .or_else(|| resp["embedding"].as_array())
+            .ok_or_else(|| {
+                ApiError(
+                    StatusCode::BAD_GATEWAY,
+                    "Ollama embed response missing embeddings[0]".into(),
+                )
+            })?;
+        Self::parse_f32_array(vals, "Ollama embed")
+    }
+
+    fn parse_f32_array(vals: &[Value], source: &str) -> ApiResult<Vec<f32>> {
         let mut raw = Vec::with_capacity(vals.len());
         for v in vals {
             let f = v.as_f64().ok_or_else(|| {
                 ApiError(
                     StatusCode::BAD_GATEWAY,
-                    "Gemini embedContent returned non-numeric value".into(),
+                    format!("{source} returned non-numeric value"),
                 )
             })?;
             raw.push(f as f32);
@@ -1238,46 +1906,299 @@ impl AiEngine {
         l2_normalize(&raw)
     }
 
-    /// Computes an L2-normalized multimodal image embedding via `gemini-embedding-2`.
-    pub async fn embed_image(
+    async fn embed_text_uncached_with_usage(
+        &self,
+        cfg: &ResolvedAiConfig,
+        text: &str,
+    ) -> ApiResult<(Vec<f32>, TokenUsage)> {
+        let tmpl = find_provider(&cfg.embed_provider).ok_or_else(|| {
+            ApiError::bad(format!(
+                "unknown embedding provider '{}'",
+                cfg.embed_provider
+            ))
+        })?;
+        if !tmpl.supports_embedding {
+            return Err(ApiError::bad(format!(
+                "{} does not support embeddings",
+                tmpl.display_name
+            )));
+        }
+        let cred = cfg
+            .provider_cred(&cfg.embed_provider)
+            .ok_or_else(|| ApiError::bad("embedding provider credentials are not configured"))?;
+        if cfg.embed_model.is_empty() || cred.base_url.is_empty() {
+            return Err(ApiError::bad(
+                "embedding provider base_url and model must be configured",
+            ));
+        }
+        if tmpl.requires_api_key && cred.api_key.is_none() {
+            return Err(ApiError::bad(format!(
+                "{} API key is not configured",
+                tmpl.display_name
+            )));
+        }
+
+        match tmpl.protocol {
+            ProviderProtocol::Gemini => {
+                let api_key = cred.api_key.as_deref().unwrap_or("");
+                let url = format!(
+                    "{}/v1beta/models/{}:embedContent",
+                    cred.base_url, cfg.embed_model
+                );
+                let body = json!({
+                    "content": {
+                        "parts": [{ "text": text }]
+                    },
+                    "outputDimensionality": cfg.embed_dim
+                });
+                let resp = self
+                    .post_json_with_retry(
+                        &url,
+                        &[("x-goog-api-key", api_key)],
+                        &body,
+                        Some(api_key),
+                    )
+                    .await?;
+                let vec = Self::extract_gemini_embedding_vec(&resp)?;
+                let mut usage = parse_gemini_usage(&resp);
+                if usage.total_tokens == 0 {
+                    // Gemini embedContent sometimes omits usageMetadata; estimate conservatively.
+                    let est = (text.chars().count() as u64 / 3).max(1);
+                    usage = TokenUsage::from_counts(est, 0, Some(est));
+                }
+                Ok((vec, usage))
+            }
+            ProviderProtocol::OpenAiCompatible => {
+                let url = normalize_openai_v1_url(&cred.base_url, "embeddings");
+                let bearer = cred.api_key.as_deref().map(|k| format!("Bearer {k}"));
+                let hdrs: Vec<(&str, &str)> = bearer
+                    .as_deref()
+                    .map(|b| vec![("authorization", b)])
+                    .unwrap_or_default();
+                let body_with_dim = json!({
+                    "model": cfg.embed_model,
+                    "input": text,
+                    "dimensions": cfg.embed_dim
+                });
+                let resp = match self
+                    .post_json_with_retry(&url, &hdrs, &body_with_dim, cred.api_key.as_deref())
+                    .await
+                {
+                    Ok(r) => r,
+                    Err(e)
+                        if e.1.contains("HTTP 400") && e.1.to_lowercase().contains("dimension") =>
+                    {
+                        let fallback_body = json!({
+                            "model": cfg.embed_model,
+                            "input": text
+                        });
+                        self.post_json_with_retry(
+                            &url,
+                            &hdrs,
+                            &fallback_body,
+                            cred.api_key.as_deref(),
+                        )
+                        .await?
+                    }
+                    Err(e) => return Err(e),
+                };
+                let vec = Self::extract_openai_embedding_vec(&resp)?;
+                let usage = parse_openai_usage(&resp);
+                Ok((vec, usage))
+            }
+            ProviderProtocol::Ollama => {
+                let url = format!("{}/api/embed", cred.base_url.trim_end_matches('/'));
+                let bearer = cred.api_key.as_deref().map(|k| format!("Bearer {k}"));
+                let hdrs: Vec<(&str, &str)> = bearer
+                    .as_deref()
+                    .map(|b| vec![("authorization", b)])
+                    .unwrap_or_default();
+                let body = json!({
+                    "model": cfg.embed_model,
+                    "input": text,
+                    "dimensions": cfg.embed_dim
+                });
+                let resp = self
+                    .post_json_with_retry(&url, &hdrs, &body, cred.api_key.as_deref())
+                    .await?;
+                let vec = Self::extract_ollama_embedding_vec(&resp)?;
+                let usage = parse_ollama_usage(&resp);
+                Ok((vec, usage))
+            }
+            ProviderProtocol::Anthropic => Err(ApiError::bad(
+                "Anthropic does not provide an embeddings endpoint",
+            )),
+        }
+    }
+
+    /// Computes an L2-normalized image embedding:
+    /// - Gemini: native multimodal JPEG bytes (`inline_data`)
+    /// - OpenAI-compatible / Ollama: rich text metadata fallback (`fallback_text`)
+    pub async fn embed_image_with_usage(
         &self,
         cfg: &ResolvedAiConfig,
         jpeg_bytes: &[u8],
-    ) -> ApiResult<Vec<f32>> {
-        let api_key = cfg
-            .gemini_api_key
-            .as_deref()
-            .ok_or_else(|| ApiError::bad("Gemini API key is not configured"))?;
-        let b64 = base64::engine::general_purpose::STANDARD.encode(jpeg_bytes);
-        let url = format!(
-            "{}/v1beta/models/{}:embedContent",
-            cfg.gemini_base_url, cfg.embed_model
-        );
-        let body = json!({
-            "content": {
-                "parts": [{
-                    "inline_data": {
-                        "mime_type": "image/jpeg",
-                        "data": b64
-                    }
-                }]
-            },
-            "outputDimensionality": cfg.embed_dim
-        });
-        let resp = self
-            .post_json_with_retry(&url, ("x-goog-api-key", api_key), &body, Some(api_key))
-            .await?;
-        Self::extract_embedding_vec(&resp)
+        fallback_text: &str,
+    ) -> ApiResult<(Vec<f32>, TokenUsage)> {
+        let tmpl = find_provider(&cfg.embed_provider).ok_or_else(|| {
+            ApiError::bad(format!(
+                "unknown embedding provider '{}'",
+                cfg.embed_provider
+            ))
+        })?;
+        if tmpl.protocol == ProviderProtocol::Gemini {
+            let cred = cfg
+                .provider_cred("gemini")
+                .ok_or_else(|| ApiError::bad("Gemini API key is not configured"))?;
+            let api_key = cred
+                .api_key
+                .as_deref()
+                .ok_or_else(|| ApiError::bad("Gemini API key is not configured"))?;
+            let b64 = base64::engine::general_purpose::STANDARD.encode(jpeg_bytes);
+            let url = format!(
+                "{}/v1beta/models/{}:embedContent",
+                cred.base_url, cfg.embed_model
+            );
+            let body = json!({
+                "content": {
+                    "parts": [{
+                        "inline_data": {
+                            "mime_type": "image/jpeg",
+                            "data": b64
+                        }
+                    }]
+                },
+                "outputDimensionality": cfg.embed_dim
+            });
+            let resp = self
+                .post_json_with_retry(&url, &[("x-goog-api-key", api_key)], &body, Some(api_key))
+                .await?;
+            let vec = Self::extract_gemini_embedding_vec(&resp)?;
+            let mut usage = parse_gemini_usage(&resp);
+            if usage.total_tokens == 0 {
+                usage = TokenUsage::from_counts(258, 0, Some(258));
+            }
+            return Ok((vec, usage));
+        }
+
+        self.embed_text_uncached_with_usage(cfg, fallback_text)
+            .await
     }
 
-    /// Computes an L2-normalized text query embedding with an in-memory TTL cache (128 items / 10m).
+    /// Embeds a gallery photo, enforces budget, and logs to `ai_usage_logs`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn embed_photo_logged(
+        &self,
+        db: &SqlitePool,
+        cfg: &ResolvedAiConfig,
+        jpeg_bytes: &[u8],
+        fallback_text: &str,
+        gallery_id: Option<i64>,
+        photo_rel: Option<&str>,
+        enforce_budget: bool,
+    ) -> ApiResult<Vec<f32>> {
+        let provider = cfg.embed_provider.as_str();
+        let model = cfg.embed_model.as_str();
+        if enforce_budget {
+            if let Some(reason) = check_budget_block_reason(db, &cfg.budget).await? {
+                let _ = record_usage_log(
+                    db,
+                    NewUsageLog {
+                        provider,
+                        model,
+                        task_type: "embed_image",
+                        gallery_id,
+                        photo_rel,
+                        usage: TokenUsage::default(),
+                        image_count: 1,
+                        latency_ms: 0,
+                        estimated_cost_usd: 0.0,
+                        status: "budget_blocked",
+                        error_msg: Some(&reason),
+                    },
+                )
+                .await;
+                return Err(ApiError(StatusCode::PAYMENT_REQUIRED, reason));
+            }
+        }
+
+        let t0 = Instant::now();
+        match self
+            .embed_image_with_usage(cfg, jpeg_bytes, fallback_text)
+            .await
+        {
+            Ok((vec, usage)) => {
+                let latency_ms = t0.elapsed().as_millis() as u64;
+                let cost = estimate_cost_usd(
+                    provider,
+                    model,
+                    usage.input_tokens,
+                    usage.output_tokens,
+                    &cfg.price_overrides,
+                );
+                let _ = record_usage_log(
+                    db,
+                    NewUsageLog {
+                        provider,
+                        model,
+                        task_type: "embed_image",
+                        gallery_id,
+                        photo_rel,
+                        usage,
+                        image_count: 1,
+                        latency_ms,
+                        estimated_cost_usd: cost,
+                        status: "ok",
+                        error_msg: None,
+                    },
+                )
+                .await;
+                Ok(vec)
+            }
+            Err(e) => {
+                let latency_ms = t0.elapsed().as_millis() as u64;
+                let secret = cfg
+                    .provider_cred(provider)
+                    .and_then(|c| c.api_key.as_deref());
+                let clean_err = sanitize_err_snippet(&e.1, secret);
+                let _ = record_usage_log(
+                    db,
+                    NewUsageLog {
+                        provider,
+                        model,
+                        task_type: "embed_image",
+                        gallery_id,
+                        photo_rel,
+                        usage: TokenUsage::default(),
+                        image_count: 1,
+                        latency_ms,
+                        estimated_cost_usd: 0.0,
+                        status: "error",
+                        error_msg: Some(&clean_err),
+                    },
+                )
+                .await;
+                Err(ApiError(e.0, clean_err))
+            }
+        }
+    }
+
+    /// Computes an L2-normalized text query embedding with an in-memory TTL cache (128 items / 10m),
+    /// budget protection, and usage logging.
     pub async fn embed_text_cached(
         &self,
+        db: &SqlitePool,
         cfg: &ResolvedAiConfig,
+        gallery_id: Option<i64>,
         query: &str,
     ) -> ApiResult<Vec<f32>> {
         let norm_q = query.trim().to_lowercase();
-        let cache_key = (cfg.embed_model.clone(), cfg.embed_dim, norm_q.clone());
+        let cache_key = (
+            cfg.embed_provider.clone(),
+            cfg.embed_model.clone(),
+            cfg.embed_dim,
+            norm_q,
+        );
         {
             let mut cache = self.query_cache.lock().unwrap();
             if let Some((ts, vec)) = cache.get(&cache_key) {
@@ -1288,7 +2209,83 @@ impl AiEngine {
             }
         }
 
-        let vec = self.embed_text_uncached(cfg, query.trim()).await?;
+        let provider = cfg.embed_provider.as_str();
+        let model = cfg.embed_model.as_str();
+        if let Some(reason) = check_budget_block_reason(db, &cfg.budget).await? {
+            let _ = record_usage_log(
+                db,
+                NewUsageLog {
+                    provider,
+                    model,
+                    task_type: "embed_text",
+                    gallery_id,
+                    photo_rel: None,
+                    usage: TokenUsage::default(),
+                    image_count: 0,
+                    latency_ms: 0,
+                    estimated_cost_usd: 0.0,
+                    status: "budget_blocked",
+                    error_msg: Some(&reason),
+                },
+            )
+            .await;
+            return Err(ApiError(StatusCode::PAYMENT_REQUIRED, reason));
+        }
+
+        let t0 = Instant::now();
+        let (vec, usage) = match self.embed_text_uncached_with_usage(cfg, query.trim()).await {
+            Ok(v) => v,
+            Err(e) => {
+                let latency_ms = t0.elapsed().as_millis() as u64;
+                let secret = cfg
+                    .provider_cred(provider)
+                    .and_then(|c| c.api_key.as_deref());
+                let clean_err = sanitize_err_snippet(&e.1, secret);
+                let _ = record_usage_log(
+                    db,
+                    NewUsageLog {
+                        provider,
+                        model,
+                        task_type: "embed_text",
+                        gallery_id,
+                        photo_rel: None,
+                        usage: TokenUsage::default(),
+                        image_count: 0,
+                        latency_ms,
+                        estimated_cost_usd: 0.0,
+                        status: "error",
+                        error_msg: Some(&clean_err),
+                    },
+                )
+                .await;
+                return Err(ApiError(e.0, clean_err));
+            }
+        };
+        let latency_ms = t0.elapsed().as_millis() as u64;
+        let cost = estimate_cost_usd(
+            provider,
+            model,
+            usage.input_tokens,
+            usage.output_tokens,
+            &cfg.price_overrides,
+        );
+        let _ = record_usage_log(
+            db,
+            NewUsageLog {
+                provider,
+                model,
+                task_type: "embed_text",
+                gallery_id,
+                photo_rel: None,
+                usage,
+                image_count: 0,
+                latency_ms,
+                estimated_cost_usd: cost,
+                status: "ok",
+                error_msg: None,
+            },
+        )
+        .await;
 
         {
             let mut cache = self.query_cache.lock().unwrap();
@@ -1308,29 +2305,8 @@ impl AiEngine {
         Ok(vec)
     }
 
-    async fn embed_text_uncached(&self, cfg: &ResolvedAiConfig, text: &str) -> ApiResult<Vec<f32>> {
-        let api_key = cfg
-            .gemini_api_key
-            .as_deref()
-            .ok_or_else(|| ApiError::bad("Gemini API key is not configured"))?;
-        let url = format!(
-            "{}/v1beta/models/{}:embedContent",
-            cfg.gemini_base_url, cfg.embed_model
-        );
-        let body = json!({
-            "content": {
-                "parts": [{ "text": text }]
-            },
-            "outputDimensionality": cfg.embed_dim
-        });
-        let resp = self
-            .post_json_with_retry(&url, ("x-goog-api-key", api_key), &body, Some(api_key))
-            .await?;
-        Self::extract_embedding_vec(&resp)
-    }
-
-    /// Probes both Vision and Embedding endpoints concurrently and reports latency & status.
-    pub async fn test_connectivity(&self, cfg: &ResolvedAiConfig) -> AiTestResp {
+    /// Probes both Vision and Embedding endpoints concurrently and records `test` usage logs.
+    pub async fn test_connectivity(&self, db: &SqlitePool, cfg: &ResolvedAiConfig) -> AiTestResp {
         let vision_fut = async {
             let model = cfg.active_vision_model().to_string();
             let provider = cfg.vision_provider.clone();
@@ -1346,7 +2322,16 @@ impl AiEngine {
             let probe_jpg = tiny_probe_jpeg();
             let t0 = Instant::now();
             match self
-                .generate_caption(cfg, &probe_jpg, Some("concise"))
+                .caption_photo_logged(
+                    db,
+                    cfg,
+                    &probe_jpg,
+                    Some("concise"),
+                    None,
+                    None,
+                    "test",
+                    false,
+                )
                 .await
             {
                 Ok(_) => AiVisionTestResult {
@@ -1376,30 +2361,81 @@ impl AiEngine {
                     model,
                     dim: None,
                     latency_ms: 0,
-                    error: Some("Embedding provider or Gemini API key is not configured".into()),
+                    error: Some("Embedding provider or API key is not configured".into()),
                 };
             }
             let t0 = Instant::now();
             match self
-                .embed_text_uncached(cfg, "drivehub connectivity test")
+                .embed_text_uncached_with_usage(cfg, "drivehub connectivity test")
                 .await
             {
-                Ok(v) => AiEmbedTestResult {
-                    ok: true,
-                    provider,
-                    model,
-                    dim: Some(v.len()),
-                    latency_ms: t0.elapsed().as_millis() as u64,
-                    error: None,
-                },
-                Err(e) => AiEmbedTestResult {
-                    ok: false,
-                    provider,
-                    model,
-                    dim: None,
-                    latency_ms: t0.elapsed().as_millis() as u64,
-                    error: Some(e.1),
-                },
+                Ok((v, usage)) => {
+                    let latency_ms = t0.elapsed().as_millis() as u64;
+                    let cost = estimate_cost_usd(
+                        &provider,
+                        &model,
+                        usage.input_tokens,
+                        usage.output_tokens,
+                        &cfg.price_overrides,
+                    );
+                    let _ = record_usage_log(
+                        db,
+                        NewUsageLog {
+                            provider: &provider,
+                            model: &model,
+                            task_type: "test",
+                            gallery_id: None,
+                            photo_rel: None,
+                            usage,
+                            image_count: 0,
+                            latency_ms,
+                            estimated_cost_usd: cost,
+                            status: "ok",
+                            error_msg: None,
+                        },
+                    )
+                    .await;
+                    AiEmbedTestResult {
+                        ok: true,
+                        provider,
+                        model,
+                        dim: Some(v.len()),
+                        latency_ms,
+                        error: None,
+                    }
+                }
+                Err(e) => {
+                    let latency_ms = t0.elapsed().as_millis() as u64;
+                    let secret = cfg
+                        .provider_cred(&provider)
+                        .and_then(|c| c.api_key.as_deref());
+                    let clean_err = sanitize_err_snippet(&e.1, secret);
+                    let _ = record_usage_log(
+                        db,
+                        NewUsageLog {
+                            provider: &provider,
+                            model: &model,
+                            task_type: "test",
+                            gallery_id: None,
+                            photo_rel: None,
+                            usage: TokenUsage::default(),
+                            image_count: 0,
+                            latency_ms,
+                            estimated_cost_usd: 0.0,
+                            status: "error",
+                            error_msg: Some(&clean_err),
+                        },
+                    )
+                    .await;
+                    AiEmbedTestResult {
+                        ok: false,
+                        provider,
+                        model,
+                        dim: None,
+                        latency_ms,
+                        error: Some(clean_err),
+                    }
+                }
             }
         };
 
@@ -1408,7 +2444,7 @@ impl AiEngine {
     }
 
     /// Starts (or returns status of an already-running) background batch AI caption job.
-    /// Concurrency limit: 2. Default skips photos with existing `ai_caption`.
+    /// Enforces daily/monthly budget circuit breaker and records every call to `ai_usage_logs`.
     pub fn start_caption_batch(
         &self,
         st: AppState,
@@ -1498,6 +2534,10 @@ impl AiEngine {
                 return;
             };
 
+            let strict_budget = cfg.budget.hard_stop
+                && (cfg.budget.daily_limit_usd.is_some() || cfg.budget.monthly_limit_usd.is_some());
+            let concurrency = if strict_budget { 1 } else { 2 };
+            let budget_tripped = Arc::new(AtomicBool::new(false));
             let model_name = cfg.active_vision_model().to_string();
             let cfg = Arc::new(cfg);
             let jobs_c = jobs.clone();
@@ -1514,13 +2554,22 @@ impl AiEngine {
                     let style = style_c.clone();
                     let model_name = model_name.clone();
                     let meta_map = meta_map.clone();
+                    let budget_tripped = budget_tripped.clone();
                     let real_path = format!("{root_trim}/{rel}");
+                    let photo_rel = rel.clone();
                     let driver_rel = if base_rel.is_empty() {
                         rel
                     } else {
                         format!("{base_rel}/{rel}")
                     };
                     async move {
+                        if budget_tripped.load(Ordering::SeqCst) {
+                            let mut m = jobs.lock().unwrap();
+                            if let Some(s) = m.get_mut(&gid) {
+                                s.skipped += 1;
+                            }
+                            return;
+                        }
                         if !overwrite_existing
                             && meta_map
                                 .get(&real_path)
@@ -1546,7 +2595,16 @@ impl AiEngine {
                             let cap = st
                                 .gallery
                                 .ai
-                                .generate_caption(&cfg, &jpeg, style.as_deref())
+                                .caption_photo_logged(
+                                    &st.db,
+                                    &cfg,
+                                    &jpeg,
+                                    style.as_deref(),
+                                    Some(gid),
+                                    Some(&photo_rel),
+                                    "caption",
+                                    true,
+                                )
                                 .await?;
                             upsert_ai_caption(&st.db, &real_path, &entry, &model_name, &cap)
                                 .await
@@ -1559,6 +2617,9 @@ impl AiEngine {
                             match res {
                                 Ok(()) => s.done += 1,
                                 Err(e) => {
+                                    if e.0 == StatusCode::PAYMENT_REQUIRED {
+                                        budget_tripped.store(true, Ordering::SeqCst);
+                                    }
                                     s.failed += 1;
                                     s.last_error = Some(e.1);
                                 }
@@ -1566,7 +2627,7 @@ impl AiEngine {
                         }
                     }
                 })
-                .buffer_unordered(2)
+                .buffer_unordered(concurrency)
                 .collect::<Vec<()>>()
                 .await;
 
@@ -1579,8 +2640,8 @@ impl AiEngine {
         self.caption_job_status(gid)
     }
 
-    /// Starts (or returns status of an already-running) background batch multimodal embedding job.
-    /// Concurrency limit: 3. Default skips photos with matching `(model, dim, source_sig)`.
+    /// Starts (or returns status of an already-running) background batch embedding job.
+    /// Supports Gemini native image embedding plus OpenAI-compatible & Ollama text-metadata embeddings.
     pub fn start_embed_batch(
         &self,
         st: AppState,
@@ -1626,20 +2687,22 @@ impl AiEngine {
             let root_trim = g.root_path.trim_end_matches('/').to_string();
             let prefix = format!("{root_trim}/");
             let n = prefix.chars().count() as i64;
-            let hidden_paths: HashSet<String> = sqlx::query_scalar(
-                "SELECT path FROM photo_meta WHERE hidden != 0 AND substr(path, 1, ?) = ?",
-            )
-            .bind(n)
-            .bind(&prefix)
-            .fetch_all(&st.db)
-            .await
-            .unwrap_or_default()
-            .into_iter()
-            .collect();
+            let meta_rows: Vec<PhotoMetaRow> =
+                sqlx::query_as("SELECT * FROM photo_meta WHERE substr(path, 1, ?) = ?")
+                    .bind(n)
+                    .bind(&prefix)
+                    .fetch_all(&st.db)
+                    .await
+                    .unwrap_or_default();
+            let meta_map: Arc<HashMap<String, PhotoMetaRow>> =
+                Arc::new(meta_rows.into_iter().map(|r| (r.path.clone(), r)).collect());
 
             let visible_entries: Vec<(String, Entry)> = entries
                 .iter()
-                .filter(|(rel, _)| !hidden_paths.contains(&format!("{root_trim}/{rel}")))
+                .filter(|(rel, _)| {
+                    let real = format!("{root_trim}/{rel}");
+                    meta_map.get(&real).is_none_or(|m| m.hidden == 0)
+                })
                 .cloned()
                 .collect();
             let total = visible_entries.len();
@@ -1667,6 +2730,11 @@ impl AiEngine {
                 return;
             };
 
+            let strict_budget = cfg.budget.hard_stop
+                && (cfg.budget.daily_limit_usd.is_some() || cfg.budget.monthly_limit_usd.is_some());
+            let concurrency = if strict_budget { 1 } else { 3 };
+            let budget_tripped = Arc::new(AtomicBool::new(false));
+            let needs_jpeg = cfg.embed_provider == "gemini";
             let cfg = Arc::new(cfg);
             let jobs_c = jobs.clone();
             let st_c = st.clone();
@@ -1678,13 +2746,23 @@ impl AiEngine {
                     let cfg = cfg.clone();
                     let jobs = jobs_c.clone();
                     let existing_sigs = existing_sigs.clone();
+                    let meta_map = meta_map.clone();
+                    let budget_tripped = budget_tripped.clone();
                     let real_path = format!("{root_trim}/{rel}");
+                    let photo_rel = rel.clone();
                     let driver_rel = if base_rel.is_empty() {
                         rel
                     } else {
                         format!("{base_rel}/{rel}")
                     };
                     async move {
+                        if budget_tripped.load(Ordering::SeqCst) {
+                            let mut m = jobs.lock().unwrap();
+                            if let Some(s) = m.get_mut(&gid) {
+                                s.skipped += 1;
+                            }
+                            return;
+                        }
                         let sig = source_sig(&entry);
                         if !force
                             && existing_sigs
@@ -1698,17 +2776,37 @@ impl AiEngine {
                             return;
                         }
                         let res = async {
-                            let jpeg = st
+                            let jpeg = if needs_jpeg {
+                                st.gallery
+                                    .get_or_create_thumb_jpeg(
+                                        &st,
+                                        &real_path,
+                                        &mount,
+                                        &driver_rel,
+                                        &entry,
+                                    )
+                                    .await?
+                            } else {
+                                Vec::new()
+                            };
+                            let fallback_text = build_photo_embed_text(
+                                &photo_rel,
+                                &entry.name,
+                                meta_map.get(&real_path),
+                            );
+                            let vec = st
                                 .gallery
-                                .get_or_create_thumb_jpeg(
-                                    &st,
-                                    &real_path,
-                                    &mount,
-                                    &driver_rel,
-                                    &entry,
+                                .ai
+                                .embed_photo_logged(
+                                    &st.db,
+                                    &cfg,
+                                    &jpeg,
+                                    &fallback_text,
+                                    Some(gid),
+                                    Some(&photo_rel),
+                                    true,
                                 )
                                 .await?;
-                            let vec = st.gallery.ai.embed_image(&cfg, &jpeg).await?;
                             upsert_embedding(
                                 &st.db,
                                 &real_path,
@@ -1727,6 +2825,9 @@ impl AiEngine {
                             match res {
                                 Ok(()) => s.done += 1,
                                 Err(e) => {
+                                    if e.0 == StatusCode::PAYMENT_REQUIRED {
+                                        budget_tripped.store(true, Ordering::SeqCst);
+                                    }
                                     s.failed += 1;
                                     s.last_error = Some(e.1);
                                 }
@@ -1734,7 +2835,7 @@ impl AiEngine {
                         }
                     }
                 })
-                .buffer_unordered(3)
+                .buffer_unordered(concurrency)
                 .collect::<Vec<()>>()
                 .await;
 

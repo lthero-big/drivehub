@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
+  AlertTriangle,
   Copy,
   DatabaseZap,
   ExternalLink,
@@ -16,6 +17,7 @@ import {
   Sparkles,
   Trash2,
 } from "lucide-react";
+import { AiProviderIcon } from "../components/AiProviderIcon";
 import {
   galleryAdmin,
   galleryPublicUrl,
@@ -23,6 +25,7 @@ import {
   VISIBILITY_LABELS,
   withGalleryImgAuth,
   type AdminGallery,
+  type AiEstimateResp,
   type AiJobStatus,
   type GalleryAiJobsResp,
   type GalleryViewMode,
@@ -33,7 +36,8 @@ import { copy } from "../lib/shares";
 import { errMsg, fmtTime } from "../lib/util";
 import { GalleryFormModal } from "../components/GalleryFormModal";
 import { SkTable } from "../ui/r6";
-import { Badge, Button, confirmDlg, Empty, IconButton, PageHeader, Switch, toast } from "../ui/ui";
+import { InlineNote } from "../ui/settings-ui";
+import { Badge, Button, Checkbox, confirmDlg, Empty, IconButton, Modal, PageHeader, Switch, toast } from "../ui/ui";
 
 function visTone(v: string): "ok" | "warn" | "neutral" {
   return v === "public" ? "ok" : v === "password" ? "warn" : "neutral";
@@ -47,6 +51,15 @@ export function GalleriesPage() {
   const [warmups, setWarmups] = useState<Record<number, WarmupStatus>>({});
   const [aiJobs, setAiJobs] = useState<Record<number, GalleryAiJobsResp>>({});
   const [aiSetupPromptSlug, setAiSetupPromptSlug] = useState<string | null>(null);
+  const [estimateDlg, setEstimateDlg] = useState<{
+    gallery: AdminGallery;
+    task: "caption" | "embed";
+    overwriteOrForce: boolean;
+    loading: boolean;
+    starting: boolean;
+    estimate: AiEstimateResp | null;
+    error: string | null;
+  } | null>(null);
   const pollTimers = useRef<Record<number, number>>({});
   const aiPollTimers = useRef<Record<number, number>>({});
   const aiRunningRef = useRef<Record<number, { caption: boolean; embed: boolean }>>({});
@@ -171,15 +184,77 @@ export function GalleriesPage() {
     void load();
   }, [load]);
 
-  const startAiCaptionBatch = async (g: AdminGallery) => {
+  const openAiEstimateModal = async (
+    g: AdminGallery,
+    task: "caption" | "embed",
+    overwriteOrForce = false,
+  ) => {
+    const st = aiJobs[g.id];
+    if (task === "caption" && st && !st.ai_configured.vision) {
+      setAiSetupPromptSlug(g.slug);
+      toast.info("尚未配置 AI 视觉模型，请前往「AI 中心 → 模型与通道」配置");
+      return;
+    }
+    if (task === "embed" && st && !st.ai_configured.embedding) {
+      setAiSetupPromptSlug(g.slug);
+      toast.info("尚未配置向量模型，请前往「AI 中心 → 模型与通道」配置");
+      return;
+    }
+
+    setEstimateDlg({
+      gallery: g,
+      task,
+      overwriteOrForce,
+      loading: true,
+      starting: false,
+      estimate: null,
+      error: null,
+    });
+    try {
+      const est = await galleryAdmin.aiEstimate(g.id, {
+        task,
+        overwrite: task === "caption" ? overwriteOrForce : undefined,
+        force: task === "embed" ? overwriteOrForce : undefined,
+      });
+      setEstimateDlg((prev) =>
+        prev && prev.gallery.id === g.id && prev.task === task
+          ? { ...prev, loading: false, estimate: est }
+          : prev,
+      );
+    } catch (e) {
+      setEstimateDlg((prev) =>
+        prev && prev.gallery.id === g.id && prev.task === task
+          ? { ...prev, loading: false, error: errMsg(e) }
+          : prev,
+      );
+    }
+  };
+
+  const confirmStartAiBatch = async () => {
+    if (!estimateDlg || estimateDlg.starting) return;
+    const { gallery: g, task, overwriteOrForce } = estimateDlg;
+    setEstimateDlg((prev) => (prev ? { ...prev, starting: true } : prev));
+    try {
+      if (task === "caption") {
+        await startAiCaptionBatch(g, overwriteOrForce);
+      } else {
+        await startAiEmbedBatch(g, overwriteOrForce);
+      }
+      setEstimateDlg(null);
+    } finally {
+      setEstimateDlg((prev) => (prev ? { ...prev, starting: false } : prev));
+    }
+  };
+
+  const startAiCaptionBatch = async (g: AdminGallery, overwriteExisting = false) => {
     const st = aiJobs[g.id];
     if (st && !st.ai_configured.vision) {
       setAiSetupPromptSlug(g.slug);
-      toast.info("尚未配置 AI 视觉模型，请前往「后台设置 → AI 模型」配置");
+      toast.info("尚未配置 AI 视觉模型，请前往「AI 中心 → 模型与通道」配置");
       return;
     }
     try {
-      const job = await galleryAdmin.aiCaptionBatch(g.id, {});
+      const job = await galleryAdmin.aiCaptionBatch(g.id, { overwrite_existing: overwriteExisting });
       setAiJobs((prev) => {
         const cur = prev[g.id];
         return cur
@@ -203,22 +278,22 @@ export function GalleriesPage() {
       const msg = errMsg(e);
       if (/not configured/i.test(msg)) {
         setAiSetupPromptSlug(g.slug);
-        toast.err("尚未配置 AI 视觉模型，请先前往 AI 模型设置");
+        toast.err("尚未配置 AI 视觉模型，请先前往 AI 中心配置");
       } else {
         toast.err(msg);
       }
     }
   };
 
-  const startAiEmbedBatch = async (g: AdminGallery) => {
+  const startAiEmbedBatch = async (g: AdminGallery, force = false) => {
     const st = aiJobs[g.id];
     if (st && !st.ai_configured.embedding) {
       setAiSetupPromptSlug(g.slug);
-      toast.info("尚未配置多模态向量模型，请前往「后台设置 → AI 模型」配置");
+      toast.info("尚未配置向量模型，请前往「AI 中心 → 模型与通道」配置");
       return;
     }
     try {
-      const job = await galleryAdmin.aiEmbedBatch(g.id, {});
+      const job = await galleryAdmin.aiEmbedBatch(g.id, { force });
       setAiJobs((prev) => {
         const cur = prev[g.id];
         return cur
@@ -242,7 +317,7 @@ export function GalleriesPage() {
       const msg = errMsg(e);
       if (/not configured/i.test(msg)) {
         setAiSetupPromptSlug(g.slug);
-        toast.err("尚未配置多模态向量模型，请先前往 AI 模型设置");
+        toast.err("尚未配置向量模型，请先前往 AI 中心配置");
       } else {
         toast.err(msg);
       }
@@ -450,6 +525,14 @@ export function GalleriesPage() {
                             向量索引 {ai.embedded_count}/{ai.total_photos}
                           </span>
                         </Badge>
+                        {ai.stale_embedding_count > 0 && (
+                          <Badge tone="warn">
+                            <span className="inline-flex items-center gap-1 tabular-nums">
+                              <AlertTriangle className="size-3" />
+                              需重建 {ai.stale_embedding_count}
+                            </span>
+                          </Badge>
+                        )}
                       </div>
                     )}
                   </div>
@@ -461,15 +544,15 @@ export function GalleriesPage() {
                     data-ai-setup-banner={g.slug}
                     className="flex flex-wrap items-center justify-between gap-2 border-t border-line bg-warn/10 px-4 py-2 text-xs text-fg-2"
                   >
-                    <span>尚未配置 Gemini / 视觉 AI 模型，配置后即可批量解读与建立文搜图索引。</span>
+                    <span>尚未配置 AI 视觉或向量模型，配置后即可批量解读与建立文搜图索引。</span>
                     <button
                       type="button"
                       data-ai-setup-link
-                      onClick={() => go("#/admin/settings/ai")}
+                      onClick={() => go("#/admin/ai/models")}
                       className="inline-flex items-center gap-1 font-medium text-accent underline underline-offset-2"
                     >
                       <Settings2 className="size-3.5" />
-                      前往 AI 模型设置
+                      前往 AI 中心设置
                     </button>
                   </div>
                 )}
@@ -537,7 +620,7 @@ export function GalleriesPage() {
                     size="sm"
                     variant="ghost"
                     disabled={Boolean(ai?.caption_job.running)}
-                    onClick={() => void startAiCaptionBatch(g)}
+                    onClick={() => void openAiEstimateModal(g, "caption", false)}
                     data-ai-caption-batch={g.slug}
                   >
                     {ai?.caption_job.running ? (
@@ -551,7 +634,7 @@ export function GalleriesPage() {
                     size="sm"
                     variant="ghost"
                     disabled={Boolean(ai?.embed_job.running)}
-                    onClick={() => void startAiEmbedBatch(g)}
+                    onClick={() => void openAiEstimateModal(g, "embed", false)}
                     data-ai-embed-batch={g.slug}
                   >
                     {ai?.embed_job.running ? (
@@ -585,6 +668,138 @@ export function GalleriesPage() {
         }}
         onSaved={() => void load()}
       />
+
+      {/* Pre-run AI Batch Cost Estimate Confirmation Modal */}
+      <Modal
+        open={Boolean(estimateDlg)}
+        onClose={() => setEstimateDlg(null)}
+        title={
+          estimateDlg
+            ? `${estimateDlg.task === "caption" ? "批量 AI 解读" : "建立文搜图索引"} · 花费预估`
+            : ""
+        }
+        footer={
+          <>
+            <Button type="button" variant="outline" onClick={() => setEstimateDlg(null)}>
+              取消
+            </Button>
+            <Button
+              type="button"
+              variant="primary"
+              disabled={
+                !estimateDlg ||
+                estimateDlg.loading ||
+                estimateDlg.starting ||
+                Boolean(estimateDlg.error) ||
+                Boolean(estimateDlg.estimate?.budget.blocked)
+              }
+              onClick={() => void confirmStartAiBatch()}
+              data-ai-estimate-confirm
+            >
+              {estimateDlg?.starting && <Loader2 className="size-4 animate-spin" />}
+              {estimateDlg?.estimate && estimateDlg.estimate.pending_photos === 0
+                ? "无需处理（跳过全部）"
+                : "确认启动任务"}
+            </Button>
+          </>
+        }
+      >
+        {estimateDlg && (
+          <div className="space-y-3.5 text-[13px]" data-ai-estimate-modal>
+            <p className="text-fg-2">
+              目标展厅：<strong>{estimateDlg.gallery.title}</strong>
+            </p>
+
+            {estimateDlg.loading && (
+              <div className="flex items-center gap-2 py-4 text-fg-3">
+                <Loader2 className="size-4 animate-spin text-accent" />
+                正在统计待处理照片并估算费用…
+              </div>
+            )}
+
+            {estimateDlg.error && <InlineNote tone="danger">{estimateDlg.error}</InlineNote>}
+
+            {estimateDlg.estimate && (
+              <>
+                <div className="grid grid-cols-2 gap-2.5 rounded-xl border border-line-2 bg-surface-0 p-3.5">
+                  <div>
+                    <p className="text-[11.5px] text-fg-4">使用模型</p>
+                    <p className="mt-0.5 inline-flex items-center gap-1.5 font-mono text-[12.5px] font-medium text-fg">
+                      <AiProviderIcon provider={estimateDlg.estimate.provider} size={16} />
+                      <span className="truncate">{estimateDlg.estimate.model}</span>
+                    </p>
+                  </div>
+                  <div>
+                    <p className="text-[11.5px] text-fg-4">待处理照片</p>
+                    <p className="mt-0.5 font-mono text-[14px] font-semibold text-fg tabular-nums" data-ai-estimate-pending>
+                      {estimateDlg.estimate.pending_photos} / {estimateDlg.estimate.total_photos} 张
+                    </p>
+                  </div>
+                  <div>
+                    <p className="text-[11.5px] text-fg-4">预估消耗</p>
+                    <p className="mt-0.5 font-mono text-[14px] font-semibold text-fg tabular-nums" data-ai-estimate-cost>
+                      {estimateDlg.estimate.estimated_cost_usd > 0
+                        ? `$${estimateDlg.estimate.estimated_cost_usd.toFixed(4)}`
+                        : "$0.00"}
+                      <span className="ml-1.5 text-[11.5px] font-normal text-fg-4">
+                        ≈ {estimateDlg.estimate.estimated_total_tokens.toLocaleString("en-US")} tok
+                      </span>
+                    </p>
+                  </div>
+                  <div>
+                    <p className="text-[11.5px] text-fg-4">当前剩余预算</p>
+                    <p className="mt-0.5 font-mono text-[13px] font-medium text-fg tabular-nums">
+                      {estimateDlg.estimate.budget.daily_remaining_usd != null &&
+                      estimateDlg.estimate.budget.monthly_remaining_usd != null
+                        ? `今日 $${estimateDlg.estimate.budget.daily_remaining_usd.toFixed(2)} · 本月 $${estimateDlg.estimate.budget.monthly_remaining_usd.toFixed(2)}`
+                        : estimateDlg.estimate.budget.monthly_remaining_usd != null
+                          ? `本月 $${estimateDlg.estimate.budget.monthly_remaining_usd.toFixed(2)}`
+                          : estimateDlg.estimate.budget.daily_remaining_usd != null
+                            ? `今日 $${estimateDlg.estimate.budget.daily_remaining_usd.toFixed(2)}`
+                            : "未设上限"}
+                    </p>
+                  </div>
+                </div>
+
+                {estimateDlg.estimate.budget.blocked && (
+                  <InlineNote tone="danger">
+                    当前已触达日/月预算上限并处于熔断状态，无法启动新的付费任务。请先在「AI 中心」调整预算。
+                  </InlineNote>
+                )}
+
+                {!estimateDlg.estimate.budget.blocked && estimateDlg.estimate.would_exceed_budget && (
+                  <InlineNote tone="warn">
+                    本次预估费用可能超出当前剩余预算；达到上限后系统将自动熔断并停止后续扣费。
+                  </InlineNote>
+                )}
+
+                {estimateDlg.estimate.note && (
+                  <InlineNote tone="info">{estimateDlg.estimate.note}</InlineNote>
+                )}
+
+                <Checkbox
+                  checked={estimateDlg.overwriteOrForce}
+                  onChange={(checked) =>
+                    void openAiEstimateModal(estimateDlg.gallery, estimateDlg.task, checked)
+                  }
+                  label={
+                    estimateDlg.task === "caption"
+                      ? "覆盖重新生成已有 AI 说明（绝不覆盖手写标题与说明）"
+                      : "强制全部重新建立向量索引"
+                  }
+                  className="text-xs text-fg-2"
+                >
+                  <span className="text-xs text-fg-2">
+                    {estimateDlg.task === "caption"
+                      ? "覆盖重新生成已有 AI 说明（手写说明始终保留）"
+                      : "强制重新索引全部照片"}
+                  </span>
+                </Checkbox>
+              </>
+            )}
+          </div>
+        )}
+      </Modal>
     </div>
   );
 }
