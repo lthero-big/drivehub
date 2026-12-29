@@ -514,11 +514,7 @@ pub async fn query_usage_report(
     } else {
         ((ok_requests as f64 / total_requests as f64) * 10000.0).round() / 100.0
     };
-    let avg_latency_ms = if total_requests == 0 {
-        0
-    } else {
-        latency_sum / total_requests
-    };
+    let avg_latency_ms = latency_sum.checked_div(total_requests).unwrap_or(0);
 
     let budget_status = compute_budget_status(db, budget).await?;
 

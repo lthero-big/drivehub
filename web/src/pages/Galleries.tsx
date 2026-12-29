@@ -749,11 +749,14 @@ export function GalleriesPage() {
                   <div>
                     <p className="text-[11.5px] text-fg-4">当前剩余预算</p>
                     <p className="mt-0.5 font-mono text-[13px] font-medium text-fg tabular-nums">
-                      {estimateDlg.estimate.budget.monthly_remaining_usd != null
-                        ? `本月 $${estimateDlg.estimate.budget.monthly_remaining_usd.toFixed(2)}`
-                        : estimateDlg.estimate.budget.daily_remaining_usd != null
-                          ? `今日 $${estimateDlg.estimate.budget.daily_remaining_usd.toFixed(2)}`
-                          : "未设上限"}
+                      {estimateDlg.estimate.budget.daily_remaining_usd != null &&
+                      estimateDlg.estimate.budget.monthly_remaining_usd != null
+                        ? `今日 $${estimateDlg.estimate.budget.daily_remaining_usd.toFixed(2)} · 本月 $${estimateDlg.estimate.budget.monthly_remaining_usd.toFixed(2)}`
+                        : estimateDlg.estimate.budget.monthly_remaining_usd != null
+                          ? `本月 $${estimateDlg.estimate.budget.monthly_remaining_usd.toFixed(2)}`
+                          : estimateDlg.estimate.budget.daily_remaining_usd != null
+                            ? `今日 $${estimateDlg.estimate.budget.daily_remaining_usd.toFixed(2)}`
+                            : "未设上限"}
                     </p>
                   </div>
                 </div>

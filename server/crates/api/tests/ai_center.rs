@@ -740,6 +740,58 @@ async fn models_discovery_parses_all_protocols_caches_and_redacts_secrets_on_fal
 }
 
 #[tokio::test]
+async fn models_discovery_timeout_falls_back_gracefully_without_leaking_secret() {
+    let slow_app = Router::new().route(
+        "/v1beta/models",
+        get(|| async {
+            tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+            (StatusCode::OK, Json(json!({ "models": [] })))
+        }),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, slow_app).await;
+    });
+    let slow_url = format!("http://{addr}");
+
+    let http = reqwest::Client::new();
+    let http_local = reqwest::Client::builder().no_proxy().build().unwrap();
+    let cache = drivehub_api::gallery::ai_catalog::ModelListCache::default();
+    let secret = "AIzaTimeoutSecretKey4455";
+
+    let resp = drivehub_api::gallery::ai_catalog::fetch_provider_models_with_timeout(
+        &http,
+        &http_local,
+        &cache,
+        "gemini",
+        &slow_url,
+        Some(secret),
+        "vision",
+        true,
+        std::time::Duration::from_millis(150),
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(resp.source, "fallback");
+    let warning = resp.warning.as_deref().unwrap_or("");
+    assert!(
+        warning.contains("超时"),
+        "expected timeout warning, got: {warning}"
+    );
+    assert!(
+        !warning.contains(secret),
+        "timeout fallback warning leaked secret: {warning}"
+    );
+    assert!(
+        !resp.models.is_empty(),
+        "timeout fallback must return built-in recommended models"
+    );
+    assert!(resp.models.iter().any(|m| m.id == "gemini-2.5-flash"));
+}
+
+#[tokio::test]
 async fn usage_accounting_cost_and_budget_hard_stop_halts_batch_and_single_calls() {
     let env = Env::new().await;
     let mock_st = Arc::new(MockCenterState::default());

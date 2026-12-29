@@ -962,6 +962,33 @@ pub async fn fetch_provider_models(
     capability: &str,
     force_refresh: bool,
 ) -> ApiResult<AiModelsResp> {
+    fetch_provider_models_with_timeout(
+        http,
+        http_local,
+        cache,
+        provider,
+        base_url,
+        api_key,
+        capability,
+        force_refresh,
+        MODEL_FETCH_TIMEOUT,
+    )
+    .await
+}
+
+/// Same as `fetch_provider_models`, with an explicit per-request timeout (used in tests).
+#[allow(clippy::too_many_arguments)]
+pub async fn fetch_provider_models_with_timeout(
+    http: &reqwest::Client,
+    http_local: &reqwest::Client,
+    cache: &ModelListCache,
+    provider: &str,
+    base_url: &str,
+    api_key: Option<&str>,
+    capability: &str,
+    force_refresh: bool,
+    timeout: Duration,
+) -> ApiResult<AiModelsResp> {
     let tmpl = find_provider(provider)
         .ok_or_else(|| ApiError::bad(format!("unknown AI provider '{provider}'")))?;
     let cap = match capability.trim() {
@@ -1040,7 +1067,7 @@ pub async fn fetch_provider_models(
         .unwrap_or(false);
     let client = if is_local { http_local } else { http };
 
-    let mut req = client.get(&url).timeout(MODEL_FETCH_TIMEOUT);
+    let mut req = client.get(&url).timeout(timeout);
     match tmpl.protocol {
         ProviderProtocol::Gemini => {
             if let Some(k) = api_key.filter(|k| !k.is_empty()) {
