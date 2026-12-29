@@ -195,7 +195,7 @@ DRIVEHUB_BIND=0.0.0.0:8470 DRIVEHUB_WEB_DIR=web/dist cargo run --bin drivehub
 | `DRIVEHUB_UPDATE_CHANNEL` | `stable` | 自动更新通道（`stable` \| `beta`） |
 | `DRIVEHUB_UPDATE_DOCKER_SOCKET` | – | 显式挂载并配置 `docker.sock` 路径后允许容器内一键热更新 |
 | `DRIVEHUB_PREVIEW_LIBREOFFICE_BIN` | 自动探测 `soffice` | 显式指定 LibreOffice 可执行文件路径；设为 `disabled` 可主动关闭服务端文档转 PDF |
-| `DRIVEHUB_PREVIEW_MAX_FILE_BYTES` | `52428800`（50 MiB） | 服务端 `.pptx` / `.ppt` / `.doc` 转 PDF 的单文件体积上限 |
+| `DRIVEHUB_PREVIEW_MAX_FILE_BYTES` | `52428800`（50 MiB） | 服务端 `.pptx` / `.ppt` / `.doc` / `.odt` / `.odp` 转 PDF 的单文件体积上限 |
 | `DRIVEHUB_PREVIEW_TIMEOUT_SECS` | `60` | 单次 LibreOffice 转换超时秒数（超时强制结束整个进程组） |
 | `DRIVEHUB_PREVIEW_CONCURRENCY` | `2` | 服务端同时运行的 LibreOffice 转换进程数上限 |
 | `DRIVEHUB_PREVIEW_MAX_QUEUE` | `8` | 超出并发上限后允许排队等待的转换请求数（超出返回 `429 preview_busy`） |

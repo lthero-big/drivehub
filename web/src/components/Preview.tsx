@@ -379,21 +379,21 @@ function Body({ item, siblings, onPick }: { item: FsItem; siblings: FsItem[]; on
     case "office": {
       const e = ext(item.name);
       if (e === "docx") return <DocxView item={item} />;
-      if (e === "xlsx" || e === "xls") {
+      if (e === "xlsx" || e === "xls" || e === "ods") {
         return (
           <Suspense fallback={<Loading kind="list" />}>
             <SpreadsheetViewer item={item} />
           </Suspense>
         );
       }
-      if (e === "pptx" || e === "ppt" || e === "doc") {
+      if (e === "pptx" || e === "ppt" || e === "doc" || e === "odt" || e === "odp") {
         return (
           <Suspense fallback={<Loading kind="page" />}>
             <OfficePdfView item={item} />
           </Suspense>
         );
       }
-      return <Fallback item={item} why="此 Office 格式暂不支持在线预览（支持 docx / xlsx / xls / pptx / ppt / doc）" />;
+      return <Fallback item={item} why="此 Office 格式暂不支持在线预览" />;
     }
     case "app":
       return <Fallback item={item} why="安装包暂不支持在线预览，请下载后使用" />;

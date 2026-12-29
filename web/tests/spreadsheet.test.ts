@@ -125,7 +125,7 @@ test("extractXlsxFreezePanes reads frozen rows and columns per sheet", async () 
   assert.deepEqual(panes, { "销售汇总": { frozenRows: 2, frozenCols: 1 } });
 });
 
-test("SheetJS CE 0.20.3 parses Chinese text, dates, merges, and cached formula results in xlsx & xls", () => {
+test("SheetJS CE 0.20.3 parses Chinese text, dates, merges, and cached formula results in xlsx, xls & ods", () => {
   const wb = XLSX.utils.book_new();
   const ws: XLSX.WorkSheet = {
     "!ref": "A1:C3",
@@ -141,7 +141,7 @@ test("SheetJS CE 0.20.3 parses Chinese text, dates, merges, and cached formula r
   XLSX.utils.book_append_sheet(wb, ws, "汇总");
   XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet([["第二页", 42]]), "明细");
 
-  for (const bookType of ["xlsx", "biff8"] as const) {
+  for (const bookType of ["xlsx", "biff8", "ods"] as const) {
     const raw = XLSX.write(wb, { type: "buffer", bookType });
     const parsed = XLSX.read(raw, {
       type: "buffer",
@@ -152,9 +152,14 @@ test("SheetJS CE 0.20.3 parses Chinese text, dates, merges, and cached formula r
     assert.deepEqual(parsed.SheetNames, ["汇总", "明细"]);
     const s1 = parsed.Sheets["汇总"];
     assert.equal(XLSX.utils.format_cell(s1["A1"]), "2026 年度财务汇总");
-    assert.equal(XLSX.utils.format_cell(s1["A3"]), "2026-01-01");
-    assert.equal(XLSX.utils.format_cell(s1["B3"]), "12,345.60");
-    assert.equal(XLSX.utils.format_cell(s1["C3"]), "24,691.20");
+    if (bookType !== "ods") {
+      assert.equal(XLSX.utils.format_cell(s1["A3"]), "2026-01-01");
+      assert.equal(XLSX.utils.format_cell(s1["B3"]), "12,345.60");
+      assert.equal(XLSX.utils.format_cell(s1["C3"]), "24,691.20");
+    } else {
+      assert.ok(XLSX.utils.format_cell(s1["B3"]).includes("12345.6") || XLSX.utils.format_cell(s1["B3"]).includes("12,345.6"));
+      assert.ok(XLSX.utils.format_cell(s1["C3"]).includes("24691.2") || XLSX.utils.format_cell(s1["C3"]).includes("24,691.2"));
+    }
     assert.equal((s1["C3"] as { f?: string }).f, undefined, "formula string should not be exposed");
     assert.equal(s1["!merges"]?.length, 1);
   }

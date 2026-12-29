@@ -103,7 +103,7 @@ DRIVEHUB_BIND=0.0.0.0:8470 DRIVEHUB_DATA_DIR=/var/lib/drivehub DRIVEHUB_WEB_DIR=
 
 ### 可选依赖：Office 文档预览（LibreOffice）
 
-`.pptx`、`.ppt`、`.doc` 在线预览由服务端调用无头 LibreOffice 转换为 PDF 并缓存（`.xlsx` / `.xls` / `.docx` 在浏览器内直接解析，无需 LibreOffice）。
+`.pptx`、`.ppt`、`.doc`、`.odt`、`.odp` 在线预览由服务端调用无头 LibreOffice 转换为 PDF 并缓存（`.xlsx` / `.xls` / `.ods` / `.docx` 在浏览器内直接解析，无需 LibreOffice）。
 
 - **Debian / Ubuntu 安装最小无头组件与中文字体**：
   ```bash

@@ -24,4 +24,4 @@ Rust crate（见 `Cargo.lock`）、npm 包（见 `web/package-lock.json`）、An
 
 | 组件 | 来源 | 版本 | 许可证 | 用途 |
 |---|---|---|---|---|
-| SheetJS Community Edition (`xlsx`) | https://cdn.sheetjs.com/xlsx-0.20.3/xlsx-0.20.3.tgz | `0.20.3` | Apache-2.0 | Web Worker 内离线解析 `.xlsx` / `.xls` 表格（避开 npm 停更的 `0.18.5` 已知漏洞） |
+| SheetJS Community Edition (`xlsx`) | https://cdn.sheetjs.com/xlsx-0.20.3/xlsx-0.20.3.tgz | `0.20.3` | Apache-2.0 | Web Worker 内离线解析 `.xlsx` / `.xls` / `.ods` 表格（避开 npm 停更的 `0.18.5` 已知漏洞） |

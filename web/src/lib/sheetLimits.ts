@@ -39,7 +39,7 @@ export interface ParsedSheet {
 }
 
 export interface ParsedWorkbook {
-  format: "xlsx" | "xls";
+  format: "xlsx" | "xls" | "ods";
   sheets: ParsedSheet[];
 }
 

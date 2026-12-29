@@ -665,8 +665,49 @@ async fn preview_pdf_rejects_fake_encrypted_oversized_and_unavailable() {
     .unwrap();
     // Oversized file (> 8192 bytes limit in test)
     std::fs::write(mount_dir.join("huge.pptx"), vec![0u8; 16384]).unwrap();
-    // Unsupported extension (.odt)
-    std::fs::write(mount_dir.join("note.odt"), b"odt").unwrap();
+    // Unsupported extension (.ods is rendered in browser, not server PDF)
+    std::fs::write(mount_dir.join("sheet.ods"), b"ods").unwrap();
+    // Fake .odt (wrong mimetype) & encrypted .odt (manifest:encryption-data)
+    std::fs::write(
+        mount_dir.join("fake.odt"),
+        build_zip(&[
+            ("mimetype", b"application/octet-stream"),
+            ("content.xml", b"<office:document-content/>"),
+        ]),
+    )
+    .unwrap();
+    std::fs::write(
+        mount_dir.join("locked.odt"),
+        build_zip(&[
+            ("mimetype", b"application/vnd.oasis.opendocument.text"),
+            (
+                "META-INF/manifest.xml",
+                b"<manifest:manifest><manifest:file-entry><manifest:encryption-data/></manifest:file-entry></manifest:manifest>",
+            ),
+            ("content.xml", b"encrypted"),
+        ]),
+    )
+    .unwrap();
+    // Valid .odt & .odp
+    std::fs::write(
+        mount_dir.join("valid.odt"),
+        build_zip(&[
+            ("mimetype", b"application/vnd.oasis.opendocument.text"),
+            ("content.xml", b"<office:document-content/>"),
+        ]),
+    )
+    .unwrap();
+    std::fs::write(
+        mount_dir.join("valid.odp"),
+        build_zip(&[
+            (
+                "mimetype",
+                b"application/vnd.oasis.opendocument.presentation",
+            ),
+            ("content.xml", b"<office:document-content/>"),
+        ]),
+    )
+    .unwrap();
 
     let counter = tmp.path().join("count.txt");
     let bin = mock_converter_script(tmp.path(), &counter, None, None);
@@ -707,12 +748,22 @@ async fn preview_pdf_rejects_fake_encrypted_oversized_and_unavailable() {
             codes::ENCRYPTED,
         ),
         (
+            "/docs/fake.odt",
+            StatusCode::UNPROCESSABLE_ENTITY,
+            codes::INVALID_FORMAT,
+        ),
+        (
+            "/docs/locked.odt",
+            StatusCode::UNPROCESSABLE_ENTITY,
+            codes::ENCRYPTED,
+        ),
+        (
             "/docs/huge.pptx",
             StatusCode::PAYLOAD_TOO_LARGE,
             codes::FILE_TOO_LARGE,
         ),
         (
-            "/docs/note.odt",
+            "/docs/sheet.ods",
             StatusCode::UNSUPPORTED_MEDIA_TYPE,
             codes::UNSUPPORTED_FORMAT,
         ),
@@ -739,6 +790,22 @@ async fn preview_pdf_rejects_fake_encrypted_oversized_and_unavailable() {
         !counter.exists(),
         "invalid/encrypted/oversized files must never invoke converter"
     );
+
+    // Valid .odt and .odp convert cleanly.
+    for path in ["/docs/valid.odt", "/docs/valid.odp"] {
+        let (st, hdr, body) = send_req(
+            &app,
+            "GET",
+            &format!("/api/fs/preview/pdf?path={path}"),
+            Some(&tok),
+            &[],
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "path={path}");
+        assert_eq!(hdr.get(header::CONTENT_TYPE).unwrap(), "application/pdf");
+        assert!(body.starts_with(b"%PDF-"));
+    }
 
     // Converter unavailable -> 503 with stable code, while /api/v1/health stays 200.
     let data2 = tmp.path().join("data2");

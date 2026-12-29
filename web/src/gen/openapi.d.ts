@@ -1339,7 +1339,7 @@ export interface paths {
             cookie?: never;
         };
         /**
-         * Converts a supported Office document (`.pptx`, `.ppt`, `.doc`) into PDF via LibreOffice
+         * Converts a supported Office document (`.pptx`, `.ppt`, `.doc`, `.odt`, `.odp`) into PDF via LibreOffice
          *     and serves the cached PDF with `Range` support. Enforces full file ACL, mount visibility,
          *     directory password gates, and audit logging on every request (including cache hits).
          */

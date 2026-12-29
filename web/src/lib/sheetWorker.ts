@@ -78,7 +78,13 @@ self.onmessage = async (ev: MessageEvent<SheetWorkerRequest>) => {
   const maxCols = msg.maxCols ?? EXCEL_MAX_COLS;
 
   const bytes = new Uint8Array(msg.buffer);
-  const isXlsx = msg.filename.toLowerCase().endsWith(".xlsx");
+  const lowerName = msg.filename.toLowerCase();
+  const format: "xlsx" | "xls" | "ods" = lowerName.endsWith(".xlsx")
+    ? "xlsx"
+    : lowerName.endsWith(".ods")
+      ? "ods"
+      : "xls";
+  const isXlsx = format === "xlsx";
 
   let wb: XLSX.WorkBook;
   try {
@@ -209,7 +215,7 @@ self.onmessage = async (ev: MessageEvent<SheetWorkerRequest>) => {
   self.postMessage({
     type: "ok",
     workbook: {
-      format: isXlsx ? "xlsx" : "xls",
+      format,
       sheets,
     },
   } satisfies SheetWorkerResponse);

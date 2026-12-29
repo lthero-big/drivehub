@@ -1,4 +1,4 @@
-//! Server-side Office document (`.pptx`, `.ppt`, `.doc`) to PDF preview conversion
+//! Server-side Office document (`.pptx`, `.ppt`, `.doc`, `.odt`, `.odp`) to PDF preview conversion
 //! using headless LibreOffice with strict isolation, caching, single-flight dedup,
 //! concurrency/queue limits, per-mount rate-limit compliance, and Range streaming.
 use crate::auth::{sha256_hex, Principal, CH_API};
@@ -58,6 +58,8 @@ pub enum PreviewFormat {
     Doc,
     Ppt,
     Pptx,
+    Odt,
+    Odp,
 }
 
 impl PreviewFormat {
@@ -71,6 +73,8 @@ impl PreviewFormat {
             "doc" => Some(Self::Doc),
             "ppt" => Some(Self::Ppt),
             "pptx" => Some(Self::Pptx),
+            "odt" => Some(Self::Odt),
+            "odp" => Some(Self::Odp),
             _ => None,
         }
     }
@@ -80,6 +84,8 @@ impl PreviewFormat {
             Self::Doc => "doc",
             Self::Ppt => "ppt",
             Self::Pptx => "pptx",
+            Self::Odt => "odt",
+            Self::Odp => "odp",
         }
     }
 }
@@ -161,7 +167,7 @@ impl PreviewConfig {
                 "office PDF preview converter ready"
             ),
             None => tracing::info!(
-                "office PDF preview converter (LibreOffice) not found; .pptx/.ppt/.doc preview will return unavailable"
+                "office PDF preview converter (LibreOffice) not found; .pptx/.ppt/.doc/.odt/.odp preview will return unavailable"
             ),
         }
 
@@ -1135,6 +1141,7 @@ pub(crate) fn validate_and_stage(
 
     match fmt {
         PreviewFormat::Pptx => validate_and_sanitize_pptx(&data, dst),
+        PreviewFormat::Odt | PreviewFormat::Odp => validate_and_sanitize_odf(fmt, &data, dst),
         PreviewFormat::Doc => {
             validate_ole2(&data, PreviewFormat::Doc)?;
             std::fs::copy(src, dst).map_err(|e| {
@@ -1295,7 +1302,7 @@ fn validate_ole2(data: &[u8], fmt: PreviewFormat) -> Result<(), PreviewError> {
             }
             Ok(())
         }
-        PreviewFormat::Pptx => Ok(()),
+        PreviewFormat::Pptx | PreviewFormat::Odt | PreviewFormat::Odp => Ok(()),
     }
 }
 
@@ -1510,6 +1517,159 @@ fn validate_and_sanitize_pptx(data: &[u8], dst: &Path) -> Result<(), PreviewErro
     rewrite_zip_with_replacements(data, &entries, &sanitized_rels, dst)
 }
 
+fn validate_and_sanitize_odf(
+    fmt: PreviewFormat,
+    data: &[u8],
+    dst: &Path,
+) -> Result<(), PreviewError> {
+    let entries = parse_zip_central_dir(data)?;
+    let expected_mime = match fmt {
+        PreviewFormat::Odt => "application/vnd.oasis.opendocument.text",
+        PreviewFormat::Odp => "application/vnd.oasis.opendocument.presentation",
+        _ => unreachable!(),
+    };
+    let Some(mime_entry) = entries.iter().find(|e| e.name == "mimetype") else {
+        return Err(PreviewError::coded(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            codes::INVALID_FORMAT,
+            format!("文件内容与 .{} 扩展名不符", fmt.ext()),
+        ));
+    };
+    let mime_bytes = read_zip_entry(data, mime_entry, 256)?;
+    let mime_str = String::from_utf8_lossy(&mime_bytes).trim().to_string();
+    if mime_str != expected_mime {
+        return Err(PreviewError::coded(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            codes::INVALID_FORMAT,
+            format!("文件内容与 .{} 扩展名不符", fmt.ext()),
+        ));
+    }
+
+    if let Some(manifest) = entries
+        .iter()
+        .find(|e| e.name.eq_ignore_ascii_case("META-INF/manifest.xml"))
+    {
+        let m_bytes = read_zip_entry(data, manifest, MAX_XML_INSPECT_BYTES)?;
+        let m_xml = String::from_utf8_lossy(&m_bytes).to_ascii_lowercase();
+        if m_xml.contains("encryption-data") {
+            return Err(PreviewError::coded(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                codes::ENCRYPTED,
+                "文档已加密，无法在线预览",
+            ));
+        }
+    }
+
+    if !entries
+        .iter()
+        .any(|e| e.name.eq_ignore_ascii_case("content.xml"))
+    {
+        return Err(PreviewError::coded(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            codes::INVALID_FORMAT,
+            format!("文件内容与 .{} 扩展名不符", fmt.ext()),
+        ));
+    }
+
+    let mut replacements: HashMap<String, Vec<u8>> = HashMap::new();
+    let mut has_macros = false;
+    for entry in &entries {
+        let lower = entry.name.to_ascii_lowercase();
+        if lower.starts_with("basic/") || lower.starts_with("scripts/") {
+            has_macros = true;
+            continue;
+        }
+        if lower == "content.xml" || lower == "styles.xml" {
+            let xml_bytes = read_zip_entry(data, entry, MAX_XML_INSPECT_BYTES)?;
+            let xml = String::from_utf8_lossy(&xml_bytes);
+            let cleaned = strip_dangerous_odf_refs(&xml);
+            if cleaned != xml {
+                replacements.insert(entry.name.clone(), cleaned.into_bytes());
+            }
+        }
+    }
+
+    if replacements.is_empty() && !has_macros {
+        std::fs::write(dst, data).map_err(|e| {
+            PreviewError::coded(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                codes::CONVERSION_FAILED,
+                format!("写入暂存文档失败：{e}"),
+            )
+        })?;
+        return Ok(());
+    }
+
+    rewrite_zip_with_replacements(data, &entries, &replacements, dst)
+}
+
+/// Removes external resource-loading elements (`text:section-source`, `office:dde-source`,
+/// and external `xlink:href` on `draw:image`/`draw:object`/`draw:object-ole`/`draw:floating-frame`)
+/// from ODF XML while keeping passive `<text:a>` clickable hyperlinks intact.
+fn strip_dangerous_odf_refs(xml: &str) -> String {
+    const DANGEROUS_TAGS: &[&str] = &[
+        "text:section-source",
+        "office:dde-source",
+        "draw:image",
+        "draw:object",
+        "draw:object-ole",
+        "draw:plugin",
+        "draw:applet",
+        "draw:floating-frame",
+    ];
+    let mut out = String::with_capacity(xml.len());
+    let mut rest = xml;
+    while let Some(lt) = rest.find('<') {
+        out.push_str(&rest[..lt]);
+        let after = &rest[lt..];
+        let Some(gt) = after.find('>') else {
+            out.push_str(after);
+            return out;
+        };
+        let tag = &after[..=gt];
+        let matched_tag = DANGEROUS_TAGS.iter().find(|&&name| {
+            tag.len() > name.len() + 1
+                && tag[1..].starts_with(name)
+                && matches!(
+                    tag.as_bytes()[1 + name.len()],
+                    b' ' | b'\t' | b'\r' | b'\n' | b'/' | b'>'
+                )
+        });
+        let should_strip = if let Some(&name) = matched_tag {
+            let lower = tag.to_ascii_lowercase();
+            let is_always_external = name == "text:section-source" || name == "office:dde-source";
+            let has_external_href = lower.contains("xlink:href=\"http:")
+                || lower.contains("xlink:href=\"https:")
+                || lower.contains("xlink:href=\"ftp:")
+                || lower.contains("xlink:href=\"file:")
+                || lower.contains("xlink:href='http:")
+                || lower.contains("xlink:href='https:")
+                || lower.contains("xlink:href='ftp:")
+                || lower.contains("xlink:href='file:")
+                || lower.contains("xlink:href=\"/")
+                || lower.contains("xlink:href='/");
+            is_always_external || has_external_href
+        } else {
+            false
+        };
+        if should_strip {
+            let name = matched_tag.unwrap();
+            rest = &after[gt + 1..];
+            if !tag.ends_with("/>") {
+                let close_pat = format!("</{name}>");
+                if let Some(close) = rest.find(&close_pat) {
+                    rest = &rest[close + close_pat.len()..];
+                }
+            }
+        } else {
+            out.push_str(tag);
+            rest = &after[gt + 1..];
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
 /// Removes `<Relationship .../>` elements with `TargetMode="External"` whose `Type` is NOT
 /// a passive clickable hyperlink (blocking external images, templates, OLE objects, frames,
 /// media, and `file://` local references before LibreOffice ever sees the document).
@@ -1565,8 +1725,12 @@ fn rewrite_zip_with_replacements(
     let mut cd_recs = Vec::with_capacity(entries.len());
 
     for entry in entries {
-        // Also drop embedded VBA macro binaries when rewriting.
-        if entry.name.to_ascii_lowercase().ends_with("vbaproject.bin") {
+        // Also drop embedded VBA/ODF macro binaries/scripts when rewriting.
+        let lower_name = entry.name.to_ascii_lowercase();
+        if lower_name.ends_with("vbaproject.bin")
+            || lower_name.starts_with("basic/")
+            || lower_name.starts_with("scripts/")
+        {
             continue;
         }
         let local_off = out.len() as u32;
@@ -1690,7 +1854,7 @@ pub struct PreviewPdfPrepareResp {
     pub cached: bool,
 }
 
-/// Converts a supported Office document (`.pptx`, `.ppt`, `.doc`) into PDF via LibreOffice
+/// Converts a supported Office document (`.pptx`, `.ppt`, `.doc`, `.odt`, `.odp`) into PDF via LibreOffice
 /// and serves the cached PDF with `Range` support. Enforces full file ACL, mount visibility,
 /// directory password gates, and audit logging on every request (including cache hits).
 #[utoipa::path(
@@ -1874,7 +2038,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn format_whitelist_only_accepts_core_formats() {
+    fn format_whitelist_only_accepts_supported_formats() {
         assert_eq!(
             PreviewFormat::from_filename("deck.pptx"),
             Some(PreviewFormat::Pptx)
@@ -1888,14 +2052,32 @@ mod tests {
             Some(PreviewFormat::Doc)
         );
         assert_eq!(
+            PreviewFormat::from_filename("open.odt"),
+            Some(PreviewFormat::Odt)
+        );
+        assert_eq!(
+            PreviewFormat::from_filename("slides.ODP"),
+            Some(PreviewFormat::Odp)
+        );
+        assert_eq!(
             PreviewFormat::from_filename("-weird 'name' 中文.pptx"),
             Some(PreviewFormat::Pptx)
         );
         assert_eq!(PreviewFormat::from_filename("doc.docx"), None);
         assert_eq!(PreviewFormat::from_filename("sheet.xlsx"), None);
-        assert_eq!(PreviewFormat::from_filename("open.odt"), None);
-        assert_eq!(PreviewFormat::from_filename("open.odp"), None);
+        assert_eq!(PreviewFormat::from_filename("sheet.ods"), None);
+        assert_eq!(PreviewFormat::from_filename("table.csv"), None);
         assert_eq!(PreviewFormat::from_filename("plain.pdf"), None);
+    }
+
+    #[test]
+    fn strips_odf_external_images_and_local_sections_but_keeps_links() {
+        let xml = r#"<office:text><text:p><text:a xlink:href="https://example.com">ok</text:a></text:p><draw:image xlink:href="http://127.0.0.1:9999/img.png"/><draw:image xlink:href="Pictures/local.png"/><text:section-source xlink:href="file:///etc/passwd"/></office:text>"#;
+        let cleaned = strip_dangerous_odf_refs(xml);
+        assert!(cleaned.contains("https://example.com"));
+        assert!(cleaned.contains("Pictures/local.png"));
+        assert!(!cleaned.contains("127.0.0.1:9999"));
+        assert!(!cleaned.contains("/etc/passwd"));
     }
 
     #[test]

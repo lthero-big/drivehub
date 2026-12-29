@@ -123,7 +123,8 @@ export default function OfficePdfView({ item }: { item: FsItem }) {
     };
   }, [item.path, retryTick]);
 
-  const formatLabel = ext(item.name) === "doc" ? "Word 文档" : "演示文稿";
+  const e = ext(item.name);
+  const formatLabel = e === "doc" ? "Word 文档" : e === "odt" ? "ODT 文档" : "演示文稿";
 
   if (state === "converting") {
     return (
