@@ -265,7 +265,7 @@ function ByDir({ rules, gates, users, groups, act, subjName, path, setPath }: Ct
                     >
                       {norm(r.path)}
                     </button>
-                    <span className="text-[12.5px] font-medium text-fg">
+                    <span className="text-[13px] font-medium text-fg">
                       {SUBJ[r.subject]}
                       {subjName(r) ? `：${subjName(r)}` : ""}
                     </span>
@@ -281,7 +281,7 @@ function ByDir({ rules, gates, users, groups, act, subjName, path, setPath }: Ct
           title={
             <span className="flex items-center gap-2">
               <span>成员规则</span>
-              <span className="rounded-md bg-surface-2 px-1.5 py-0.5 font-mono text-[11.5px] font-normal text-fg-3">
+              <span className="rounded-md bg-surface-2 px-1.5 py-0.5 font-mono text-xs font-normal text-fg-3">
                 {here}
               </span>
             </span>
@@ -330,7 +330,7 @@ function DirItem({ p, active, meta, onClick, fresh }: { p: string; active: boole
       <FolderTree className="size-4 shrink-0 opacity-75" />
       <span className="min-w-0 flex-1">
         <span className="block truncate font-medium">{name}</span>
-        {p !== "/" && <span className="block truncate font-mono text-[10.5px] text-fg-4">{p}</span>}
+        {p !== "/" && <span className="block truncate font-mono text-[11px] text-fg-4">{p}</span>}
       </span>
       {fresh ? (
         <span className="text-[11px] text-fg-4">未配置</span>
@@ -387,10 +387,10 @@ function RuleCard({ r, atRoot, name, act }: { r: Rule; atRoot: boolean; name: st
         </span>
         <span className="min-w-0 flex-1">
           <span className="flex flex-wrap items-center gap-1.5">
-            <span className="truncate text-[13.5px] font-semibold text-fg">{name ?? SUBJ[r.subject]}</span>
+            <span className="truncate text-sm font-semibold text-fg">{name ?? SUBJ[r.subject]}</span>
             <PresetBadge r={r} />
           </span>
-          <span className="block text-[11.5px] text-fg-3">{SUBJ[r.subject]}</span>
+          <span className="block text-xs text-fg-3">{SUBJ[r.subject]}</span>
         </span>
         <span className="ctl-sm flex items-center gap-1.5">
           <Select
@@ -465,14 +465,14 @@ function RuleCard({ r, atRoot, name, act }: { r: Rule; atRoot: boolean; name: st
             const CatIcon = meta.icon;
             return (
               <fieldset key={c.id} className="space-y-1.5 rounded-xl border border-line-1 bg-surface-1 p-2.5">
-                <legend className="mb-1 flex items-center gap-1.5 px-1 text-[11.5px] font-semibold tracking-wide text-fg-2">
+                <legend className="mb-1 flex items-center gap-1.5 px-1 text-xs font-semibold tracking-wide text-fg-2">
                   <CatIcon className="size-3.5" style={{ color: meta.color }} aria-hidden="true" />
                   <span>{c.label}</span>
                 </legend>
                 {c.perms.map((p) => {
                   const PIcon = PERM_ICON[p] ?? Shield;
                   return (
-                    <div key={p} className="flex items-center justify-between gap-2 text-[12.5px]">
+                    <div key={p} className="flex items-center justify-between gap-2 text-[13px]">
                       <span className="inline-flex min-w-0 items-center gap-1.5" title={PERM_HINT[p]}>
                         <PIcon className="size-3.5 shrink-0 text-fg-4" aria-hidden="true" />
                         <span className="font-medium text-fg">{PERM_LABEL[p]}</span>
@@ -503,7 +503,7 @@ function Tri({ state, label, onChange }: { state: Cell; label: string; onChange:
           data-state={state === c ? c : undefined}
           onClick={() => state !== c && onChange(c)}
           className={cx(
-            "flex h-6 items-center gap-1 rounded-md px-2 text-[11.5px] font-medium transition-colors",
+            "flex h-6 items-center gap-1 rounded-md px-2 text-xs font-medium transition-colors",
             state === c
               ? c === "allow"
                 ? "bg-ok-soft text-ok"
@@ -632,7 +632,7 @@ function GateCard({ here, myGate, act }: { here: string; myGate?: Gate; act: Ctx
                 {on ? <Check className="size-4 text-accent" /> : <span className="size-4 rounded border border-line-2 bg-surface-1" />}
                 {v.label}
               </span>
-              <span className="mt-0.5 block text-[11.5px] text-fg-3">{v.hint}</span>
+              <span className="mt-0.5 block text-xs text-fg-3">{v.hint}</span>
             </button>
           );
         })}
@@ -737,10 +737,10 @@ function ByMember({ rules, users, groups, act, openDir }: Ctx & { openDir: (p: s
               >
                 {norm(r.path) === "/" ? "/（根目录）" : norm(r.path)}
               </button>
-              <span className="rounded-md bg-surface-2 px-1.5 py-0.5 text-[11.5px] text-fg-3">{via(r)}</span>
+              <span className="rounded-md bg-surface-2 px-1.5 py-0.5 text-xs text-fg-3">{via(r)}</span>
               <PresetBadge r={r} />
               <span
-                className="text-[11.5px] text-fg-3 tabular-nums"
+                className="text-xs text-fg-3 tabular-nums"
                 title={[
                   r.allow.length ? `允许：${r.allow.map((p) => PERM_LABEL[p] ?? p).join("、")}` : "",
                   r.deny.length ? `拒绝：${r.deny.map((p) => PERM_LABEL[p] ?? p).join("、")}` : "",
@@ -793,7 +793,7 @@ function Check2({ users, path, setPath, deps }: { users: Me[]; path: string; set
         <button
           type="button"
           onClick={() => setPicker(true)}
-          className="flex h-8 max-w-80 items-center gap-1.5 truncate rounded-lg border border-line-2 bg-surface-0 px-2.5 font-mono text-[12.5px] text-fg hover:border-line-3 hover:bg-surface-2"
+          className="flex h-8 max-w-80 items-center gap-1.5 truncate rounded-lg border border-line-2 bg-surface-0 px-2.5 font-mono text-[13px] text-fg hover:border-line-3 hover:bg-surface-2"
         >
           <FolderSearch className="size-3.5 shrink-0 text-fg-3" />
           {here}
@@ -831,7 +831,7 @@ function Check2({ users, path, setPath, deps }: { users: Me[]; path: string; set
                         <span
                           key={p}
                           className={cx(
-                            "inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[11.5px] font-medium",
+                            "inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-xs font-medium",
                             on ? "bg-ok-soft text-ok" : "bg-surface-2 text-fg-4 line-through decoration-fg-4/50",
                           )}
                         >
@@ -869,7 +869,7 @@ function Check2({ users, path, setPath, deps }: { users: Me[]; path: string; set
               </ol>
             </div>
           )}
-          <p className="text-[11.5px] text-fg-4">通过「角色」分配的权限在根目录生效（推导中显示为 / 上的规则）。</p>
+          <p className="text-xs text-fg-4">通过「角色」分配的权限在根目录生效（推导中显示为 / 上的规则）。</p>
         </div>
       )}
       <DirPicker allowRoot open={picker} title="选择目录" start={here} onClose={() => setPicker(false)} onPick={(d) => (setPicker(false), setPath(d))} />
@@ -892,8 +892,8 @@ function Help() {
         <ol className="space-y-3">
           {steps.map((s) => (
             <li key={s.t}>
-              <p className="text-[13.5px] font-medium">{s.t}</p>
-              <p className="text-[12.5px] text-fg-3">{s.d}</p>
+              <p className="text-sm font-medium">{s.t}</p>
+              <p className="text-[13px] text-fg-3">{s.d}</p>
             </li>
           ))}
         </ol>
@@ -925,13 +925,13 @@ function Help() {
           {PRESETS.map((p) => (
             <div key={p.id} className="rounded-xl border border-line-1 bg-surface-0/75 px-3 py-2.5">
               <div className="flex items-center justify-between gap-2">
-                <p className="text-[13.5px] font-semibold text-fg">{p.label}</p>
-                <StatusPill tone={p.id === "none" ? "danger" : p.id === "full" ? "ok" : "accent"} dot={false} className="px-2 py-0 text-[10.5px]">
+                <p className="text-sm font-semibold text-fg">{p.label}</p>
+                <StatusPill tone={p.id === "none" ? "danger" : p.id === "full" ? "ok" : "accent"} dot={false} className="px-2 py-0 text-[11px]">
                   {p.allow.length > 0 ? `${p.allow.length} 允许` : `${p.deny.length} 拒绝`}
                 </StatusPill>
               </div>
-              <p className="mt-0.5 mb-2 text-[11.5px] text-fg-3">{p.desc}</p>
-              <div className="flex flex-wrap gap-1 text-[11.5px]">
+              <p className="mt-0.5 mb-2 text-xs text-fg-3">{p.desc}</p>
+              <div className="flex flex-wrap gap-1 text-xs">
                 {p.allow.map((x) => (
                   <span key={x} className="rounded bg-ok-soft px-1.5 py-0.5 text-ok">
                     {PERM_LABEL[x]}

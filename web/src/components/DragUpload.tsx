@@ -89,7 +89,7 @@ export function PhRow({ p }: { p: Ph }) {
   return (
     <div ref={ref} role="row" data-up-placeholder={p.name} data-status={p.status} className={cx("grid grid-cols-[2.75rem_1fr_auto] items-center gap-2 border-b border-line bg-brand-soft/60 px-3 py-2 sm:grid-cols-[2.75rem_1fr_17rem_2.5rem]", p.status === "done" && "up-done")}>
       <span className="grid place-items-center">{p.status === "done" ? <Check className="size-5 text-ok tick-pop" /> : p.status === "error" ? <AlertCircle className="size-5 text-danger" /> : p.isDir ? <FolderIcon size={22} /> : <FileIcon name={p.name} isDir={false} mime={p.file?.type} className="size-6" />}</span>
-      <span className="min-w-0"><span className="block truncate text-[13.5px]">{p.name}</span></span>
+      <span className="min-w-0"><span className="block truncate text-sm">{p.name}</span></span>
       <span className="hidden min-w-0 flex-col gap-1 sm:flex"><Progress p={p} /><span className={cx("truncate text-[11px] tabular-nums", p.status === "error" ? "text-danger" : "text-muted")}>{stateText(p)}</span></span>
       <span className="flex justify-end"><Actions p={p} /></span>
     </div>

@@ -135,7 +135,7 @@ export function SkinMenu() {
                       <span className="flex items-center gap-1.5 text-[13px] font-medium leading-tight text-fg">
                         {item.label}
                       </span>
-                      <span className="mt-0.5 block text-[11.5px] leading-snug text-fg-3">
+                      <span className="mt-0.5 block text-xs leading-snug text-fg-3">
                         {item.description}
                       </span>
                     </span>
@@ -305,7 +305,7 @@ export function AppearancePanel() {
                 <div className="flex items-start justify-between gap-2">
                   <div className="min-w-0">
                     <p className="text-[13px] font-semibold text-fg">{item.label}</p>
-                    <p className="mt-0.5 text-[11.5px] leading-snug text-fg-3">{item.description}</p>
+                    <p className="mt-0.5 text-xs leading-snug text-fg-3">{item.description}</p>
                   </div>
                   {selected && (
                     <span className="mt-0.5 flex size-5 shrink-0 items-center justify-center rounded-full bg-accent text-accent-fg">

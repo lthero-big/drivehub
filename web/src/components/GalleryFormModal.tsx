@@ -191,7 +191,7 @@ export function GalleryFormModal({
         }
       >
         {created ? (
-          <div className="space-y-4 text-[13.5px]" data-gallery-created>
+          <div className="space-y-4 text-sm" data-gallery-created>
             <p className="text-muted">
               匿名访客无需登录即可通过下方链接访问纯净的摄影展厅（包含无限漫游拼接墙、相纸叠卡与 3D 弯曲版画廊三视图）：
             </p>

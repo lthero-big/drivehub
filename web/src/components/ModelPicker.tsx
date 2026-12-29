@@ -185,7 +185,7 @@ export function ModelPicker({
       {open && (
         <div
           data-model-picker-menu
-          className="pop-surface absolute right-0 left-0 z-40 mt-1 overflow-hidden rounded-xl border border-line-2 bg-surface-1 shadow-elev-2"
+          className="dh-glass-popover pop-surface absolute right-0 left-0 z-40 mt-1 overflow-hidden rounded-xl"
         >
           <div className="flex items-center gap-2 border-b border-line-1 px-2.5 py-2">
             <Search className="size-3.5 shrink-0 text-fg-4" />
@@ -274,15 +274,15 @@ function ModelOptionRow({
     >
       <div className="min-w-0 flex-1">
         <div className="flex items-center gap-1.5">
-          <span className="truncate font-mono text-[12.5px] font-medium">{item.id}</span>
+          <span className="truncate font-mono text-[13px] font-medium">{item.id}</span>
           {ctx && (
-            <span className="shrink-0 rounded bg-surface-2 px-1.5 py-0.25 font-mono text-[10.5px] text-fg-3 tabular-nums">
+            <span className="shrink-0 rounded bg-surface-2 px-1.5 py-0.5 font-mono text-[11px] text-fg-3 tabular-nums">
               {ctx}
             </span>
           )}
         </div>
         {item.display_name && item.display_name !== item.id && (
-          <p className="truncate text-[11.5px] text-fg-3">{item.display_name}</p>
+          <p className="truncate text-xs text-fg-3">{item.display_name}</p>
         )}
       </div>
       {active && <Check className="size-3.5 shrink-0 text-accent" />}

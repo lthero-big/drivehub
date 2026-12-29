@@ -147,7 +147,7 @@ export function RecoveryCodesModal({
   };
 
   return createPortal(
-    <div className="fixed inset-0 z-50 flex items-end justify-center bg-black/40 p-0 backdrop-blur-sm backdrop-in sm:items-center sm:p-4">
+    <div className="fixed inset-0 z-50 flex items-end justify-center bg-black/30 p-0 backdrop-blur-[4px] backdrop-in sm:items-center sm:p-4">
       <div
         ref={dialogRef}
         role="dialog"
@@ -155,9 +155,9 @@ export function RecoveryCodesModal({
         aria-labelledby={titleId}
         aria-describedby={descId}
         data-recovery-modal=""
-        className="pop-in flex max-h-[92dvh] w-full flex-col rounded-t-3xl border border-line bg-panel shadow-pop sm:max-w-lg sm:rounded-3xl"
+        className="pop-in dh-glass-dialog flex max-h-[92dvh] w-full flex-col overflow-hidden rounded-t-[20px] sm:max-w-lg sm:rounded-[20px]"
       >
-        <header className="flex items-center justify-between gap-2 border-b border-line px-4 py-3">
+        <header className="flex items-center justify-between gap-2 border-b border-line-1/80 px-5 py-3.5">
           <h2 id={titleId} className="flex min-w-0 items-center gap-2 truncate text-sm font-semibold">
             <KeyRound className="size-4 shrink-0 text-accent" />
             <span>{reason === "enable" ? "两步验证已开启 · 保存恢复码" : "已生成新的恢复码"}</span>
@@ -215,7 +215,7 @@ export function RecoveryCodesModal({
           </ol>
         </div>
 
-        <footer className="flex flex-col gap-2 border-t border-line px-4 py-3 sm:flex-row sm:items-center sm:justify-between">
+        <footer className="flex flex-col gap-2 border-t border-line-1/80 px-5 py-3.5 sm:flex-row sm:items-center sm:justify-between">
           <div className="min-w-0">
             <Checkbox
               checked={saved}

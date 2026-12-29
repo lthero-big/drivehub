@@ -74,7 +74,7 @@ export function ShareDialog({ items, onClose }: { items: FsItem[]; onClose: () =
             <Select value={perm} onChange={(e) => setPerm(e.target.value)}>
               {permOpts.map(([k, v]) => <option key={k} value={k}>{v}</option>)}
             </Select>
-            {!canUpload && <p className="mt-1 text-[11.5px] text-faint" data-upload-hint>「可上传（收集文件）」仅在分享单个文件夹时可用</p>}
+            {!canUpload && <p className="mt-1 text-xs text-faint" data-upload-hint>「可上传（收集文件）」仅在分享单个文件夹时可用</p>}
           </Field>
           <div className="grid grid-cols-3 gap-2">
             <Field label="有效天数"><Input type="number" min={0} placeholder="永久" value={days} onChange={(e) => setDays(e.target.value)} /></Field>

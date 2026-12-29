@@ -101,7 +101,7 @@ export function AuditPage() {
       {rows && rows.length === 0 && <Empty title="没有记录" />}
       {rows && rows.length > 0 && view === "table" && (
         <div className="overflow-x-auto rounded-xl border border-line bg-panel">
-          <table className="w-full min-w-[1000px] text-left text-[12.5px]">
+          <table className="w-full min-w-[1000px] text-left text-[13px]">
             <thead className="border-b border-line bg-panel-2 text-xs text-muted">
               <tr>{["时间", "用户", "IP", "客户端", "通道", "动作", "路径", "结果", "字节", "分享", "详情"].map((h) => <th key={h} className="px-3 py-2 font-medium">{h}</th>)}</tr>
             </thead>
@@ -176,7 +176,7 @@ function Alerts() {
       )}
       <h3 className="mt-4 mb-1 text-xs font-medium text-muted">最近告警</h3>
       {evs.length === 0 ? <p className="text-[13px] text-muted">暂无</p> : (
-        <ul className="space-y-0.5 text-[12.5px]">
+        <ul className="space-y-0.5 text-[13px]">
           {evs.map((e) => <li key={e.id}><span className="text-muted">{fmtTime(e.ts)}</span> <b>{e.rule}</b> {e.message} <span className={e.delivered ? "text-ok" : "text-danger"}>{e.delivered ? "已送达" : e.error || "发送中"}</span></li>)}
         </ul>
       )}

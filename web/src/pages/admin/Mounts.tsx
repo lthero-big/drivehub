@@ -1527,7 +1527,7 @@ export function MountsPage() {
                       {qrLoading ? (
                         <div className="flex flex-col items-center gap-2 text-fg-3">
                           <Loader2 className="size-6 animate-spin text-accent" />
-                          <span className="text-[11.5px]">生成二维码中…</span>
+                          <span className="text-xs">生成二维码中…</span>
                         </div>
                       ) : qrDataUrl ? (
                         <>
@@ -1554,7 +1554,7 @@ export function MountsPage() {
                       ) : (
                         <div className="flex flex-col items-center gap-2 px-3 text-center text-fg-3">
                           <QrCode className="size-9 text-fg-4" />
-                          <span className="text-[11.5px]">点击右侧按钮生成登录二维码</span>
+                          <span className="text-xs">点击右侧按钮生成登录二维码</span>
                         </div>
                       )}
                     </div>
@@ -1831,7 +1831,7 @@ export function MountsPage() {
                       data-testid="pikpak-captcha-guide"
                     >
                       <div className="flex flex-wrap items-center justify-between gap-2">
-                        <span className="inline-flex items-center gap-1.5 text-[12.5px] font-medium text-fg">
+                        <span className="inline-flex items-center gap-1.5 text-[13px] font-medium text-fg">
                           <ShieldAlert className="size-4 text-warn" />
                           需要完成 PikPak 人机验证
                         </span>

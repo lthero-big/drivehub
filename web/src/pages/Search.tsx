@@ -111,7 +111,7 @@ export function SearchPage({ initial }: { initial: string }) {
                 <li key={h.path} className="group flex items-center gap-3 px-3 py-2 hover:bg-hover">
                   <FileIcon name={h.name} isDir={h.is_dir} className="size-6" />
                   <button className="min-w-0 flex-1 text-left" onClick={() => (h.is_dir ? go(filesHref(h.path)) : (tabs.open(asItem(h)), go(filesHref(parentOf(h.path)))))}>
-                    <p className="truncate text-[13.5px]">{h.name}</p>
+                    <p className="truncate text-sm">{h.name}</p>
                     <p className="truncate text-[11px] text-faint">{parentOf(h.path)}</p>
                   </button>
                   <Badge>{h.mount}</Badge>

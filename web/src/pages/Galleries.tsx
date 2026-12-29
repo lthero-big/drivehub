@@ -722,31 +722,31 @@ export function GalleriesPage() {
               <>
                 <div className="grid grid-cols-2 gap-2.5 rounded-xl border border-line-2 bg-surface-0 p-3.5">
                   <div>
-                    <p className="text-[11.5px] text-fg-4">使用模型</p>
-                    <p className="mt-0.5 inline-flex items-center gap-1.5 font-mono text-[12.5px] font-medium text-fg">
+                    <p className="text-xs text-fg-4">使用模型</p>
+                    <p className="mt-0.5 inline-flex items-center gap-1.5 font-mono text-[13px] font-medium text-fg">
                       <AiProviderIcon provider={estimateDlg.estimate.provider} size={16} />
                       <span className="truncate">{estimateDlg.estimate.model}</span>
                     </p>
                   </div>
                   <div>
-                    <p className="text-[11.5px] text-fg-4">待处理照片</p>
+                    <p className="text-xs text-fg-4">待处理照片</p>
                     <p className="mt-0.5 font-mono text-[14px] font-semibold text-fg tabular-nums" data-ai-estimate-pending>
                       {estimateDlg.estimate.pending_photos} / {estimateDlg.estimate.total_photos} 张
                     </p>
                   </div>
                   <div>
-                    <p className="text-[11.5px] text-fg-4">预估消耗</p>
+                    <p className="text-xs text-fg-4">预估消耗</p>
                     <p className="mt-0.5 font-mono text-[14px] font-semibold text-fg tabular-nums" data-ai-estimate-cost>
                       {estimateDlg.estimate.estimated_cost_usd > 0
                         ? `$${estimateDlg.estimate.estimated_cost_usd.toFixed(4)}`
                         : "$0.00"}
-                      <span className="ml-1.5 text-[11.5px] font-normal text-fg-4">
+                      <span className="ml-1.5 text-xs font-normal text-fg-4">
                         ≈ {estimateDlg.estimate.estimated_total_tokens.toLocaleString("en-US")} tok
                       </span>
                     </p>
                   </div>
                   <div>
-                    <p className="text-[11.5px] text-fg-4">当前剩余预算</p>
+                    <p className="text-xs text-fg-4">当前剩余预算</p>
                     <p className="mt-0.5 font-mono text-[13px] font-medium text-fg tabular-nums">
                       {estimateDlg.estimate.budget.daily_remaining_usd != null &&
                       estimateDlg.estimate.budget.monthly_remaining_usd != null

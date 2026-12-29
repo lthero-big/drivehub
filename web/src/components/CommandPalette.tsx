@@ -138,7 +138,7 @@ export function CommandPalette({ open, onClose, setTheme }: { open: boolean; onC
   return (
     <div className="fixed inset-0 z-[60] flex items-start justify-center bg-black/30 p-3 pt-[12vh] backdrop-blur-[4px]" onMouseDown={(e) => e.target === e.currentTarget && onClose()}>
       <div ref={panel} role="dialog" aria-modal="true" aria-label="命令面板" data-palette className="cp-panel dh-glass-dialog w-full max-w-xl overflow-hidden" style={{ opacity: 0 }}>
-        <div className="flex items-center gap-2.5 border-b border-line-1/80 px-4">
+        <div className="cp-search-row flex items-center gap-2.5 border-b border-line-1/80 px-4 transition-colors duration-150">
           <Search className="size-4 text-faint" />
           <input
             ref={input}

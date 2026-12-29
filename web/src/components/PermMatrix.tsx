@@ -164,7 +164,7 @@ export function PermMatrix({
               placeholder="搜索权限名称或说明…"
               aria-label="搜索权限"
               data-perm-search=""
-              className="h-8 w-full rounded-lg border border-line-2 bg-surface-1 pr-7 pl-8 text-[12.5px] text-fg placeholder:text-fg-4 transition-colors hover:border-line-3 focus:border-accent focus:outline-none focus:ring-2 focus:ring-ring/30"
+              className="h-8 w-full rounded-lg border border-line-2 bg-surface-1 pr-7 pl-8 text-[13px] text-fg placeholder:text-fg-4 transition-colors hover:border-line-3 focus:border-accent focus:outline-none focus:ring-2 focus:ring-ring/30"
             />
             {query && (
               <button
@@ -185,7 +185,7 @@ export function PermMatrix({
               type="button"
               onClick={toggleAllCollapsed}
               data-perm-toggle-all=""
-              className="rounded-lg border border-line-2 bg-surface-1 px-2.5 py-1 text-[11.5px] font-medium text-fg-2 transition-colors hover:border-line-3 hover:bg-surface-2 hover:text-fg"
+              className="rounded-lg border border-line-2 bg-surface-1 px-2.5 py-1 text-xs font-medium text-fg-2 transition-colors hover:border-line-3 hover:bg-surface-2 hover:text-fg"
             >
               {allCollapsed ? "展开全部" : "收起全部分组"}
             </button>
@@ -193,7 +193,7 @@ export function PermMatrix({
         </div>
 
         <div className="flex flex-wrap items-center gap-1.5" role="group" aria-label="快捷权限预设">
-          <span className="mr-0.5 text-[11.5px] font-medium text-fg-4">快捷预设</span>
+          <span className="mr-0.5 text-xs font-medium text-fg-4">快捷预设</span>
           {presets.map((p) => {
             const active = sameSet(selectedInScope, p.perms);
             return (
@@ -258,7 +258,7 @@ export function PermMatrix({
                     >
                       <CatIcon className="size-3.5" />
                     </span>
-                    <span className="text-[13.5px] font-semibold text-fg">{c.label}</span>
+                    <span className="text-sm font-semibold text-fg">{c.label}</span>
                     <StatusPill
                       tone={allSelected ? "ok" : count > 0 ? "accent" : "neutral"}
                       dot={false}
@@ -286,7 +286,7 @@ export function PermMatrix({
                           : [...new Set([...value, ...allPs])],
                       )
                     }
-                    className="shrink-0 rounded-lg border border-line-2 bg-surface-0 px-2 py-0.5 text-[11.5px] font-medium text-fg-2 transition-colors hover:border-line-3 hover:bg-surface-2 hover:text-fg"
+                    className="shrink-0 rounded-lg border border-line-2 bg-surface-0 px-2 py-0.5 text-xs font-medium text-fg-2 transition-colors hover:border-line-3 hover:bg-surface-2 hover:text-fg"
                   >
                     {allSelected ? "全不选" : "全选"}
                   </button>
@@ -332,7 +332,7 @@ export function PermMatrix({
                                 <Icon className="size-3.5" />
                               </span>
                               <span className="min-w-0 flex-1">
-                                <span className="block truncate text-[12.5px] font-semibold text-fg">
+                                <span className="block truncate text-[13px] font-semibold text-fg">
                                   {PERM_LABEL[p]}
                                 </span>
                                 <span

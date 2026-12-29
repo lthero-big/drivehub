@@ -151,7 +151,7 @@ function RoleCard({
                   </span>
                   <span
                     className={cx(
-                      "shrink-0 text-[11.5px] font-semibold tabular-nums",
+                      "shrink-0 text-xs font-semibold tabular-nums",
                       full ? "text-ok" : got.length > 0 ? "text-fg" : "text-fg-4",
                     )}
                   >
@@ -185,7 +185,7 @@ function RoleCard({
             <span>{r.groups} 组</span>
           </span>
         </span>
-        <span className="text-[11.5px] font-medium text-fg-4 tabular-nums">
+        <span className="text-xs font-medium text-fg-4 tabular-nums">
           {isAdminLevel ? "全量权限" : `${grantedTotal}/${PERMS.length} 项`}
         </span>
       </footer>
