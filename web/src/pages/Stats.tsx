@@ -382,7 +382,7 @@ function TrendTab({ s, setShare, setPath, setIp }: { s?: Resp["summary"]; setSha
       <Card title="按天" className="lg:col-span-3">
         {s.by_day.length ? (
           <div className="flex h-32 items-end gap-1" data-by-day>
-            {s.by_day.map((d) => <div key={d.day} title={`${d.day}：${d.count}`} className="min-w-1 flex-1 rounded-t bg-accent/70 transition-all hover:bg-accent" style={{ height: `${(d.count / maxDay) * 100}%` }} />)}
+            {s.by_day.map((d) => <div key={d.day} title={`${d.day}：${d.count}`} className="min-w-1 flex-1 rounded-t bg-accent/70 transition-colors duration-150 hover:bg-accent" style={{ height: `${(d.count / maxDay) * 100}%` }} />)}
           </div>
         ) : <p className="text-[13px] text-faint">无数据</p>}
       </Card>

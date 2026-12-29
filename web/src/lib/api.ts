@@ -143,7 +143,7 @@ export async function call<T = any>(method: string, path: string, body?: unknown
 }
 
 /** URL usable in <img>/<video>/<a> (token in query, since tags cannot send headers). */
-export function fileUrl(path: string, opts: { download?: boolean } = {}): string {
+export function fileUrl(path: string, opts: { download?: boolean; proxy?: boolean } = {}): string {
   const q = new URLSearchParams({ path });
   const t = tokens.get();
   if (t) q.set("access_token", t.access_token);
@@ -151,6 +151,7 @@ export function fileUrl(path: string, opts: { download?: boolean } = {}): string
   if (pw) q.set("path_password", pw);
   if (opts.download) q.set("dl", "1");
   else q.set("preview", "true");
+  if (opts.proxy) q.set("proxy", "true");
   return `/api/fs/download?${q}`;
 }
 

@@ -430,7 +430,7 @@ export function GalleriesPage() {
                   </div>
                   <div className="h-1.5 w-full overflow-hidden rounded-full bg-line">
                     <div
-                      className="h-full rounded-full bg-accent transition-all duration-300"
+                      className="h-full rounded-full bg-accent transition-[width] duration-300 ease-out"
                       style={{ width: `${pct}%` }}
                     />
                   </div>
@@ -572,7 +572,7 @@ export function GalleriesPage() {
                     </div>
                     <div className="h-1.5 w-full overflow-hidden rounded-full bg-line">
                       <div
-                        className="h-full rounded-full bg-accent transition-all duration-300"
+                        className="h-full rounded-full bg-accent transition-[width] duration-300 ease-out"
                         style={{ width: `${wuPct}%` }}
                       />
                     </div>

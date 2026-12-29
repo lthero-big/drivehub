@@ -1,6 +1,7 @@
-// Image / video cover with optional tag-driven blur (peek on hover).
-import { useEffect, useState, type ReactNode } from "react";
+// Image / video / PDF cover with lazy rendering and optional tag-driven blur (peek on hover).
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import { fileUrl } from "../lib/api";
+import { cachedPdfPoster, pdfPosterOf } from "../lib/pdf";
 import { isBlurred, type Tag } from "../lib/tags";
 import { cx, kindOf } from "../lib/util";
 import { FileIcon } from "./FileIcon";
@@ -68,30 +69,88 @@ export function MediaCover({
 }) {
   const kind = kindOf(name);
   const blur = isBlurred(tags);
-  const [poster, setPoster] = useState<string | null>(() => posters.get(path) ?? null);
+  const hostRef = useRef<HTMLDivElement | null>(null);
+  const [inView, setInView] = useState(kind !== "pdf");
+  const [poster, setPoster] = useState<string | null>(() =>
+    kind === "pdf" ? (cachedPdfPoster(path) ?? null) : (posters.get(path) ?? null),
+  );
   const [imgErr, setImgErr] = useState(false);
+
   useEffect(() => {
     setImgErr(false);
-  }, [path]);
+    setPoster(kind === "pdf" ? (cachedPdfPoster(path) ?? null) : (posters.get(path) ?? null));
+    setInView(kind !== "pdf");
+  }, [kind, path]);
+
+  // Only fetch & render PDF page-1 thumbnails once the tile/row approaches the viewport.
   useEffect(() => {
-    if (kind !== "video") return;
-    let live = true;
-    if (!poster) posterOf(path).then((u) => { if (live) setPoster(u); });
-    return () => { live = false; };
-  }, [kind, path, poster]);
+    if (kind !== "pdf" || inView) return;
+    const el = hostRef.current;
+    if (!el || typeof IntersectionObserver === "undefined") {
+      setInView(true);
+      return;
+    }
+    const io = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((e) => e.isIntersecting)) {
+          setInView(true);
+          io.disconnect();
+        }
+      },
+      { rootMargin: "200px" },
+    );
+    io.observe(el);
+    return () => io.disconnect();
+  }, [kind, inView]);
+
+  useEffect(() => {
+    if (kind === "video") {
+      if (poster) return;
+      let live = true;
+      posterOf(path).then((u) => {
+        if (live) setPoster(u);
+      });
+      return () => {
+        live = false;
+      };
+    }
+    if (kind === "pdf" && inView) {
+      if (cachedPdfPoster(path) !== undefined) return;
+      let live = true;
+      pdfPosterOf(path).then((u) => {
+        if (live) setPoster(u);
+      });
+      return () => {
+        live = false;
+      };
+    }
+  }, [kind, path, poster, inView]);
+
   const fallback = <FileIcon name={name} isDir={false} className={iconClass} />;
-  const img = (src: string) => (
-    <img src={src} alt={alt ?? ""} loading="lazy" decoding="async" draggable={false} onError={() => setImgErr(true)} className={cx("size-full object-cover", imgClass)} />
+  const img = (src: string, extraCls?: string) => (
+    <img
+      src={src}
+      alt={alt ?? ""}
+      loading="lazy"
+      decoding="async"
+      draggable={false}
+      onError={() => setImgErr(true)}
+      className={cx("size-full object-cover", extraCls, imgClass)}
+    />
   );
   const frame = (child: ReactNode) => (
-    <div className={cx("dh-cover flex items-center justify-center", blur && "dh-cover-blur", className)} data-cover={kind} data-blur={blur ? "" : undefined}>
+    <div
+      ref={hostRef}
+      className={cx("dh-cover flex items-center justify-center", blur && "dh-cover-blur", className)}
+      data-cover={kind}
+      data-blur={blur ? "" : undefined}
+    >
       {child}
       {blur && <span className="dh-cover-hint">已模糊</span>}
     </div>
   );
   if (kind === "image") return frame(imgErr ? fallback : img(fileUrl(path)));
-  if (kind === "video") {
-    return frame(poster && !imgErr ? img(poster) : fallback);
-  }
+  if (kind === "video") return frame(poster && !imgErr ? img(poster) : fallback);
+  if (kind === "pdf") return frame(poster && !imgErr ? img(poster, "object-top bg-white") : fallback);
   return fallback;
 }
