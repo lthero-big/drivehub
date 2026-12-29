@@ -296,7 +296,7 @@ function GeoTab({ s, filters, country, region, pick, setIp }: { s?: Resp["summar
 
 function CodeBadge({ code }: { code: string }) {
   const lan = code === "LAN";
-  return <span className={cx("inline-flex h-4 min-w-6 shrink-0 items-center justify-center rounded px-1 font-mono text-[9.5px] font-semibold", lan ? "bg-ok/15 text-ok" : code && code !== "??" ? "bg-accent-soft text-accent" : "bg-hover text-faint")}>{lan ? "LAN" : code && code !== "??" ? code : "?"}</span>;
+  return <span className={cx("inline-flex h-4 min-w-6 shrink-0 items-center justify-center rounded px-1 font-mono text-[10px] font-semibold", lan ? "bg-ok/15 text-ok" : code && code !== "??" ? "bg-accent-soft text-accent" : "bg-hover text-faint")}>{lan ? "LAN" : code && code !== "??" ? code : "?"}</span>;
 }
 
 /** Simplified offline world map (equirectangular land outline) with hotspot bubbles at country centroids.

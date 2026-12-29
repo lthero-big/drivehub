@@ -54,6 +54,7 @@ function SidebarMountBadge({ item, mini }: { item: FsItem; mini?: boolean }) {
       brand={item.mount_brand}
       coverUrl={item.cover_url}
       size={mini ? "sm" : "xs"}
+      navIcon
     />
   );
 }

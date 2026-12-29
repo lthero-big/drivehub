@@ -272,6 +272,7 @@ export function MountBadge({
   coverUrl,
   size = "md",
   className,
+  navIcon,
 }: {
   name?: string | null;
   kind?: string | null;
@@ -280,6 +281,7 @@ export function MountBadge({
   coverUrl?: string | null;
   size?: keyof typeof BADGE_SIZE;
   className?: string;
+  navIcon?: boolean;
 }) {
   const spec = resolveMountBrand({ name, kind, brand, explicitBrand });
   const [imgErr, setImgErr] = useState(false);
@@ -289,6 +291,8 @@ export function MountBadge({
   return (
     <span
       data-mount-brand={spec.id}
+      data-provider-icon={kind || spec.id}
+      data-nav-mount-icon={navIcon ? (kind || spec.id) : undefined}
       style={{
         backgroundColor: showImg
           ? "var(--surface-0)"
@@ -387,17 +391,22 @@ export function MountCardCover({
       )}
 
       <span
-        className="pointer-events-none absolute right-2 bottom-2 rounded-md border px-1.5 py-0.5 font-mono text-[10.5px] font-medium"
+        className="pointer-events-none absolute right-2 bottom-2 inline-flex items-center gap-1 rounded-md border px-1.5 py-0.5 font-mono text-[11px] font-medium"
         style={{
-          color: fullBleed ? "#ffffff" : spec.color,
+          color: fullBleed ? "#ffffff" : "var(--fg-2)",
           backgroundColor: fullBleed
-            ? "rgba(0,0,0,0.55)"
-            : `color-mix(in oklab, ${spec.color} 10%, var(--surface-1))`,
+            ? "rgba(18,17,16,0.68)"
+            : "color-mix(in oklab, var(--surface-1) 88%, transparent)",
           borderColor: fullBleed
-            ? "rgba(255,255,255,0.16)"
-            : `color-mix(in oklab, ${spec.color} 22%, transparent)`,
+            ? "rgba(255,255,255,0.18)"
+            : `color-mix(in oklab, ${spec.color} 26%, var(--line-2))`,
         }}
       >
+        <span
+          className="size-1.5 shrink-0 rounded-full"
+          style={{ backgroundColor: spec.color }}
+          aria-hidden="true"
+        />
         {badge ?? spec.shortLabel}
       </span>
     </div>
