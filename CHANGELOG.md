@@ -5,6 +5,28 @@
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-29
+
+### 多网盘挂载加固与原生驱动（RHEA-776 / RHEA-777，PR #31 / #32）
+- **应用层凭据加密**：支持 `DRIVEHUB_MASTER_KEY`（未配置时自动在 `<data_dir>/.master.key` 以 `0600` 权限持久化主密钥），对 `mounts.options` 敏感凭据与 AI API Key 使用 AES-256-GCM（`enc:v1:`）落库加密；透明兼容历史明文记录并在下次保存时自动升级为密文，所有错误与日志输出严格脱敏。
+- **连接测试、健康巡检、空间容量与限速索引**：新增保存前/后连接测试（`POST /api/mounts/test`）、后台健康巡检（`GET /api/mounts/health`、`POST /api/mounts/{name}/check`）、`StorageDriver::space()` 空间容量查询，以及 `auto_index` / `index_rate_limit` 防限流开关与单挂载手动重建索引（`POST /api/search/reindex?mount=<name>`，迁移 `0014_mount_infra.sql`）。
+- **三大主力原生网盘补齐**：
+  - **115**：新增管理员扫码登录状态机（`POST /api/mounts/p115/qr/start`、`GET /api/mounts/p115/qr/poll`）、空间容量查询、登录失效诊断与 OSS 分片上传重试/回调错误识别。
+  - **OneDrive**：新增个人版与 M365/SharePoint 原生驱动，完整支持 OAuth2 授权闭环、运行时 `refresh_token` 自动加密轮换、大小文件分片上传、分页列举、复制轮询、`space()` 及 401/429 处理。
+  - **PikPak**：新增 `space()` 空间容量查询、结构化风控人机验证透传（`captcha_required` / `verification_url`）与 OSS 分片重试优化。
+
+### AI 模型调度与额度统计中心（RHEA-778，PR #34）
+- **独立 AI 中心（`#/admin/ai`）**：内置 9 家服务商模板与矢量品牌图标（Gemini、OpenAI、Anthropic、DeepSeek、通义千问、硅基流动、OpenRouter、Ollama、OpenAI-compatible），支持 `POST /api/admin/ai/models` 实时拉取上游模型（5 分钟缓存 + 10 秒超时回退内置推荐列表）。
+- **通用 Embedding 与用量/预算监控**：扩展多服务商通用 Embedding 引擎与陈旧向量检测（`stale_embedding_count`）；新增 SQLite 调用/Token/费用审计日志（迁移 `0016_ai_usage_and_budget.sql`）、日/月预算熔断保护与批量任务单条失败重试明细。
+
+### Web UI 液态玻璃重塑与浏览体验升级（RHEA-779 / RHEA-799，PR #36 / #37 / #38 / #39）
+- **液态玻璃 Chrome 与 `unslop` 全站收口**：在暖纸白/深色夜炭双主题下落地苹果液态玻璃悬浮 Chrome 体系（顶栏、底部多选控制岛、弹窗 Modal、命令面板、PDF 阅读工具栏，支持 `prefers-reduced-transparency` 平滑退化）；清零全站 `.auth-bg` 光斑、`transition-all`、`animate-pulse`、过冲弹跳与零碎半像素字号；重构 `Settings` 分组直达导航与 `Dashboard` 统计卡层次，全站后台组件原语统一。
+- **PDF 预览、文件图标与网盘封面**：新增 PDF.js 在线阅读器与 PDF 封面缩略图、管理后台侧栏层级缩进、全站统一文件格式图标（APK / ZIP / 音视频 / 文档 / 代码）、网盘品牌视觉封面与在线封面选择器，并修复账号页 2FA 二维码布局。
+
+### 安全、稳定性与文档（RHEA-792，PR #30 / #33 / #35）
+- **全栈 TOTP 一次性恢复码**：Server（迁移 `0015_totp_recovery_codes.sql`，加固 2FA 重绑绕过防护、限流解耦与 OAuth 票据串行校验）、Web 与 Android 全栈支持 TOTP 一次性恢复码管理与登录验证。
+- **上传缓冲加固与文档更新**：加固大文件上传 spool 临时目录回退机制并为小载荷启用内存缓冲；重写 `README.md`（含暖纸浅色实机截图与部署指南）并补齐 `docs/native-drivers.md` / `NOTICE` / `THIRD_PARTY.md`。
+
 ## [0.1.9] - 2026-12-06
 
 ### Android
