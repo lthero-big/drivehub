@@ -102,7 +102,7 @@ export function CodeViewer({ name, text, truncated }: { name: string; text: stri
           </Button>
         </span>
       </div>
-      <pre className={cx("code-pre scroll-thin min-h-0 flex-1 overflow-auto py-2 font-mono text-[12.5px] leading-5", wrap && "code-wrap")} dangerouslySetInnerHTML={{ __html: body }} />
+      <pre className={cx("code-pre scroll-thin min-h-0 flex-1 overflow-auto py-2 font-mono text-[13px] leading-5", wrap && "code-wrap")} dangerouslySetInnerHTML={{ __html: body }} />
       {truncated && <p className="shrink-0 border-t border-line p-2 text-xs text-warn">文件较大，只显示前 1 MB。</p>}
     </div>
   );

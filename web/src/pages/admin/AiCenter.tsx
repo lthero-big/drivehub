@@ -429,7 +429,7 @@ export function AiCenterPage({ tab }: { tab?: string }) {
           )}
 
           {/* Filter Toolbar (Google AI Studio + Cursor style) */}
-          <div className="flex flex-wrap items-center justify-between gap-2.5 rounded-2xl border border-line-2 bg-surface-1 px-3.5 py-2.5">
+          <div className="dh-st-panel flex flex-wrap items-center justify-between gap-2.5 px-3.5 py-2.5">
             <div className="flex flex-wrap items-center gap-2">
               <div className="inline-flex rounded-lg border border-line-2 bg-surface-0 p-0.5" role="group" aria-label="时间范围">
                 {RANGE_OPTIONS.map((r) => (
@@ -439,7 +439,7 @@ export function AiCenterPage({ tab }: { tab?: string }) {
                     data-ai-range={r.id}
                     onClick={() => setRange(r.id)}
                     className={cx(
-                      "rounded-md px-2.5 py-1 text-[12.5px] font-medium transition-colors",
+                      "rounded-md px-2.5 py-1 text-[13px] font-medium transition-colors",
                       range === r.id ? "bg-surface-1 text-fg shadow-elev-1" : "text-fg-3 hover:text-fg",
                     )}
                   >
@@ -456,7 +456,7 @@ export function AiCenterPage({ tab }: { tab?: string }) {
                     data-ai-task-filter={t.id}
                     onClick={() => setTaskFilter(t.id)}
                     className={cx(
-                      "rounded-md px-2.5 py-1 text-[12.5px] font-medium transition-colors",
+                      "rounded-md px-2.5 py-1 text-[13px] font-medium transition-colors",
                       taskFilter === t.id ? "bg-surface-1 text-fg shadow-elev-1" : "text-fg-3 hover:text-fg",
                     )}
                   >
@@ -472,7 +472,7 @@ export function AiCenterPage({ tab }: { tab?: string }) {
                   value={modelFilter}
                   onChange={(e) => setModelFilter(e.target.value)}
                   aria-label="按模型筛选"
-                  className="min-h-8 py-1 text-[12.5px]"
+                  className="min-h-8 py-1 text-[13px]"
                 >
                   <option value="all">全部模型</option>
                   {availableModels.map((m) => (
@@ -540,42 +540,42 @@ export function AiCenterPage({ tab }: { tab?: string }) {
 
                 {/* 4 Quiet Tabular KPI Cards */}
                 <div className="grid grid-cols-2 gap-3 lg:col-span-7">
-                  <div className="flex flex-col justify-between rounded-2xl border border-line-2 bg-surface-1 p-4">
-                    <span className="text-[12px] font-medium text-fg-3">区间估算费用</span>
+                  <div className="dh-st-panel flex flex-col justify-between p-4 sm:p-5">
+                    <span className="text-xs font-medium text-fg-3">区间估算费用</span>
                     <p className="mt-2 font-mono text-[24px] font-semibold tracking-tight text-fg tabular-nums" data-ai-kpi-cost>
                       {fmtUsd(usage.summary.estimated_cost_usd)}
                     </p>
-                    <span className="mt-1 text-[12px] text-fg-4 tabular-nums">
+                    <span className="mt-1 text-xs text-fg-4 tabular-nums">
                       图片 {usage.summary.image_count.toLocaleString("en-US")} 张
                     </span>
                   </div>
 
-                  <div className="flex flex-col justify-between rounded-2xl border border-line-2 bg-surface-1 p-4">
-                    <span className="text-[12px] font-medium text-fg-3">总 Token 消耗</span>
+                  <div className="dh-st-panel flex flex-col justify-between p-4 sm:p-5">
+                    <span className="text-xs font-medium text-fg-3">总 Token 消耗</span>
                     <p className="mt-2 font-mono text-[24px] font-semibold tracking-tight text-fg tabular-nums" data-ai-kpi-tokens>
                       {fmtTokens(usage.summary.total_tokens)}
                     </p>
-                    <span className="mt-1 font-mono text-[11.5px] text-fg-4 tabular-nums">
+                    <span className="mt-1 font-mono text-xs text-fg-4 tabular-nums">
                       入 {fmtTokens(usage.summary.input_tokens)} · 出 {fmtTokens(usage.summary.output_tokens)}
                     </span>
                   </div>
 
-                  <div className="flex flex-col justify-between rounded-2xl border border-line-2 bg-surface-1 p-4">
-                    <span className="text-[12px] font-medium text-fg-3">总调用次数</span>
+                  <div className="dh-st-panel flex flex-col justify-between p-4 sm:p-5">
+                    <span className="text-xs font-medium text-fg-3">总调用次数</span>
                     <p className="mt-2 font-mono text-[24px] font-semibold tracking-tight text-fg tabular-nums" data-ai-kpi-requests>
                       {usage.summary.total_requests.toLocaleString("en-US")}
                     </p>
-                    <span className="mt-1 text-[12px] text-fg-4 tabular-nums">
+                    <span className="mt-1 text-xs text-fg-4 tabular-nums">
                       失败 {usage.summary.error_requests} · 熔断 {usage.summary.blocked_requests}
                     </span>
                   </div>
 
-                  <div className="flex flex-col justify-between rounded-2xl border border-line-2 bg-surface-1 p-4">
-                    <span className="text-[12px] font-medium text-fg-3">调用成功率</span>
+                  <div className="dh-st-panel flex flex-col justify-between p-4 sm:p-5">
+                    <span className="text-xs font-medium text-fg-3">调用成功率</span>
                     <p className="mt-2 font-mono text-[24px] font-semibold tracking-tight text-fg tabular-nums">
                       {usage.summary.success_rate.toFixed(1)}%
                     </p>
-                    <span className="mt-1 font-mono text-[12px] text-fg-4 tabular-nums">
+                    <span className="mt-1 font-mono text-xs text-fg-4 tabular-nums">
                       平均耗时 {usage.summary.avg_latency_ms} ms
                     </span>
                   </div>
@@ -676,7 +676,7 @@ export function AiCenterPage({ tab }: { tab?: string }) {
                               : 0;
                         return (
                           <div key={`${m.provider}:${m.model}`} className="space-y-1">
-                            <div className="flex items-center justify-between gap-2 text-[12.5px]">
+                            <div className="flex items-center justify-between gap-2 text-[13px]">
                               <span className="inline-flex min-w-0 items-center gap-1.5">
                                 <AiProviderIcon provider={m.provider} size={16} />
                                 <span className="truncate font-mono font-medium text-fg">{m.model}</span>
@@ -719,14 +719,14 @@ export function AiCenterPage({ tab }: { tab?: string }) {
                         <div key={g.gallery_id} className="flex items-center justify-between gap-3 py-2.5 text-[13px]">
                           <div className="min-w-0">
                             <p className="truncate font-medium text-fg">{g.gallery_title}</p>
-                            <p className="text-[11.5px] text-fg-4 tabular-nums">
+                            <p className="text-xs text-fg-4 tabular-nums">
                               {g.requests} 次调用 · {g.image_count} 张照片
                               {g.failed_requests > 0 ? ` · 失败 ${g.failed_requests}` : ""}
                             </p>
                           </div>
                           <div className="shrink-0 text-right font-mono tabular-nums">
                             <p className="font-medium text-fg">{fmtUsd(g.estimated_cost_usd)}</p>
-                            <p className="text-[11.5px] text-fg-4">{fmtTokens(g.total_tokens)} tok</p>
+                            <p className="text-xs text-fg-4">{fmtTokens(g.total_tokens)} tok</p>
                           </div>
                         </div>
                       ))}
@@ -754,7 +754,7 @@ export function AiCenterPage({ tab }: { tab?: string }) {
                           (item.task_type === "caption" || item.task_type === "embed_image");
                         const busy = retryingIds.has(item.id);
                         return (
-                          <div key={item.id} className="flex items-start justify-between gap-3 py-2.5 text-[12.5px]">
+                          <div key={item.id} className="flex items-start justify-between gap-3 py-2.5 text-[13px]">
                             <div className="min-w-0 flex-1 space-y-0.5">
                               <div className="flex flex-wrap items-center gap-1.5">
                                 <AiProviderIcon provider={item.provider} size={16} />
@@ -762,14 +762,14 @@ export function AiCenterPage({ tab }: { tab?: string }) {
                                   {TASK_TYPE_LABELS[item.task_type] ?? item.task_type}
                                 </span>
                                 {item.photo_rel && (
-                                  <span className="truncate font-mono text-[11.5px] text-fg-3">
+                                  <span className="truncate font-mono text-xs text-fg-3">
                                     {item.gallery_title ? `${item.gallery_title} / ` : ""}
                                     {item.photo_rel}
                                   </span>
                                 )}
                               </div>
                               {item.error_msg && (
-                                <p className="truncate text-[11.5px] text-danger" title={item.error_msg}>
+                                <p className="truncate text-xs text-danger" title={item.error_msg}>
                                   {item.error_msg}
                                 </p>
                               )}
@@ -810,7 +810,7 @@ export function AiCenterPage({ tab }: { tab?: string }) {
       {/* ==================== TAB 3: 调用日志 ==================== */}
       {activeTab === "logs" && (
         <div className="space-y-4" data-ai-tab="logs">
-          <div className="flex flex-wrap items-center justify-between gap-2.5 rounded-2xl border border-line-2 bg-surface-1 px-3.5 py-2.5">
+          <div className="dh-st-panel flex flex-wrap items-center justify-between gap-2.5 px-3.5 py-2.5">
             <div className="flex flex-wrap items-center gap-2">
               <div className="inline-flex rounded-lg border border-line-2 bg-surface-0 p-0.5">
                 {[
@@ -825,7 +825,7 @@ export function AiCenterPage({ tab }: { tab?: string }) {
                     data-ai-log-status={st}
                     onClick={() => setLogStatusFilter(st)}
                     className={cx(
-                      "rounded-md px-2.5 py-1 text-[12.5px] font-medium transition-colors",
+                      "rounded-md px-2.5 py-1 text-[13px] font-medium transition-colors",
                       logStatusFilter === st ? "bg-surface-1 text-fg shadow-elev-1" : "text-fg-3 hover:text-fg",
                     )}
                   >
@@ -839,7 +839,7 @@ export function AiCenterPage({ tab }: { tab?: string }) {
                   value={logTaskFilter}
                   onChange={(e) => setLogTaskFilter(e.target.value)}
                   aria-label="筛选任务类型"
-                  className="min-h-8 py-1 text-[12.5px]"
+                  className="min-h-8 py-1 text-[13px]"
                 >
                   <option value="all">全部任务</option>
                   <option value="caption">图像解读</option>
@@ -893,7 +893,7 @@ export function AiCenterPage({ tab }: { tab?: string }) {
                       <div className="min-w-0 space-y-0.5">
                         <div className="flex flex-wrap items-center gap-1.5">
                           <AiProviderIcon provider={item.provider} size={16} />
-                          <span className="truncate font-mono text-[12.5px] font-medium text-fg">{item.model}</span>
+                          <span className="truncate font-mono text-[13px] font-medium text-fg">{item.model}</span>
                           <StatusPill dot={false} tone="neutral">
                             {TASK_TYPE_LABELS[item.task_type] ?? item.task_type}
                           </StatusPill>
@@ -937,7 +937,7 @@ export function AiCenterPage({ tab }: { tab?: string }) {
                             重试
                           </Button>
                         ) : (
-                          <span className="text-[11.5px] text-fg-4">—</span>
+                          <span className="text-xs text-fg-4">—</span>
                         )}
                       </div>
                     </div>

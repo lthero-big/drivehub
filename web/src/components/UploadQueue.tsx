@@ -82,7 +82,7 @@ export function UploadQueue() {
               <li key={j.id} data-leaving={leaving.has(j.id) ? "" : undefined} className="up-item flex items-center gap-2 px-3 py-2">
                 <FileIcon name={j.file.name} isDir={false} mime={j.file.type} className="size-5" />
                 <div className="min-w-0 flex-1">
-                  <p className="truncate text-[12.5px]" title={j.path}>
+                  <p className="truncate text-[13px]" title={j.path}>
                     {baseName(j.path)}
                   </p>
                   {j.status === "uploading" || j.status === "queued" ? (

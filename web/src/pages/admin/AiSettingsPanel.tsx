@@ -426,7 +426,7 @@ export function AiSettingsPanel({
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2">
             <AiProviderIcon provider={info.id} size={18} />
-            <span className="text-[13.5px] font-semibold text-fg">{info.display_name} 通道凭据</span>
+            <span className="text-sm font-semibold text-fg">{info.display_name} 通道凭据</span>
           </div>
           <span
             data-ai-key-source={isGemini && channel === "vision" ? info.key_source : undefined}
@@ -545,7 +545,7 @@ export function AiSettingsPanel({
         <div className="space-y-4">
           {/* Provider preset picker grid */}
           <div className="space-y-2">
-            <span className="block text-[12.5px] font-medium text-fg-2">选择视觉服务商</span>
+            <span className="block text-[13px] font-medium text-fg-2">选择视觉服务商</span>
             <div className="grid grid-cols-2 gap-2 sm:grid-cols-3 lg:grid-cols-5" data-vision-provider-grid>
               {visionProviders.map((p) => {
                 const selected = p.id === visionProvider;
@@ -565,7 +565,7 @@ export function AiSettingsPanel({
                   >
                     <AiProviderIcon provider={p.id} size={18} />
                     <div className="min-w-0 flex-1">
-                      <p className="truncate text-[12.5px] font-medium">{p.display_name}</p>
+                      <p className="truncate text-[13px] font-medium">{p.display_name}</p>
                       <p className="truncate text-[11px] text-fg-4">
                         {p.has_api_key || !p.requires_api_key ? "凭据就绪" : "未配 Key"}
                       </p>
@@ -641,7 +641,7 @@ export function AiSettingsPanel({
       >
         <div className="space-y-4">
           <div className="space-y-2">
-            <span className="block text-[12.5px] font-medium text-fg-2">选择向量服务商</span>
+            <span className="block text-[13px] font-medium text-fg-2">选择向量服务商</span>
             <div className="grid grid-cols-2 gap-2 sm:grid-cols-4" data-embed-provider-grid>
               {embedProviders.map((p) => {
                 const selected = p.id === embedProvider;
@@ -661,7 +661,7 @@ export function AiSettingsPanel({
                   >
                     <AiProviderIcon provider={p.id} size={18} />
                     <div className="min-w-0 flex-1">
-                      <p className="truncate text-[12.5px] font-medium">{p.display_name}</p>
+                      <p className="truncate text-[13px] font-medium">{p.display_name}</p>
                       <p className="truncate text-[11px] text-fg-4">
                         {p.id === "gemini" ? "多模态图文" : p.id === "ollama" ? "本地免费" : "文本向量"}
                       </p>
@@ -759,8 +759,8 @@ export function AiSettingsPanel({
             </div>
 
             <div className="max-h-56 overflow-x-auto overflow-y-auto rounded-lg border border-line-1 bg-surface-1">
-              <table className="w-full text-left text-[12.5px]">
-                <thead className="border-b border-line-1 bg-surface-2/60 text-[11.5px] text-fg-3">
+              <table className="w-full text-left text-[13px]">
+                <thead className="border-b border-line-1 bg-surface-2/60 text-xs text-fg-3">
                   <tr>
                     <th className="px-3 py-2 font-medium">模型</th>
                     <th className="px-3 py-2 text-right font-medium">输入 ($/1M)</th>
@@ -834,7 +834,7 @@ export function AiSettingsPanel({
             className="rounded-2xl border border-line-2 bg-surface-1 p-4 shadow-elev-1"
           >
             <div className="flex items-center justify-between gap-2">
-              <span className="inline-flex items-center gap-2 text-[13.5px] font-semibold">
+              <span className="inline-flex items-center gap-2 text-sm font-semibold">
                 {testResult.vision.ok ? (
                   <CheckCircle2 className="size-4 text-ok" />
                 ) : (
@@ -869,7 +869,7 @@ export function AiSettingsPanel({
             className="rounded-2xl border border-line-2 bg-surface-1 p-4 shadow-elev-1"
           >
             <div className="flex items-center justify-between gap-2">
-              <span className="inline-flex items-center gap-2 text-[13.5px] font-semibold">
+              <span className="inline-flex items-center gap-2 text-sm font-semibold">
                 {testResult.embedding.ok ? (
                   <CheckCircle2 className="size-4 text-ok" />
                 ) : (

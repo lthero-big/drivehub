@@ -199,38 +199,40 @@ export function MountCoverPicker({
                   coverUrl={coverUrl}
                   size="xs"
                 />
-                <span className="truncate text-[11.5px] font-medium text-fg">
+                <span className="truncate text-xs font-medium text-fg">
                   {name.trim() || resolved.label}
                 </span>
               </div>
             </div>
 
             <div className="min-w-0 flex-1 space-y-2.5">
-              <div className="flex flex-wrap items-center gap-1.5">
-                <button
-                  type="button"
-                  onClick={() => setTab("search")}
-                  className={cx(
-                    "inline-flex h-8 items-center gap-1.5 rounded-lg border px-2.5 text-[12px] font-medium transition-colors",
-                    tab === "search"
-                      ? "border-accent/45 bg-accent-soft text-accent"
-                      : "border-line-1 bg-surface-1 text-fg-3 hover:text-fg",
-                  )}
-                >
-                  <Search className="size-3.5" /> 品牌与在线搜图
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setTab("upload")}
-                  className={cx(
-                    "inline-flex h-8 items-center gap-1.5 rounded-lg border px-2.5 text-[12px] font-medium transition-colors",
-                    tab === "upload"
-                      ? "border-accent/45 bg-accent-soft text-accent"
-                      : "border-line-1 bg-surface-1 text-fg-3 hover:text-fg",
-                  )}
-                >
-                  <Upload className="size-3.5" /> 本地上传 / 链接
-                </button>
+              <div className="flex flex-wrap items-center gap-2">
+                <div className="inline-flex items-center gap-0.5 rounded-xl border border-line-1 bg-surface-2/60 p-0.5">
+                  <button
+                    type="button"
+                    onClick={() => setTab("search")}
+                    className={cx(
+                      "inline-flex h-7 items-center gap-1.5 rounded-[9px] px-2.5 text-xs font-medium transition-colors",
+                      tab === "search"
+                        ? "bg-surface-1 text-fg shadow-xs"
+                        : "text-fg-3 hover:text-fg",
+                    )}
+                  >
+                    <Search className="size-3.5" /> 品牌与在线搜图
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setTab("upload")}
+                    className={cx(
+                      "inline-flex h-7 items-center gap-1.5 rounded-[9px] px-2.5 text-xs font-medium transition-colors",
+                      tab === "upload"
+                        ? "bg-surface-1 text-fg shadow-xs"
+                        : "text-fg-3 hover:text-fg",
+                    )}
+                  >
+                    <Upload className="size-3.5" /> 本地上传 / 链接
+                  </button>
+                </div>
                 {hasCustom && (
                   <Button
                     size="sm"
@@ -243,7 +245,7 @@ export function MountCoverPicker({
               </div>
 
               {coverUrl && (
-                <div className="flex flex-wrap items-center gap-2 text-[12px]">
+                <div className="flex flex-wrap items-center gap-2 text-xs">
                   <span className="text-fg-3">展示方式：</span>
                   {(
                     [
@@ -256,7 +258,7 @@ export function MountCoverPicker({
                       type="button"
                       onClick={() => onChange({ cover_fit: val })}
                       className={cx(
-                        "rounded-lg border px-2 py-1 text-[11.5px] transition-colors",
+                        "rounded-lg border px-2 py-1 text-xs transition-colors",
                         fit === val
                           ? "border-accent/45 bg-accent-soft font-medium text-accent"
                           : "border-line-1 bg-surface-1 text-fg-3 hover:text-fg",
@@ -268,7 +270,7 @@ export function MountCoverPicker({
                 </div>
               )}
 
-              <p className="text-[11.5px] text-fg-4">
+              <p className="text-xs text-fg-4">
                 选中在线图片后会自动经服务端安全下载并缓存到本地数据目录，不依赖外链可用性。
               </p>
             </div>

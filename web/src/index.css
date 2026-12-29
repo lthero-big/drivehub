@@ -21,6 +21,14 @@
   --radius: 10px;
   --radius-shell: 18px;
 
+  /* Semantic typography scale (unslop 12 / 13 / 14 / 16 / 20 / 24) */
+  --text-xs: 12px;
+  --text-sm: 13px;
+  --text-base: 14px;
+  --text-md: 16px;
+  --text-lg: 20px;
+  --text-xl: 24px;
+
   /* Typography stacks (CJK + Latin balanced rhythm) */
   --font-body: "Geist Variable", "Geist", -apple-system, BlinkMacSystemFont, "SF Pro Text", "SF Pro Display", "PingFang SC", "Noto Sans SC", "Hiragino Sans GB", "Microsoft YaHei", ui-sans-serif, system-ui, sans-serif;
   --font-display: var(--font-body);
@@ -58,6 +66,39 @@
   --elev-1: 0 1px 0 rgb(29 27 24 / 0.04), 0 1px 2px rgb(29 27 24 / 0.05);
   --elev-2: 0 1px 0 rgb(29 27 24 / 0.04), 0 4px 12px -2px rgb(29 27 24 / 0.08), 0 2px 4px -2px rgb(29 27 24 / 0.06);
   --elev-3: 0 18px 40px -12px rgb(29 27 24 / 0.22), 0 6px 14px -6px rgb(29 27 24 / 0.12);
+
+  /* Liquid Glass Chrome tokens — Light (Paper warm-frosted refraction, strictly Chrome layer) */
+  --glass-bar-bg: rgb(252 251 249 / 0.72);
+  --glass-bar-bg-scrolled: rgb(252 251 249 / 0.84);
+  --glass-bar-blur: 14px;
+  --glass-bar-sat: 1.55;
+  --glass-bar-border: rgb(29 27 24 / 0.08);
+  --glass-bar-inner: inset 0 1px 0 rgb(255 255 255 / 0.85);
+  --glass-bar-shadow: 0 4px 16px -6px rgb(29 27 24 / 0.09);
+
+  --glass-capsule-bg: rgb(255 255 255 / 0.74);
+  --glass-capsule-blur: 16px;
+  --glass-capsule-sat: 1.85;
+  --glass-capsule-bright: 1.04;
+  --glass-capsule-edge: rgb(29 27 24 / 0.1);
+  --glass-capsule-rim: linear-gradient(135deg, rgb(255 255 255 / 0.94), rgb(255 255 255 / 0.14) 45%, rgb(255 255 255 / 0.74));
+  --glass-capsule-inner: inset 0 1px 0 rgb(255 255 255 / 0.95), inset 0 -1px 0 rgb(29 27 24 / 0.06);
+  --glass-capsule-shadow: 0 10px 28px -8px rgb(29 27 24 / 0.18), 0 2px 6px rgb(29 27 24 / 0.07);
+
+  --glass-dialog-bg: rgb(255 255 255 / 0.86);
+  --glass-dialog-blur: 20px;
+  --glass-dialog-sat: 1.45;
+  --glass-dialog-border: rgb(29 27 24 / 0.12);
+  --glass-dialog-rim: linear-gradient(135deg, rgb(255 255 255 / 0.96), rgb(255 255 255 / 0.18) 46%, rgb(255 255 255 / 0.72));
+  --glass-dialog-inner: inset 0 1px 0 rgb(255 255 255 / 0.94), inset 0 -1px 0 rgb(29 27 24 / 0.05);
+  --glass-dialog-shadow: 0 28px 70px -16px rgb(29 27 24 / 0.2), 0 6px 18px -6px rgb(29 27 24 / 0.09);
+
+  --glass-popover-bg: rgb(255 255 255 / 0.88);
+  --glass-popover-blur: 14px;
+  --glass-popover-sat: 1.5;
+  --glass-popover-border: rgb(29 27 24 / 0.1);
+  --glass-popover-inner: inset 0 1px 0 rgb(255 255 255 / 0.9);
+  --glass-popover-shadow: 0 16px 38px -10px rgb(29 27 24 / 0.18), 0 3px 10px -4px rgb(29 27 24 / 0.08);
 
   --folder-back: #e9a92c;
   --folder-front: #f7c04f;
@@ -124,6 +165,39 @@
   --elev-1: 0 1px 0 rgb(255 255 255 / 0.03) inset, 0 1px 2px rgb(0 0 0 / 0.4);
   --elev-2: 0 1px 0 rgb(255 255 255 / 0.04) inset, 0 6px 16px -4px rgb(0 0 0 / 0.55);
   --elev-3: 0 1px 0 rgb(255 255 255 / 0.05) inset, 0 22px 48px -12px rgb(0 0 0 / 0.7);
+
+  /* Liquid Glass Chrome tokens — Dark (warm charcoal dual-tone frost + white hairline rim) */
+  --glass-bar-bg: rgb(24 23 21 / 0.74);
+  --glass-bar-bg-scrolled: rgb(24 23 21 / 0.86);
+  --glass-bar-blur: 14px;
+  --glass-bar-sat: 1.5;
+  --glass-bar-border: rgb(255 255 255 / 0.1);
+  --glass-bar-inner: inset 0 1px 0 rgb(255 255 255 / 0.08);
+  --glass-bar-shadow: 0 6px 20px -6px rgb(0 0 0 / 0.55);
+
+  --glass-capsule-bg: rgb(32 30 28 / 0.76);
+  --glass-capsule-blur: 16px;
+  --glass-capsule-sat: 1.85;
+  --glass-capsule-bright: 1.04;
+  --glass-capsule-edge: rgb(255 255 255 / 0.18);
+  --glass-capsule-rim: linear-gradient(135deg, rgb(255 255 255 / 0.36), rgb(255 255 255 / 0.05) 45%, rgb(255 255 255 / 0.22));
+  --glass-capsule-inner: inset 0 1px 0 rgb(255 255 255 / 0.2), inset 0 -1px 0 rgb(0 0 0 / 0.45);
+  --glass-capsule-shadow: 0 14px 32px -8px rgb(0 0 0 / 0.65), 0 2px 8px rgb(0 0 0 / 0.4);
+
+  --glass-dialog-bg: rgb(28 27 25 / 0.88);
+  --glass-dialog-blur: 20px;
+  --glass-dialog-sat: 1.45;
+  --glass-dialog-border: rgb(255 255 255 / 0.16);
+  --glass-dialog-rim: linear-gradient(135deg, rgb(255 255 255 / 0.32), rgb(255 255 255 / 0.05) 46%, rgb(255 255 255 / 0.18));
+  --glass-dialog-inner: inset 0 1px 0 rgb(255 255 255 / 0.16), inset 0 -1px 0 rgb(0 0 0 / 0.4);
+  --glass-dialog-shadow: 0 28px 70px -12px rgb(0 0 0 / 0.72), 0 6px 18px -6px rgb(0 0 0 / 0.48);
+
+  --glass-popover-bg: rgb(30 29 27 / 0.9);
+  --glass-popover-blur: 14px;
+  --glass-popover-sat: 1.5;
+  --glass-popover-border: rgb(255 255 255 / 0.14);
+  --glass-popover-inner: inset 0 1px 0 rgb(255 255 255 / 0.14);
+  --glass-popover-shadow: 0 18px 42px -10px rgb(0 0 0 / 0.68), 0 4px 12px -4px rgb(0 0 0 / 0.42);
 
   --folder-back: #b07b17;
   --folder-front: #e2a93a;
@@ -294,21 +368,157 @@ table, time, [data-tabular] {
   background: var(--accent-soft);
   color: var(--fg);
 }
+/* CommandPalette search input: suppress raw global focus ring and highlight row hairline cleanly */
+.cp-panel input:focus-visible {
+  outline: none;
+}
+.cp-search-row:focus-within {
+  border-bottom-color: color-mix(in oklab, var(--accent) 55%, var(--line-1));
+}
+
 .scroll-thin {
   scrollbar-width: thin;
   scrollbar-color: color-mix(in oklab, var(--fg) 18%, transparent) transparent;
 }
 
-/* ---- Workspace shell & topbar hooks (skin-aware) ---- */
+/* ---- Workspace shell & Liquid Glass Chrome primitives ---- */
 .dh-app-shell {
   border-radius: var(--radius-shell);
   background: var(--surface-1);
   border: 1px solid var(--line-1);
   box-shadow: var(--elev-1);
 }
-.dh-topbar {
-  border-bottom: 1px solid var(--line-1);
-  background: color-mix(in oklab, var(--surface-1) 84%, transparent);
+
+@layer components {
+  /* 1. Topbar & sticky action bar glass (transitions softly when scrolled) */
+  .dh-glass-bar,
+  .dh-topbar {
+    background: var(--glass-bar-bg);
+    border-bottom: 1px solid var(--glass-bar-border);
+    box-shadow: var(--glass-bar-inner);
+    -webkit-backdrop-filter: blur(var(--glass-bar-blur)) saturate(var(--glass-bar-sat));
+    backdrop-filter: blur(var(--glass-bar-blur)) saturate(var(--glass-bar-sat));
+    transition: background-color var(--dur-base) var(--ease-enter), box-shadow var(--dur-base) var(--ease-enter), border-color var(--dur-base) var(--ease-enter);
+  }
+  .dh-glass-bar[data-scrolled="true"],
+  .dh-topbar[data-scrolled="true"] {
+    background: var(--glass-bar-bg-scrolled);
+    box-shadow: var(--glass-bar-inner), var(--glass-bar-shadow);
+  }
+
+  /* 2. Floating liquid-glass capsule (multi-select island, topbar control capsules) */
+  .dh-glass-capsule {
+    position: relative;
+    background: var(--glass-capsule-bg);
+    -webkit-backdrop-filter: blur(var(--glass-capsule-blur)) saturate(var(--glass-capsule-sat)) brightness(var(--glass-capsule-bright));
+    backdrop-filter: blur(var(--glass-capsule-blur)) saturate(var(--glass-capsule-sat)) brightness(var(--glass-capsule-bright));
+    box-shadow: var(--glass-capsule-inner), 0 0 0 0.5px var(--glass-capsule-edge), var(--glass-capsule-shadow);
+  }
+  .dh-glass-capsule::before {
+    content: "";
+    position: absolute;
+    inset: 0;
+    border-radius: inherit;
+    padding: 1px;
+    background: var(--glass-capsule-rim);
+    -webkit-mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
+    mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
+    -webkit-mask-composite: xor;
+    mask-composite: exclude;
+    pointer-events: none;
+  }
+
+  /* Compact inline glass capsule (topbar skin/theme switchers, segmented track) */
+  .dh-glass-capsule-sm {
+    position: relative;
+    background: var(--glass-capsule-bg);
+    -webkit-backdrop-filter: blur(10.25px) saturate(1.5);
+    backdrop-filter: blur(10.25px) saturate(1.5);
+    border: 1px solid var(--glass-bar-border);
+    box-shadow: var(--glass-bar-inner), var(--elev-1);
+  }
+
+  /* 3. Heavy-frost refractive glass dialog (Modal, CommandPalette, Auth card) */
+  .dh-glass-dialog {
+    position: relative;
+    background: var(--glass-dialog-bg);
+    -webkit-backdrop-filter: blur(var(--glass-dialog-blur)) saturate(var(--glass-dialog-sat));
+    backdrop-filter: blur(var(--glass-dialog-blur)) saturate(var(--glass-dialog-sat));
+    border: 1px solid var(--glass-dialog-border);
+    box-shadow: var(--glass-dialog-inner), var(--glass-dialog-shadow);
+  }
+  .dh-glass-dialog::before {
+    content: "";
+    position: absolute;
+    inset: 0;
+    border-radius: inherit;
+    padding: 1px;
+    background: var(--glass-dialog-rim);
+    -webkit-mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
+    mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
+    -webkit-mask-composite: xor;
+    mask-composite: exclude;
+    pointer-events: none;
+  }
+
+  /* 4. Frosted glass popover (UpdatePopover, menus, listboxes, tooltips, toasts) */
+  .dh-glass-popover,
+  .pop-surface {
+    background: var(--glass-popover-bg);
+    -webkit-backdrop-filter: blur(var(--glass-popover-blur)) saturate(var(--glass-popover-sat));
+    backdrop-filter: blur(var(--glass-popover-blur)) saturate(var(--glass-popover-sat));
+    border: 1px solid var(--glass-popover-border);
+    box-shadow: var(--glass-popover-inner), var(--glass-popover-shadow);
+  }
+}
+
+@media (prefers-reduced-transparency: reduce), (prefers-contrast: more) {
+  :root,
+  [data-theme="light"] {
+    --glass-bar-bg: var(--surface-1);
+    --glass-bar-bg-scrolled: var(--surface-1);
+    --glass-bar-border: var(--line-2);
+    --glass-capsule-bg: var(--surface-1);
+    --glass-capsule-edge: var(--line-3);
+    --glass-dialog-bg: var(--surface-1);
+    --glass-dialog-border: var(--line-2);
+    --glass-popover-bg: var(--surface-1);
+    --glass-popover-border: var(--line-2);
+  }
+  [data-theme="dark"] {
+    --glass-bar-bg: var(--surface-1);
+    --glass-bar-bg-scrolled: var(--surface-1);
+    --glass-bar-border: var(--line-2);
+    --glass-capsule-bg: var(--surface-1);
+    --glass-capsule-edge: var(--line-3);
+    --glass-dialog-bg: var(--surface-1);
+    --glass-dialog-border: var(--line-2);
+    --glass-popover-bg: var(--surface-1);
+    --glass-popover-border: var(--line-2);
+  }
+  .dh-glass-bar,
+  .dh-topbar,
+  .dh-glass-capsule,
+  .dh-glass-capsule-sm,
+  .dh-glass-dialog,
+  .dh-glass-popover,
+  .pop-surface,
+  .glass {
+    -webkit-backdrop-filter: none !important;
+    backdrop-filter: none !important;
+  }
+  .dh-glass-capsule::before,
+  .dh-glass-dialog::before {
+    display: none;
+  }
+}
+@media (prefers-contrast: more) {
+  .dh-glass-capsule,
+  .dh-glass-dialog,
+  .dh-glass-popover,
+  .pop-surface {
+    box-shadow: 0 0 0 1.5px var(--line-3);
+  }
 }
 
 /* ---- Settings / Admin layered primitives (settings-ui.tsx, inspired by dropit + folia-major) ---- */
@@ -449,28 +659,28 @@ table, time, [data-tabular] {
 /* ---- Motion helpers ---- */
 @keyframes dh-in { from { opacity: 0; transform: translateY(4px) scale(0.99); } to { opacity: 1; transform: none; } }
 .anim-in { animation: dh-in var(--dur-base) var(--ease-enter); }
-@keyframes dh-pop { from { opacity: 0; transform: translateY(8px) scale(0.96); } to { opacity: 1; transform: none; } }
-.pop-in { animation: dh-pop 0.28s cubic-bezier(0.34, 1.4, 0.64, 1); transform-origin: top center; }
+@keyframes dh-pop { from { opacity: 0; transform: translateY(6px) scale(0.98); } to { opacity: 1; transform: none; } }
+.pop-in { animation: dh-pop 0.2s var(--ease-enter); transform-origin: top center; }
 @keyframes dh-fade { from { opacity: 0; } to { opacity: 1; } }
-.backdrop-in { animation: dh-fade var(--dur-base) ease-out; }
-@keyframes dh-page { from { opacity: 0; transform: translateY(8px); } to { opacity: 1; transform: none; } }
-.page-in { animation: dh-page var(--dur-slow) var(--ease-enter); }
-.glass { background: var(--glass); backdrop-filter: saturate(180%) blur(20px); -webkit-backdrop-filter: saturate(180%) blur(20px); }
+.backdrop-in { animation: dh-fade var(--dur-base) var(--ease-enter); }
+@keyframes dh-page { from { opacity: 0; transform: translateY(6px); } to { opacity: 1; transform: none; } }
+.page-in { animation: dh-page 0.26s var(--ease-enter); }
+.glass { background: var(--glass-dialog-bg); -webkit-backdrop-filter: blur(var(--glass-dialog-blur)) saturate(var(--glass-dialog-sat)); backdrop-filter: blur(var(--glass-dialog-blur)) saturate(var(--glass-dialog-sat)); }
 .shadow-card { box-shadow: var(--elev-1); }
-.card-lift { transition: transform var(--dur-base) var(--ease-enter), box-shadow var(--dur-base) var(--ease-enter), border-color var(--dur-fast) var(--ease-enter); }
-.card-lift:hover { transform: translateY(-1px); border-color: var(--line-3); box-shadow: var(--elev-2); }
+.card-lift { transition: border-color var(--dur-fast) var(--ease-enter), box-shadow var(--dur-base) var(--ease-enter), background-color var(--dur-fast) var(--ease-enter); }
+.card-lift:hover { border-color: var(--line-3); box-shadow: var(--elev-2); }
 
-/* key-like buttons: raised, lift on hover, press on :active, ring on focus */
-.btn-key { transition: transform 0.16s var(--ease-enter), box-shadow 0.16s var(--ease-enter), background-color 0.16s, border-color 0.16s, color 0.16s, filter 0.16s; }
+/* key-like buttons: quiet surface step on hover, tactile press on :active, clear ring on focus */
+.btn-key { transition: transform var(--dur-fast) var(--ease-enter), box-shadow var(--dur-fast) var(--ease-enter), background-color var(--dur-fast) var(--ease-enter), border-color var(--dur-fast) var(--ease-enter), color var(--dur-fast) var(--ease-enter); }
 .btn-key:not(.btn-icon):not(.btn-ghost) { box-shadow: var(--elev-1); }
-.btn-key:hover:not(:disabled) { transform: translateY(-1px); }
 .btn-key:not(.btn-icon):not(.btn-ghost):hover:not(:disabled) { box-shadow: var(--elev-2); }
-.btn-key:active:not(:disabled) { transform: translateY(0) scale(0.97); box-shadow: inset 0 1px 2px rgb(0 0 0 / 0.16); filter: brightness(0.95); transition-duration: 0.06s; }
-.btn-primary:hover:not(:disabled) { filter: brightness(1.06); }
+.btn-key:active:not(:disabled) { transform: scale(0.97); transition-duration: 70ms; }
+.btn-primary:hover:not(:disabled) { background-color: color-mix(in oklab, var(--accent) 92%, #000); }
+[data-theme="dark"] .btn-primary:hover:not(:disabled) { background-color: color-mix(in oklab, var(--accent) 92%, #fff); }
 .btn-outline { border-color: var(--line-2); }
 .btn-outline:hover:not(:disabled) { border-color: var(--line-3); }
 .btn-outline[aria-pressed="true"], .btn-outline.is-on { background: var(--accent-soft); border-color: color-mix(in oklab, var(--accent) 45%, var(--line-2)); color: var(--accent); }
-.btn-danger:hover:not(:disabled) { filter: brightness(1.06); }
+.btn-danger:hover:not(:disabled) { background-color: color-mix(in oklab, var(--danger) 90%, #000); }
 .btn-key:focus-visible, .check input:focus-visible ~ span { outline: none; box-shadow: 0 0 0 3px var(--ring); }
 
 .field-input {
@@ -482,17 +692,14 @@ table, time, [data-tabular] {
 .field-input:hover:not(:disabled) { border-color: var(--line-3); }
 .field-input:focus, .field-input:focus-visible { outline: none; background: var(--surface-1); box-shadow: 0 0 0 3px color-mix(in oklab, var(--accent) 24%, transparent); border-color: var(--accent); }
 
-.tab-btn { transition: color 0.18s, background-color 0.18s, transform 0.12s; }
+.tab-btn { transition: color var(--dur-fast) var(--ease-enter), background-color var(--dur-fast) var(--ease-enter), transform var(--dur-fast) var(--ease-enter); }
 .tab-btn:hover { background: var(--surface-2); }
-.tab-btn:active { transform: scale(0.96); }
+.tab-btn:active { transform: scale(0.97); }
 .tab-btn:focus-visible { outline: 2px solid var(--ring); outline-offset: -2px; }
 @keyframes dh-drawer { from { transform: translateX(-100%); } to { transform: none; } }
-.drawer-in { animation: dh-drawer 0.3s var(--ease-enter); }
-.nav-item { transition: background-color 0.16s, color 0.16s, border-color 0.16s, transform 0.12s; }
-.nav-item:active { transform: scale(0.97); }
-
-/* opaque popover surface: menus, listboxes, context menus, toasts (no translucency — DEPTAI-485 #5) */
-.pop-surface { background: var(--pop); border: 1px solid var(--line-2); box-shadow: var(--elev-3); }
+.drawer-in { animation: dh-drawer 0.28s var(--ease-enter); }
+.nav-item { transition: background-color var(--dur-fast) var(--ease-enter), color var(--dur-fast) var(--ease-enter), border-color var(--dur-fast) var(--ease-enter), transform var(--dur-fast) var(--ease-enter); }
+.nav-item:active { transform: scale(0.98); }
 
 [role="menuitem"]:focus-visible, [role="option"]:focus-visible { outline: none; }
 
@@ -500,32 +707,32 @@ table, time, [data-tabular] {
 @keyframes dh-drain { from { transform: scaleX(1); } to { transform: scaleX(0); } }
 .toast-bar { animation: dh-drain linear forwards; }
 .toast-undo:hover .toast-bar, .toast-undo:focus-within .toast-bar { animation-play-state: paused; }
-@keyframes dh-tick { 0% { transform: scale(0); } 60% { transform: scale(1.18); } 100% { transform: scale(1); } }
-.tick-pop { animation: dh-tick 0.36s cubic-bezier(0.34, 1.56, 0.64, 1); }
-.confirm-morph { transition: width 0.4s cubic-bezier(0.34, 1.35, 0.64, 1), background-color 0.2s, box-shadow 0.2s; }
+@keyframes dh-tick { 0% { opacity: 0; transform: scale(0.75); } 100% { opacity: 1; transform: scale(1); } }
+.tick-pop { animation: dh-tick 0.22s var(--ease-enter); }
+.confirm-morph { transition: background-color var(--dur-base) var(--ease-enter), box-shadow var(--dur-base) var(--ease-enter); }
 
-/* folder icon (DEPTAI-485 #8) */
+/* folder icon */
 .fi { position: relative; display: inline-block; flex-shrink: 0; perspective: 220px; }
 .fi-back { position: absolute; inset: 12% 0 0 0; border-radius: 12% / 15%; background: var(--folder-back); }
 .fi-back::before { content: ""; position: absolute; left: 0; top: -12%; width: 42%; height: 24%; border-radius: 30% 30% 0 0 / 60% 60% 0 0; background: var(--folder-back); }
-.fi-paper { position: absolute; left: 14%; right: 14%; top: 20%; bottom: 14%; border-radius: 8%; background: var(--paper); box-shadow: 0 0.5px 1.5px rgb(0 0 0 / 0.18); transform-origin: 50% 100%; transition: transform 0.45s cubic-bezier(0.34, 1.56, 0.64, 1); }
+.fi-paper { position: absolute; left: 14%; right: 14%; top: 20%; bottom: 14%; border-radius: 8%; background: var(--paper); box-shadow: 0 0.5px 1.5px rgb(0 0 0 / 0.18); transform-origin: 50% 100%; transition: transform 0.28s var(--ease-enter); }
 .fi-paper::before, .fi-paper::after { content: ""; position: absolute; left: 16%; right: 16%; height: 7%; border-radius: 99px; background: color-mix(in srgb, var(--folder-back) 35%, #cfcfd8); }
 .fi-paper::before { top: 18%; } .fi-paper::after { top: 34%; right: 34%; }
-.fi-paper.p1 { transform: rotate(-4deg) translateX(-4%); transition-duration: 0.52s; }
-.fi-paper.p2 { transform: none; transition-duration: 0.42s; }
-.fi-paper.p3 { transform: rotate(5deg) translateX(5%); transition-duration: 0.48s; }
-.fi-front { position: absolute; left: -1%; right: -1%; bottom: 0; height: 66%; border-radius: 10% / 16%; background: linear-gradient(180deg, var(--folder-front), var(--folder-front-2)); box-shadow: inset 0 1px 0 rgb(255 255 255 / 0.45), 0 -0.5px 0 rgb(0 0 0 / 0.05); transform-origin: 50% 100%; transition: transform 0.5s cubic-bezier(0.34, 1.4, 0.64, 1); }
+.fi-paper.p1 { transform: rotate(-4deg) translateX(-4%); }
+.fi-paper.p2 { transform: none; }
+.fi-paper.p3 { transform: rotate(5deg) translateX(5%); }
+.fi-front { position: absolute; left: -1%; right: -1%; bottom: 0; height: 66%; border-radius: 10% / 16%; background: linear-gradient(180deg, var(--folder-front), var(--folder-front-2)); box-shadow: inset 0 1px 0 rgb(255 255 255 / 0.45), 0 -0.5px 0 rgb(0 0 0 / 0.05); transform-origin: 50% 100%; transition: transform 0.3s var(--ease-enter); }
 .fi-sm .fi-paper::before, .fi-sm .fi-paper::after { display: none; }
-.group:hover .fi .p1, .fi-open .p1 { transform: translate(-14%, -22%) rotate(-9deg); }
-.group:hover .fi .p2, .fi-open .p2 { transform: translateY(-30%) rotate(1deg); }
-.group:hover .fi .p3, .fi-open .p3 { transform: translate(15%, -20%) rotate(10deg); }
-.group:hover .fi .fi-front, .fi-open .fi-front { transform: rotateX(-34deg); }
+.group:hover .fi .p1, .fi-open .p1 { transform: translate(-10%, -18%) rotate(-7deg); }
+.group:hover .fi .p2, .fi-open .p2 { transform: translateY(-24%) rotate(1deg); }
+.group:hover .fi .p3, .fi-open .p3 { transform: translate(11%, -16%) rotate(8deg); }
+.group:hover .fi .fi-front, .fi-open .fi-front { transform: rotateX(-28deg); }
 .fi-lg { perspective: 360px; }
-.group:hover .fi-lg .p1, .fi-lg.fi-open .p1 { transform: translate(-26%, -26%) rotate(-14deg); }
-.group:hover .fi-lg .p2, .fi-lg.fi-open .p2 { transform: translateY(-36%) rotate(1deg); }
-.group:hover .fi-lg .p3, .fi-lg.fi-open .p3 { transform: translate(27%, -24%) rotate(15deg); }
-@keyframes dh-folder-open { 0% { transform: none; } 45% { transform: scale(1.12); } 100% { transform: scale(1); } }
-.fi-open { animation: dh-folder-open 0.42s cubic-bezier(0.34, 1.56, 0.64, 1); }
+.group:hover .fi-lg .p1, .fi-lg.fi-open .p1 { transform: translate(-18%, -20%) rotate(-10deg); }
+.group:hover .fi-lg .p2, .fi-lg.fi-open .p2 { transform: translateY(-28%) rotate(1deg); }
+.group:hover .fi-lg .p3, .fi-lg.fi-open .p3 { transform: translate(19%, -18%) rotate(11deg); }
+@keyframes dh-folder-open { 0% { transform: none; } 50% { transform: scale(1.04); } 100% { transform: scale(1); } }
+.fi-open { animation: dh-folder-open 0.24s var(--ease-enter); }
 
 /* file-type icons (RHEA-799) */
 .dh-fi-card { filter: var(--fi-shadow); }
@@ -536,25 +743,26 @@ table, time, [data-tabular] {
   user-select: none;
 }
 
-/* action dock (DEPTAI-485 #3) */
-@keyframes dh-genie-in { 0% { opacity: 0; transform: translate(-50%, 70%) scale(0.3, 0.15); filter: blur(6px); } 55% { opacity: 1; filter: blur(0); } 100% { opacity: 1; transform: translate(-50%, 0) scale(1); } }
-.dock { left: 50%; transform: translate(-50%, 0); transform-origin: 50% 100%; animation: dh-genie-in 0.46s cubic-bezier(0.22, 1, 0.36, 1); }
-.dock-btn { transition: transform 0.18s cubic-bezier(0.22, 1, 0.36, 1), background-color 0.15s, color 0.15s; transform-origin: 50% 100%; }
-.dock-btn .dock-tip { opacity: 0; transform: translate(-50%, 4px); transition: opacity 0.15s, transform 0.15s; }
+/* multi-select liquid-glass action island (restrained rise, surface-step hover, tactile micro-press) */
+@keyframes dh-dock-in { 0% { opacity: 0; transform: translate(-50%, 10px) scale(0.98); } 100% { opacity: 1; transform: translate(-50%, 0) scale(1); } }
+.dock { left: 50%; transform: translate(-50%, 0); transform-origin: 50% 100%; animation: dh-dock-in 0.22s var(--ease-enter); }
+.dock-btn { transition: background-color var(--dur-fast) var(--ease-enter), color var(--dur-fast) var(--ease-enter), transform var(--dur-fast) var(--ease-enter); }
+.dock-btn:active { transform: scale(0.96); }
+.dock-btn .dock-tip { opacity: 0; transform: translate(-50%, 4px); transition: opacity var(--dur-fast) var(--ease-enter), transform var(--dur-fast) var(--ease-enter); }
 .dock-btn:hover .dock-tip, .dock-btn:focus-visible .dock-tip { opacity: 1; transform: translate(-50%, 0); }
 
 /* editor tabs */
-@keyframes dh-tab-in { from { opacity: 0; max-width: 0; } to { opacity: 1; max-width: 15rem; } }
-.tab-in { animation: dh-tab-in 0.28s var(--ease-enter); }
-.editor-tab { transition: background-color 0.15s, color 0.15s; }
+@keyframes dh-tab-in { from { opacity: 0; transform: translateY(3px); } to { opacity: 1; transform: none; } }
+.tab-in { animation: dh-tab-in 0.2s var(--ease-enter); }
+.editor-tab { transition: background-color var(--dur-fast) var(--ease-enter), color var(--dur-fast) var(--ease-enter); }
 
 /* image viewer card stack */
-.stack-card { transition: transform 0.42s cubic-bezier(0.34, 1.3, 0.64, 1), opacity 0.22s; will-change: transform; }
+.stack-card { transition: transform 0.34s var(--ease-enter), opacity 0.22s var(--ease-enter); will-change: transform; }
 .stack-card.dragging { transition: none; }
 
-/* sidebar collapse */
-.sidebar { transition: width 0.32s var(--ease-enter); }
-.theme-seg-ind { transition: transform 0.32s cubic-bezier(0.34, 1.4, 0.64, 1); }
+/* sidebar collapse & theme segmented indicator */
+.sidebar { transition: width 0.28s var(--ease-enter); }
+.theme-seg-ind { transition: transform 0.22s var(--ease-enter); }
 
 /* top-left update trigger & popover (RHEA-276) */
 @keyframes upd-pulse {
@@ -575,16 +783,13 @@ table, time, [data-tabular] {
 .upd-bar-indet { width: 35%; animation: upd-indet 1.35s cubic-bezier(0.4, 0, 0.2, 1) infinite; }
 
 @media (prefers-reduced-motion: reduce) {
-  .anim-in, .pop-in, .page-in, .backdrop-in, .dock, .tab-in, .fi-open, .tick-pop, .upd-pulse-ring, .upd-pop-in, .upd-bar-indet { animation: none; }
-  .btn-key, .card-lift, .fi-paper, .fi-front, .dock-btn, .stack-card, .sidebar, .confirm-morph, .theme-seg-ind, .dh-unfold, .dh-switch-native, .dh-switch-native::after { transition: none !important; }
+  .anim-in, .pop-in, .page-in, .backdrop-in, .dock, .tab-in, .fi-open, .tick-pop, .upd-pulse-ring, .upd-pop-in, .upd-bar-indet, .up-done { animation: none; }
+  .btn-key, .card-lift, .fi-paper, .fi-front, .dock-btn, .stack-card, .sidebar, .confirm-morph, .theme-seg-ind, .dh-unfold, .dh-switch-native, .dh-switch-native::after, .dh-glass-bar, .dh-topbar { transition: none !important; }
   .group:hover .fi .fi-paper, .group:hover .fi .fi-front { transform: none; }
 }
 
 .auth-bg {
-  background:
-    radial-gradient(60rem 40rem at 15% -10%, color-mix(in oklab, var(--accent) 12%, transparent), transparent),
-    radial-gradient(50rem 36rem at 100% 110%, color-mix(in oklab, var(--ok) 9%, transparent), transparent),
-    var(--bg);
+  background: var(--bg);
 }
 
 /* ---- code viewer (r3 #4) ---- */
@@ -619,14 +824,13 @@ table, time, [data-tabular] {
 .sel-none { user-select: none; -webkit-user-select: none; }
 .drag-ghost-src { opacity: 0.45; }
 .drop-folder { outline: 2px dashed var(--accent); outline-offset: -2px; background: var(--accent-soft) !important; }
-@keyframes up-shimmer { from { background-position: 200% 0; } to { background-position: -200% 0; } }
-.up-bar { background: linear-gradient(90deg, var(--brand), color-mix(in srgb, var(--brand) 55%, #fff), var(--brand)); background-size: 200% 100%; animation: up-shimmer 1.6s linear infinite; }
-@keyframes up-settle { 0% { transform: scale(0.92); } 55% { transform: scale(1.04); } 100% { transform: scale(1); } }
-.up-done { animation: up-settle 0.4s cubic-bezier(0.34, 1.56, 0.64, 1); }
+.up-bar { background: var(--accent); }
+@keyframes up-settle { 0% { opacity: 0.85; transform: scale(0.985); } 100% { opacity: 1; transform: scale(1); } }
+.up-done { animation: up-settle 0.24s var(--ease-enter); }
 
 /* drag-to-trash */
 .dbin { position: fixed; left: 0; top: 0; z-index: 66; width: 0; height: 0; opacity: 0; pointer-events: none; }
-.dbin .disc { position: absolute; left: 0; top: 0; width: 60px; height: 60px; transform: translate(-50%, -50%) scale(.6); background: var(--surface-1); color: var(--fg); border: 1.5px dashed color-mix(in srgb, var(--fg) 45%, transparent); border-radius: 50%; display: flex; align-items: center; justify-content: center; transition: transform .18s cubic-bezier(.34, 1.4, .5, 1), background .12s ease, border-color .12s ease; }
+.dbin .disc { position: absolute; left: 0; top: 0; width: 60px; height: 60px; transform: translate(-50%, -50%) scale(.6); background: var(--surface-1); color: var(--fg); border: 1.5px dashed color-mix(in srgb, var(--fg) 45%, transparent); border-radius: 50%; display: flex; align-items: center; justify-content: center; transition: transform .18s var(--ease-enter), background-color .12s ease, border-color .12s ease; }
 .dbin.show { opacity: 1; }
 .dbin.show .disc { transform: translate(-50%, -50%) scale(1); }
 .dbin.hot .disc { transform: translate(-50%, -50%) scale(1.42); background: var(--danger); border: 1.5px solid var(--danger); color: #fff; }

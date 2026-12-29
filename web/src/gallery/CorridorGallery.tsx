@@ -1468,7 +1468,7 @@ export function CorridorGallery({
                 {detailPhoto.caption ? (
                   <p className="whitespace-pre-line">{detailPhoto.caption}</p>
                 ) : (
-                  <p className="italic opacity-65">这幅作品尚未撰写图像说明。</p>
+                  <p className="opacity-65">这幅作品尚未撰写图像说明。</p>
                 )}
               </div>
 
@@ -1502,7 +1502,7 @@ export function CorridorGallery({
                     style={{ borderColor: "var(--cor-ink-15)", background: "var(--cor-band)" }}
                   >
                     <div className="flex items-center justify-between gap-2">
-                      <div className="dh-gal-mono text-[10px] tracking-[0.16em] uppercase" style={{ color: "var(--cor-ink-60)" }}>
+                      <div className="dh-gal-mono text-xs tracking-[0.04em]" style={{ color: "var(--cor-ink-60)" }}>
                         EXIF · 拍摄参数
                       </div>
                       {brand.id !== "generic" && (

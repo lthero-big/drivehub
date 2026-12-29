@@ -401,32 +401,32 @@ export function UpdatePopover({
 
         {!mini && (
           <span className="flex min-w-0 flex-1 items-center gap-1.5">
-            <span className="truncate text-[16.5px] font-semibold tracking-tight text-fg">DriveHub</span>
+            <span className="truncate text-base font-semibold tracking-tight text-fg">DriveHub</span>
             {needsRefresh ? (
               <span
                 data-version-pill="refresh"
-                className="inline-flex shrink-0 items-center gap-0.5 rounded-md bg-ok/15 px-1.5 py-0.5 font-mono text-[10.5px] font-semibold leading-none tabular-nums text-ok"
+                className="inline-flex shrink-0 items-center gap-0.5 rounded-md bg-ok/15 px-1.5 py-0.5 font-mono text-xs font-semibold leading-none tabular-nums text-ok"
               >
                 新版本 ↻
               </span>
             ) : running ? (
               <span
                 data-version-pill="running"
-                className="inline-flex shrink-0 items-center gap-1 rounded-md bg-accent-soft px-1.5 py-0.5 font-mono text-[10.5px] font-medium leading-none tabular-nums text-accent"
+                className="inline-flex shrink-0 items-center gap-1 rounded-md bg-accent-soft px-1.5 py-0.5 font-mono text-xs font-medium leading-none tabular-nums text-accent"
               >
                 {pctLabel && st?.state === "downloading" ? pctLabel : admin.offline || st?.state === "restarting" ? "重启中" : "更新中"}
               </span>
             ) : isAdmin && updateAvailable && latestVer ? (
               <span
                 data-version-pill="available"
-                className="inline-flex shrink-0 items-center gap-0.5 rounded-md bg-accent-soft px-1.5 py-0.5 font-mono text-[10.5px] font-semibold leading-none tabular-nums text-accent ring-1 ring-accent/25"
+                className="inline-flex shrink-0 items-center gap-0.5 rounded-md bg-accent-soft px-1.5 py-0.5 font-mono text-xs font-semibold leading-none tabular-nums text-accent ring-1 ring-accent/25"
               >
                 {fmtVersion(latestVer)} ↑
               </span>
             ) : currentVer ? (
               <span
                 data-version-pill="current"
-                className="inline-flex shrink-0 items-center rounded-md bg-hover px-1.5 py-0.5 font-mono text-[10.5px] font-medium leading-none tabular-nums text-muted"
+                className="inline-flex shrink-0 items-center rounded-md bg-hover px-1.5 py-0.5 font-mono text-xs font-medium leading-none tabular-nums text-muted"
               >
                 {fmtVersion(currentVer)}
               </span>
@@ -444,7 +444,7 @@ export function UpdatePopover({
             aria-label="系统版本与更新"
             data-update-popover
             style={posStyle}
-            className="upd-pop-in pop-surface scroll-thin z-[75] w-[336px] max-w-[calc(100vw-1rem)] overflow-y-auto rounded-2xl text-fg"
+            className="upd-pop-in dh-glass-popover pop-surface scroll-thin z-[75] w-[336px] max-w-[calc(100vw-1rem)] overflow-y-auto rounded-2xl text-fg"
           >
             {/* Header: Status pill + check update icon button (admin only) */}
             <div className="flex items-center justify-between gap-2 border-b border-line px-4 py-3">
@@ -497,15 +497,15 @@ export function UpdatePopover({
                     </div>
                   </div>
                   {(manifest?.released_at || serverArt || eff?.deployment) && (
-                    <div className="mt-2.5 flex flex-wrap items-center gap-x-2 gap-y-1 border-t border-line/70 pt-2 text-[11.5px] text-faint">
+                    <div className="mt-2.5 flex flex-wrap items-center gap-x-2 gap-y-1 border-t border-line/70 pt-2 text-xs text-faint">
                       {manifest?.released_at && <span>发布于 {manifest.released_at.slice(0, 10)}</span>}
                       {manifest?.released_at && serverArt && <span aria-hidden>·</span>}
                       {serverArt && <span className="tabular-nums">{fmtSize(serverArt.size)}</span>}
                       {manifest?.channel === "beta" && (
-                        <span className="rounded bg-warn/15 px-1.5 py-0.5 text-[10.5px] font-medium text-warn">beta</span>
+                        <span className="rounded bg-warn/15 px-1.5 py-0.5 text-[11px] font-medium text-warn">beta</span>
                       )}
                       {eff?.deployment && (
-                        <span className="ml-auto rounded bg-hover px-1.5 py-0.5 text-[10.5px] text-muted">
+                        <span className="ml-auto rounded bg-hover px-1.5 py-0.5 text-[11px] text-muted">
                           {eff.deployment === "docker" ? "Docker" : "二进制"}
                         </span>
                       )}
@@ -528,7 +528,7 @@ export function UpdatePopover({
                       </p>
                     </div>
                   </div>
-                  <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2 border-t border-line/70 pt-2 text-[11.5px] text-faint">
+                  <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2 border-t border-line/70 pt-2 text-xs text-faint">
                     {isAdmin ? (
                       <>
                         <span>上次检查：{lc ? fmtTime(lc.checked_at) : "从未"}</span>
@@ -552,7 +552,7 @@ export function UpdatePopover({
 
               {/* Non-admin stale notice */}
               {!isAdmin && live.stale && (
-                <div className="flex items-start gap-2 rounded-xl bg-ok/12 px-3 py-2.5 text-[12.5px] leading-snug text-ok">
+                <div className="flex items-start gap-2 rounded-xl bg-ok/12 px-3 py-2.5 text-[13px] leading-snug text-ok">
                   <CheckCircle2 className="mt-0.5 size-4 shrink-0" />
                   <span>
                     {live.initial && live.current && live.initial !== live.current
@@ -566,7 +566,7 @@ export function UpdatePopover({
               {isAdmin && releaseLines.length > 0 && (updateAvailable || running) && !needsRefresh && (
                 <div className="space-y-1 rounded-xl bg-panel-2/70 px-3 py-2.5">
                   <p className="text-[11px] font-medium text-faint">更新摘要</p>
-                  <div className="space-y-0.5 text-[12.5px] leading-relaxed text-muted">
+                  <div className="space-y-0.5 text-[13px] leading-relaxed text-muted">
                     {releaseLines.map((line, i) => (
                       <p key={i} className="line-clamp-2">
                         {line}
@@ -618,11 +618,11 @@ export function UpdatePopover({
               {/* Docker without socket: host upgrade commands preview */}
               {isAdmin && isDockerManual && (updateAvailable || st?.state === "manual") && !needsRefresh && (
                 <div className="space-y-1.5">
-                  <p className="flex items-center gap-1.5 text-[11.5px] text-muted">
+                  <p className="flex items-center gap-1.5 text-xs text-muted">
                     <Terminal className="size-3.5 shrink-0 text-faint" />
                     <span>Docker 未挂载 socket，请在宿主机执行：</span>
                   </p>
-                  <pre className="scroll-thin max-h-28 overflow-auto whitespace-pre-wrap break-all rounded-xl border border-line bg-panel-2 p-2.5 font-mono text-[11.5px] leading-relaxed text-fg">
+                  <pre className="scroll-thin max-h-28 overflow-auto whitespace-pre-wrap break-all rounded-xl border border-line bg-panel-2 p-2.5 font-mono text-xs leading-relaxed text-fg">
                     {dockerCmds.join("\n")}
                   </pre>
                 </div>
@@ -664,7 +664,7 @@ export function UpdatePopover({
                 ) : updateAvailable && canAutoInstall && checkEnabled ? (
                   armed ? (
                     <div className="anim-in space-y-2 rounded-xl border border-accent/30 bg-accent-soft/50 p-2.5">
-                      <p className="flex items-start gap-1.5 text-[11.5px] leading-snug text-muted">
+                      <p className="flex items-start gap-1.5 text-xs leading-snug text-muted">
                         <ShieldCheck className="mt-0.5 size-3.5 shrink-0 text-accent" />
                         <span>将校验签名、自动备份数据库并重启服务（中断数秒，健康检查失败自动回滚）。</span>
                       </p>

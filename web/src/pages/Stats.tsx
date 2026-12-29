@@ -178,7 +178,7 @@ export function StatsPage() {
       {/* ───── the only scrolling region ───── */}
       <div className="scroll-thin min-h-0 flex-1 overflow-auto rounded-2xl border border-line bg-panel" data-stats-scroll={tab}>
         {tab === "rows" && (!data ? <SkTable cols={[2, 2, 2, 4, 2, 2, 3, 1, 1]} rows={10} label="正在加载访问明细" /> : data.rows.length === 0 ? <Empty title="没有匹配的记录" /> : (
-          <table className="w-full min-w-[920px] text-left text-[12.5px]" data-stats-rows>
+          <table className="w-full min-w-[920px] text-left text-[13px]" data-stats-rows>
             <thead className="sticky top-0 z-10 bg-panel-2 text-xs text-muted shadow-[0_1px_0_var(--line)]"><tr>{["时间", "动作", "分享", "文件", "访问者", "IP", "地区", "流量", ""].map((h) => <th key={h} className="px-3 py-2 font-medium">{h}</th>)}</tr></thead>
             <tbody className="divide-y divide-line">
               {data.rows.map((r) => (
@@ -239,7 +239,7 @@ function GeoTab({ s, filters, country, region, pick, setIp }: { s?: Resp["summar
   const max = Math.max(1, ...geo.by_country.map((c) => c.count));
   return (
     <div className="space-y-4 p-4" data-geo-tab>
-      {!geo.db && <p className="rounded-lg bg-warn/12 px-3 py-2 text-[12.5px] text-warn" data-geo-nodb>未安装离线 IP 库：内网 IP 仍会标注为「局域网」，公网 IP 暂不能解析到国家 / 省份。运行 <code>scripts/fetch-geoip.sh</code> 下载 ip2region 数据（免费、离线）后重启即可。</p>}
+      {!geo.db && <p className="rounded-lg bg-warn/12 px-3 py-2 text-[13px] text-warn" data-geo-nodb>未安装离线 IP 库：内网 IP 仍会标注为「局域网」，公网 IP 暂不能解析到国家 / 省份。运行 <code>scripts/fetch-geoip.sh</code> 下载 ip2region 数据（免费、离线）后重启即可。</p>}
       <div className="grid gap-4 lg:grid-cols-[1.6fr_1fr]">
         <Card title="访问热点地图" actions={<span className="text-xs text-muted">点击气泡按国家筛选</span>}>
           <WorldMap rows={geo.by_country} active={country} onPick={(c) => pick(c === country ? "" : c)} />
@@ -249,7 +249,7 @@ function GeoTab({ s, filters, country, region, pick, setIp }: { s?: Resp["summar
             <ul className="space-y-2" data-country-list>
               {geo.by_country.map((c) => (
                 <li key={c.code}>
-                  <button type="button" onClick={() => pick(c.code === country ? "" : c.code)} className={cx("group block w-full rounded-lg px-1.5 py-1 text-left text-[12.5px]", country === c.code ? "bg-accent-soft" : "hover:bg-hover")} data-country={c.code}>
+                  <button type="button" onClick={() => pick(c.code === country ? "" : c.code)} className={cx("group block w-full rounded-lg px-1.5 py-1 text-left text-[13px]", country === c.code ? "bg-accent-soft" : "hover:bg-hover")} data-country={c.code}>
                     <span className="flex items-center justify-between gap-2"><span className="flex min-w-0 items-center gap-1.5"><CodeBadge code={c.code} /><span className="truncate">{countryName(c.code, c.name)}</span></span><span className="shrink-0 tabular-nums text-muted">{c.count} 次 · {c.ips} IP</span></span>
                     <span className="mt-1 block h-1.5 rounded-full bg-hover"><span className={cx("block h-1.5 rounded-full", c.code === "LAN" ? "bg-ok/70" : "bg-accent/70")} style={{ width: `${(c.count / max) * 100}%` }} /></span>
                   </button>
@@ -267,7 +267,7 @@ function GeoTab({ s, filters, country, region, pick, setIp }: { s?: Resp["summar
       <Card title={`访问者 IP${ips ? `（${ips.total}）` : ""}`} actions={<Select size="sm" value={sort} onChange={(e) => setSort(e.target.value)} aria-label="IP 排序"><option value="count">按次数</option><option value="last">按最近访问</option><option value="bytes">按流量</option></Select>}>
         {!ips ? <SkTable cols={[2, 3, 2, 1, 2, 2, 2, 2]} rows={6} label="正在加载 IP" /> : ips.rows.length === 0 ? <Empty title="没有 IP 记录" /> : (
           <div className="-mx-5 overflow-x-auto">
-            <table className="w-full min-w-[980px] text-left text-[12.5px]" data-ip-table>
+            <table className="w-full min-w-[980px] text-left text-[13px]" data-ip-table>
               <thead className="text-xs text-muted"><tr>{["IP", "地区", "运营商", "次数", "访问 / 下载 / 上传", "流量", "用户", "来源客户端", "最近访问", ""].map((h) => <th key={h} className="px-3 py-1.5 font-medium">{h}</th>)}</tr></thead>
               <tbody className="divide-y divide-line">
                 {ips.rows.map((r) => (
@@ -296,7 +296,7 @@ function GeoTab({ s, filters, country, region, pick, setIp }: { s?: Resp["summar
 
 function CodeBadge({ code }: { code: string }) {
   const lan = code === "LAN";
-  return <span className={cx("inline-flex h-4 min-w-6 shrink-0 items-center justify-center rounded px-1 font-mono text-[9.5px] font-semibold", lan ? "bg-ok/15 text-ok" : code && code !== "??" ? "bg-accent-soft text-accent" : "bg-hover text-faint")}>{lan ? "LAN" : code && code !== "??" ? code : "?"}</span>;
+  return <span className={cx("inline-flex h-4 min-w-6 shrink-0 items-center justify-center rounded px-1 font-mono text-[10px] font-semibold", lan ? "bg-ok/15 text-ok" : code && code !== "??" ? "bg-accent-soft text-accent" : "bg-hover text-faint")}>{lan ? "LAN" : code && code !== "??" ? code : "?"}</span>;
 }
 
 /** Simplified offline world map (equirectangular land outline) with hotspot bubbles at country centroids.
@@ -357,13 +357,13 @@ function ChinaTiles({ rows, active, onPick }: { rows: GeoSum["by_region"]; activ
           return (
             <button key={name} type="button" disabled={!v} onClick={() => onPick(name)} title={v ? `${name}：${v.count} 次 · ${v.ips} 个 IP` : `${name}：无访问`} data-tile={name}
               style={{ gridColumn: c + 1, gridRow: r + 1, background: v ? `color-mix(in srgb, var(--accent) ${Math.round(t * 100)}%, var(--panel))` : undefined }}
-              className={cx("flex size-11 flex-col items-center justify-center rounded-lg text-[10.5px] leading-tight sm:size-12", v ? (t > 0.55 ? "text-accent-fg" : "text-fg") : "bg-hover text-faint", active === name && "ring-2 ring-danger ring-offset-1 ring-offset-panel")}>
+              className={cx("flex size-11 flex-col items-center justify-center rounded-lg text-[11px] leading-tight sm:size-12", v ? (t > 0.55 ? "text-accent-fg" : "text-fg") : "bg-hover text-faint", active === name && "ring-2 ring-danger ring-offset-1 ring-offset-panel")}>
               <span>{short(name)}</span>{v && <span className="tabular-nums font-semibold">{v.count}</span>}
             </button>
           );
         })}
       </div>
-      <div className="min-w-48 flex-1 space-y-1 text-[12.5px]">
+      <div className="min-w-48 flex-1 space-y-1 text-[13px]">
         <p className="mb-1 text-xs text-muted">颜色越深访问越多 · 点击省份筛选</p>
         {rows.slice(0, 10).map((r) => <button key={r.region} type="button" onClick={() => onPick(r.region)} className={cx("flex w-full justify-between rounded-md px-1.5 py-0.5 text-left", active === r.region ? "bg-accent-soft text-accent" : "hover:bg-hover")}><span>{r.region}</span><span className="tabular-nums text-muted">{r.count} 次 · {r.ips} IP</span></button>)}
         {other.length > 0 && <p className="pt-1 text-[11px] text-faint">其他：{other.map((o) => o.region).join("、")}</p>}
@@ -398,7 +398,7 @@ function Top({ title, rows, onPick, mono }: { title: string; rows: { k: string; 
   return (
     <Card title={title}>
       {rows.length === 0 ? <p className="text-[13px] text-faint">无数据</p> : (
-        <ul className="space-y-1.5 text-[12.5px]">
+        <ul className="space-y-1.5 text-[13px]">
           {rows.map((r) => (
             <li key={r.k}>
               <button className="group block w-full text-left" onClick={() => onPick(r.k)} title={`筛选：${r.label}`}>

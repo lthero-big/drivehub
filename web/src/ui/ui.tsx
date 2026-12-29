@@ -146,7 +146,7 @@ export function Select({ value, onChange, children, className, disabled, size = 
       </button>
       {open &&
         createPortal(
-          <ul ref={list} id={id} role="listbox" style={pos} className="pop-in pop-surface scroll-thin relative z-[75] max-h-64 overflow-auto rounded-xl p-1">
+          <ul ref={list} id={id} role="listbox" style={pos} className="pop-in dh-glass-popover pop-surface scroll-thin relative z-[75] max-h-64 overflow-auto rounded-xl p-1">
             <span aria-hidden className="pop-hi" style={{ transform: `translateY(${hi * 40}px)` }} />
             {opts.map((o, i) => (
               <li
@@ -173,10 +173,10 @@ export function Checkbox({ checked, onChange, children, label, className, indete
   return (
     <label className={cx("check group inline-flex min-h-10 min-w-10 cursor-pointer items-center justify-center gap-2 rounded-xl select-none", children ? "px-2" : "", className)} onClick={stopClick ? (e) => e.stopPropagation() : undefined}>
       <input type="checkbox" className="peer sr-only" aria-label={label} checked={checked} onChange={(e) => onChange(e.target.checked)} />
-      <span className="check-box flex size-5 shrink-0 items-center justify-center rounded-md border border-faint/70 bg-panel text-accent-fg transition-[border-color,background-color,transform] duration-150 group-hover:border-accent group-active:scale-95 peer-checked:border-accent peer-checked:bg-accent peer-focus-visible:ring-2 peer-focus-visible:ring-accent/50 peer-focus-visible:ring-offset-2 peer-focus-visible:ring-offset-panel">
+      <span className="check-box flex size-5 shrink-0 items-center justify-center rounded-md border border-faint/70 bg-panel text-accent-fg transition-[background-color,border-color,transform] duration-150 group-hover:border-accent group-active:scale-95 peer-checked:border-accent peer-checked:bg-accent peer-focus-visible:ring-2 peer-focus-visible:ring-accent/50 peer-focus-visible:ring-offset-2 peer-focus-visible:ring-offset-panel">
         {checked ? <Check className="size-3.5 stroke-[3]" /> : indeterminate ? <span className="h-0.5 w-2.5 rounded bg-faint" /> : null}
       </span>
-      {children && <span className="text-[13.5px]">{children}</span>}
+      {children && <span className="text-sm">{children}</span>}
     </label>
   );
 }
@@ -190,9 +190,9 @@ export function RadioGroup<T extends string>({ value, onChange, options, label }
         <label key={o.value} className="group inline-flex min-h-10 cursor-pointer items-center gap-2 rounded-xl px-2 select-none">
           <input type="radio" name={name} className="peer sr-only" checked={o.value === value} onChange={() => onChange(o.value)} />
           <span className="flex size-5 items-center justify-center rounded-full border border-faint/70 bg-panel transition-[border-color,transform] duration-150 group-hover:border-accent group-active:scale-95 peer-checked:border-accent peer-focus-visible:ring-2 peer-focus-visible:ring-accent/50 peer-focus-visible:ring-offset-2 peer-focus-visible:ring-offset-panel [&>i]:scale-0 peer-checked:[&>i]:scale-100">
-            <i className="size-2.5 rounded-full bg-accent transition-transform duration-200" />
+            <i className="size-2.5 rounded-full bg-accent transition-transform duration-150" />
           </span>
-          <span className="text-[13.5px]">{o.label}</span>
+          <span className="text-sm">{o.label}</span>
         </label>
       ))}
     </div>
@@ -282,8 +282,8 @@ export function PageHeader({ title, desc, actions }: { title: ReactNode; desc?: 
   return (
     <div className="flex flex-wrap items-end gap-3 pb-3">
       <div className="min-w-0 flex-1">
-        <h1 className="text-[28px] leading-none font-semibold tracking-tight">{title}</h1>
-        {desc && <p className="mt-2 text-sm text-muted">{desc}</p>}
+        <h1 className="text-[24px] leading-tight font-semibold tracking-tight sm:text-[28px]">{title}</h1>
+        {desc && <p className="mt-1.5 text-sm text-muted">{desc}</p>}
       </div>
       {actions && <div className="ctl-sm flex flex-wrap items-center gap-2">{actions}</div>}
     </div>
@@ -292,13 +292,17 @@ export function PageHeader({ title, desc, actions }: { title: ReactNode; desc?: 
 
 export function StatCard({ icon, label, value, hint, tone = "accent" }: { icon?: ReactNode; label: string; value: ReactNode; hint?: ReactNode; tone?: "accent" | "ok" | "warn" | "danger" }) {
   return (
-    <div className="card-lift rounded-2xl border border-line bg-panel p-4 shadow-card">
-      <div className="flex items-center gap-2 text-[13px] text-muted">
-        {icon && <span className={cx("flex size-8 items-center justify-center rounded-xl [&>svg]:size-4", tone === "accent" && "bg-accent-soft text-accent", tone === "ok" && "bg-ok/12 text-ok", tone === "warn" && "bg-warn/15 text-warn", tone === "danger" && "bg-danger/12 text-danger")}>{icon}</span>}
-        {label}
+    <div className="dh-st-panel card-lift p-4 sm:p-5">
+      <div className="flex items-center justify-between gap-2 text-[13px] text-fg-3">
+        <span>{label}</span>
+        {icon && (
+          <span className={cx("inline-flex size-4 shrink-0 items-center justify-center [&>svg]:size-4", tone === "danger" ? "text-danger" : tone === "warn" ? "text-warn" : tone === "ok" ? "text-ok" : "text-fg-4")}>
+            {icon}
+          </span>
+        )}
       </div>
-      <p className="mt-3 text-3xl font-semibold tracking-tight tabular-nums">{value}</p>
-      {hint && <p className="mt-1 text-xs text-faint">{hint}</p>}
+      <p className="mt-3 text-[28px] leading-none font-semibold tracking-tight text-fg tabular-nums sm:text-[32px]">{value}</p>
+      {hint && <p className="mt-2 text-xs text-fg-4">{hint}</p>}
     </div>
   );
 }
@@ -316,8 +320,8 @@ export function Field({ label, hint, children }: { label: string; hint?: ReactNo
 export function Switch({ checked, onChange, label }: { checked: boolean; onChange: (v: boolean) => void; label: string }) {
   return (
     <button type="button" role="switch" aria-checked={checked} aria-label={label} onClick={() => onChange(!checked)} className="group inline-flex h-10 min-w-12 shrink-0 items-center justify-center rounded-xl">
-      <span className={cx("relative inline-flex h-7 w-12 items-center rounded-full transition-colors duration-200 group-focus-visible:ring-2 group-focus-visible:ring-accent/50 group-focus-visible:ring-offset-2 group-focus-visible:ring-offset-panel", checked ? "bg-ok" : "bg-active")}>
-        <span className={cx("inline-block size-6 rounded-full bg-white shadow-sm transition-transform duration-200 ease-out", checked ? "translate-x-[22px]" : "translate-x-0.5")} />
+      <span className={cx("relative inline-flex h-6 w-11 items-center rounded-full transition-colors duration-200 group-focus-visible:ring-2 group-focus-visible:ring-accent/50 group-focus-visible:ring-offset-2 group-focus-visible:ring-offset-panel", checked ? "bg-accent" : "bg-line-3")}>
+        <span className={cx("inline-block size-5 rounded-full bg-white shadow-sm transition-transform duration-200 ease-[var(--ease-enter)]", checked ? "translate-x-[22px]" : "translate-x-0.5")} />
       </span>
     </button>
   );
@@ -389,16 +393,16 @@ export function Modal({ open, onClose, title, children, footer, wide, dataAttr }
   }, [open]);
   if (!open) return null;
   return createPortal(
-    <div className="fixed inset-0 z-50 flex items-end justify-center bg-black/35 p-0 backdrop-blur-sm backdrop-in sm:items-center sm:p-4" onMouseDown={(e) => e.target === e.currentTarget && onClose()}>
-      <div ref={ref} role="dialog" aria-modal="true" data-ask-dialog={dataAttr ? "" : undefined} className={cx("pop-in flex max-h-[92dvh] w-full flex-col rounded-t-3xl border border-line bg-panel shadow-pop sm:rounded-3xl", wide ? "sm:max-w-3xl" : "sm:max-w-md")}>
-        <header className="flex items-center justify-between gap-2 border-b border-line px-4 py-3">
-          <h2 className="truncate text-sm font-semibold">{title}</h2>
-          <IconButton label="关闭" onClick={onClose}>
+    <div className="fixed inset-0 z-50 flex items-end justify-center bg-black/30 p-0 backdrop-blur-[4px] backdrop-in sm:items-center sm:p-4" onMouseDown={(e) => e.target === e.currentTarget && onClose()}>
+      <div ref={ref} role="dialog" aria-modal="true" data-ask-dialog={dataAttr ? "" : undefined} className={cx("pop-in dh-glass-dialog flex max-h-[92dvh] w-full flex-col overflow-hidden rounded-t-[20px] sm:rounded-[20px]", wide ? "sm:max-w-3xl" : "sm:max-w-md")}>
+        <header className="flex items-center justify-between gap-2 border-b border-line-1/80 px-5 py-3.5">
+          <h2 className="truncate text-base font-semibold tracking-tight">{title}</h2>
+          <IconButton label="关闭" size="sm" onClick={onClose}>
             <X className="size-4" />
           </IconButton>
         </header>
-        <div className="scroll-thin min-h-0 flex-1 overflow-auto p-4">{children}</div>
-        {footer && <footer className="flex justify-end gap-2 border-t border-line px-4 py-3">{footer}</footer>}
+        <div className="scroll-thin min-h-0 flex-1 overflow-auto p-5">{children}</div>
+        {footer && <footer className="flex justify-end gap-2 border-t border-line-1/80 px-5 py-3.5">{footer}</footer>}
       </div>
     </div>,
     document.body,
@@ -705,7 +709,7 @@ export function Menu({ trigger, children, align = "right", side = "bottom", matc
       {trigger(() => setOpen((o) => !o))}
       {open &&
         createPortal(
-          <div ref={pop} role="menu" style={style} onKeyDown={menuKeys} onClick={(e) => e.stopPropagation()} onContextMenu={(e) => e.preventDefault()} className="pop-in pop-surface scroll-thin z-[75] min-w-48 overflow-auto rounded-2xl p-1.5">
+          <div ref={pop} role="menu" style={style} onKeyDown={menuKeys} onClick={(e) => e.stopPropagation()} onContextMenu={(e) => e.preventDefault()} className="pop-in dh-glass-popover pop-surface scroll-thin z-[75] min-w-48 overflow-auto rounded-2xl p-1.5">
             {children(() => setOpen(false))}
           </div>,
           document.body,
@@ -734,7 +738,7 @@ export function ContextMenu({ at, onClose, children, label }: { at: { x: number;
   }, [at, onClose]);
   if (!at) return null;
   return createPortal(
-    <div ref={pop} role="menu" aria-label={label} style={style} onKeyDown={menuKeys} onContextMenu={(e) => e.preventDefault()} className="pop-in pop-surface scroll-thin z-[75] min-w-56 overflow-auto rounded-2xl p-1.5">
+    <div ref={pop} role="menu" aria-label={label} style={style} onKeyDown={menuKeys} onContextMenu={(e) => e.preventDefault()} className="pop-in dh-glass-popover pop-surface scroll-thin z-[75] min-w-56 overflow-auto rounded-2xl p-1.5">
       {children(onClose)}
     </div>,
     document.body,
@@ -756,9 +760,13 @@ export function MenuItem({ icon, children, onClick, danger, kbd, disabled }: { i
 }
 
 export function Progress({ value, tone = "accent" }: { value: number; tone?: "accent" | "ok" | "danger" }) {
+  const ratio = Math.max(0, Math.min(1, value));
   return (
     <div className="h-1.5 w-full overflow-hidden rounded-full bg-hover">
-      <div className={cx("h-full rounded-full transition-[width] duration-500", tone === "accent" ? "bg-accent" : tone === "ok" ? "bg-ok" : "bg-danger")} style={{ width: `${Math.max(0, Math.min(100, value * 100))}%` }} />
+      <div
+        className={cx("h-full w-full origin-left rounded-full transition-transform duration-300 ease-[var(--ease-enter)]", tone === "accent" ? "bg-accent" : tone === "ok" ? "bg-ok" : "bg-danger")}
+        style={{ transform: `scaleX(${ratio})` }}
+      />
     </div>
   );
 }

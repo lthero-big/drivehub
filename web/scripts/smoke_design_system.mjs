@@ -28,6 +28,7 @@ if (!fs.existsSync(path.join(DIST, "index.html"))) {
 const MIME = {
   ".html": "text/html; charset=utf-8",
   ".js": "application/javascript; charset=utf-8",
+  ".mjs": "application/javascript; charset=utf-8",
   ".css": "text/css; charset=utf-8",
   ".svg": "image/svg+xml",
   ".png": "image/png",
@@ -455,6 +456,7 @@ try {
 
   // 5. Account -> 外观与偏好 (#/account/prefs) — verify settings-ui primitives!
   await cdp.eval(`localStorage.setItem('dh_skin', 'paper'); localStorage.setItem('dh_theme', 'light'); location.hash = '#/account/prefs';`);
+  await sleep(80);
   await cdp.send("Page.reload");
   await cdp.waitFor(`document.querySelector('[data-appearance-skins]') && document.querySelector('[data-prefs]')`);
   await sleep(350);
@@ -549,7 +551,7 @@ try {
   await cdp.shot("11-admin-roles-paper-dark");
 
   await goto("#/admin/settings");
-  await cdp.waitFor(`document.querySelector('.dh-bento-settings')`);
+  await cdp.waitFor(`document.querySelector('[data-settings-page]')`);
   await sleep(300);
 
   // 8. Login (AuthPage) under Paper Light & Swiss Dark

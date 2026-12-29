@@ -70,7 +70,7 @@ export function SharesPage() {
       {shown && shown.length === 0 && <Empty title={rows?.length ? "没有匹配的分享" : "还没有分享"}>在文件列表中选中文件后点击「分享」</Empty>}
       {shown && shown.length > 0 && (
         <div className="overflow-x-auto rounded-xl border border-line bg-panel">
-          <table className="w-full min-w-[860px] text-left text-[12.5px]">
+          <table className="w-full min-w-[860px] text-left text-[13px]">
             <thead className="border-b border-line bg-panel-2 text-xs text-muted">
               <tr>{["生效", "名称", "类型", "状态", "权限", "提取码", "访问", "下载", "上传", "到期", "创建", ""].map((h) => <th key={h} className="px-3 py-2 font-medium">{h}</th>)}</tr>
             </thead>

@@ -155,7 +155,7 @@ function PdfPageCanvas({
         style={{ width: w, height: h }}
       />
       {!rendered && (
-        <div className="sk absolute inset-0 flex items-center justify-center text-xs text-muted tabular-nums">
+        <div className="absolute inset-0 flex items-center justify-center bg-surface-2/60 text-xs text-muted tabular-nums">
           第 {pageNumber} 页
         </div>
       )}
@@ -332,9 +332,9 @@ export default function PdfViewer({ item }: { item: FsItem }) {
   }
 
   return (
-    <div className="flex h-full flex-col overflow-hidden rounded-xl border border-line bg-surface-0" data-pdf-viewer="">
-      {/* Quiet reader toolbar */}
-      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-line bg-panel px-3 py-2">
+    <div className="flex h-full flex-col overflow-hidden rounded-2xl border border-line-1 bg-surface-0" data-pdf-viewer="">
+      {/* Liquid-glass reader toolbar */}
+      <div className="dh-glass-bar sticky top-0 z-10 flex flex-wrap items-center justify-between gap-2 border-b border-line-1 px-3 py-2">
         <div className="flex items-center gap-1">
           <IconButton
             size="sm"

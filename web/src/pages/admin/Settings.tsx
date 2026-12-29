@@ -1,43 +1,40 @@
-import { useEffect, useState } from "react";
+import { useEffect, useState, type ReactNode } from "react";
 import { ArrowUpCircle, Cpu, Mail, ShieldCheck } from "lucide-react";
 import { AiProviderIcon } from "../../components/AiProviderIcon";
-import { BentoFocusGrid, type BentoFocusTile } from "../../components/BentoFocusGrid";
 import { call } from "../../lib/api";
 import { useApp } from "../../lib/app";
 import { aiAdmin, type AiSettingsView } from "../../lib/gallery";
 import { go } from "../../lib/router";
 import { useAdminUpdate } from "../../lib/update";
-import { errMsg } from "../../lib/util";
-import { Badge, Card, PageHeader, Switch, toast } from "../../ui/ui";
+import { cx, errMsg } from "../../lib/util";
 import { Sk } from "../../ui/r6";
+import { FactsGrid, InlineNote, SectionPanel, SettingRow, SettingSwitch, StatusPill } from "../../ui/settings-ui";
+import { PageHeader, toast } from "../../ui/ui";
 import { AiSettingsPanel } from "./AiSettingsPanel";
 import { UpdatePage } from "./Update";
 
 type S = { open_registration: boolean; require_email_verification: boolean };
 type Tab = "access" | "service" | "ai" | "update";
 
-function UpdateHint() {
-  const { overview, loading, loadError } = useAdminUpdate(true);
-  let t = "正在读取版本…";
-  if (overview) {
-    const ver = overview.current_version;
-    const latest = overview.last_check?.latest?.version;
-    if (overview.last_check?.update_available && latest) t = `当前 ${ver} · 可更新到 ${latest}`;
-    else t = `当前 ${ver}${latest ? " · 已是最新" : ""}`;
-  } else if (!loading && loadError) {
-    t = "暂时无法获取更新状态";
-  }
-  return <p className="dh-set-hint">{t}</p>;
+interface NavItem {
+  id: Tab;
+  label: string;
+  desc: string;
+  icon: ReactNode;
+  badge?: ReactNode;
 }
 
 export function SettingsPage({ tab }: { tab?: string }) {
   const { status, reload, isAdmin } = useApp();
   const [s, setS] = useState<S | null>(null);
   const [aiView, setAiView] = useState<AiSettingsView | null>(null);
+  const { overview: updateOverview } = useAdminUpdate(isAdmin, { autoLoad: isAdmin });
+
   useEffect(() => {
     call<S>("GET", "/api/admin/settings").then(setS).catch((e) => toast.err(errMsg(e)));
     aiAdmin.getSettings().then(setAiView).catch(() => {});
   }, []);
+
   const put = async (patch: Partial<S>) => {
     try {
       setS(await call("PUT", "/api/admin/settings", patch));
@@ -47,110 +44,182 @@ export function SettingsPage({ tab }: { tab?: string }) {
       toast.err(errMsg(e));
     }
   };
-  const Row = ({ title, desc, k }: { title: string; desc: string; k: keyof S }) => (
-    <div className="flex items-center gap-4 py-3">
-      <div className="flex-1">
-        <p className="text-[14px] font-medium">{title}</p>
-        <p className="text-[13px] text-muted">{desc}</p>
-      </div>
-      {s ? <Switch label={title} checked={s[k]} onChange={(v) => put({ [k]: v })} /> : <Sk className="h-7 w-12 rounded-full" />}
-    </div>
-  );
 
-  const tiles: BentoFocusTile[] = [
+  const navItems: NavItem[] = [
     {
       id: "access",
       label: "注册与登录",
-      icon: <ShieldCheck className="size-4" />,
-      hint: s
-        ? `注册 ${s.open_registration ? "开放" : "已关闭"} · 邮箱验证 ${s.require_email_verification ? "必需" : "关闭"}`
-        : "注册策略",
-      home: (
-        <>
-          <p className="dh-set-stat">{s ? (s.open_registration ? "开放注册" : "关闭注册") : "…"}</p>
-          <p className="dh-set-hint">{s ? (s.require_email_verification ? "新用户需要验证邮箱" : "注册后可直接登录") : "正在读取设置"}</p>
-        </>
-      ),
-      full: (
-        <Card title="注册与登录">
-          <div className="divide-y divide-line">
-            <Row k="open_registration" title="开放注册" desc="关闭后只有管理员能创建账号" />
-            <Row k="require_email_verification" title="注册需验证邮箱" desc="新用户点击邮件链接后才能登录" />
-          </div>
-        </Card>
-      ),
+      desc: "开放注册与邮箱验证策略",
+      icon: <ShieldCheck className="size-4 stroke-[1.6]" />,
     },
     {
       id: "service",
       label: "服务状态",
-      icon: <Mail className="size-4" />,
-      hint: status.mail_transport === "smtp" ? "邮件通道 SMTP" : "邮件通道 log",
-      home: (
-        <>
-          <p className="dh-set-stat">{status.mail_transport === "smtp" ? "SMTP" : "日志通道"}</p>
-          <p className="dh-set-hint">
-            {status.oauth_providers.length ? `OAuth：${status.oauth_providers.join("、")}` : "未配置 OAuth"}
-          </p>
-        </>
-      ),
-      full: (
-        <Card title="服务状态">
-          <dl className="grid grid-cols-[8rem_1fr] gap-y-3 text-[14px]">
-            <dt className="text-muted">邮件通道</dt>
-            <dd>{status.mail_transport === "smtp" ? <Badge tone="ok">SMTP</Badge> : <Badge tone="warn">log（未配置 SMTP，邮件只写日志）</Badge>}</dd>
-            <dt className="text-muted">OAuth 登录</dt>
-            <dd>{status.oauth_providers.length ? status.oauth_providers.join("、") : <span className="text-muted">未配置（DRIVEHUB_OAUTH_* 环境变量）</span>}</dd>
-          </dl>
-        </Card>
-      ),
+      desc: "邮件通道与 OAuth 配置状态",
+      icon: <Mail className="size-4 stroke-[1.6]" />,
     },
     {
       id: "ai",
       label: "AI 中心",
-      icon: aiView ? <AiProviderIcon provider={aiView.vision_provider} size={16} /> : <Cpu className="size-4" />,
-      hint: aiView
-        ? aiView.vision_configured || aiView.embedding_configured
-          ? `${aiView.vision_model} · ${aiView.embed_model}`
-          : "未配置 API Key"
-        : "相册 AI 解读、向量检索与预算监控",
-      home: (
-        <>
-          <p className="dh-set-stat">
-            {aiView ? (aiView.vision_configured && aiView.embedding_configured ? "已就绪" : aiView.vision_configured || aiView.embedding_configured ? "部分就绪" : "未配置") : "…"}
-          </p>
-          <p className="dh-set-hint">
-            {aiView
-              ? `${aiView.vision_model} · ${aiView.embed_model} (${aiView.embed_dim}d)`
-              : "正在读取 AI 模型配置"}
-          </p>
-        </>
-      ),
-      full: <AiSettingsPanel onChangeView={setAiView} />,
+      desc: "视觉解读、多模态向量与预算监控",
+      icon: aiView ? <AiProviderIcon provider={aiView.vision_provider} size={16} /> : <Cpu className="size-4 stroke-[1.6]" />,
+      badge: aiView
+        ? aiView.vision_configured && aiView.embedding_configured
+          ? <StatusPill tone="ok" dot={false}>已就绪</StatusPill>
+          : aiView.vision_configured || aiView.embedding_configured
+            ? <StatusPill tone="warn" dot={false}>部分就绪</StatusPill>
+            : undefined
+        : undefined,
     },
   ];
+
   if (isAdmin) {
-    tiles.push({
+    navItems.push({
       id: "update",
       label: "系统更新",
-      icon: <ArrowUpCircle className="size-4" />,
-      home: <UpdateHint />,
-      full: <UpdatePage />,
+      desc: "版本检查、升级策略与日志",
+      icon: <ArrowUpCircle className="size-4 stroke-[1.6]" />,
+      badge: updateOverview?.last_check?.update_available ? (
+        <StatusPill tone="accent" dot={false}>有更新</StatusPill>
+      ) : undefined,
     });
   }
 
-  const known: Tab[] = tiles.map((t) => t.id) as Tab[];
-  const focus = known.includes(tab as Tab) ? (tab as Tab) : null;
+  const known = navItems.map((n) => n.id);
+  const active: Tab = known.includes(tab as Tab) ? (tab as Tab) : "access";
+  const selectTab = (id: Tab) => go(`#/admin/settings/${id}`);
 
   return (
-    <div className="mx-auto max-w-5xl space-y-5">
-      <PageHeader title="后台设置" desc="注册策略、服务状态、AI 模型，以及系统更新" />
-      <BentoFocusGrid
-        tiles={tiles}
-        focus={focus}
-        onFocus={(id) => go(id === "ai" ? "#/admin/ai" : id ? `#/admin/settings/${id}` : "#/admin/settings")}
-        cols={tiles.length === 4 ? 2 : 3}
-        label="后台设置"
-      />
+    <div className="mx-auto max-w-5xl space-y-5" data-settings-page="">
+      <PageHeader title="后台设置" desc="注册策略、服务状态、AI 中心与系统更新" />
+
+      <div className="flex flex-col gap-5 lg:flex-row lg:items-start">
+        {/* Grouped settings navigation: horizontal rail on mobile/tablet, sticky side rail on desktop */}
+        <nav
+          aria-label="设置分组"
+          data-settings-nav=""
+          className="flex shrink-0 gap-1 overflow-x-auto pb-1 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden lg:sticky lg:top-16 lg:w-56 lg:flex-col lg:overflow-visible lg:pb-0"
+        >
+          {navItems.map((item) => {
+            const on = item.id === active;
+            return (
+              <button
+                key={item.id}
+                type="button"
+                role="tab"
+                aria-selected={on}
+                data-settings-tab={item.id}
+                onClick={() => selectTab(item.id)}
+                className={cx(
+                  "flex shrink-0 items-center gap-2.5 rounded-xl px-3 py-2 text-left text-sm transition-colors duration-150 lg:w-full",
+                  on
+                    ? "bg-accent-soft font-medium text-accent shadow-[inset_0_0_0_1px_color-mix(in_oklab,var(--accent)_18%,transparent)]"
+                    : "text-fg-3 hover:bg-hover hover:text-fg",
+                )}
+              >
+                <span className="shrink-0">{item.icon}</span>
+                <span className="min-w-0 flex-1 truncate">{item.label}</span>
+                {item.badge && <span className="hidden lg:inline-flex">{item.badge}</span>}
+              </button>
+            );
+          })}
+        </nav>
+
+        {/* Direct active group content (zero extra tile-expand click) */}
+        <div className="min-w-0 flex-1 space-y-4">
+          {active === "access" && (
+            <SectionPanel
+              title="注册与登录"
+              description="控制新用户的自助注册入口与邮箱验证要求"
+              icon={<ShieldCheck />}
+              badge={
+                s ? (
+                  <StatusPill tone={s.open_registration ? "ok" : "neutral"}>
+                    {s.open_registration ? "开放注册" : "仅管理员创建"}
+                  </StatusPill>
+                ) : undefined
+              }
+              flush
+            >
+              <SettingRow
+                title="开放注册"
+                description="关闭后登录页不再允许自助注册，仅管理员可在用户页创建账号"
+              >
+                {s ? (
+                  <SettingSwitch
+                    checked={s.open_registration}
+                    onChange={(v) => put({ open_registration: v })}
+                    label="开放注册"
+                  />
+                ) : (
+                  <Sk className="h-6 w-11 rounded-full" />
+                )}
+              </SettingRow>
+              <SettingRow
+                title="注册需验证邮箱"
+                description="启用后新用户必须先点击验证邮件链接，才能完成首次登录"
+              >
+                {s ? (
+                  <SettingSwitch
+                    checked={s.require_email_verification}
+                    onChange={(v) => put({ require_email_verification: v })}
+                    label="注册需验证邮箱"
+                  />
+                ) : (
+                  <Sk className="h-6 w-11 rounded-full" />
+                )}
+              </SettingRow>
+            </SectionPanel>
+          )}
+
+          {active === "service" && (
+            <SectionPanel
+              title="服务状态"
+              description="当前服务端邮件发送通道与第三方 OAuth 登录配置"
+              icon={<Mail />}
+              badge={
+                <StatusPill tone={status.mail_transport === "smtp" ? "ok" : "warn"}>
+                  {status.mail_transport === "smtp" ? "SMTP 正常" : "日志通道"}
+                </StatusPill>
+              }
+            >
+              <div className="space-y-4">
+                <FactsGrid
+                  cols={2}
+                  items={[
+                    {
+                      label: "邮件通道",
+                      value:
+                        status.mail_transport === "smtp" ? (
+                          <StatusPill tone="ok">SMTP 已配置</StatusPill>
+                        ) : (
+                          <StatusPill tone="warn">log（仅写入服务端日志）</StatusPill>
+                        ),
+                    },
+                    {
+                      label: "OAuth 登录提供方",
+                      value: status.oauth_providers.length ? (
+                        status.oauth_providers.join("、")
+                      ) : (
+                        <span className="font-normal text-fg-3">未配置</span>
+                      ),
+                    },
+                  ]}
+                />
+                {status.mail_transport !== "smtp" && (
+                  <InlineNote tone="info">
+                    当前未配置 SMTP 服务器，注册验证与找回密码邮件将输出到服务端标准日志。可通过环境变量配置 SMTP 与 <code>DRIVEHUB_OAUTH_*</code> 参数。
+                  </InlineNote>
+                )}
+              </div>
+            </SectionPanel>
+          )}
+
+          {active === "ai" && <AiSettingsPanel onChangeView={setAiView} />}
+
+          {active === "update" && isAdmin && <UpdatePage embedded />}
+        </div>
+      </div>
     </div>
   );
 }

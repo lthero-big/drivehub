@@ -376,7 +376,7 @@ export function AccountPage({ tab }: { tab: string }) {
               </div>
             </div>
             <form className="space-y-2.5 border-t border-line pt-4" onSubmit={(e) => (e.preventDefault(), enableTotp())}>
-              <p className="text-[12.5px] font-medium text-muted">输入验证器生成的 6 位验证码以完成绑定</p>
+              <p className="text-[13px] font-medium text-muted">输入验证器生成的 6 位验证码以完成绑定</p>
               <div className="flex flex-wrap items-center gap-3">
                 <OtpField
                   value={code}

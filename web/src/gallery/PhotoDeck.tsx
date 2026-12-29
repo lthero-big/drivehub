@@ -628,7 +628,7 @@ export function PhotoDeck({
             {/* Kicker: date + location / chapter + caption source */}
             <div key={`k-${current.rel}`} className="dh-deck-kicker-enter flex flex-wrap items-center gap-2 text-xs">
               {kickerParts.length > 0 && (
-                <span className="dh-gal-mono inline-flex items-center gap-1.5 tracking-wider uppercase" style={{ color: "var(--gal-accent)" }}>
+                <span className="dh-gal-mono inline-flex items-center gap-1.5 tracking-[0.04em]" style={{ color: "var(--gal-accent)" }}>
                   {current.location_label && <MapPin className="size-3.5" />}
                   {kickerParts.join(" · ")}
                 </span>
@@ -686,7 +686,7 @@ export function PhotoDeck({
                   {current.caption}
                 </p>
               ) : (
-                <p className="text-[14px] italic" style={{ color: "var(--gal-ink-3)" }}>
+                <p className="text-sm" style={{ color: "var(--gal-ink-3)" }}>
                   {gallery.can_edit
                     ? "尚未写下这张照片的记忆。开启编辑即可原地记录标题、地点与说明。"
                     : "静默画帧 · 轻点右侧相纸查看大图"}

@@ -86,8 +86,8 @@ export function SkinMenu() {
         title={`界面皮肤：${current.label}`}
         onClick={() => setOpen((v) => !v)}
         className={cx(
-          "btn-key inline-flex h-9 shrink-0 items-center gap-2 rounded-xl border border-line-2 bg-surface-0 px-2.5 text-[12.5px] font-medium text-fg-2 hover:border-line-3 hover:bg-surface-2 hover:text-fg",
-          open && "border-line-3 bg-surface-2 text-fg",
+          "btn-key dh-glass-capsule-sm inline-flex h-9 shrink-0 items-center gap-2 rounded-xl px-2.5 text-[13px] font-medium text-fg-2 hover:border-line-3 hover:text-fg",
+          open && "border-line-3 text-fg",
         )}
       >
         <SkinSwatches skin={current} dark={dark} />
@@ -103,14 +103,14 @@ export function SkinMenu() {
             aria-label="选择界面皮肤"
             data-skin-menu=""
             style={style}
-            className="pop-in pop-surface z-[75] w-64 overflow-hidden rounded-2xl p-1.5"
+            className="pop-in dh-glass-popover pop-surface z-[75] w-64 overflow-hidden rounded-2xl p-1.5"
           >
             <div className="flex items-center justify-between px-2.5 pt-1.5 pb-1">
-              <span className="inline-flex items-center gap-1.5 text-[11px] font-semibold tracking-wide text-fg-3">
+              <span className="inline-flex items-center gap-1.5 text-xs font-medium text-fg-3">
                 <Palette className="size-3.5" aria-hidden="true" />
                 界面皮肤
               </span>
-              <span className="text-[10.5px] text-fg-4">{dark ? "深色" : "浅色"}</span>
+              <span className="text-xs text-fg-4">{dark ? "深色" : "浅色"}</span>
             </div>
             <div className="space-y-0.5 pt-0.5">
               {SKINS.map((item) => {
@@ -135,7 +135,7 @@ export function SkinMenu() {
                       <span className="flex items-center gap-1.5 text-[13px] font-medium leading-tight text-fg">
                         {item.label}
                       </span>
-                      <span className="mt-0.5 block text-[11.5px] leading-snug text-fg-3">
+                      <span className="mt-0.5 block text-xs leading-snug text-fg-3">
                         {item.description}
                       </span>
                     </span>
@@ -198,7 +198,7 @@ export function AppearancePanel() {
                 data-appearance-mode={value}
                 onClick={() => setTheme(value)}
                 className={cx(
-                  "inline-flex h-8 items-center gap-1.5 rounded-lg px-2.5 text-[12.5px] font-medium transition-colors",
+                  "inline-flex h-8 items-center gap-1.5 rounded-lg px-2.5 text-[13px] font-medium transition-colors",
                   active
                     ? "bg-surface-1 text-fg shadow-elev-1"
                     : "text-fg-3 hover:text-fg",
@@ -213,7 +213,7 @@ export function AppearancePanel() {
       </SettingRow>
 
       <div className="dh-st-row px-4 py-4 sm:px-5" data-appearance-skins="">
-        <p className="mb-3 text-[13.5px] font-medium text-fg">界面皮肤</p>
+        <p className="mb-3 text-sm font-medium text-fg">界面皮肤</p>
         <div role="radiogroup" aria-label="界面皮肤" className="grid gap-3 sm:grid-cols-3">
           {SKINS.map((item) => {
             const selected = item.id === skin;
@@ -305,7 +305,7 @@ export function AppearancePanel() {
                 <div className="flex items-start justify-between gap-2">
                   <div className="min-w-0">
                     <p className="text-[13px] font-semibold text-fg">{item.label}</p>
-                    <p className="mt-0.5 text-[11.5px] leading-snug text-fg-3">{item.description}</p>
+                    <p className="mt-0.5 text-xs leading-snug text-fg-3">{item.description}</p>
                   </div>
                   {selected && (
                     <span className="mt-0.5 flex size-5 shrink-0 items-center justify-center rounded-full bg-accent text-accent-fg">
