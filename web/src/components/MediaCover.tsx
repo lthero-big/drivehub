@@ -1,90 +1,73 @@
-// Image / video / PDF cover with lazy rendering and optional tag-driven blur (peek on hover).
+// Image / video / PDF cover with viewport-gated lazy loading, cancellation, and tag-driven blur.
 import { useEffect, useRef, useState, type ReactNode } from "react";
-import { fileUrl } from "../lib/api";
+import { fileUrl, rawFetch } from "../lib/api";
 import { cachedPdfPoster, pdfPosterOf } from "../lib/pdf";
 import { isBlurred, type Tag } from "../lib/tags";
 import { cx, kindOf } from "../lib/util";
+import { cachedVideoCover, coverCacheKey, requestVideoCover, setVideoCoverFetcher } from "../lib/videoCover";
 import { FileIcon } from "./FileIcon";
 
-const posters = new Map<string, string>();
-const inflight = new Map<string, Promise<string | null>>();
-
-export function posterOf(path: string): Promise<string | null> {
-  const hit = posters.get(path);
-  if (hit) return Promise.resolve(hit);
-  const pending = inflight.get(path);
-  if (pending) return pending;
-  const p = new Promise<string | null>((resolve) => {
-    const v = document.createElement("video");
-    v.muted = true;
-    v.playsInline = true;
-    v.preload = "auto";
-    v.src = fileUrl(path);
-    const done = (url: string | null) => {
-      v.removeAttribute("src");
-      v.load();
-      resolve(url);
-    };
-    const snap = () => {
-      if (!v.videoWidth) return done(null);
-      const max = 480;
-      const scale = Math.min(1, max / Math.max(v.videoWidth, v.videoHeight));
-      const c = document.createElement("canvas");
-      c.width = Math.max(1, Math.round(v.videoWidth * scale));
-      c.height = Math.max(1, Math.round(v.videoHeight * scale));
-      c.getContext("2d")?.drawImage(v, 0, 0, c.width, c.height);
-      try {
-        const url = c.toDataURL("image/jpeg", 0.72);
-        posters.set(path, url);
-        done(url);
-      } catch {
-        done(null);
-      }
-    };
-    const onReady = () => {
-      const t = Math.min(0.25, (Number.isFinite(v.duration) && v.duration > 0 ? v.duration : 1) * 0.05);
-      const onSeeked = () => {
-        v.removeEventListener("seeked", onSeeked);
-        snap();
-      };
-      v.addEventListener("seeked", onSeeked);
-      try {
-        v.currentTime = t;
-      } catch {
-        snap();
-      }
-    };
-    v.addEventListener("loadeddata", onReady, { once: true });
-    v.addEventListener("error", () => done(null), { once: true });
-  });
-  inflight.set(path, p);
-  p.finally(() => inflight.delete(path));
-  return p;
-}
+setVideoCoverFetcher(rawFetch);
 
 export function MediaCover({
-  path, name, tags, alt, className, imgClass, iconClass = "size-12",
+  path,
+  name,
+  size,
+  modifiedUnix,
+  mountKind,
+  tags,
+  alt,
+  className,
+  imgClass,
+  iconClass = "size-12",
 }: {
-  path: string; name: string; tags?: Tag[]; alt?: string; className?: string; imgClass?: string; iconClass?: string;
+  path: string;
+  name: string;
+  size?: number;
+  modifiedUnix?: number | null;
+  mountKind?: string;
+  tags?: Tag[];
+  alt?: string;
+  className?: string;
+  imgClass?: string;
+  iconClass?: string;
 }) {
   const kind = kindOf(name);
   const blur = isBlurred(tags);
   const hostRef = useRef<HTMLDivElement | null>(null);
-  const [inView, setInView] = useState(kind !== "pdf");
-  const [poster, setPoster] = useState<string | null>(() =>
-    kind === "pdf" ? (cachedPdfPoster(path) ?? null) : (posters.get(path) ?? null),
-  );
+  const videoKey = kind === "video" ? coverCacheKey(path, size, modifiedUnix, 480) : "";
+
+  const initialPoster = () => {
+    if (kind === "pdf") return cachedPdfPoster(path) ?? null;
+    if (kind === "video") return cachedVideoCover(videoKey) ?? null;
+    return null;
+  };
+
+  const [inView, setInView] = useState(() => kind !== "pdf" && kind !== "video");
+  const [poster, setPoster] = useState<string | null>(initialPoster);
+  const [loading, setLoading] = useState<boolean>(false);
   const [imgErr, setImgErr] = useState(false);
 
   useEffect(() => {
     setImgErr(false);
-    setPoster(kind === "pdf" ? (cachedPdfPoster(path) ?? null) : (posters.get(path) ?? null));
-    setInView(kind !== "pdf");
-  }, [kind, path]);
+    const cached =
+      kind === "pdf"
+        ? (cachedPdfPoster(path) ?? null)
+        : kind === "video"
+          ? (cachedVideoCover(videoKey) ?? null)
+          : null;
+    setPoster(cached);
+    setLoading(false);
+    setInView(kind !== "pdf" && kind !== "video");
+  }, [kind, path, videoKey]);
 
-  // Only fetch & render PDF page-1 thumbnails once the tile/row approaches the viewport.
+  // Observe viewport proximity for both video covers and PDF page-1 thumbnails.
+  // For videos, leaving the viewport before a queued request finishes flips `inView` back
+  // to false so the pending request is cancelled immediately during fast scrolling.
   useEffect(() => {
-    if (kind !== "pdf" || inView) return;
+    if (kind !== "pdf" && kind !== "video") return;
+    if (kind === "pdf" && inView) return;
+    if (kind === "video" && poster) return;
     const el = hostRef.current;
     if (!el || typeof IntersectionObserver === "undefined") {
       setInView(true);
@@ -92,26 +75,51 @@ export function MediaCover({
     }
     const io = new IntersectionObserver(
       (entries) => {
-        if (entries.some((e) => e.isIntersecting)) {
-          setInView(true);
-          io.disconnect();
+        const visible = entries.some((e) => e.isIntersecting);
+        if (kind === "pdf") {
+          if (visible) {
+            setInView(true);
+            io.disconnect();
+          }
+        } else {
+          setInView(visible);
         }
       },
       { rootMargin: "200px" },
     );
     io.observe(el);
     return () => io.disconnect();
-  }, [kind, inView]);
+  }, [kind, inView, poster]);
 
   useEffect(() => {
     if (kind === "video") {
-      if (poster) return;
+      if (!inView || poster) {
+        setLoading(false);
+        return;
+      }
+      const cached = cachedVideoCover(videoKey);
+      if (cached !== undefined) {
+        setPoster(cached);
+        setLoading(false);
+        return;
+      }
       let live = true;
-      posterOf(path).then((u) => {
-        if (live) setPoster(u);
+      setLoading(true);
+      const handle = requestVideoCover({
+        path,
+        size,
+        modifiedUnix,
+        maxEdge: 480,
+        mountKind,
+      });
+      handle.promise.then((u) => {
+        if (!live) return;
+        setPoster(u);
+        setLoading(false);
       });
       return () => {
         live = false;
+        handle.cancel();
       };
     }
     if (kind === "pdf" && inView) {
@@ -124,7 +132,7 @@ export function MediaCover({
         live = false;
       };
     }
-  }, [kind, path, poster, inView]);
+  }, [kind, path, size, modifiedUnix, mountKind, videoKey, poster, inView]);
 
   const fallback = <FileIcon name={name} isDir={false} className={iconClass} />;
   const img = (src: string, extraCls?: string) => (
@@ -135,14 +143,24 @@ export function MediaCover({
       decoding="async"
       draggable={false}
       onError={() => setImgErr(true)}
-      className={cx("size-full object-cover", extraCls, imgClass)}
+      className={cx("size-full object-cover transition-opacity duration-200", extraCls, imgClass)}
     />
   );
+  const coverState =
+    kind === "video"
+      ? poster && !imgErr
+        ? "loaded"
+        : loading
+          ? "loading"
+          : "fallback"
+      : undefined;
+
   const frame = (child: ReactNode) => (
     <div
       ref={hostRef}
       className={cx("dh-cover flex items-center justify-center", blur && "dh-cover-blur", className)}
       data-cover={kind}
+      data-cover-state={coverState}
       data-blur={blur ? "" : undefined}
     >
       {child}

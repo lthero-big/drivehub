@@ -61,9 +61,24 @@ export const pathPassword = {
 };
 
 export class ApiError extends Error {
-  constructor(public status: number, public body: Record<string, unknown>) {
+  public errorCode?: string;
+  public retryAfterSecs?: number;
+  constructor(
+    public status: number,
+    public body: Record<string, unknown>,
+    retryAfterHeader?: string | null,
+  ) {
     const code = String(body?.code ?? "");
     super(code.startsWith("OAUTH_") ? oauthError(code) : String(body?.error ?? `HTTP ${status}`));
+    if (typeof body?.error_code === "string" && body.error_code) {
+      this.errorCode = body.error_code;
+    }
+    if (typeof body?.retry_after_secs === "number" && Number.isFinite(body.retry_after_secs)) {
+      this.retryAfterSecs = body.retry_after_secs;
+    } else if (retryAfterHeader) {
+      const parsed = Number.parseInt(retryAfterHeader, 10);
+      if (Number.isFinite(parsed) && parsed > 0) this.retryAfterSecs = parsed;
+    }
   }
 }
 
@@ -124,7 +139,13 @@ client.use(auth);
 /** Unwraps an openapi-fetch result, throwing ApiError on non-2xx. */
 export async function ok<T>(p: Promise<{ data?: T; error?: unknown; response: Response }>): Promise<T> {
   const { data, error, response } = await p;
-  if (!response.ok) throw new ApiError(response.status, (error as Record<string, unknown>) ?? {});
+  if (!response.ok) {
+    throw new ApiError(
+      response.status,
+      (error as Record<string, unknown>) ?? {},
+      response.headers.get("retry-after"),
+    );
+  }
   return data as T;
 }
 
@@ -140,8 +161,25 @@ export async function call<T = any>(method: string, path: string, body?: unknown
   if (res.status === 401 && tokens.get() && !path.startsWith("/api/auth/refresh") && (await refreshTokens())) res = await go();
   noteResponse(res);
   const data = await res.json().catch(() => ({}));
-  if (!res.ok) throw new ApiError(res.status, data);
+  if (!res.ok) throw new ApiError(res.status, data, res.headers.get("retry-after"));
   return data as T;
+}
+
+/** URL for the server-side cached video cover endpoint (`/api/fs/cover`). */
+export function coverUrl(
+  path: string,
+  opts: { size?: number; version?: string; withAuthQuery?: boolean } = {},
+): string {
+  const q = new URLSearchParams({ path });
+  if (opts.size) q.set("size", String(opts.size));
+  if (opts.version) q.set("v", opts.version);
+  if (opts.withAuthQuery) {
+    const t = tokens.get();
+    if (t) q.set("access_token", t.access_token);
+    const pw = pathPassword.get();
+    if (pw) q.set("path_password", pw);
+  }
+  return `/api/fs/cover?${q}`;
 }
 
 /** URL usable in <img>/<video>/<a> (token in query, since tags cannot send headers). */
