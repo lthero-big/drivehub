@@ -23,6 +23,7 @@ pub mod transfer_api;
 pub mod update;
 pub mod update_api;
 pub mod vfs;
+pub mod video_cover;
 
 use axum::{
     extract::{DefaultBodyLimit, Request, State},
@@ -73,6 +74,8 @@ pub struct AppState {
     pub updater: Arc<update::Updater>,
     /// Public gallery thumbnail / EXIF / warmup engine (RHEA-325).
     pub gallery: Arc<gallery::GalleryEngine>,
+    /// Server-side video cover thumbnail cache + ffmpeg extractor (RHEA-832).
+    pub video_covers: Arc<video_cover::VideoCoverEngine>,
     /// Ephemeral state for 115 QR login and OneDrive OAuth2 authorization (RHEA-777).
     pub mount_auth: Arc<mount_auth_api::MountAuthState>,
 }
@@ -111,10 +114,12 @@ impl AppState {
         let updater =
             update::Updater::new(db.clone(), data_dir, audit_log.clone(), auth.clone()).await;
         let gallery = Arc::new(gallery::GalleryEngine::new(data_dir));
+        let video_covers = Arc::new(video_cover::VideoCoverEngine::new(data_dir));
         let mount_auth = Arc::new(mount_auth_api::MountAuthState::new());
         let st = Self {
             updater,
             gallery,
+            video_covers,
             mount_auth,
             data_dir: data_dir.map(|d| d.to_path_buf()),
             audit_log,
@@ -261,6 +266,7 @@ impl AppState {
         fs_api::list,
         fs_api::stat,
         fs_api::download,
+        video_cover::get_cover,
         fs_api::upload,
         fs_api::mkdir,
         fs_api::rename,
@@ -629,6 +635,7 @@ pub fn router(mut state: AppState, web_dir: Option<PathBuf>) -> Router {
         .route("/fs/list", get(fs_api::list))
         .route("/fs/stat", get(fs_api::stat))
         .route("/fs/download", get(fs_api::download))
+        .route("/fs/cover", get(video_cover::get_cover))
         .route("/fs/upload", put(fs_api::upload).post(fs_api::upload))
         .route("/fs/mkdir", post(fs_api::mkdir))
         .route("/fs/rename", post(fs_api::rename))
