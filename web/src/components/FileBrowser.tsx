@@ -14,6 +14,7 @@ import { ghostAbort, ghostEnd, ghostHint, ghostMove, ghostStart, type GhostTone 
 import {
   canHoverEnterFolder,
   computeAutoScrollVelocity,
+  computeRowClickSelection,
   computeScrollDelta,
   DRAG_THRESHOLD_PX,
   getCrumbSegments,
@@ -24,6 +25,7 @@ import {
   validateDropTarget,
   type DropInvalidReason,
 } from "../lib/dragLogic";
+import { moveQueue, useMoveQueue } from "../lib/moveQueue";
 import { useApp } from "../lib/app";
 import { filesHref, go } from "../lib/router";
 import { fromDataTransfer, fromFileList, uploads, useUploads } from "../lib/uploads";
@@ -241,6 +243,8 @@ export function FileBrowser({ path, hidden }: { path: string; hidden?: boolean }
   const [cols, setCols] = useStored<number>("dh_gallery_cols", 4);
   const [sel, setSel] = useState<Set<string>>(new Set());
   const anchor = useRef<number>(-1);
+  const lastClickRef = useRef<{ path: string; time: number; prevSel: Set<string>; prevAnchor: number } | null>(null);
+  const moveState = useMoveQueue();
   const [ctxMenu, setCtxMenu] = useState<{ x: number; y: number; item: FsItem | null } | null>(null);
   const closeCtx = useCallback(() => setCtxMenu(null), []);
   const [sharing, setSharing] = useState<FsItem[]>([]);
@@ -327,9 +331,79 @@ export function FileBrowser({ path, hidden }: { path: string; hidden?: boolean }
     reloadTimer.current = window.setTimeout(() => load(true), 400);
   };
 
+  const silentRefresh = useCallback(async () => {
+    const curPath = pathRef.current;
+    const curPage = pageRef.current;
+    const sc = findScrollContainer(areaRef.current);
+    const savedScrollTop = sc.scrollTop;
+    try {
+      const r = await ok(
+        client.GET("/api/fs/list", {
+          params: {
+            query: {
+              path: curPath,
+              page: curPage,
+              per_page: PAGE,
+              sort: sort.by,
+              order: sort.desc ? "desc" : "asc",
+              refresh: true,
+            },
+          },
+        }),
+      );
+      if (pathRef.current !== curPath) return;
+      const maxPg = Math.max(1, Math.ceil(r.total / PAGE));
+      if (curPage > maxPg) {
+        const r2 = await ok(
+          client.GET("/api/fs/list", {
+            params: {
+              query: {
+                path: curPath,
+                page: maxPg,
+                per_page: PAGE,
+                sort: sort.by,
+                order: sort.desc ? "desc" : "asc",
+                refresh: true,
+              },
+            },
+          }),
+        );
+        if (pathRef.current !== curPath) return;
+        setTotal(r2.total);
+        setPage(maxPg);
+        setItems(r2.items);
+      } else {
+        setTotal(r.total);
+        setItems(r.items);
+      }
+      if (me) tagStore.ofDir(curPath).then(setTagMap, () => setTagMap({}));
+      requestAnimationFrame(() => {
+        if (pathRef.current === curPath) {
+          const maxScroll = Math.max(0, sc.scrollHeight - sc.clientHeight);
+          sc.scrollTop = Math.min(savedScrollTop, maxScroll);
+        }
+      });
+    } catch {
+      /* ignore transient silent refresh errors */
+    }
+  }, [PAGE, sort.by, sort.desc, me]);
+
+  useEffect(
+    () =>
+      moveQueue.onSettled((ev) => {
+        silentRefresh().finally(() => {
+          moveQueue.acknowledgeDone(ev.succeeded);
+        });
+      }),
+    [silentRefresh],
+  );
+
   const [q, setQ] = useState("");
   useEffect(() => setQ(""), [path]);
-  const all = useMemo(() => (items ?? []).filter((i) => !gone.has(i.path)), [items, gone]);
+  const all = useMemo(
+    () => (items ?? []).filter((i) => !gone.has(i.path) && !moveState.hiddenPaths.has(i.path)),
+    [items, gone, moveState.hiddenPaths],
+  );
   const list = useMemo(() => {
     let l = q.trim() ? all.filter((i) => i.name.toLowerCase().includes(q.trim().toLowerCase())) : all;
     if (tagFilter.length) {
@@ -375,7 +449,7 @@ export function FileBrowser({ path, hidden }: { path: string; hidden?: boolean }
     return () => { live = false; };
   }, [view, path, sort.by, sort.desc, fsVersion]);
   const galleryItems = useMemo(() => {
-    const src = (galleryAll ?? all).filter((i) => !gone.has(i.path) && isMedia(i));
+    const src = (galleryAll ?? all).filter((i) => !gone.has(i.path) && !moveState.hiddenPaths.has(i.path) && isMedia(i));
     let l = q.trim() ? src.filter((i) => i.name.toLowerCase().includes(q.trim().toLowerCase())) : src;
     if (tagFilter.length) {
       const want = tagFilter.map(Number);
@@ -385,7 +459,7 @@ export function FileBrowser({ path, hidden }: { path: string; hidden?: boolean }
       });
     }
     return l;
-  }, [galleryAll, all, gone, q, tagFilter, tagMode, tagMap]);
+  }, [galleryAll, all, gone, moveState.hiddenPaths, q, tagFilter, tagMode, tagMap]);
   const galleryImages = galleryItems.filter((i) => kindOf(i.name) === "image");
   const galleryVideos = galleryItems.filter((i) => kindOf(i.name) === "video");
   const pageMedia = useMemo(() => list.filter(isMedia).slice(0, 3), [list]);
@@ -409,24 +483,36 @@ export function FileBrowser({ path, hidden }: { path: string; hidden?: boolean }
   const copy = async (text: string, what: string) => ((await copyText(text)) ? toast.ok(`${what}已复制`) : toast.err("复制失败"));
 
   const click = (e: RMouseEvent, i: FsItem, idx: number) => {
-    if (e.shiftKey && anchor.current >= 0) {
-      const [a, b] = [Math.min(anchor.current, idx), Math.max(anchor.current, idx)];
-      setSel(new Set(list.slice(a, b + 1).map((x) => x.path)));
+    const target = e.target as HTMLElement;
+    if (target.closest("button,[role=menu],[role=checkbox],input,[data-no-row-select]")) return;
+    // Second click of a double-click: let onDoubleClick restore pre-dblclick selection and open without flicker
+    if (e.detail >= 2 && lastClickRef.current?.path === i.path && Date.now() - lastClickRef.current.time < 700) {
       return;
     }
-    if (e.metaKey || e.ctrlKey) {
-      const n = new Set(sel);
-      if (n.has(i.path)) n.delete(i.path);
-      else n.add(i.path);
-      setSel(n);
-      anchor.current = idx;
-      return;
+    lastClickRef.current = { path: i.path, time: Date.now(), prevSel: new Set(sel), prevAnchor: anchor.current };
+    const res = computeRowClickSelection({
+      sel,
+      anchor: anchor.current,
+      listPaths: list.map((x) => x.path),
+      clickedPath: i.path,
+      clickedIdx: idx,
+      shiftKey: e.shiftKey,
+      metaOrCtrlKey: e.metaKey || e.ctrlKey,
+      isCoarsePointer: window.matchMedia("(pointer: coarse)").matches,
+    });
+    if (res.action === "open") return open(i);
+    setSel(res.sel);
+    anchor.current = res.anchor;
+  };
+  const onItemDoubleClick = (e: RMouseEvent, i: FsItem) => {
+    const target = e.target as HTMLElement;
+    if (target.closest("button,[role=menu],[role=checkbox],input,label,[data-no-row-select]")) return;
+    if (lastClickRef.current && lastClickRef.current.path === i.path && Date.now() - lastClickRef.current.time < 700) {
+      setSel(lastClickRef.current.prevSel);
+      anchor.current = lastClickRef.current.prevAnchor;
+      lastClickRef.current = null;
     }
-    // touch / narrow screens: a tap opens; desktop: click selects, double-click opens
-    if (window.matchMedia("(pointer: coarse)").matches && sel.size === 0) return open(i);
-    if (sel.size > 0 && window.matchMedia("(pointer: coarse)").matches) return toggle(i);
-    setSel(new Set([i.path]));
-    anchor.current = idx;
+    open(i);
   };
   const toggle = (i: FsItem) => {
     const n = new Set(sel);
@@ -483,21 +569,41 @@ export function FileBrowser({ path, hidden }: { path: string; hidden?: boolean }
     const yes = await confirmDlg(its.length === 1 ? `删除「${its[0].name}」？` : `删除 ${its.length} 项？`, { label: "文件夹会连同内容一起删除。5 秒内可以撤销。", confirm: "删除", danger: true });
     if (yes) scheduleDelete(its);
   };
+  const enqueueMove = useCallback((paths: string[], dst: string) => {
+    const check = validateDropTarget(paths, dst);
+    if (!check.valid) {
+      if (check.reason === "read_only") toast.err(invalidDropMessage(check.reason, baseName(dst)));
+      return;
+    }
+    const added = moveQueue.enqueue(check.movablePaths, dst);
+    if (!added.length) return;
+    const movedSet = new Set(added.map((j) => j.src));
+    setSel((prev) => {
+      let changed = false;
+      const next = new Set(prev);
+      for (const p of movedSet) if (next.delete(p)) changed = true;
+      return changed ? next : prev;
+    });
+  }, []);
+
   const transfer = async (kind: "move" | "copy", dst: string) => {
     setPicker(null);
+    if (kind === "move") {
+      enqueueMove(selected.map((i) => i.path), dst);
+      return;
+    }
     let tasks = 0;
     for (const i of selected) {
       try {
-        const r = await ok(client.POST(kind === "move" ? "/api/fs/move" : "/api/fs/copy", { body: { src: i.path, dst: joinPath(dst, i.name) } }));
+        const r = await ok(client.POST("/api/fs/copy", { body: { src: i.path, dst: joinPath(dst, i.name) } }));
         if (r.task_id) tasks++;
       } catch (e) {
         toast.err(`${i.name}：${errMsg(e)}`);
       }
     }
-    if (kind === "move") (tabs.forget(selected.map((i) => i.path)), favorites.forget(selected.map((i) => i.path)));
-    toast.ok(tasks ? `已创建 ${tasks} 个后台任务（任务中心可看进度）` : kind === "move" ? "已移动" : "已复制");
+    toast.ok(tasks ? `已创建 ${tasks} 个后台任务（任务中心可看进度）` : "已复制");
     setSel(new Set());
-    load(true);
+    load(true, pageRef.current);
     bumpFs();
   };
   const download = (its: FsItem[]) => {
@@ -525,7 +631,9 @@ export function FileBrowser({ path, hidden }: { path: string; hidden?: boolean }
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "a") {
         e.preventDefault();
         setSel(new Set(list.map((i) => i.path)));
-      } else if (e.key === "Escape") setSel(new Set());
+      } else if (e.key === "Escape") {
+        if (!document.querySelector("[role=dialog],[role=menu]")) setSel(new Set());
+      }
       else if ((e.key === "Delete" || (e.key === "Backspace" && e.metaKey)) && selected.length) remove(selected);
       else if (e.key === "F2" && selected.length === 1) rename(selected[0]);
       else if (e.key === "Enter" && selected.length === 1) open(selected[0]);
@@ -577,37 +685,8 @@ export function FileBrowser({ path, hidden }: { path: string; hidden?: boolean }
   const scheduleDeleteRef = useRef(scheduleDelete);
   scheduleDeleteRef.current = scheduleDelete;
 
-  const moveInto = useCallback(async (paths: string[], dst: string) => {
-    const check = validateDropTarget(paths, dst);
-    if (!check.valid) {
-      if (check.reason === "read_only") toast.err(invalidDropMessage(check.reason, baseName(dst)));
-      return;
-    }
-    const moved: string[] = [];
-    let tasks = 0;
-    for (const p of check.movablePaths) {
-      try {
-        const r = await ok(client.POST("/api/fs/move", { body: { src: p, dst: joinPath(dst, baseName(p)) } }));
-        moved.push(p);
-        if (r.task_id) tasks++;
-      } catch (e) {
-        if (e instanceof ApiError && e.status === 403) {
-          toast.err(`没有写入权限，无法移动到「${baseName(dst)}」`);
-          break;
-        }
-        toast.err(`${baseName(p)}：${errMsg(e)}`);
-      }
-    }
-    if (!moved.length) return;
-    tabs.forget(moved);
-    favorites.forget(moved);
-    toast.ok(tasks ? `已创建 ${tasks} 个后台任务` : `已移动 ${moved.length} 项到 ${baseName(dst)}`);
-    setSel(new Set());
-    loadRef.current(true, pageRef.current);
-    bumpFs();
-  }, [bumpFs]);
-  const moveIntoRef = useRef(moveInto);
-  moveIntoRef.current = moveInto;
+  const moveIntoRef = useRef(enqueueMove);
+  moveIntoRef.current = enqueueMove;
 
   const clearDragTimers = (s: DragSession) => {
     if (s.hoverEnterTimer) {
@@ -1396,13 +1475,13 @@ export function FileBrowser({ path, hidden }: { path: string; hidden?: boolean }
                 key={i.path}
                 data-path={i.path}
                 onClick={(e) => click(e, i, idx)}
-                onDoubleClick={() => open(i)}
+                onDoubleClick={(e) => onItemDoubleClick(e, i)}
                 onContextMenu={(e) => onItemContext(e, i)}
                 {...hover.bind(!dragPaths && pf.hoverPreview && !i.is_dir && (kindOf(i.name) === "image" || kindOf(i.name) === "video") ? fileUrl(i.path) : null, { blur: isBlurred(tagMap[i.path]) })}
-                className={cx("group relative grid cursor-default grid-cols-[2.75rem_1fr_2.5rem] items-center gap-2 border-b border-line/70 px-3 py-2.5 last:border-b-0 sm:grid-cols-[2.75rem_1fr_7rem_10rem_2.5rem]", sel.has(i.path) ? "bg-accent-soft" : "hover:bg-hover", dragCls(i))}
+                className={cx("group relative grid grid-cols-[2.75rem_1fr_2.5rem] items-center gap-2 border-b border-line/70 px-3 py-2.5 last:border-b-0 sm:grid-cols-[2.75rem_1fr_7rem_10rem_2.5rem]", sel.size > 0 ? "cursor-pointer" : "cursor-default", sel.has(i.path) ? "bg-accent-soft" : "hover:bg-hover", dragCls(i))}
               >
                 <span role="gridcell" onClick={(e) => e.stopPropagation()}>
-                  <Checkbox label={`选择 ${i.name}`} checked={sel.has(i.path)} onChange={() => toggle(i)} stopClick className={cx(!sel.has(i.path) && "sm:opacity-0 sm:group-hover:opacity-100 sm:focus-within:opacity-100")} />
+                  <Checkbox label={`选择 ${i.name}`} checked={sel.has(i.path)} onChange={() => toggle(i)} stopClick className={cx(!sel.has(i.path) && (sel.size > 0 ? "opacity-75 group-hover:opacity-100" : "sm:opacity-0 sm:group-hover:opacity-100 sm:focus-within:opacity-100"))} />
                 </span>
                 <span role="gridcell" className="flex min-w-0 items-center gap-2.5">
                   <span data-drag-icon className="inline-flex shrink-0 items-center justify-center">
@@ -1417,7 +1496,7 @@ export function FileBrowser({ path, hidden }: { path: string; hidden?: boolean }
                     )}
                   </span>
                   <span className="min-w-0">
-                    <a data-row-link draggable={false} href={i.is_dir ? filesHref(i.path) : undefined} onClick={(e) => { if (!i.is_dir) return; if (e.metaKey || e.ctrlKey || e.shiftKey) e.preventDefault(); }} className="block truncate text-sm">
+                    <a data-row-link draggable={false} href={i.is_dir ? filesHref(i.path) : undefined} onClick={(e) => { if (!i.is_dir) return; if (sel.size > 0 || e.metaKey || e.ctrlKey || e.shiftKey) e.preventDefault(); }} className="block truncate text-sm">
                       {i.name}
                     </a>
                     <span className="block text-xs text-faint sm:hidden">{i.is_dir ? (i.mount_kind ? i.mount_kind.toUpperCase() : "文件夹") : `${fmtSize(i.size)} · ${fmtTime(i.modified_unix)}`}</span>
@@ -1451,7 +1530,7 @@ export function FileBrowser({ path, hidden }: { path: string; hidden?: boolean }
               const cover = isMedia(i);
               const pdfCover = isPdf(i);
               return (
-                <li key={i.path} {...dragProps(i)} aria-selected={sel.has(i.path)} onClick={(e) => click(e, i, idx)} onDoubleClick={() => open(i)} onContextMenu={(e) => onItemContext(e, i)} className={cx("dh-file-tile group relative flex cursor-default flex-col overflow-hidden rounded-[20px] bg-panel", cover && "dh-file-tile-media", sel.has(i.path) ? "ring-2 ring-accent/35" : "ring-1 ring-line/80", dragCls(i))}>
+                <li key={i.path} {...dragProps(i)} aria-selected={sel.has(i.path)} onClick={(e) => click(e, i, idx)} onDoubleClick={(e) => onItemDoubleClick(e, i)} onContextMenu={(e) => onItemContext(e, i)} className={cx("dh-file-tile group relative flex flex-col overflow-hidden rounded-[20px] bg-panel", sel.size > 0 ? "cursor-pointer" : "cursor-default", cover && "dh-file-tile-media", sel.has(i.path) ? "ring-2 ring-accent/35" : "ring-1 ring-line/80", dragCls(i))}>
                   <div className={cx("flex items-center justify-center overflow-hidden bg-panel-2", cover ? "aspect-[4/5]" : "aspect-[4/3]")}>
                     {cover || pdfCover ? (
                       <MediaCover path={i.path} name={i.name} tags={tagMap[i.path]} alt={i.name} className="size-full" iconClass="size-14" />
@@ -1486,7 +1565,7 @@ export function FileBrowser({ path, hidden }: { path: string; hidden?: boolean }
                       <ItemMenu i={i} />
                     </span>
                   )}
-                  <Checkbox label={"选择 " + i.name} checked={sel.has(i.path)} onChange={() => toggle(i)} stopClick className={cx("absolute top-1 left-1 bg-panel !min-h-10 !min-w-10 shadow-card", !sel.has(i.path) && "opacity-0 group-hover:opacity-100")} />
+                  <Checkbox label={"选择 " + i.name} checked={sel.has(i.path)} onChange={() => toggle(i)} stopClick className={cx("absolute top-1 left-1 bg-panel !min-h-10 !min-w-10 shadow-card", !sel.has(i.path) && (sel.size > 0 ? "opacity-80 group-hover:opacity-100" : "opacity-0 group-hover:opacity-100"))} />
                   {hoverEnterFolder === i.path && (
                     <span
                       key={`${i.path}-${hoverEnterSeq}`}

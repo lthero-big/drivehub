@@ -254,3 +254,433 @@ export function invalidDropMessage(reason: DropInvalidReason, targetLabel?: stri
       return "不可放置";
   }
 }
+
+/** Extracts the mount name (first path segment) from a normalized VFS path. */
+export function mountOf(path: string): string {
+  const norm = normalizePath(path);
+  if (norm === "/") return "";
+  const idx = norm.indexOf("/", 1);
+  return idx < 0 ? norm.slice(1) : norm.slice(1, idx);
+}
+
+export type FailureGroup = {
+  reason: string;
+  count: number;
+  names: string[];
+};
+
+/** Groups failed move jobs by error reason while preserving first-seen order. */
+export function summarizeMoveFailures(
+  failed: readonly { name: string; error?: string }[],
+): FailureGroup[] {
+  const map = new Map<string, FailureGroup>();
+  for (const item of failed) {
+    const reason = (item.error ?? "").trim() || "移动失败";
+    const g = map.get(reason);
+    if (g) {
+      g.count += 1;
+      g.names.push(item.name);
+    } else {
+      map.set(reason, { reason, count: 1, names: [item.name] });
+    }
+  }
+  return [...map.values()];
+}
+
+export type RowClickInput = {
+  sel: ReadonlySet<string>;
+  anchor: number;
+  listPaths: readonly string[];
+  clickedPath: string;
+  clickedIdx: number;
+  shiftKey: boolean;
+  metaOrCtrlKey: boolean;
+  isCoarsePointer: boolean;
+};
+
+export type RowClickOutcome =
+  | { action: "open" }
+  | { action: "select"; sel: Set<string>; anchor: number };
+
+/**
+ * Pure selection-mode decision for desktop & touch clicks on file rows/cards:
+ * - Shift: range selection from anchor.
+ * - Ctrl/Cmd: toggle item.
+ * - Touch (coarse pointer): tap opens when empty, toggles when selecting (unchanged).
+ * - Desktop: when empty, selects single item; when any item is already selected,
+ *   clicking anywhere on a row/card toggles that item in/out of the selection.
+ */
+export function computeRowClickSelection(input: RowClickInput): RowClickOutcome {
+  const { sel, anchor, listPaths, clickedPath, clickedIdx, shiftKey, metaOrCtrlKey, isCoarsePointer } = input;
+
+  if (shiftKey && anchor >= 0 && listPaths.length > 0) {
+    const lo = Math.max(0, Math.min(anchor, clickedIdx));
+    const hi = Math.min(listPaths.length - 1, Math.max(anchor, clickedIdx));
+    return { action: "select", sel: new Set(listPaths.slice(lo, hi + 1)), anchor };
+  }
+
+  if (metaOrCtrlKey) {
+    const next = new Set(sel);
+    if (next.has(clickedPath)) next.delete(clickedPath);
+    else next.add(clickedPath);
+    return { action: "select", sel: next, anchor: clickedIdx };
+  }
+
+  if (isCoarsePointer) {
+    if (sel.size === 0) return { action: "open" };
+    const next = new Set(sel);
+    if (next.has(clickedPath)) next.delete(clickedPath);
+    else next.add(clickedPath);
+    return { action: "select", sel: next, anchor: clickedIdx };
+  }
+
+  if (sel.size > 0) {
+    const next = new Set(sel);
+    if (next.has(clickedPath)) next.delete(clickedPath);
+    else next.add(clickedPath);
+    return { action: "select", sel: next, anchor: clickedIdx };
+  }
+
+  return { action: "select", sel: new Set([clickedPath]), anchor: clickedIdx };
+}
+
+// ---- Optimistic background move queue (pure scheduler, zero DOM/React deps) ----
+
+export type MoveStatus = "queued" | "running" | "task_pending" | "done" | "error";
+
+export type MoveJob = {
+  id: number;
+  src: string;
+  dstDir: string;
+  dst: string;
+  name: string;
+  status: MoveStatus;
+  error?: string;
+  taskId?: number;
+  doneAt?: number;
+};
+
+export type MoveQueueSnapshot = {
+  jobs: MoveJob[];
+  /** Paths currently optimistically hidden from directory listings. */
+  hiddenPaths: ReadonlySet<string>;
+  activeCount: number;
+  doneCount: number;
+  errorCount: number;
+  totalCount: number;
+};
+
+export type MoveSettledEvent = {
+  succeeded: string[];
+  failed: MoveJob[];
+};
+
+export type MoveQueueDeps = {
+  execMove: (src: string, dst: string) => Promise<{ task_id?: number | null }>;
+  getTask: (taskId: number) => Promise<{ status: string; error?: string | null }>;
+  pollIntervalMs?: number;
+  onItemDone?: (src: string, dst: string) => void;
+  formatError?: (err: unknown, dstDir: string) => string;
+};
+
+export type MoveQueueController = {
+  subscribe: (fn: () => void) => () => void;
+  getSnapshot: () => MoveQueueSnapshot;
+  onSettled: (fn: (ev: MoveSettledEvent) => void) => () => void;
+  enqueue: (paths: readonly string[], dstDir: string) => MoveJob[];
+  retry: (id: number) => void;
+  retryFailed: () => void;
+  dismiss: (id: number) => void;
+  dismissCompleted: () => void;
+  dismissAll: () => void;
+  acknowledgeDone: (paths?: readonly string[]) => void;
+  hasPending: () => boolean;
+};
+
+const isActiveMoveStatus = (s: MoveStatus) => s === "queued" || s === "running" || s === "task_pending";
+
+function pathBaseName(p: string): string {
+  const n = normalizePath(p);
+  if (n === "/") return "/";
+  return n.slice(n.lastIndexOf("/") + 1);
+}
+
+function pathJoin(dir: string, name: string): string {
+  const d = normalizePath(dir);
+  return d === "/" ? `/${name}` : `${d}/${name}`;
+}
+
+function defaultMoveError(e: unknown, dstDir: string): string {
+  const status = typeof e === "object" && e !== null && "status" in e ? (e as { status?: unknown }).status : undefined;
+  if (status === 403) return `没有写入权限，无法移动到「${pathBaseName(dstDir)}」`;
+  return e instanceof Error ? e.message : String(e);
+}
+
+/** Pure factory so tests can inject deterministic mock delays, failures, and task pollers. */
+export function createMoveQueue(deps: MoveQueueDeps): MoveQueueController {
+  const pollMs = deps.pollIntervalMs ?? 1500;
+  const formatError = deps.formatError ?? defaultMoveError;
+
+  let seq = 0;
+  let jobs: MoveJob[] = [];
+  const awaitingRefreshHidden = new Set<string>();
+  let waveActive = false;
+  let waveSucceeded: string[] = [];
+  let waveFailed: MoveJob[] = [];
+  let pollTimer: ReturnType<typeof setTimeout> | null = null;
+
+  const subs = new Set<() => void>();
+  const settledSubs = new Set<(ev: MoveSettledEvent) => void>();
+
+  const buildSnapshot = (): MoveQueueSnapshot => {
+    const hidden = new Set<string>(awaitingRefreshHidden);
+    let activeCount = 0;
+    let doneCount = 0;
+    let errorCount = 0;
+    const cloned = jobs.map((j) => {
+      if (isActiveMoveStatus(j.status)) {
+        activeCount++;
+        hidden.add(j.src);
+      } else if (j.status === "done") {
+        doneCount++;
+      } else if (j.status === "error") {
+        errorCount++;
+      }
+      return { ...j };
+    });
+    return {
+      jobs: cloned,
+      hiddenPaths: hidden,
+      activeCount,
+      doneCount,
+      errorCount,
+      totalCount: cloned.length,
+    };
+  };
+
+  let snapshot = buildSnapshot();
+
+  const emit = () => {
+    snapshot = buildSnapshot();
+    subs.forEach((fn) => fn());
+  };
+
+  const hasPending = () => jobs.some((j) => isActiveMoveStatus(j.status));
+
+  const checkSettled = () => {
+    if (!waveActive || hasPending()) return;
+    waveActive = false;
+    const succeeded = waveSucceeded;
+    const failed = waveFailed;
+    waveSucceeded = [];
+    waveFailed = [];
+    if (settledSubs.size === 0) {
+      for (const p of succeeded) awaitingRefreshHidden.delete(p);
+    }
+    emit();
+    const ev: MoveSettledEvent = { succeeded, failed };
+    settledSubs.forEach((fn) => fn(ev));
+  };
+
+  const finishJob = (j: MoveJob, okFlag: boolean, error?: string) => {
+    if (okFlag) {
+      j.status = "done";
+      j.error = undefined;
+      j.doneAt = Date.now();
+      awaitingRefreshHidden.add(j.src);
+      waveSucceeded.push(j.src);
+      deps.onItemDone?.(j.src, j.dst);
+    } else {
+      j.status = "error";
+      j.error = error || "移动失败";
+      j.doneAt = Date.now();
+      awaitingRefreshHidden.delete(j.src);
+      waveFailed.push({ ...j });
+    }
+    emit();
+    pump();
+    checkSettled();
+  };
+
+  const schedulePoll = () => {
+    if (pollTimer !== null) return;
+    const pendingTasks = jobs.filter((j) => j.status === "task_pending" && j.taskId != null);
+    if (!pendingTasks.length) return;
+    pollTimer = setTimeout(async () => {
+      pollTimer = null;
+      const current = jobs.filter((j) => j.status === "task_pending" && j.taskId != null);
+      if (!current.length) return;
+      await Promise.all(
+        current.map(async (j) => {
+          try {
+            const t = await deps.getTask(j.taskId!);
+            if (j.status !== "task_pending") return;
+            if (t.status === "done") finishJob(j, true);
+            else if (t.status === "failed") finishJob(j, false, t.error || "后台移动任务失败");
+          } catch {
+            // Keep polling on transient network errors
+          }
+        }),
+      );
+      if (jobs.some((j) => j.status === "task_pending")) schedulePoll();
+    }, pollMs);
+  };
+
+  const pump = () => {
+    const busyMounts = new Set<string>();
+    for (const j of jobs) {
+      if (j.status === "running") {
+        const ms = mountOf(j.src);
+        const md = mountOf(j.dst);
+        if (ms) busyMounts.add(ms);
+        if (md) busyMounts.add(md);
+      }
+    }
+
+    let started = false;
+    for (const j of jobs) {
+      if (j.status !== "queued") continue;
+      const ms = mountOf(j.src);
+      const md = mountOf(j.dst);
+      if ((ms && busyMounts.has(ms)) || (md && busyMounts.has(md))) continue;
+
+      j.status = "running";
+      if (ms) busyMounts.add(ms);
+      if (md) busyMounts.add(md);
+      started = true;
+
+      deps
+        .execMove(j.src, j.dst)
+        .then((res) => {
+          if (res && res.task_id != null) {
+            j.status = "task_pending";
+            j.taskId = res.task_id;
+            emit();
+            pump();
+            schedulePoll();
+          } else {
+            finishJob(j, true);
+          }
+        })
+        .catch((e) => {
+          finishJob(j, false, formatError(e, j.dstDir));
+        });
+    }
+    if (started) emit();
+  };
+
+  const enqueue = (paths: readonly string[], dstDir: string): MoveJob[] => {
+    const check = validateDropTarget(paths, dstDir);
+    if (!check.valid) return [];
+    const normDstDir = normalizePath(dstDir);
+
+    if (!hasPending() && !jobs.some((j) => j.status === "error")) {
+      jobs = [];
+    }
+
+    const activeSrcs = new Set(jobs.filter((j) => isActiveMoveStatus(j.status)).map((j) => j.src));
+    const added: MoveJob[] = [];
+    for (const rawSrc of check.movablePaths) {
+      const src = normalizePath(rawSrc);
+      if (activeSrcs.has(src)) continue;
+      activeSrcs.add(src);
+      jobs = jobs.filter((j) => !(j.src === src && j.status === "error"));
+      const name = pathBaseName(src);
+      const job: MoveJob = {
+        id: ++seq,
+        src,
+        dstDir: normDstDir,
+        dst: pathJoin(normDstDir, name),
+        name,
+        status: "queued",
+      };
+      jobs.push(job);
+      added.push(job);
+    }
+
+    if (!added.length) return [];
+    waveActive = true;
+    emit();
+    pump();
+    return added.map((j) => ({ ...j }));
+  };
+
+  const retry = (id: number) => {
+    const j = jobs.find((x) => x.id === id);
+    if (!j || j.status !== "error") return;
+    j.status = "queued";
+    j.error = undefined;
+    j.taskId = undefined;
+    j.doneAt = undefined;
+    waveActive = true;
+    emit();
+    pump();
+  };
+
+  const retryFailed = () => {
+    let any = false;
+    for (const j of jobs) {
+      if (j.status !== "error") continue;
+      j.status = "queued";
+      j.error = undefined;
+      j.taskId = undefined;
+      j.doneAt = undefined;
+      any = true;
+    }
+    if (!any) return;
+    waveActive = true;
+    emit();
+    pump();
+  };
+
+  const dismiss = (id: number) => {
+    const j = jobs.find((x) => x.id === id);
+    if (!j || isActiveMoveStatus(j.status)) return;
+    jobs = jobs.filter((x) => x.id !== id);
+    emit();
+  };
+
+  const dismissCompleted = () => {
+    jobs = jobs.filter((j) => j.status !== "done");
+    emit();
+  };
+
+  const dismissAll = () => {
+    jobs = jobs.filter((j) => isActiveMoveStatus(j.status));
+    emit();
+  };
+
+  const acknowledgeDone = (paths?: readonly string[]) => {
+    let changed = false;
+    if (paths) {
+      for (const p of paths) {
+        if (awaitingRefreshHidden.delete(p)) changed = true;
+      }
+    } else if (awaitingRefreshHidden.size > 0) {
+      awaitingRefreshHidden.clear();
+      changed = true;
+    }
+    if (changed) emit();
+  };
+
+  return {
+    subscribe(fn) {
+      subs.add(fn);
+      return () => void subs.delete(fn);
+    },
+    getSnapshot: () => snapshot,
+    onSettled(fn) {
+      settledSubs.add(fn);
+      return () => void settledSubs.delete(fn);
+    },
+    enqueue,
+    retry,
+    retryFailed,
+    dismiss,
+    dismissCompleted,
+    dismissAll,
+    acknowledgeDone,
+    hasPending,
+  };
+}
+

@@ -824,6 +824,9 @@ table, time, [data-tabular] {
 .sel-none, body.dh-dragging { user-select: none; -webkit-user-select: none; }
 body.dh-dragging { cursor: grabbing !important; }
 body.dh-dragging * { cursor: grabbing !important; }
+.dh-queue-stack { transition: opacity var(--dur-fast) ease; }
+body.dh-dragging .dh-queue-stack, body.dh-dragging .dh-queue-stack * { pointer-events: none !important; }
+body.dh-dragging .dh-queue-stack { opacity: 0.3; }
 .drag-ghost-src { opacity: 0.45; }
 .drop-folder { outline: 2px dashed var(--accent); outline-offset: -2px; background: var(--accent-soft) !important; }
 .drop-crumb { outline: 2px dashed var(--accent); outline-offset: -2px; background: var(--accent-soft) !important; color: var(--accent) !important; }

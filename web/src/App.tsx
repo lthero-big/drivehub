@@ -9,6 +9,7 @@ import { AuthPage, TokenPage } from "./pages/Auth";
 import { Layout } from "./components/Layout";
 import { FilesArea } from "./components/Editor";
 import { UploadQueue } from "./components/UploadQueue";
+import { MoveQueue } from "./components/MoveQueue";
 import { CommandPalette } from "./components/CommandPalette";
 import { UpdateBanner } from "./components/UpdateBanner";
 import { startVersionWatch, useVersion } from "./lib/version";
@@ -215,7 +216,10 @@ function DriveHubApp() {
           </Layout>
         </div>
       </div>
-      <UploadQueue />
+      <div className="dh-queue-stack pointer-events-none fixed right-3 bottom-3 z-40 flex w-[calc(100vw-1.5rem)] max-w-sm flex-col gap-2">
+        <MoveQueue />
+        <UploadQueue />
+      </div>
       <CommandPalette open={palette} onClose={() => setPalette(false)} setTheme={setTheme} />
       <Overlays />
     </Ctx.Provider>

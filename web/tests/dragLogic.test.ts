@@ -9,15 +9,18 @@ import {
   computeAutoScrollVelocity,
   computeEffectiveTop,
   computeGhostPosition,
+  computeRowClickSelection,
   computeScrollDelta,
   getCrumbSegments,
   GHOST_OFFSET_X,
   GHOST_OFFSET_Y,
   invalidDropMessage,
   isSameOrDescendant,
+  mountOf,
   normalizePath,
   parentDirOf,
   resolveNextPage,
+  summarizeMoveFailures,
   validateDropTarget,
   type ScrollBounds,
 } from "../src/lib/dragLogic.ts";
@@ -237,4 +240,95 @@ test("invalidDropMessage returns clear localized guidance", () => {
   assert.match(invalidDropMessage("read_only", "只读盘"), /只读/);
   assert.match(invalidDropMessage("self_or_descendant"), /自身/);
   assert.match(invalidDropMessage("same_dir"), /当前目录/);
+});
+
+test("mountOf extracts first path segment and summarizeMoveFailures groups by reason", () => {
+  assert.equal(mountOf("/"), "");
+  assert.equal(mountOf("/local"), "local");
+  assert.equal(mountOf("/p115/docs/a.pdf"), "p115");
+
+  const groups = summarizeMoveFailures([
+    { name: "a.txt", error: "没有写入权限" },
+    { name: "b.txt", error: "文件已存在" },
+    { name: "c.txt", error: "没有写入权限" },
+  ]);
+  assert.deepEqual(groups, [
+    { reason: "没有写入权限", count: 2, names: ["a.txt", "c.txt"] },
+    { reason: "文件已存在", count: 1, names: ["b.txt"] },
+  ]);
+});
+
+test("computeRowClickSelection supports desktop whole-card toggle when selecting, Shift range, Ctrl/Cmd, and touch", () => {
+  const paths = ["/local/a", "/local/b", "/local/c", "/local/d"];
+
+  // Desktop: empty selection -> single click selects clicked item
+  const r1 = computeRowClickSelection({
+    sel: new Set(),
+    anchor: -1,
+    listPaths: paths,
+    clickedPath: "/local/a",
+    clickedIdx: 0,
+    shiftKey: false,
+    metaOrCtrlKey: false,
+    isCoarsePointer: false,
+  });
+  assert.equal(r1.action, "select");
+  assert.deepEqual([...r1.sel], ["/local/a"]);
+  assert.equal(r1.anchor, 0);
+
+  // Desktop: already selecting -> plain click on another item adds it!
+  const r2 = computeRowClickSelection({
+    sel: new Set(["/local/a"]),
+    anchor: 0,
+    listPaths: paths,
+    clickedPath: "/local/c",
+    clickedIdx: 2,
+    shiftKey: false,
+    metaOrCtrlKey: false,
+    isCoarsePointer: false,
+  });
+  assert.equal(r2.action, "select");
+  assert.deepEqual([...r2.sel], ["/local/a", "/local/c"]);
+  assert.equal(r2.anchor, 2);
+
+  // Desktop: clicking an already selected item in selection mode deselects it!
+  const r3 = computeRowClickSelection({
+    sel: new Set(["/local/a", "/local/c"]),
+    anchor: 2,
+    listPaths: paths,
+    clickedPath: "/local/a",
+    clickedIdx: 0,
+    shiftKey: false,
+    metaOrCtrlKey: false,
+    isCoarsePointer: false,
+  });
+  assert.equal(r3.action, "select");
+  assert.deepEqual([...r3.sel], ["/local/c"]);
+
+  // Shift range selection unchanged
+  const rShift = computeRowClickSelection({
+    sel: new Set(["/local/a"]),
+    anchor: 0,
+    listPaths: paths,
+    clickedPath: "/local/c",
+    clickedIdx: 2,
+    shiftKey: true,
+    metaOrCtrlKey: false,
+    isCoarsePointer: false,
+  });
+  assert.equal(rShift.action, "select");
+  assert.deepEqual([...rShift.sel], ["/local/a", "/local/b", "/local/c"]);
+
+  // Coarse pointer (touch): empty selection -> tap opens
+  const rTouch = computeRowClickSelection({
+    sel: new Set(),
+    anchor: -1,
+    listPaths: paths,
+    clickedPath: "/local/a",
+    clickedIdx: 0,
+    shiftKey: false,
+    metaOrCtrlKey: false,
+    isCoarsePointer: true,
+  });
+  assert.deepEqual(rTouch, { action: "open" });
 });
