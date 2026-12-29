@@ -15,8 +15,30 @@ use futures::{stream::BoxStream, StreamExt, TryStreamExt};
 use opendal::{ErrorKind, Operator};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::future::Future;
 use std::path::PathBuf;
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+tokio::task_local! {
+    static UPSTREAM_API_TOUCHED: Arc<AtomicBool>;
+}
+
+/// Runs `fut` while tracking whether a storage driver actually completed a real upstream API
+/// call (as opposed to returning from an internal cache or reading a CDN download URL).
+pub async fn track_upstream_api<F: Future>(fut: F) -> (F::Output, bool) {
+    let flag = Arc::new(AtomicBool::new(false));
+    let out = UPSTREAM_API_TOUCHED.scope(flag.clone(), fut).await;
+    (out, flag.load(Ordering::SeqCst))
+}
+
+/// Marks the current tracked operation as having completed a real upstream API request.
+pub fn mark_upstream_api_success() {
+    let _ = UPSTREAM_API_TOUCHED.try_with(|flag| flag.store(true, Ordering::SeqCst));
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Entry {

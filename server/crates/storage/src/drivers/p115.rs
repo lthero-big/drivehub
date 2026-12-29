@@ -14,8 +14,8 @@
 //! Also implements QR-code login (`qr` module) and `StorageDriver::space()`.
 use super::Src;
 use crate::{
-    loopback_host_of, norm, ByteRange, ByteStream, DriveSpace, Entry, RemoteThumbnail, Result,
-    StorageDriver, StorageError,
+    loopback_host_of, mark_upstream_api_success, norm, ByteRange, ByteStream, DriveSpace, Entry,
+    RemoteThumbnail, Result, StorageDriver, StorageError,
 };
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -1055,6 +1055,7 @@ impl P115Driver {
             ));
         }
         *g = true;
+        mark_upstream_api_success();
         Ok(())
     }
 
@@ -1090,6 +1091,7 @@ impl P115Driver {
             .map_err(|e| sanitize_transport_err("文件操作", &e))?;
         let v = self.parse_json_response(resp, "文件操作").await?;
         self.check_response(&v).await?;
+        mark_upstream_api_success();
         Ok(v)
     }
 
@@ -1148,6 +1150,7 @@ impl P115Driver {
             return Err(be("上传初始化未返回有效凭证"));
         }
         *g = Some((uid.clone(), key.clone()));
+        mark_upstream_api_success();
         Ok((uid, key))
     }
 
@@ -1247,6 +1250,7 @@ impl P115Driver {
                 return Err(be(format!("initupload: {code} {}", sval(&v, "statusmsg"))));
             }
             if v.get("status").and_then(|x| x.as_i64()) != Some(7) {
+                mark_upstream_api_success();
                 return Ok(v);
             }
             // Server asks for the SHA1 of an inclusive byte range "start-end".
@@ -1322,7 +1326,11 @@ impl P115Driver {
         for (k, v) in &hs {
             rb = rb.header(k.as_str(), v.as_str());
         }
-        let r = rb.body(data).send().await.map_err(be)?;
+        let r = rb
+            .body(data)
+            .send()
+            .await
+            .map_err(|e| be(e.without_url()))?;
         let st = r.status();
         // Aliyun OSS returns HTTP 203 when the object reached OSS but the x-oss-callback failed.
         if st == reqwest::StatusCode::NON_AUTHORITATIVE_INFORMATION {
@@ -1357,7 +1365,7 @@ impl P115Driver {
     }
 
     async fn verify_callback_body(resp: reqwest::Response, ctx: &str) -> Result<()> {
-        let body = resp.text().await.map_err(be)?;
+        let body = resp.text().await.map_err(|e| be(e.without_url()))?;
         let trimmed = body.trim();
         if trimmed.is_empty() {
             return Ok(());
@@ -1401,6 +1409,7 @@ impl P115Driver {
         if sval(&tok, "StatusCode") != "200" {
             return Err(be("gettoken 返回异常状态"));
         }
+        mark_upstream_api_success();
         use base64::Engine;
         let b64 = |s: String| base64::engine::general_purpose::STANDARD.encode(s);
         let (bucket, object) = (sval(init, "bucket"), sval(init, "object"));
@@ -1442,7 +1451,7 @@ impl P115Driver {
                 Bytes::new(),
             )
             .await?;
-        let body = r.text().await.map_err(be)?;
+        let body = r.text().await.map_err(|e| be(e.without_url()))?;
         let uid = body
             .split_once("<UploadId>")
             .and_then(|(_, r)| r.split_once("</UploadId>"))
@@ -1603,6 +1612,7 @@ impl P115Driver {
                 .map_err(|e| sanitize_transport_err("列目录", &e))?;
             let v = self.parse_json_response(resp, "列目录").await?;
             self.check_response(&v).await?;
+            mark_upstream_api_success();
             // 115 answers the root listing for unknown cids; upstream treats a cid mismatch as empty/missing.
             if sval(&v, "cid") != cid {
                 return Err(StorageError::NotFound(format!("cid {cid}")));
@@ -1750,6 +1760,7 @@ impl P115Driver {
             .map_err(|e| sanitize_transport_err("获取下载链接", &e))?;
         let v = self.parse_json_response(resp, "获取下载链接").await?;
         self.check_response(&v).await?;
+        mark_upstream_api_success();
         let enc = sval(&v, "data");
         let plain = m115::decode(&self.rsa, &enc, &key).ok_or_else(|| be("m115 decode failed"))?;
         let info: Value = serde_json::from_slice(&plain).map_err(|_| be("下载链接响应格式异常"))?;
@@ -1878,7 +1889,10 @@ impl StorageDriver for P115Driver {
             if ct.to_ascii_lowercase().contains("text/html") {
                 return Err(rate_limited(retry_after));
             }
-            return Ok(resp.bytes_stream().map_err(std::io::Error::other).boxed());
+            return Ok(resp
+                .bytes_stream()
+                .map_err(|e| std::io::Error::other(e.without_url()))
+                .boxed());
         }
         Err(be("文件读取失败"))
     }
@@ -2047,6 +2061,7 @@ impl StorageDriver for P115Driver {
             .map_err(|e| sanitize_transport_err("空间查询", &e))?;
         let v = self.parse_json_response(resp, "空间查询").await?;
         self.check_response(&v).await?;
+        mark_upstream_api_success();
         let info = v
             .pointer("/data/space_info")
             .or_else(|| v.get("space_info"))

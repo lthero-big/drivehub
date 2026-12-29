@@ -704,16 +704,30 @@ impl Vfs {
 
         let (status, error, retry_at, retry_after_secs, space) = match probe {
             Ok(Ok(_)) => {
-                let sp = tokio::time::timeout(
-                    SPACE_TIMEOUT,
-                    with_op_kind(OpKind::Background, mount.driver.space()),
-                )
-                .await
-                .ok()
-                .and_then(|r| r.ok())
-                .flatten()
-                .map(MountSpace::from);
-                ("ok".to_string(), None, None, None, sp)
+                let cd = mount.runtime.snapshot();
+                if cd.in_cooldown {
+                    let secs = cd.retry_after_secs.unwrap_or(60).max(1);
+                    let until = cd.retry_at.or(Some(checked_at + secs as i64));
+                    (
+                        "rate_limited".to_string(),
+                        cd.message
+                            .or_else(|| Some("115 访问过于频繁，请稍后再试".into())),
+                        until,
+                        Some(secs),
+                        self.health_of(name).space,
+                    )
+                } else {
+                    let sp = tokio::time::timeout(
+                        SPACE_TIMEOUT,
+                        with_op_kind(OpKind::Background, mount.driver.space()),
+                    )
+                    .await
+                    .ok()
+                    .and_then(|r| r.ok())
+                    .flatten()
+                    .map(MountSpace::from);
+                    ("ok".to_string(), None, None, None, sp)
+                }
             }
             Ok(Err(StorageError::RateLimited {
                 message,

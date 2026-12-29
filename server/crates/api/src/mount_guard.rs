@@ -107,6 +107,9 @@ struct CooldownInner {
     active_until: Option<Instant>,
     retry_at_unix: Option<i64>,
     consecutive_hits: u32,
+    /// Monotonically incremented every time a rate-limit event occurs.
+    /// Ensures in-flight requests started before cooldown (or stale probes) can never clear it.
+    epoch: u64,
     last_probe_at: Option<Instant>,
     probe_in_flight: bool,
     last_code: Option<String>,
@@ -139,6 +142,14 @@ impl Drop for ProbeGuard {
             g.probe_in_flight = false;
         }
     }
+}
+
+/// Ticket returned by [`MountRuntime::acquire_access`].
+/// `recovery_epoch` is `Some(epoch)` ONLY for requests initiated after cooldown started
+/// (either an interactive probe during cooldown or the serialized recovery probe after expiry).
+pub struct AccessTicket {
+    _probe: Option<ProbeGuard>,
+    pub recovery_epoch: Option<u64>,
 }
 
 pub fn is_p115_kind(kind: &str) -> bool {
@@ -269,14 +280,19 @@ impl MountRuntime {
     }
 
     /// Checks whether an upstream call is permitted right now.
-    /// Returns `Ok(Some(ProbeGuard))` when a serialized recovery / interactive probe is started.
-    pub fn acquire_access(&self, op: OpKind) -> Result<Option<ProbeGuard>> {
+    /// Normal requests started outside cooldown receive `recovery_epoch: None` so they can never
+    /// clear a cooldown that begins while they are in flight. Only probes initiated after cooldown
+    /// began receive `recovery_epoch: Some(epoch)`.
+    pub fn acquire_access(&self, op: OpKind) -> Result<AccessTicket> {
         let mut g = self.cooldown.lock().unwrap();
         let now = Instant::now();
         let active = g.active_until.is_some_and(|u| u > now);
 
         if !active && g.consecutive_hits == 0 {
-            return Ok(None);
+            return Ok(AccessTicket {
+                _probe: None,
+                recovery_epoch: None,
+            });
         }
 
         if active {
@@ -293,9 +309,12 @@ impl MountRuntime {
                     }
                     g.probe_in_flight = true;
                     g.last_probe_at = Some(now);
-                    return Ok(Some(ProbeGuard {
-                        cooldown: self.cooldown.clone(),
-                    }));
+                    return Ok(AccessTicket {
+                        _probe: Some(ProbeGuard {
+                            cooldown: self.cooldown.clone(),
+                        }),
+                        recovery_epoch: Some(g.epoch),
+                    });
                 }
             }
         }
@@ -306,9 +325,12 @@ impl MountRuntime {
         }
         g.probe_in_flight = true;
         g.last_probe_at = Some(now);
-        Ok(Some(ProbeGuard {
-            cooldown: self.cooldown.clone(),
-        }))
+        Ok(AccessTicket {
+            _probe: Some(ProbeGuard {
+                cooldown: self.cooldown.clone(),
+            }),
+            recovery_epoch: Some(g.epoch),
+        })
     }
 
     /// Records a rate-limit / block response, escalates exponential backoff, and notifies health state.
@@ -321,6 +343,7 @@ impl MountRuntime {
         let (event, snap) = {
             let mut g = self.cooldown.lock().unwrap();
             g.probe_in_flight = false;
+            g.epoch = g.epoch.wrapping_add(1);
             g.consecutive_hits = g.consecutive_hits.saturating_add(1);
             let exp_shift = (g.consecutive_hits - 1).min(10);
             let base_ms = self.cooldown_base.as_millis() as u64;
@@ -362,10 +385,21 @@ impl MountRuntime {
         snap
     }
 
-    /// Clears cooldown state after a successful upstream call and emits recovery event if needed.
-    pub fn record_success(&self) -> bool {
+    /// Clears cooldown state ONLY when the request was initiated after the current cooldown epoch
+    /// started AND (for 115 mounts) actually completed a real upstream API call (not a CDN read
+    /// or driver internal cache hit).
+    pub fn record_success_for(&self, recovery_epoch: Option<u64>, touched_api: bool) -> bool {
+        let Some(ep) = recovery_epoch else {
+            return false;
+        };
+        if is_p115_kind(&self.kind) && !touched_api {
+            return false;
+        }
         let recovered = {
             let mut g = self.cooldown.lock().unwrap();
+            if g.epoch != ep {
+                return false;
+            }
             g.probe_in_flight = false;
             let was_limited = g.active_until.is_some() || g.consecutive_hits > 0;
             g.active_until = None;
@@ -446,10 +480,12 @@ impl GuardedDriver {
         Fut: Future<Output = Result<T>>,
     {
         let op = current_op_kind(default_op);
-        let _probe_guard = self.runtime.acquire_access(op)?;
-        match f(self.inner.clone()).await {
+        let ticket = self.runtime.acquire_access(op)?;
+        let (res, touched_api) = drivehub_storage::track_upstream_api(f(self.inner.clone())).await;
+        match res {
             Ok(v) => {
-                self.runtime.record_success();
+                self.runtime
+                    .record_success_for(ticket.recovery_epoch, touched_api);
                 Ok(v)
             }
             Err(StorageError::RateLimited {
@@ -524,10 +560,14 @@ impl StorageDriver for GuardedDriver {
         on_progress: &(dyn Fn(u64) + Send + Sync),
     ) -> Result<u64> {
         let op = current_op_kind(OpKind::InteractiveAction);
-        let _probe_guard = self.runtime.acquire_access(op)?;
-        match self.inner.write_stream(path, data, on_progress).await {
+        let ticket = self.runtime.acquire_access(op)?;
+        let (res, touched_api) =
+            drivehub_storage::track_upstream_api(self.inner.write_stream(path, data, on_progress))
+                .await;
+        match res {
             Ok(v) => {
-                self.runtime.record_success();
+                self.runtime
+                    .record_success_for(ticket.recovery_epoch, touched_api);
                 Ok(v)
             }
             Err(StorageError::RateLimited {

@@ -150,7 +150,9 @@ function storeNegCache(key: string) {
 function finishJob(job: InFlightJob, result: string | null, cacheNeg: boolean) {
   if (job.done) return;
   job.done = true;
-  jobs.delete(job.key);
+  if (jobs.get(job.key) === job) {
+    jobs.delete(job.key);
+  }
   if (result) {
     storeOkCache(job.key, result);
   } else if (cacheNeg) {
@@ -180,7 +182,9 @@ function pumpQueue() {
     if (idx < 0) break;
     const [job] = waitQueue.splice(idx, 1);
     if (job.done || job.subscribers.size === 0) {
-      jobs.delete(job.key);
+      if (jobs.get(job.key) === job) {
+        jobs.delete(job.key);
+      }
       continue;
     }
     if (isMountCoverPaused(job.mount)) {
@@ -309,8 +313,16 @@ export function requestVideoCover(req: VideoCoverRequest): VideoCoverHandle {
       const idx = waitQueue.indexOf(job);
       if (idx >= 0) waitQueue.splice(idx, 1);
       job.done = true;
-      jobs.delete(job.key);
+      if (jobs.get(job.key) === job) {
+        jobs.delete(job.key);
+      }
     } else {
+      // Remove the aborted job immediately so an immediate re-request for the same key
+      // creates a fresh job instead of attaching to the aborted controller.
+      job.done = true;
+      if (jobs.get(job.key) === job) {
+        jobs.delete(job.key);
+      }
       job.controller?.abort();
     }
   };

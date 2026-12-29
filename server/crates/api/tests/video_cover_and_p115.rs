@@ -1264,3 +1264,1179 @@ async fn p115_moov_at_end_concurrency_cap_405_cooldown_stale_cache_health_and_re
         .unwrap();
     assert_eq!(p115_h2["health_status"], "ok");
 }
+
+// ---------------------------------------------------------------------------
+// 4. Security & robustness regressions (PR #43 review items 2, 3, 4, 5, 6, 8)
+// ---------------------------------------------------------------------------
+
+fn make_black_intro_mp4_with_durations(
+    path: &std::path::Path,
+    black_secs: f64,
+    color: &str,
+    color_secs: f64,
+) {
+    run_ffmpeg_gen(
+        &[
+            "-f",
+            "lavfi",
+            "-i",
+            &format!("color=c=black:s=320x180:d={black_secs}:r=24"),
+            "-f",
+            "lavfi",
+            "-i",
+            &format!("color=c={color}:s=320x180:d={color_secs}:r=24"),
+            "-filter_complex",
+            "[0:v][1:v]concat=n=2:v=1:a=0",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            "-movflags",
+            "+faststart",
+        ],
+        path,
+    );
+}
+
+fn make_large_moov_mp4(path: &std::path::Path, faststart: bool, pad_bytes: usize) {
+    let parent = path.parent().unwrap();
+    let base = parent.join(format!("base_{}.mp4", rand::random::<u32>()));
+    let meta = parent.join(format!("meta_{}.txt", rand::random::<u32>()));
+    run_ffmpeg_gen(
+        &[
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=yellow:s=320x180:d=1.5:r=24",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+        ],
+        &base,
+    );
+    let mut meta_content = String::with_capacity(pad_bytes + 32);
+    meta_content.push_str(";FFMETADATA1\ncomment=");
+    for _ in 0..pad_bytes {
+        meta_content.push('M');
+    }
+    meta_content.push('\n');
+    std::fs::write(&meta, meta_content).unwrap();
+
+    let mut args = vec![
+        "-i",
+        base.to_str().unwrap(),
+        "-i",
+        meta.to_str().unwrap(),
+        "-map_metadata",
+        "1",
+        "-c",
+        "copy",
+    ];
+    if faststart {
+        args.extend(["-movflags", "+faststart"]);
+    }
+    run_ffmpeg_gen(&args, path);
+    let _ = std::fs::remove_file(&base);
+    let _ = std::fs::remove_file(&meta);
+}
+
+fn mp4_box_positions(data: &[u8]) -> Vec<([u8; 4], usize, usize)> {
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i + 8 <= data.len() {
+        let mut sz = u32::from_be_bytes(data[i..i + 4].try_into().unwrap()) as usize;
+        let typ: [u8; 4] = data[i + 4..i + 8].try_into().unwrap();
+        if sz == 0 {
+            sz = data.len() - i;
+        } else if sz < 8 || i + sz > data.len() {
+            break;
+        }
+        out.push((typ, i, sz));
+        i += sz;
+    }
+    out
+}
+
+fn mean_luma(webp_bytes: &[u8]) -> f64 {
+    let img = image::load_from_memory(webp_bytes)
+        .expect("valid webp")
+        .to_rgb8();
+    let n = (img.width() as u64 * img.height() as u64).max(1) as f64;
+    let sum: f64 = img
+        .pixels()
+        .map(|p| 0.299 * p[0] as f64 + 0.587 * p[1] as f64 + 0.114 * p[2] as f64)
+        .sum();
+    sum / n
+}
+
+#[tokio::test]
+async fn video_cover_blocks_ffconcat_and_m3u8_disguised_as_mp4() {
+    let tmp = tempfile::tempdir().unwrap();
+    let media_dir = tmp.path().join("media");
+    let private_dir = media_dir.join("private");
+    std::fs::create_dir_all(&private_dir).unwrap();
+
+    // Put a real bright red video inside `/local/private/secret.mp4`.
+    let secret_mp4 = private_dir.join("secret.mp4");
+    make_black_intro_mp4_with_durations(&secret_mp4, 0.1, "red", 1.5);
+
+    // Disguised ffconcat and HLS m3u8 playlists referencing `private/secret.mp4`.
+    let evil_concat = media_dir.join("evil_concat.mp4");
+    std::fs::write(
+        &evil_concat,
+        "ffconcat version 1.0\nfile private/secret.mp4\n",
+    )
+    .unwrap();
+    let evil_m3u8 = media_dir.join("evil_m3u8.mp4");
+    std::fs::write(
+        &evil_m3u8,
+        "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:10\n#EXTINF:2.0,\nprivate/secret.mp4\n#EXT-X-ENDLIST\n",
+    )
+    .unwrap();
+
+    // Also serve disguised payloads from a remote mock mount to verify HTTP `-format_whitelist`.
+    #[derive(Clone)]
+    struct EvilRemoteState {
+        base: String,
+        concat_bytes: Arc<Vec<u8>>,
+        m3u8_bytes: Arc<Vec<u8>>,
+    }
+    let rem_l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let rem_base = format!("http://{}", rem_l.local_addr().unwrap());
+    let rem_st = EvilRemoteState {
+        base: rem_base.clone(),
+        concat_bytes: Arc::new(
+            format!("ffconcat version 1.0\nfile {}/dl/secret.mp4\n", rem_base).into_bytes(),
+        ),
+        m3u8_bytes: Arc::new(
+            format!(
+                "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:10\n#EXTINF:2.0,\n{}/dl/secret.mp4\n#EXT-X-ENDLIST\n",
+                rem_base
+            )
+            .into_bytes(),
+        ),
+    };
+    let secret_bytes = Arc::new(std::fs::read(&secret_mp4).unwrap());
+    let secret_for_route = secret_bytes.clone();
+    let rem_app = Router::new()
+        .route(
+            "/common/oauth2/v2.0/token",
+            post(|| async {
+                Json(json!({"access_token": "tok", "refresh_token": "ref", "expires_in": 3600}))
+            }),
+        )
+        .route(
+            "/me/drive/root:/evil_concat.mp4:",
+            get(|State(s): State<EvilRemoteState>| async move {
+                Json(json!({
+                    "id": "ec", "name": "evil_concat.mp4", "size": s.concat_bytes.len(),
+                    "@microsoft.graph.downloadUrl": format!("{}/dl/evil_concat.mp4", s.base)
+                }))
+            }),
+        )
+        .route(
+            "/me/drive/root:/evil_concat.mp4:/thumbnails",
+            get(|| async { Json(json!({"value": []})) }),
+        )
+        .route(
+            "/me/drive/root:/evil_m3u8.mp4:",
+            get(|State(s): State<EvilRemoteState>| async move {
+                Json(json!({
+                    "id": "em", "name": "evil_m3u8.mp4", "size": s.m3u8_bytes.len(),
+                    "@microsoft.graph.downloadUrl": format!("{}/dl/evil_m3u8.mp4", s.base)
+                }))
+            }),
+        )
+        .route(
+            "/me/drive/root:/evil_m3u8.mp4:/thumbnails",
+            get(|| async { Json(json!({"value": []})) }),
+        )
+        .route(
+            "/dl/evil_concat.mp4",
+            get(
+                |State(s): State<EvilRemoteState>, h: HeaderMap| async move {
+                    serve_range_bytes(&s.concat_bytes, &h)
+                },
+            ),
+        )
+        .route(
+            "/dl/evil_m3u8.mp4",
+            get(
+                |State(s): State<EvilRemoteState>, h: HeaderMap| async move {
+                    serve_range_bytes(&s.m3u8_bytes, &h)
+                },
+            ),
+        )
+        .route(
+            "/dl/secret.mp4",
+            get(move |h: HeaderMap| {
+                let sb = secret_for_route.clone();
+                async move { serve_range_bytes(&sb, &h) }
+            }),
+        )
+        .with_state(rem_st);
+    tokio::spawn(async move { axum::serve(rem_l, rem_app).await.unwrap() });
+
+    let db = connect("sqlite::memory:").await.unwrap();
+    let st = AppState::new(db, None).await.unwrap();
+    let app = router(st, None);
+    let admin = init_admin(&app).await;
+
+    let (ms, _, mv) = req_json(
+        &app,
+        "POST",
+        "/api/mounts",
+        Some(&admin),
+        Some(json!({
+            "name": "local",
+            "kind": "fs",
+            "options": { "root": media_dir.to_string_lossy() }
+        })),
+    )
+    .await;
+    assert_eq!(ms, StatusCode::OK, "{mv}");
+
+    let (ms2, _, mv2) = req_json(
+        &app,
+        "POST",
+        "/api/mounts",
+        Some(&admin),
+        Some(json!({
+            "name": "rem",
+            "kind": "onedrive",
+            "options": {
+                "client_id": "cid",
+                "refresh_token": "ref",
+                "auth_endpoint": rem_base,
+                "graph_endpoint": rem_base,
+                "cover_interval_ms": "0"
+            }
+        })),
+    )
+    .await;
+    assert_eq!(ms2, StatusCode::OK, "{mv2}");
+
+    // Create user `bob`: allow `/local`, explicitly deny `/local/private`.
+    let (_, _, uv) = req_json(
+        &app,
+        "POST",
+        "/api/admin/users",
+        Some(&admin),
+        Some(json!({"username": "bob", "password": "password123", "role": "guest"})),
+    )
+    .await;
+    let bob_id = uv["id"].as_i64().unwrap();
+    for (path, allow, deny) in [
+        ("/local", json!(["read", "download"]), json!([])),
+        ("/local/private", json!([]), json!(["read", "download"])),
+    ] {
+        let (rs, _, rv) = req_json(
+            &app,
+            "POST",
+            "/api/acl/rules",
+            Some(&admin),
+            Some(json!({
+                "path": path,
+                "subject": "user",
+                "subject_id": bob_id,
+                "allow": allow,
+                "deny": deny
+            })),
+        )
+        .await;
+        assert_eq!(rs, StatusCode::OK, "{rv}");
+    }
+    let (_, _, lv) = req_json(
+        &app,
+        "POST",
+        "/api/auth/login",
+        None,
+        Some(json!({"login": "bob", "password": "password123"})),
+    )
+    .await;
+    let bob_tok = lv["access_token"].as_str().unwrap().to_string();
+
+    // Direct request to `/local/private/secret.mp4` is 403.
+    let (s_priv, _, _) = req_json(
+        &app,
+        "GET",
+        "/api/fs/cover?path=/local/private/secret.mp4",
+        Some(&bob_tok),
+        None,
+    )
+    .await;
+    assert_eq!(s_priv, StatusCode::FORBIDDEN);
+
+    // Local disguised ffconcat and m3u8 MUST be rejected (NOT 200!).
+    for name in ["evil_concat.mp4", "evil_m3u8.mp4"] {
+        let (st_e, _, v_e) = req_json(
+            &app,
+            "GET",
+            &format!("/api/fs/cover?path=/local/{name}"),
+            Some(&bob_tok),
+            None,
+        )
+        .await;
+        assert_eq!(
+            st_e,
+            StatusCode::NOT_FOUND,
+            "local {name} must be rejected by -format_whitelist: {v_e}"
+        );
+        assert_eq!(v_e["error_code"], "cover_unavailable");
+    }
+
+    // Remote disguised ffconcat and m3u8 MUST also be rejected.
+    for name in ["evil_concat.mp4", "evil_m3u8.mp4"] {
+        let (st_e, _, v_e) = req_json(
+            &app,
+            "GET",
+            &format!("/api/fs/cover?path=/rem/{name}"),
+            Some(&admin),
+            None,
+        )
+        .await;
+        assert_eq!(
+            st_e,
+            StatusCode::NOT_FOUND,
+            "remote {name} must be rejected by -format_whitelist: {v_e}"
+        );
+        assert_eq!(v_e["error_code"], "cover_unavailable");
+    }
+}
+
+#[tokio::test]
+async fn remote_large_moov_over_2mib_at_start_and_end_succeeds() {
+    let tmp = tempfile::tempdir().unwrap();
+    let moov_start_path = tmp.path().join("large_moov_start.mp4");
+    let moov_end_path = tmp.path().join("large_moov_end.mp4");
+    // 4.5 MiB moov (> 2 MiB single-slice size, forces multiple internal 2 MiB chunks).
+    let pad = 4_500_000usize;
+    make_large_moov_mp4(&moov_start_path, true, pad);
+    make_large_moov_mp4(&moov_end_path, false, pad);
+
+    let start_bytes = Arc::new(std::fs::read(&moov_start_path).unwrap());
+    let end_bytes = Arc::new(std::fs::read(&moov_end_path).unwrap());
+
+    let sb = mp4_box_positions(&start_bytes);
+    let (_, s_moov_pos, s_moov_sz) = sb.iter().find(|(t, _, _)| t == b"moov").unwrap();
+    let (_, s_mdat_pos, _) = sb.iter().find(|(t, _, _)| t == b"mdat").unwrap();
+    assert!(*s_moov_sz > 2 * 1024 * 1024, "moov must exceed 2 MiB");
+    assert!(s_moov_pos < s_mdat_pos, "moov must precede mdat");
+
+    let eb = mp4_box_positions(&end_bytes);
+    let (_, e_moov_pos, e_moov_sz) = eb.iter().find(|(t, _, _)| t == b"moov").unwrap();
+    let (_, e_mdat_pos, _) = eb.iter().find(|(t, _, _)| t == b"mdat").unwrap();
+    assert!(*e_moov_sz > 2 * 1024 * 1024, "moov must exceed 2 MiB");
+    assert!(e_moov_pos > e_mdat_pos, "moov must follow mdat");
+
+    #[derive(Clone)]
+    struct LargeMoovState {
+        base: String,
+        start_mp4: Arc<Vec<u8>>,
+        end_mp4: Arc<Vec<u8>>,
+        max_upstream_range_len: Arc<AtomicUsize>,
+    }
+    let max_range = Arc::new(AtomicUsize::new(0));
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", l.local_addr().unwrap());
+    let state = LargeMoovState {
+        base: base.clone(),
+        start_mp4: start_bytes,
+        end_mp4: end_bytes,
+        max_upstream_range_len: max_range.clone(),
+    };
+    let mock_app = Router::new()
+        .route(
+            "/common/oauth2/v2.0/token",
+            post(|| async {
+                Json(json!({"access_token": "tok", "refresh_token": "ref", "expires_in": 3600}))
+            }),
+        )
+        .route(
+            "/me/drive/root:/moov_start.mp4:",
+            get(|State(s): State<LargeMoovState>| async move {
+                Json(json!({
+                    "id": "ms", "name": "moov_start.mp4", "size": s.start_mp4.len(),
+                    "@microsoft.graph.downloadUrl": format!("{}/dl/start", s.base)
+                }))
+            }),
+        )
+        .route(
+            "/me/drive/root:/moov_start.mp4:/thumbnails",
+            get(|| async { Json(json!({"value": []})) }),
+        )
+        .route(
+            "/me/drive/root:/moov_end.mp4:",
+            get(|State(s): State<LargeMoovState>| async move {
+                Json(json!({
+                    "id": "me", "name": "moov_end.mp4", "size": s.end_mp4.len(),
+                    "@microsoft.graph.downloadUrl": format!("{}/dl/end", s.base)
+                }))
+            }),
+        )
+        .route(
+            "/me/drive/root:/moov_end.mp4:/thumbnails",
+            get(|| async { Json(json!({"value": []})) }),
+        )
+        .route(
+            "/dl/{which}",
+            get(
+                |State(s): State<LargeMoovState>, Path(which): Path<String>, h: HeaderMap| async move {
+                    let data = if which == "start" {
+                        &s.start_mp4
+                    } else {
+                        &s.end_mp4
+                    };
+                    if let Some(r) = h.get(header::RANGE).and_then(|v| v.to_str().ok()) {
+                        if let Ok(Some((a, b))) =
+                            drivehub_api::fs_api::parse_range(r, data.len() as u64)
+                        {
+                            let len = (b - a + 1) as usize;
+                            s.max_upstream_range_len.fetch_max(len, Ordering::SeqCst);
+                        }
+                    }
+                    serve_range_bytes(data, &h)
+                },
+            ),
+        )
+        .with_state(state);
+    tokio::spawn(async move { axum::serve(l, mock_app).await.unwrap() });
+
+    let db = connect("sqlite::memory:").await.unwrap();
+    let st = AppState::new(db, None).await.unwrap();
+    let app = router(st, None);
+    let admin = init_admin(&app).await;
+
+    let (ms, _, mv) = req_json(
+        &app,
+        "POST",
+        "/api/mounts",
+        Some(&admin),
+        Some(json!({
+            "name": "od",
+            "kind": "onedrive",
+            "options": {
+                "client_id": "cid",
+                "refresh_token": "ref",
+                "auth_endpoint": base,
+                "graph_endpoint": base,
+                "cover_interval_ms": "0"
+            }
+        })),
+    )
+    .await;
+    assert_eq!(ms, StatusCode::OK, "{mv}");
+
+    for name in ["moov_start.mp4", "moov_end.mp4"] {
+        let (st_c, hdr_c, bytes_c) = send_req(
+            &app,
+            Request::builder()
+                .uri(format!("/api/fs/cover?path=/od/{name}"))
+                .header("authorization", format!("Bearer {admin}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(
+            st_c,
+            StatusCode::OK,
+            "large >2MiB moov cover must succeed for {name}: {}",
+            String::from_utf8_lossy(&bytes_c)
+        );
+        assert_eq!(hdr_c["content-type"], "image/webp");
+        assert!(
+            mean_luma(&bytes_c) > 80.0,
+            "expected bright yellow cover for {name}"
+        );
+    }
+    assert!(
+        max_range.load(Ordering::SeqCst) <= 2 * 1024 * 1024,
+        "upstream Range reads must stay segmented at <= 2 MiB, got {}",
+        max_range.load(Ordering::SeqCst)
+    );
+}
+
+#[tokio::test]
+async fn black_intro_3s_5s_and_all_black_videos_pick_brightest_frame() {
+    let tmp = tempfile::tempdir().unwrap();
+    let media_dir = tmp.path().join("media");
+    std::fs::create_dir_all(&media_dir).unwrap();
+
+    make_black_intro_mp4_with_durations(&media_dir.join("black_3s.mp4"), 3.2, "green", 1.5);
+    make_black_intro_mp4_with_durations(&media_dir.join("black_5s.mp4"), 5.2, "red", 1.5);
+    run_ffmpeg_gen(
+        &[
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=black:s=320x180:d=3.0:r=24",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            "-movflags",
+            "+faststart",
+        ],
+        &media_dir.join("all_black.mp4"),
+    );
+
+    let db = connect("sqlite::memory:").await.unwrap();
+    let st = AppState::new(db, None).await.unwrap();
+    let app = router(st, None);
+    let admin = init_admin(&app).await;
+
+    let (ms, _, mv) = req_json(
+        &app,
+        "POST",
+        "/api/mounts",
+        Some(&admin),
+        Some(json!({
+            "name": "local",
+            "kind": "fs",
+            "options": { "root": media_dir.to_string_lossy() }
+        })),
+    )
+    .await;
+    assert_eq!(ms, StatusCode::OK, "{mv}");
+
+    for name in ["black_3s.mp4", "black_5s.mp4"] {
+        let (st_c, hdr_c, bytes_c) = send_req(
+            &app,
+            Request::builder()
+                .uri(format!("/api/fs/cover?path=/local/{name}"))
+                .header("authorization", format!("Bearer {admin}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_c, StatusCode::OK, "{name} failed");
+        assert_eq!(hdr_c["content-type"], "image/webp");
+        let luma = mean_luma(&bytes_c);
+        assert!(
+            luma > 40.0,
+            "expected non-black cover after skipping long black intro for {name}, got mean_luma={luma}"
+        );
+    }
+
+    // All-black video still returns 200 with a valid WebP (brightest frame found).
+    let (s_ab, h_ab, b_ab) = send_req(
+        &app,
+        Request::builder()
+            .uri("/api/fs/cover?path=/local/all_black.mp4")
+            .header("authorization", format!("Bearer {admin}"))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(s_ab, StatusCode::OK);
+    assert_eq!(h_ab["content-type"], "image/webp");
+    assert!(image::load_from_memory(&b_ab).is_ok());
+}
+
+#[tokio::test]
+async fn onedrive_and_pikpak_upstream_errors_never_leak_tokenized_urls() {
+    // Bind and immediately drop a TCP listener so its port refuses connections deterministically.
+    let dead_l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dead_addr = dead_l.local_addr().unwrap();
+    drop(dead_l);
+
+    let od_secret_url = format!("http://{dead_addr}/dl?tempauth=ONEDRIVE_SECRET_TOKEN_999");
+    let pp_secret_url = format!("http://{dead_addr}/dl?token=PIKPAK_SECRET_TOKEN_888");
+
+    // Mock OneDrive returning a broken downloadUrl with tempauth token and no thumbnails.
+    let od_l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let od_base = format!("http://{}", od_l.local_addr().unwrap());
+    let od_dl = od_secret_url.clone();
+    let od_app = Router::new()
+        .route(
+            "/common/oauth2/v2.0/token",
+            post(|| async {
+                Json(json!({"access_token": "od_acc", "refresh_token": "od_ref", "expires_in": 3600}))
+            }),
+        )
+        .route(
+            "/me/drive/root:/broken.mp4:",
+            get(move || {
+                let u = od_dl.clone();
+                async move {
+                    Json(json!({
+                        "id": "od_broken",
+                        "name": "broken.mp4",
+                        "size": 102400,
+                        "@microsoft.graph.downloadUrl": u
+                    }))
+                }
+            }),
+        )
+        .route(
+            "/me/drive/root:/broken.mp4:/thumbnails",
+            get(|| async { Json(json!({"value": []})) }),
+        );
+    tokio::spawn(async move { axum::serve(od_l, od_app).await.unwrap() });
+
+    // Mock PikPak returning a broken web_content_link with secret query token and no thumbnail.
+    let pp_l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let pp_base = format!("http://{}", pp_l.local_addr().unwrap());
+    let pp_dl = pp_secret_url.clone();
+    let pp_app = Router::new()
+        .route(
+            "/v1/shield/captcha/init",
+            post(|| async { Json(json!({"captcha_token": "cap1"})) }),
+        )
+        .route(
+            "/v1/auth/signin",
+            post(|| async {
+                Json(json!({"access_token": "acc1", "refresh_token": "ref1", "sub": "u1"}))
+            }),
+        )
+        .route(
+            "/drive/v1/files",
+            get(|| async {
+                Json(json!({
+                    "files": [{
+                        "id": "pp_broken",
+                        "kind": "drive#file",
+                        "name": "broken.mp4",
+                        "size": "102400",
+                        "modified_time": "2026-12-29T10:00:00Z"
+                    }]
+                }))
+            }),
+        )
+        .route(
+            "/drive/v1/files/{id}",
+            get(move || {
+                let u = pp_dl.clone();
+                async move {
+                    Json(json!({
+                        "id": "pp_broken",
+                        "web_content_link": u
+                    }))
+                }
+            }),
+        );
+    tokio::spawn(async move { axum::serve(pp_l, pp_app).await.unwrap() });
+
+    // Direct driver error sanitization check (neither OneDrive nor PikPak may leak URL/tokens).
+    let od_drv = drivehub_storage::build_driver(
+        "onedrive",
+        &HashMap::from([
+            ("client_id".into(), "cid".into()),
+            ("refresh_token".into(), "od_ref".into()),
+            ("auth_endpoint".into(), od_base.clone()),
+            ("graph_endpoint".into(), od_base.clone()),
+            ("retry_base_ms".into(), "1".into()),
+        ]),
+    )
+    .unwrap();
+    let od_err = od_drv
+        .read("broken.mp4", None)
+        .await
+        .err()
+        .unwrap()
+        .to_string();
+    assert!(
+        !od_err.contains("ONEDRIVE_SECRET_TOKEN_999") && !od_err.contains("tempauth"),
+        "OneDriveDriver error leaked URL/token: {od_err}"
+    );
+
+    let pp_drv = drivehub_storage::build_driver(
+        "pikpak",
+        &HashMap::from([
+            ("username".into(), "u@example.com".into()),
+            ("password".into(), "pw".into()),
+            ("user_endpoint".into(), pp_base.clone()),
+            ("api_endpoint".into(), pp_base.clone()),
+            ("retry_base_ms".into(), "1".into()),
+        ]),
+    )
+    .unwrap();
+    let pp_err = pp_drv
+        .read("broken.mp4", None)
+        .await
+        .err()
+        .unwrap()
+        .to_string();
+    assert!(
+        !pp_err.contains("PIKPAK_SECRET_TOKEN_888") && !pp_err.contains("http://"),
+        "PikPakDriver error leaked URL/token: {pp_err}"
+    );
+
+    // Cover API check: returns 502 with fixed Chinese message, never leaks URL or token.
+    let db = connect("sqlite::memory:").await.unwrap();
+    let st = AppState::new(db, None).await.unwrap();
+    let app = router(st, None);
+    let admin = init_admin(&app).await;
+
+    req_json(
+        &app,
+        "POST",
+        "/api/mounts",
+        Some(&admin),
+        Some(json!({
+            "name": "od",
+            "kind": "onedrive",
+            "options": {
+                "client_id": "cid",
+                "refresh_token": "od_ref",
+                "auth_endpoint": od_base,
+                "graph_endpoint": od_base,
+                "retry_base_ms": "1",
+                "cover_interval_ms": "0"
+            }
+        })),
+    )
+    .await;
+    req_json(
+        &app,
+        "POST",
+        "/api/mounts",
+        Some(&admin),
+        Some(json!({
+            "name": "pp",
+            "kind": "pikpak",
+            "options": {
+                "username": "u@example.com",
+                "password": "pw",
+                "user_endpoint": pp_base,
+                "api_endpoint": pp_base,
+                "retry_base_ms": "1",
+                "cover_interval_ms": "0"
+            }
+        })),
+    )
+    .await;
+
+    for (path, forbidden) in [
+        ("/od/broken.mp4", "ONEDRIVE_SECRET_TOKEN_999"),
+        ("/pp/broken.mp4", "PIKPAK_SECRET_TOKEN_888"),
+    ] {
+        let (sc, _, vc) = req_json(
+            &app,
+            "GET",
+            &format!("/api/fs/cover?path={path}"),
+            Some(&admin),
+            None,
+        )
+        .await;
+        assert_eq!(sc, StatusCode::BAD_GATEWAY, "{vc}");
+        assert_eq!(vc["error_code"], "upstream_error");
+        let raw = vc.to_string();
+        assert!(
+            !raw.contains(forbidden) && !raw.contains("127.0.0.1") && !raw.contains("http://"),
+            "cover API leaked upstream URL/token for {path}: {raw}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn p115_inflight_cdn_download_and_cache_hit_never_clear_cooldown() {
+    let tmp = tempfile::tempdir().unwrap();
+    let vid_path = tmp.path().join("v.mp4");
+    make_black_intro_mp4(&vid_path, true);
+    let vid_bytes = Arc::new(std::fs::read(&vid_path).unwrap());
+
+    let blocked = Arc::new(AtomicBool::new(false));
+    let api_hits = Arc::new(AtomicUsize::new(0));
+    let cdn_entered = Arc::new(tokio::sync::Notify::new());
+    let cdn_release = Arc::new(tokio::sync::Notify::new());
+
+    #[derive(Clone)]
+    struct RaceMock {
+        base: String,
+        video: Arc<Vec<u8>>,
+        blocked: Arc<AtomicBool>,
+        api_hits: Arc<AtomicUsize>,
+        cdn_entered: Arc<tokio::sync::Notify>,
+        cdn_release: Arc<tokio::sync::Notify>,
+        hold_cdn: Arc<AtomicBool>,
+    }
+    let hold_cdn = Arc::new(AtomicBool::new(true));
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", l.local_addr().unwrap());
+    let mock = RaceMock {
+        base: base.clone(),
+        video: vid_bytes,
+        blocked: blocked.clone(),
+        api_hits: api_hits.clone(),
+        cdn_entered: cdn_entered.clone(),
+        cdn_release: cdn_release.clone(),
+        hold_cdn: hold_cdn.clone(),
+    };
+
+    let mock_app = Router::new()
+        .route(
+            "/app/1.0/web/1.0/check/sso",
+            get(|State(m): State<RaceMock>| async move {
+                m.api_hits.fetch_add(1, Ordering::SeqCst);
+                if m.blocked.load(Ordering::SeqCst) {
+                    return (
+                        StatusCode::METHOD_NOT_ALLOWED,
+                        [("content-type", "text/html")],
+                        "<html>405 Not Allowed</html>",
+                    )
+                        .into_response();
+                }
+                Json(json!({"state": 0, "data": {"user_id": 1}})).into_response()
+            }),
+        )
+        .route(
+            "/files",
+            get(
+                |State(m): State<RaceMock>, Query(q): Query<HashMap<String, String>>| async move {
+                    m.api_hits.fetch_add(1, Ordering::SeqCst);
+                    if m.blocked.load(Ordering::SeqCst) {
+                        return (
+                            StatusCode::METHOD_NOT_ALLOWED,
+                            [("content-type", "text/html")],
+                            "<html>405 Not Allowed</html>",
+                        )
+                            .into_response();
+                    }
+                    let cid = q.get("cid").map(String::as_str).unwrap_or("0");
+                    if cid == "0" {
+                        return Json(json!({
+                            "state": true, "cid": "0", "count": 2, "offset": 0,
+                            "data": [
+                                {"fid": "f1", "cid": "0", "n": "v1.mp4", "s": m.video.len(), "pc": "pc1", "te": "1763520000"},
+                                {"cid": "99", "pid": "0", "n": "sub", "t": "1763520000"}
+                            ]
+                        }))
+                        .into_response();
+                    }
+                    Json(json!({"state": true, "cid": cid, "count": 0, "offset": 0, "data": []}))
+                        .into_response()
+                },
+            ),
+        )
+        .route(
+            "/app/chrome/downurl",
+            post(
+                |State(m): State<RaceMock>, Form(f): Form<HashMap<String, String>>| async move {
+                    m.api_hits.fetch_add(1, Ordering::SeqCst);
+                    if m.blocked.load(Ordering::SeqCst) {
+                        return (
+                            StatusCode::METHOD_NOT_ALLOWED,
+                            [("content-type", "text/html")],
+                            "<html>405 Not Allowed</html>",
+                        )
+                            .into_response();
+                    }
+                    let (key, body) = p115_server_decode(&f["data"]);
+                    let req: Value = serde_json::from_slice(&body).unwrap();
+                    let pc = req["pickcode"].as_str().unwrap().to_string();
+                    let info = json!({ "f1": {
+                        "file_name": "v1.mp4",
+                        "file_size": m.video.len().to_string(),
+                        "pick_code": pc,
+                        "url": {"url": format!("{}/cdn/f1", m.base)}
+                    }});
+                    Json(json!({
+                        "state": true,
+                        "msg": "",
+                        "data": p115_server_encode(info.to_string().as_bytes(), &key)
+                    }))
+                    .into_response()
+                },
+            ),
+        )
+        .route(
+            "/cdn/{id}",
+            get(|State(m): State<RaceMock>, h: HeaderMap| async move {
+                if m.hold_cdn.swap(false, Ordering::SeqCst) {
+                    m.cdn_entered.notify_one();
+                    m.cdn_release.notified().await;
+                }
+                serve_range_bytes(&m.video, &h)
+            }),
+        )
+        .with_state(mock);
+    tokio::spawn(async move { axum::serve(l, mock_app).await.unwrap() });
+
+    let db = connect("sqlite::memory:").await.unwrap();
+    let st = AppState::new(db, None).await.unwrap();
+    let app = router(st.clone(), None);
+    let admin = init_admin(&app).await;
+
+    let (sm, _, vm) = req_json(
+        &app,
+        "POST",
+        "/api/mounts",
+        Some(&admin),
+        Some(json!({
+            "name": "p115race",
+            "kind": "p115",
+            "options": {
+                "cookie": P115_COOKIE,
+                "webapi_endpoint": base,
+                "proapi_endpoint": base,
+                "passport_endpoint": base,
+                "m115_n": TEST_N,
+                "cooldown_base_ms": "350",
+                "cooldown_max_ms": "1000",
+                "probe_interval_ms": "250",
+                "cover_concurrency": "1",
+                "cover_interval_ms": "0"
+            }
+        })),
+    )
+    .await;
+    assert_eq!(sm, StatusCode::OK, "{vm}");
+
+    // Warm root listing so `v1.mp4` is known and P115Driver internal cache is populated.
+    let (sl, _, _) = req_json(
+        &app,
+        "GET",
+        "/api/fs/list?path=/p115race",
+        Some(&admin),
+        None,
+    )
+    .await;
+    assert_eq!(sl, StatusCode::OK);
+
+    // 1. Start a download that will pause inside CDN (BEFORE cooldown begins).
+    let app_dl = app.clone();
+    let tok_dl = admin.clone();
+    let dl_task = tokio::spawn(async move {
+        send_req(
+            &app_dl,
+            Request::builder()
+                .uri("/api/fs/download?path=/p115race/v1.mp4")
+                .header("authorization", format!("Bearer {tok_dl}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+    });
+    cdn_entered.notified().await;
+
+    // 2. While download waits on CDN, 115 starts blocking with 405 HTML -> list `/sub` enters cooldown.
+    blocked.store(true, Ordering::SeqCst);
+    let (s429, _, _) = req_json(
+        &app,
+        "GET",
+        "/api/fs/list?path=/p115race/sub",
+        Some(&admin),
+        None,
+    )
+    .await;
+    assert_eq!(s429, StatusCode::TOO_MANY_REQUESTS);
+
+    // 3. Release the pre-cooldown CDN download -> it completes with 200 OK.
+    cdn_release.notify_one();
+    let (s_dl, _, _) = dl_task.await.unwrap();
+    assert_eq!(s_dl, StatusCode::OK);
+
+    // 4. Cooldown MUST still be active, health MUST remain `rate_limited`, and cover request MUST NOT hit 115!
+    let hits_before_cover = api_hits.load(Ordering::SeqCst);
+    let mount = st.vfs.get("p115race").unwrap();
+    assert!(
+        mount.runtime.is_in_cooldown(),
+        "pre-cooldown CDN download must NOT clear cooldown"
+    );
+    let (_, _, vh) = req_json(&app, "GET", "/api/mounts/health", Some(&admin), None).await;
+    let mh = vh
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|x| x["name"] == "p115race")
+        .unwrap();
+    assert_eq!(mh["health_status"], "rate_limited");
+
+    let (s_cov, _, _) = req_json(
+        &app,
+        "GET",
+        "/api/fs/cover?path=/p115race/v1.mp4",
+        Some(&admin),
+        None,
+    )
+    .await;
+    assert_eq!(s_cov, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(
+        api_hits.load(Ordering::SeqCst),
+        hits_before_cover,
+        "cover request during cooldown must make 0 115 API calls"
+    );
+
+    // 5. After cooldown expires while 115 API is STILL blocked, a cached `stat()` or cached-downurl CDN `read()`
+    //    succeeds without hitting 115 API -> MUST NOT clear cooldown / consecutive_hits!
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    let _ = mount.driver.stat("v1.mp4").await.unwrap();
+    let _ = mount.driver.read("v1.mp4", None).await.unwrap();
+    assert!(
+        mount.runtime.snapshot().consecutive_hits > 0,
+        "driver internal cache hit and CDN read must NOT clear rate-limit state"
+    );
+    let (_, _, vh_still) = req_json(&app, "GET", "/api/mounts/health", Some(&admin), None).await;
+    let mh_still = vh_still
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|x| x["name"] == "p115race")
+        .unwrap();
+    assert_eq!(
+        mh_still["health_status"], "rate_limited",
+        "health must stay rate_limited until a real 115 API request succeeds"
+    );
+
+    // 6. Once 115 API actually recovers, a real API call (`list`) clears cooldown and restores `ok`.
+    blocked.store(false, Ordering::SeqCst);
+    let (s_ok, _, _) = req_json(
+        &app,
+        "GET",
+        "/api/fs/list?path=/p115race/sub",
+        Some(&admin),
+        None,
+    )
+    .await;
+    assert_eq!(s_ok, StatusCode::OK);
+    assert_eq!(mount.runtime.snapshot().consecutive_hits, 0);
+    let (_, _, vh_ok) = req_json(&app, "GET", "/api/mounts/health", Some(&admin), None).await;
+    let mh_ok = vh_ok
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|x| x["name"] == "p115race")
+        .unwrap();
+    assert_eq!(mh_ok["health_status"], "ok");
+}
+
+#[tokio::test]
+async fn single_flight_follower_succeeds_when_first_requester_disconnects() {
+    let tmp = tempfile::tempdir().unwrap();
+    let vid_path = tmp.path().join("shared.mp4");
+    make_black_intro_mp4(&vid_path, true);
+    let vid_bytes = Arc::new(std::fs::read(&vid_path).unwrap());
+
+    let dl_entered = Arc::new(tokio::sync::Notify::new());
+    let dl_release = Arc::new(tokio::sync::Notify::new());
+    let dl_count = Arc::new(AtomicUsize::new(0));
+
+    #[derive(Clone)]
+    struct SfState {
+        base: String,
+        video: Arc<Vec<u8>>,
+        entered: Arc<tokio::sync::Notify>,
+        release: Arc<tokio::sync::Notify>,
+        dl_count: Arc<AtomicUsize>,
+    }
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", l.local_addr().unwrap());
+    let sf = SfState {
+        base: base.clone(),
+        video: vid_bytes,
+        entered: dl_entered.clone(),
+        release: dl_release.clone(),
+        dl_count: dl_count.clone(),
+    };
+
+    let mock_app = Router::new()
+        .route(
+            "/common/oauth2/v2.0/token",
+            post(|| async {
+                Json(json!({"access_token": "tok", "refresh_token": "ref", "expires_in": 3600}))
+            }),
+        )
+        .route(
+            "/me/drive/root:/shared.mp4:",
+            get(|State(s): State<SfState>| async move {
+                Json(json!({
+                    "id": "sf1",
+                    "name": "shared.mp4",
+                    "size": s.video.len(),
+                    "@microsoft.graph.downloadUrl": format!("{}/dl/sf1", s.base)
+                }))
+            }),
+        )
+        .route(
+            "/me/drive/root:/shared.mp4:/thumbnails",
+            get(|| async { Json(json!({"value": []})) }),
+        )
+        .route(
+            "/dl/sf1",
+            get(|State(s): State<SfState>, h: HeaderMap| async move {
+                let n = s.dl_count.fetch_add(1, Ordering::SeqCst);
+                if n == 0 {
+                    s.entered.notify_one();
+                    s.release.notified().await;
+                }
+                serve_range_bytes(&s.video, &h)
+            }),
+        )
+        .with_state(sf);
+    tokio::spawn(async move { axum::serve(l, mock_app).await.unwrap() });
+
+    let db = connect("sqlite::memory:").await.unwrap();
+    let st = AppState::new(db, None).await.unwrap();
+    let app = router(st, None);
+    let admin = init_admin(&app).await;
+
+    let (sm, _, vm) = req_json(
+        &app,
+        "POST",
+        "/api/mounts",
+        Some(&admin),
+        Some(json!({
+            "name": "odsf",
+            "kind": "onedrive",
+            "options": {
+                "client_id": "cid",
+                "refresh_token": "ref",
+                "auth_endpoint": base,
+                "graph_endpoint": base,
+                "cover_interval_ms": "0"
+            }
+        })),
+    )
+    .await;
+    assert_eq!(sm, StatusCode::OK, "{vm}");
+
+    // Start caller 1 -> blocks inside upstream `/dl/sf1`.
+    let app1 = app.clone();
+    let tok1 = admin.clone();
+    let caller1 = tokio::spawn(async move {
+        send_req(
+            &app1,
+            Request::builder()
+                .uri("/api/fs/cover?path=/odsf/shared.mp4")
+                .header("authorization", format!("Bearer {tok1}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+    });
+    dl_entered.notified().await;
+
+    // Start caller 2 concurrently -> joins single-flight for the same cover.
+    let app2 = app.clone();
+    let tok2 = admin.clone();
+    let caller2 = tokio::spawn(async move {
+        send_req(
+            &app2,
+            Request::builder()
+                .uri("/api/fs/cover?path=/odsf/shared.mp4")
+                .header("authorization", format!("Bearer {tok2}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+    });
+    // Give caller 2 a moment to attach to the single-flight receiver.
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    // Caller 1 disconnects!
+    caller1.abort();
+    let _ = caller1.await;
+
+    // Release upstream download: caller 2 must still receive 200 OK (never 503).
+    dl_release.notify_one();
+    let (s2, h2, b2) = caller2.await.unwrap();
+    assert_eq!(
+        s2,
+        StatusCode::OK,
+        "follower must not fail with 503 when leader disconnects"
+    );
+    assert_eq!(h2["content-type"], "image/webp");
+    assert!(image::load_from_memory(&b2).is_ok());
+}

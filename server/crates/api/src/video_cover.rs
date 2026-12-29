@@ -12,7 +12,7 @@ use crate::mount_guard::{with_op_kind, OpKind};
 use crate::vfs::Mount;
 use crate::AppState;
 use axum::{
-    body::Body,
+    body::{Body, Bytes},
     extract::{Query, State},
     http::{header, HeaderMap, HeaderName, HeaderValue, StatusCode},
     response::{IntoResponse, Response},
@@ -48,13 +48,21 @@ pub const DEFAULT_CACHE_MAX_BYTES: u64 = 512 * 1024 * 1024; // 512 MiB
 pub const DEFAULT_NEG_TTL_SECS: u64 = 300;
 pub const DEFAULT_FFMPEG_TIMEOUT_SECS: u64 = 15;
 pub const DEFAULT_MAX_READ_BYTES: u64 = 16 * 1024 * 1024; // 16 MiB
-const DEFAULT_MAX_RANGE_REQUESTS: usize = 24;
+const DEFAULT_MAX_RANGE_REQUESTS: usize = 48;
 const SINGLE_RANGE_SLICE_BYTES: u64 = 2 * 1024 * 1024; // 2 MiB per upstream Range slice
 const MAX_REMOTE_THUMB_BYTES: usize = 10 * 1024 * 1024;
 const MAX_FFMPEG_STDOUT_BYTES: usize = 4 * 1024 * 1024;
+const MAX_FFMPEG_STDERR_BYTES: usize = 16 * 1024;
 const REMOTE_THUMB_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_REDIRECT_HOPS: usize = 3;
 const WEBP_QUALITY: f32 = 78.0;
+const DARK_FRAME_LUMA_THRESHOLD: f64 = 18.0;
+const UPSTREAM_COVER_ERR_MSG: &str = "获取视频封面时读取上游文件失败，请稍后重试";
+/// Explicit ffmpeg container demuxer whitelist: excludes `concat`, `hls`, `dash`, `sdp`,
+/// `image2`, etc., so crafted playlists or ffconcat scripts disguised as `.mp4` cannot read
+/// arbitrary files or URLs outside the user's authorized path.
+const FFMPEG_FORMAT_WHITELIST: &str =
+    "mov,mp4,m4a,3gp,3g2,mj2,matroska,webm,avi,mpegts,flv,asf,ogg,mpeg";
 
 #[derive(Debug, Deserialize, IntoParams)]
 pub struct CoverQuery {
@@ -382,8 +390,8 @@ impl VideoCoverEngine {
 
     /// Generates or fetches a cached WebP video cover `(bytes, etag, source)`.
     pub async fn get_or_create(
-        &self,
-        mount: &Mount,
+        self: &Arc<Self>,
+        mount: Arc<Mount>,
         driver_rel: &str,
         entry: &Entry,
         max_edge: u32,
@@ -418,63 +426,69 @@ impl VideoCoverEngine {
             ));
         }
 
-        // 4. Single-flight deduplication for concurrent requests targeting the same video.
-        enum Role {
-            Leader(watch::Sender<Option<InFlightVal>>, InFlightGuard),
-            Follower(watch::Receiver<Option<InFlightVal>>),
-        }
-        let role = {
+        // 4. Single-flight deduplication: run generation in a detached task so one caller
+        //    disconnecting never cancels the job for another concurrent waiter.
+        let mut rx = {
             let mut map = self.in_flight.lock().unwrap();
-            if let Some(rx) = map.get(&hash) {
-                Role::Follower(rx.clone())
+            if let Some(existing) = map.get(&hash) {
+                existing.clone()
             } else {
                 let (tx, rx) = watch::channel(None);
-                map.insert(hash.clone(), rx);
-                Role::Leader(
-                    tx,
-                    InFlightGuard {
-                        map: self.in_flight.clone(),
-                        key: hash.clone(),
-                    },
-                )
+                map.insert(hash.clone(), rx.clone());
+                let guard = InFlightGuard {
+                    map: self.in_flight.clone(),
+                    key: hash.clone(),
+                };
+                let engine = Arc::clone(self);
+                let mount_bg = Arc::clone(&mount);
+                let rel_bg = driver_rel.to_string();
+                let entry_bg = entry.clone();
+                let hash_bg = hash.clone();
+                tokio::spawn(async move {
+                    let _guard = guard;
+                    // If every HTTP waiter already disconnected before we acquire any slot,
+                    // abandon cleanly without touching upstream or ffmpeg.
+                    let has_waiters = {
+                        let map = engine.in_flight.lock().unwrap();
+                        tx.receiver_count() > usize::from(map.contains_key(&hash_bg))
+                    };
+                    if !has_waiters {
+                        return;
+                    }
+                    let res = engine
+                        .generate_single(&mount_bg, &rel_bg, &entry_bg, max_edge, &hash_bg)
+                        .await;
+                    match res {
+                        Ok(ok) => {
+                            let _ = tx.send(Some(Ok(ok)));
+                        }
+                        Err(err) => {
+                            if err.cacheable {
+                                engine.put_negative(hash_bg, err.clone());
+                            }
+                            let _ = tx.send(Some(Err(err)));
+                        }
+                    }
+                });
+                rx
             }
         };
 
-        match role {
-            Role::Follower(mut rx) => loop {
-                if let Some(res) = rx.borrow().clone() {
-                    return match res {
-                        Ok(ok) => Ok((ok.bytes, etag, ok.source)),
-                        Err(err) => Err(err.into_api()),
-                    };
+        loop {
+            if let Some(res) = rx.borrow().clone() {
+                return match res {
+                    Ok(ok) => Ok((ok.bytes, etag, ok.source)),
+                    Err(err) => Err(err.into_api()),
+                };
+            }
+            if rx.changed().await.is_err() {
+                if let Some(bytes) = self.read_cached(&hash).await {
+                    return Ok((bytes, etag, "cache"));
                 }
-                if rx.changed().await.is_err() {
-                    if let Some(bytes) = self.read_cached(&hash).await {
-                        return Ok((bytes, etag, "cache"));
-                    }
-                    return Err(ApiError(
-                        StatusCode::SERVICE_UNAVAILABLE,
-                        "video cover generation cancelled".into(),
-                    ));
-                }
-            },
-            Role::Leader(tx, _guard) => {
-                let res = self
-                    .generate_single(mount, driver_rel, entry, max_edge, &hash)
-                    .await;
-                match res {
-                    Ok(ok) => {
-                        let _ = tx.send(Some(Ok(ok.clone())));
-                        Ok((ok.bytes, etag, ok.source))
-                    }
-                    Err(err) => {
-                        if err.cacheable {
-                            self.put_negative(hash.clone(), err.clone());
-                        }
-                        let _ = tx.send(Some(Err(err.clone())));
-                        Err(err.into_api())
-                    }
-                }
+                return Err(ApiError(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "视频封面生成已取消，请稍后重试".into(),
+                ));
             }
         }
     }
@@ -607,6 +621,7 @@ impl VideoCoverEngine {
                 false,
                 max_edge,
                 self.cfg.ffmpeg_timeout,
+                None,
             )
             .await;
         }
@@ -623,11 +638,11 @@ impl VideoCoverEngine {
             &ext,
         )
         .await
-        .map_err(|e| {
+        .map_err(|_| {
             CoverErr::transient(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 None,
-                format!("cover range bridge failed: {e}"),
+                "视频封面服务初始化失败，请稍后重试",
             )
         })?;
 
@@ -638,6 +653,7 @@ impl VideoCoverEngine {
             true,
             max_edge,
             self.cfg.ffmpeg_timeout,
+            Some(&bridge.state),
         )
         .await;
         let bridge_err = bridge.take_driver_error();
@@ -666,11 +682,12 @@ impl VideoCoverEngine {
                     ));
                 }
                 if let Some(StorageError::Backend(msg)) = bridge_err {
-                    // Transient upstream failure: do not long-term negative-cache as "no cover".
+                    tracing::debug!(mount = %mount.cfg.name, error = %msg, "upstream video read failed during cover extraction");
+                    // Always return a fixed Chinese message so upstream transport details/URLs never leak.
                     return Err(CoverErr::transient(
                         StatusCode::BAD_GATEWAY,
                         Some("upstream_error"),
-                        msg,
+                        UPSTREAM_COVER_ERR_MSG,
                     ));
                 }
                 Err(err)
@@ -954,6 +971,146 @@ struct BridgeState {
     requests: AtomicUsize,
     budget_exceeded: std::sync::atomic::AtomicBool,
     driver_err: Mutex<Option<StorageError>>,
+    /// Per-job in-memory cache of upstream ranges fetched so far (bounded by `max_read_bytes`).
+    /// Avoids re-downloading large `moov` atoms across multiple ffmpeg seek/retry passes.
+    cache: Mutex<Vec<(u64, Bytes)>>,
+}
+
+struct StreamSegment {
+    stream: drivehub_storage::ByteStream,
+    state: Arc<BridgeState>,
+    seg_start: u64,
+    seg_expected_end: u64,
+    buf: Vec<u8>,
+}
+
+impl StreamSegment {
+    fn flush_cache(&mut self) {
+        if !self.buf.is_empty() {
+            let data = Bytes::from(std::mem::take(&mut self.buf));
+            self.state.store_cache(self.seg_start, data);
+        }
+    }
+}
+
+impl Drop for StreamSegment {
+    fn drop(&mut self) {
+        self.flush_cache();
+    }
+}
+
+enum BridgeSegment {
+    Cached(Bytes),
+    Stream(StreamSegment),
+}
+
+impl BridgeState {
+    fn lookup_cache(&self, pos: u64, limit_end: u64) -> Option<Bytes> {
+        let g = self.cache.lock().unwrap();
+        for (start, data) in g.iter() {
+            let end = start.saturating_add(data.len() as u64);
+            if *start <= pos && pos < end {
+                let from = (pos - *start) as usize;
+                let to = (limit_end.min(end) - *start) as usize;
+                if to > from {
+                    return Some(data.slice(from..to));
+                }
+            }
+        }
+        None
+    }
+
+    fn next_cached_start_after(&self, pos: u64) -> Option<u64> {
+        let g = self.cache.lock().unwrap();
+        g.iter()
+            .filter_map(|(start, data)| {
+                if *start > pos && !data.is_empty() {
+                    Some(*start)
+                } else {
+                    None
+                }
+            })
+            .min()
+    }
+
+    fn store_cache(&self, start: u64, data: Bytes) {
+        if data.is_empty() {
+            return;
+        }
+        let mut g = self.cache.lock().unwrap();
+        let new_end = start.saturating_add(data.len() as u64);
+        // Avoid storing exact duplicates.
+        if g.iter()
+            .any(|(s, d)| *s <= start && s.saturating_add(d.len() as u64) >= new_end)
+        {
+            return;
+        }
+        g.push((start, data));
+    }
+
+    fn record_driver_err(&self, e: StorageError) {
+        let mut slot = self.driver_err.lock().unwrap();
+        if slot.is_none() || matches!(&e, StorageError::RateLimited { .. }) {
+            *slot = Some(e);
+        }
+    }
+
+    async fn open_next_segment(
+        self: &Arc<Self>,
+        cursor: u64,
+        req_end_excl: u64,
+    ) -> Result<BridgeSegment, StatusCode> {
+        if let Some(cached) = self.lookup_cache(cursor, req_end_excl) {
+            return Ok(BridgeSegment::Cached(cached));
+        }
+
+        let already = self.bytes_read.load(Ordering::Relaxed);
+        if already >= self.max_read_bytes {
+            self.budget_exceeded.store(true, Ordering::Relaxed);
+            return Err(StatusCode::PAYLOAD_TOO_LARGE);
+        }
+        let remaining_budget = self.max_read_bytes.saturating_sub(already);
+        let mut seg_end = req_end_excl
+            .min(cursor.saturating_add(SINGLE_RANGE_SLICE_BYTES))
+            .min(cursor.saturating_add(remaining_budget));
+        if let Some(next_cached) = self.next_cached_start_after(cursor) {
+            seg_end = seg_end.min(next_cached);
+        }
+        if seg_end <= cursor {
+            self.budget_exceeded.store(true, Ordering::Relaxed);
+            return Err(StatusCode::PAYLOAD_TOO_LARGE);
+        }
+
+        match with_op_kind(
+            OpKind::Background,
+            self.driver.read(
+                &self.rel,
+                Some(ByteRange {
+                    start: cursor,
+                    end: Some(seg_end),
+                }),
+            ),
+        )
+        .await
+        {
+            Ok(stream) => Ok(BridgeSegment::Stream(StreamSegment {
+                stream,
+                state: Arc::clone(self),
+                seg_start: cursor,
+                seg_expected_end: seg_end,
+                buf: Vec::new(),
+            })),
+            Err(e) => {
+                let status = match &e {
+                    StorageError::RateLimited { .. } => StatusCode::TOO_MANY_REQUESTS,
+                    StorageError::NotFound(_) => StatusCode::NOT_FOUND,
+                    _ => StatusCode::BAD_GATEWAY,
+                };
+                self.record_driver_err(e);
+                Err(status)
+            }
+        }
+    }
 }
 
 struct VideoRangeBridge {
@@ -981,6 +1138,7 @@ impl VideoRangeBridge {
             requests: AtomicUsize::new(0),
             budget_exceeded: std::sync::atomic::AtomicBool::new(false),
             driver_err: Mutex::new(None),
+            cache: Mutex::new(Vec::new()),
         });
         let app = Router::new()
             .route("/video/{name}", get(bridge_get).head(bridge_head))
@@ -1039,13 +1197,11 @@ async fn bridge_get(State(s): State<Arc<BridgeState>>, headers: HeaderMap) -> Re
         return StatusCode::NO_CONTENT.into_response();
     }
     let req_no = s.requests.fetch_add(1, Ordering::Relaxed) + 1;
-    let already = s.bytes_read.load(Ordering::Relaxed);
-    if req_no > s.max_requests || already >= s.max_read_bytes {
+    if req_no > s.max_requests {
         s.budget_exceeded.store(true, Ordering::Relaxed);
         return StatusCode::PAYLOAD_TOO_LARGE.into_response();
     }
 
-    let remaining_budget = s.max_read_bytes.saturating_sub(already);
     let range_hdr = headers.get(header::RANGE).and_then(|v| v.to_str().ok());
     let (start, req_end_inclusive, is_partial) = match range_hdr {
         Some(h) => match crate::fs_api::parse_range(h, s.total_size) {
@@ -1062,76 +1218,102 @@ async fn bridge_get(State(s): State<Arc<BridgeState>>, headers: HeaderMap) -> Re
         None => (0, s.total_size - 1, false),
     };
 
-    // Cap each individual upstream slice so an open-ended `bytes=0-` request from ffmpeg
-    // never downloads hundreds of megabytes from a cloud drive.
-    let slice_limit = SINGLE_RANGE_SLICE_BYTES.min(remaining_budget).max(1);
-    let end_inclusive = req_end_inclusive.min(start.saturating_add(slice_limit - 1));
-    let len = end_inclusive - start + 1;
-    let use_partial = is_partial || end_inclusive + 1 < s.total_size;
+    // Return the FULL range requested by ffmpeg (e.g. `bytes=0-` for a >2 MiB `moov` atom),
+    // while lazily pulling from the cloud driver in bounded 2 MiB internal chunks and stopping
+    // immediately when ffmpeg closes the connection or the total read budget is exhausted.
+    let req_end_excl = req_end_inclusive + 1;
+    let len = req_end_excl - start;
 
-    let stream = match with_op_kind(
-        OpKind::Background,
-        s.driver.read(
-            &s.rel,
-            Some(ByteRange {
-                start,
-                end: Some(end_inclusive + 1),
-            }),
-        ),
-    )
-    .await
-    {
-        Ok(st) => st,
-        Err(e) => {
-            let status = match &e {
-                StorageError::RateLimited { .. } => StatusCode::TOO_MANY_REQUESTS,
-                StorageError::NotFound(_) => StatusCode::NOT_FOUND,
-                _ => StatusCode::BAD_GATEWAY,
-            };
-            let mut slot = s.driver_err.lock().unwrap();
-            if slot.is_none() || matches!(&e, StorageError::RateLimited { .. }) {
-                *slot = Some(e);
-            }
-            return status.into_response();
-        }
+    let first_seg = match s.open_next_segment(start, req_end_excl).await {
+        Ok(seg) => seg,
+        Err(status) => return status.into_response(),
     };
 
-    let s_stream = s.clone();
     let metered = futures::stream::unfold(
-        (stream, s_stream, 0u64, len, false),
-        |(mut inner, st, mut sent, limit, done)| async move {
-            if done || sent >= limit {
+        (s.clone(), start, req_end_excl, Some(first_seg), false),
+        |(st, mut cursor, end_excl, mut current, done)| async move {
+            if done || cursor >= end_excl {
                 return None;
             }
             loop {
-                match inner.try_next().await {
-                    Ok(Some(chunk)) => {
-                        if chunk.is_empty() {
-                            continue;
-                        }
-                        let prev = st
-                            .bytes_read
-                            .fetch_add(chunk.len() as u64, Ordering::Relaxed);
-                        if prev.saturating_add(chunk.len() as u64) > st.max_read_bytes {
-                            st.budget_exceeded.store(true, Ordering::Relaxed);
+                if current.is_none() {
+                    if cursor >= end_excl {
+                        return None;
+                    }
+                    match st.open_next_segment(cursor, end_excl).await {
+                        Ok(seg) => current = Some(seg),
+                        Err(_) => {
                             return Some((
-                                Err(std::io::Error::other("read budget exceeded")),
-                                (inner, st, sent, limit, true),
+                                Err(std::io::Error::other("upstream range read failed")),
+                                (st, cursor, end_excl, None, true),
                             ));
                         }
-                        sent += chunk.len() as u64;
-                        let finished = sent >= limit;
-                        return Some((Ok(chunk), (inner, st, sent, limit, finished)));
                     }
-                    Ok(None) => return None,
-                    Err(e) => return Some((Err(e), (inner, st, sent, limit, true))),
+                }
+
+                match current.as_mut().unwrap() {
+                    BridgeSegment::Cached(_) => {
+                        let Some(BridgeSegment::Cached(bytes)) = current.take() else {
+                            unreachable!();
+                        };
+                        cursor += bytes.len() as u64;
+                        return Some((Ok(bytes), (st, cursor, end_excl, None, false)));
+                    }
+                    BridgeSegment::Stream(seg) => match seg.stream.try_next().await {
+                        Ok(Some(mut chunk)) => {
+                            if chunk.is_empty() {
+                                continue;
+                            }
+                            let seg_rem = seg.seg_expected_end.saturating_sub(cursor) as usize;
+                            if seg_rem == 0 {
+                                seg.flush_cache();
+                                current = None;
+                                continue;
+                            }
+                            if chunk.len() > seg_rem {
+                                chunk = chunk.slice(..seg_rem);
+                            }
+                            let prev = st
+                                .bytes_read
+                                .fetch_add(chunk.len() as u64, Ordering::Relaxed);
+                            if prev.saturating_add(chunk.len() as u64) > st.max_read_bytes {
+                                seg.flush_cache();
+                                st.budget_exceeded.store(true, Ordering::Relaxed);
+                                return Some((
+                                    Err(std::io::Error::other("read budget exceeded")),
+                                    (st, cursor, end_excl, None, true),
+                                ));
+                            }
+                            seg.buf.extend_from_slice(&chunk);
+                            cursor += chunk.len() as u64;
+                            if cursor >= seg.seg_expected_end {
+                                seg.flush_cache();
+                                current = None;
+                            }
+                            return Some((Ok(chunk), (st, cursor, end_excl, current, false)));
+                        }
+                        Ok(None) => {
+                            let got_any = cursor > seg.seg_start;
+                            seg.flush_cache();
+                            current = None;
+                            if !got_any {
+                                // Upstream returned premature EOF; stop instead of looping forever.
+                                return None;
+                            }
+                        }
+                        Err(e) => {
+                            seg.flush_cache();
+                            st.record_driver_err(StorageError::Backend(e.to_string()));
+                            return Some((Err(e), (st, cursor, end_excl, None, true)));
+                        }
+                    },
                 }
             }
         },
     );
 
     let mut resp = Response::builder()
-        .status(if use_partial {
+        .status(if is_partial {
             StatusCode::PARTIAL_CONTENT
         } else {
             StatusCode::OK
@@ -1139,10 +1321,10 @@ async fn bridge_get(State(s): State<Arc<BridgeState>>, headers: HeaderMap) -> Re
         .header(header::CONTENT_LENGTH, len)
         .header(header::ACCEPT_RANGES, "bytes")
         .header(header::CONTENT_TYPE, "application/octet-stream");
-    if use_partial {
+    if is_partial {
         resp = resp.header(
             header::CONTENT_RANGE,
-            format!("bytes {start}-{end_inclusive}/{}", s.total_size),
+            format!("bytes {start}-{req_end_inclusive}/{}", s.total_size),
         );
     }
     resp.body(Body::from_stream(metered)).unwrap()
@@ -1199,55 +1381,178 @@ impl Drop for ChildGroupGuard {
     }
 }
 
+struct FfmpegAttempt {
+    bytes: Vec<u8>,
+    duration_secs: Option<f64>,
+    success: bool,
+}
+
+fn parse_ffmpeg_duration(stderr: &str) -> Option<f64> {
+    let idx = stderr.find("Duration:")?;
+    let rest = stderr[idx + "Duration:".len()..].trim_start();
+    let tok = rest.split([',', ' ', '\r', '\n']).next()?;
+    if tok.eq_ignore_ascii_case("N/A") {
+        return None;
+    }
+    let mut parts = tok.split(':');
+    let h: f64 = parts.next()?.parse().ok()?;
+    let m: f64 = parts.next()?.parse().ok()?;
+    let s: f64 = parts.next()?.parse().ok()?;
+    if h.is_finite() && m.is_finite() && s.is_finite() && h >= 0.0 && m >= 0.0 && s >= 0.0 {
+        let total = h * 3600.0 + m * 60.0 + s;
+        if total > 0.0 {
+            return Some(total);
+        }
+    }
+    None
+}
+
+fn frame_mean_luma(raw: &[u8]) -> Option<f64> {
+    let img = image::load_from_memory(raw).ok()?.to_rgb8();
+    let count = (img.width() as u64) * (img.height() as u64);
+    if count == 0 {
+        return None;
+    }
+    let mut sum = 0.0f64;
+    for p in img.pixels() {
+        sum += 0.299 * (p[0] as f64) + 0.587 * (p[1] as f64) + 0.114 * (p[2] as f64);
+    }
+    Some(sum / (count as f64))
+}
+
+fn build_brightness_retry_seeks(duration_secs: Option<f64>) -> Vec<String> {
+    let raw_points: Vec<f64> = match duration_secs {
+        Some(d) if d > 1.25 => {
+            let max_t = (d - 0.25).max(1.2);
+            vec![
+                (d * 0.10).max(3.2).min(max_t),
+                (d * 0.30).max(5.2).min(max_t),
+                (d * 0.60).min(max_t),
+                (d * 0.85).min(max_t),
+            ]
+        }
+        Some(_) => Vec::new(),
+        None => vec![3.5, 6.0, 15.0],
+    };
+    let mut tried = vec![1.0f64];
+    let mut out = Vec::new();
+    for t in raw_points {
+        if t <= 1.15 {
+            continue;
+        }
+        if tried.iter().any(|prev| (t - prev).abs() < 0.5) {
+            continue;
+        }
+        tried.push(t);
+        out.push(format!("{t:.2}"));
+    }
+    out
+}
+
 async fn run_ffmpeg_extract(
     ffmpeg_bin: &str,
     input: &str,
     is_http: bool,
     max_edge: u32,
     timeout: Duration,
+    bridge: Option<&Arc<BridgeState>>,
 ) -> Result<Vec<u8>, CoverErr> {
-    // Pass 1: seek past potential black intro frames (1s) and pick a representative non-black frame.
-    let pass1_timeout = timeout.mul_f32(0.75).max(Duration::from_secs(2));
-    match run_ffmpeg_once(
+    let deadline = Instant::now() + timeout;
+    let mut best: Option<(f64, Vec<u8>)> = None;
+    let mut duration_secs: Option<f64> = None;
+
+    // Pass 1: seek past short black intro frames (1s) and parse media duration from stderr.
+    let pass1_timeout = timeout
+        .mul_f32(0.6)
+        .max(Duration::from_secs(2))
+        .min(timeout);
+    let pass1 = run_ffmpeg_once(
         ffmpeg_bin,
         input,
         is_http,
         max_edge,
         Some("1"),
-        30,
+        24,
         pass1_timeout,
     )
-    .await
-    {
-        Ok(bytes) if !bytes.is_empty() => return Ok(bytes),
-        Ok(_) => {
-            // Video may be shorter than 1 second; retry from t=0 with remaining budget.
+    .await?;
+    duration_secs = pass1.duration_secs.or(duration_secs);
+
+    if pass1.success && !pass1.bytes.is_empty() {
+        let luma = frame_mean_luma(&pass1.bytes).unwrap_or(0.0);
+        if luma >= DARK_FRAME_LUMA_THRESHOLD {
+            return Ok(pass1.bytes);
         }
-        Err(e) if e.error_code.as_deref() == Some("ffmpeg_unavailable") => return Err(e),
-        Err(e) if e.error_code.as_deref() == Some("cover_timeout") => return Err(e),
-        Err(_) => {
-            // Some streams fail fast-seek to 1s; attempt fallback from t=0.
+        best = Some((luma, pass1.bytes));
+    }
+
+    // Build follow-up seek candidates:
+    // - If Pass 1 failed with no duration parsed (e.g. corrupt file, rejected playlist, or
+    //   unseekable stream), try at most one fallback from t=0.
+    // - If Pass 1 returned a dark frame (or duration was parsed), probe later timestamps
+    //   (e.g. 10% / 30% / 60% / 85% of duration) within remaining timeout and read budget.
+    let mut candidates: Vec<(Option<String>, u32)> = Vec::new();
+    if best.is_none() {
+        candidates.push((None, 16));
+    }
+    if best.is_some() || duration_secs.is_some_and(|d| d > 1.25) {
+        for seek in build_brightness_retry_seeks(duration_secs) {
+            candidates.push((Some(seek), 12));
         }
     }
 
-    let pass2_timeout = timeout.mul_f32(0.5).max(Duration::from_secs(2));
-    let bytes = run_ffmpeg_once(
-        ffmpeg_bin,
-        input,
-        is_http,
-        max_edge,
-        None,
-        16,
-        pass2_timeout,
-    )
-    .await?;
-    if bytes.is_empty() {
-        return Err(CoverErr::unavailable(
-            "cover_unavailable",
-            "no video frame could be extracted",
-        ));
+    let mut last_timeout_err: Option<CoverErr> = None;
+    for (seek, window) in candidates {
+        if bridge.is_some_and(|b| b.budget_exceeded.load(Ordering::Relaxed)) {
+            break;
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining < Duration::from_millis(800) {
+            break;
+        }
+        let attempt_timeout = remaining.min(Duration::from_secs(6));
+        match run_ffmpeg_once(
+            ffmpeg_bin,
+            input,
+            is_http,
+            max_edge,
+            seek.as_deref(),
+            window,
+            attempt_timeout,
+        )
+        .await
+        {
+            Ok(att) => {
+                duration_secs = att.duration_secs.or(duration_secs);
+                if att.success && !att.bytes.is_empty() {
+                    let luma = frame_mean_luma(&att.bytes).unwrap_or(0.0);
+                    if best.as_ref().is_none_or(|(b, _)| luma > *b) {
+                        best = Some((luma, att.bytes.clone()));
+                    }
+                    if luma >= DARK_FRAME_LUMA_THRESHOLD {
+                        return Ok(att.bytes);
+                    }
+                }
+            }
+            Err(e) if e.error_code.as_deref() == Some("ffmpeg_unavailable") => return Err(e),
+            Err(e) if e.error_code.as_deref() == Some("cover_timeout") => {
+                last_timeout_err = Some(e);
+                break;
+            }
+            Err(_) => {}
+        }
     }
-    Ok(bytes)
+
+    if let Some((_, bytes)) = best {
+        return Ok(bytes);
+    }
+    if let Some(err) = last_timeout_err {
+        return Err(err);
+    }
+    Err(CoverErr::unavailable(
+        "cover_unavailable",
+        "no video frame could be extracted",
+    ))
 }
 
 async fn run_ffmpeg_once(
@@ -1258,11 +1563,11 @@ async fn run_ffmpeg_once(
     seek_secs: Option<&str>,
     thumb_window: u32,
     timeout: Duration,
-) -> Result<Vec<u8>, CoverErr> {
+) -> Result<FfmpegAttempt, CoverErr> {
     let mut args: Vec<String> = vec![
         "-hide_banner".into(),
         "-loglevel".into(),
-        "error".into(),
+        "info".into(),
         "-nostdin".into(),
         "-protocol_whitelist".into(),
         if is_http {
@@ -1270,6 +1575,8 @@ async fn run_ffmpeg_once(
         } else {
             "file,pipe".into()
         },
+        "-format_whitelist".into(),
+        FFMPEG_FORMAT_WHITELIST.into(),
         "-probesize".into(),
         "4M".into(),
         "-analyzeduration".into(),
@@ -1314,7 +1621,7 @@ async fn run_ffmpeg_once(
     cmd.args(&args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .kill_on_drop(true);
     #[cfg(unix)]
     cmd.process_group(0);
@@ -1344,35 +1651,62 @@ async fn run_ffmpeg_once(
             "ffmpeg stdout missing",
         )
     })?;
+    let mut stderr = child.stderr.take().ok_or_else(|| {
+        CoverErr::transient(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            None,
+            "ffmpeg stderr missing",
+        )
+    })?;
 
     let read_and_wait = async {
-        let mut buf = Vec::new();
-        let mut chunk = [0u8; 16 * 1024];
-        loop {
-            let n = stdout.read(&mut chunk).await?;
-            if n == 0 {
-                break;
+        let read_out = async {
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 16 * 1024];
+            loop {
+                let n = stdout.read(&mut chunk).await?;
+                if n == 0 {
+                    break;
+                }
+                if buf.len().saturating_add(n) > MAX_FFMPEG_STDOUT_BYTES {
+                    return Err(std::io::Error::other("ffmpeg output exceeded limit"));
+                }
+                buf.extend_from_slice(&chunk[..n]);
             }
-            if buf.len().saturating_add(n) > MAX_FFMPEG_STDOUT_BYTES {
-                return Err(std::io::Error::other("ffmpeg output exceeded limit"));
+            Ok::<Vec<u8>, std::io::Error>(buf)
+        };
+        let read_err = async {
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 4 * 1024];
+            loop {
+                let n = stderr.read(&mut chunk).await?;
+                if n == 0 {
+                    break;
+                }
+                if buf.len() < MAX_FFMPEG_STDERR_BYTES {
+                    let take = n.min(MAX_FFMPEG_STDERR_BYTES - buf.len());
+                    buf.extend_from_slice(&chunk[..take]);
+                }
             }
-            buf.extend_from_slice(&chunk[..n]);
-        }
+            Ok::<Vec<u8>, std::io::Error>(buf)
+        };
+        let (out_bytes, err_bytes) = tokio::try_join!(read_out, read_err)?;
         let status = child.wait().await?;
-        Ok::<(std::process::ExitStatus, Vec<u8>), std::io::Error>((status, buf))
+        Ok::<(std::process::ExitStatus, Vec<u8>, Vec<u8>), std::io::Error>((
+            status, out_bytes, err_bytes,
+        ))
     };
 
     match tokio::time::timeout(timeout, read_and_wait).await {
-        Ok(Ok((status, bytes))) => {
+        Ok(Ok((status, bytes, err_bytes))) => {
             group_guard.disarm();
-            if status.success() {
-                Ok(bytes)
-            } else {
-                Err(CoverErr::unavailable(
-                    "cover_unavailable",
-                    "ffmpeg could not extract a frame",
-                ))
-            }
+            let stderr_text = String::from_utf8_lossy(&err_bytes);
+            let duration_secs = parse_ffmpeg_duration(&stderr_text);
+            Ok(FfmpegAttempt {
+                bytes,
+                duration_secs,
+                success: status.success(),
+            })
         }
         Ok(Err(_)) => {
             group_guard.terminate_now();
@@ -1462,7 +1796,19 @@ pub async fn get_cover(
     {
         cached
     } else {
-        with_op_kind(OpKind::Background, mount.driver.stat(&rel)).await?
+        match with_op_kind(OpKind::Background, mount.driver.stat(&rel)).await {
+            Ok(e) => e,
+            Err(e @ StorageError::RateLimited { .. }) => return Err(e.into()),
+            Err(e @ StorageError::NotFound(_)) => return Err(e.into()),
+            Err(e @ StorageError::Config(_)) => return Err(e.into()),
+            Err(e) => {
+                tracing::debug!(mount = %mount.cfg.name, error = %e, "upstream stat failed during cover request");
+                return Err(
+                    ApiError(StatusCode::BAD_GATEWAY, UPSTREAM_COVER_ERR_MSG.into())
+                        .with_code("upstream_error"),
+                );
+            }
+        }
     };
 
     if entry.is_dir {
@@ -1491,7 +1837,7 @@ pub async fn get_cover(
 
     let (bytes, etag, source) = st
         .video_covers
-        .get_or_create(&mount, &rel, &entry, max_edge)
+        .get_or_create(mount, &rel, &entry, max_edge)
         .await?;
 
     let mut resp = Response::builder()

@@ -240,8 +240,11 @@ fn be(e: impl std::fmt::Display) -> StorageError {
     StorageError::Backend(format!("pikpak: {e}"))
 }
 
-fn be_err(e: impl std::error::Error) -> StorageError {
-    StorageError::Backend(format!("pikpak: {}", err_chain(&e)))
+/// Sanitizes reqwest transport errors by stripping request URLs so signed download links
+/// and query tokens never leak into API error responses or logs.
+fn be_reqwest(e: reqwest::Error) -> StorageError {
+    let clean = e.without_url();
+    StorageError::Backend(format!("pikpak: {}", err_chain(&clean)))
 }
 
 async fn send_with_retry(req: reqwest::RequestBuilder) -> Result<reqwest::Response> {
@@ -260,7 +263,7 @@ async fn send_with_retry(req: reqwest::RequestBuilder) -> Result<reqwest::Respon
             }
         }
     }
-    Err(be_err(last.expect("retry loop")))
+    Err(be_reqwest(last.expect("retry loop")))
 }
 
 #[derive(Clone, Debug)]
@@ -368,7 +371,7 @@ impl PikPakDriver {
         let http = reqwest::Client::builder()
             .timeout(Duration::from_secs(120))
             .build()
-            .map_err(be_err)?;
+            .map_err(be_reqwest)?;
         let captcha = if refresh.is_empty() {
             get("captcha_token").unwrap_or_default()
         } else {
@@ -457,7 +460,7 @@ impl PikPakDriver {
             .header("X-Device-ID", &self.device_id)
             .json(&body);
         let r = send_with_retry(req).await?;
-        let v: Value = r.json().await.map_err(be_err)?;
+        let v: Value = r.json().await.map_err(be_reqwest)?;
         Ok(v)
     }
 
@@ -639,7 +642,7 @@ impl PikPakDriver {
             }
             let r = send_with_retry(rb).await?;
             let status = r.status();
-            let text = r.text().await.map_err(be)?;
+            let text = r.text().await.map_err(be_reqwest)?;
             let v: Value = if text.is_empty() {
                 json!({})
             } else {
@@ -907,7 +910,7 @@ impl PikPakDriver {
                     }
                     let _ = e;
                 }
-                Err(e) => return Err(be_err(e)),
+                Err(e) => return Err(be_reqwest(e)),
             }
         }
         Err(be(format!("oss {sub}: retries exhausted")))
@@ -935,7 +938,7 @@ impl PikPakDriver {
         let r = self
             .oss(reqwest::Method::POST, params, "uploads", OCT, Bytes::new())
             .await?;
-        let body = r.text().await.map_err(be)?;
+        let body = r.text().await.map_err(be_reqwest)?;
         let upload_id = xml_tag(&body, "UploadId").ok_or_else(|| be("oss: no UploadId"))?;
         let mut xml = String::from("<CompleteMultipartUpload>");
         let (mut off, mut no) = (0u64, 1u32);
@@ -1112,7 +1115,9 @@ impl StorageDriver for PikPakDriver {
             return Err(be(format!("download HTTP {}", resp.status())));
         }
         let partial = resp.status().as_u16() == 206;
-        let s = resp.bytes_stream().map_err(std::io::Error::other);
+        let s = resp
+            .bytes_stream()
+            .map_err(|e| std::io::Error::other(e.without_url()));
         if let (Some(r), false) = (range, partial) {
             // Server ignored Range: slice locally.
             let all: Vec<Bytes> = s.try_collect().await.map_err(be)?;

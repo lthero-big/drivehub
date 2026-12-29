@@ -243,4 +243,66 @@ describe("videoCover loader", () => {
     assert.notEqual(uUpdated, u2);
     assert.equal(calls, 2);
   });
+
+  it("immediately re-requesting a cover right after cancelling an in-flight request succeeds", async () => {
+    let calls = 0;
+    let activeP115 = 0;
+    let peakP115 = 0;
+    _configureVideoCoverForTests({
+      maxConcurrent: 4,
+      fetcher: async (url, init) => {
+        const is115 = url.includes("pan115");
+        calls += 1;
+        if (is115) {
+          activeP115 += 1;
+          peakP115 = Math.max(peakP115, activeP115);
+        }
+        try {
+          if (calls === 1 || calls === 3) {
+            // First attempt hangs until aborted by cancel().
+            await new Promise<void>((_, reject) => {
+              if (init.signal?.aborted) return reject(new Error("aborted"));
+              init.signal?.addEventListener("abort", () => reject(new Error("aborted")), {
+                once: true,
+              });
+            });
+          }
+          return fakeImageResponse();
+        } finally {
+          if (is115) activeP115 -= 1;
+        }
+      },
+    });
+
+    // Normal mount: cancel in-flight job and synchronously re-request the same key.
+    const h1 = requestVideoCover({ path: "/local/retry.mp4", size: 88, modifiedUnix: 10 });
+    assert.equal(calls, 1);
+    h1.cancel();
+    const h2 = requestVideoCover({ path: "/local/retry.mp4", size: 88, modifiedUnix: 10 });
+    assert.equal(await h1.promise, null);
+    const u2 = await h2.promise;
+    assert.ok(u2?.startsWith("blob:"), `expected fresh blob url after cancel, got ${u2}`);
+    assert.equal(calls, 2);
+
+    // 115 mount (concurrency 1): cancel in-flight job and synchronously re-request.
+    const p1 = requestVideoCover({
+      path: "/pan115/retry.mp4",
+      size: 88,
+      modifiedUnix: 10,
+      mountKind: "p115",
+    });
+    assert.equal(calls, 3);
+    p1.cancel();
+    const p2 = requestVideoCover({
+      path: "/pan115/retry.mp4",
+      size: 88,
+      modifiedUnix: 10,
+      mountKind: "p115",
+    });
+    assert.equal(await p1.promise, null);
+    const pu2 = await p2.promise;
+    assert.ok(pu2?.startsWith("blob:"), `expected fresh 115 blob url after cancel, got ${pu2}`);
+    assert.equal(calls, 4);
+    assert.equal(peakP115, 1);
+  });
 });
