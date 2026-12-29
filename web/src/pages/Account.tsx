@@ -47,6 +47,7 @@ export function AccountPage({ tab }: { tab: string }) {
   const [ids, setIds] = useState<Ident[]>([]);
   const [secret, setSecret] = useState<{ kind: string; v: string } | null>(null);
   const [totp, setTotp] = useState<{ secret: string; otpauth_url: string; qr?: string } | null>(null);
+  const [totpLoading, setTotpLoading] = useState(false);
   const [code, setCode] = useState("");
   const [otp, setOtp] = useState<OtpStatus>("idle");
   const [enableErr, setEnableErr] = useState<string | null>(null);
@@ -191,13 +192,18 @@ export function AccountPage({ tab }: { tab: string }) {
     }
   };
   const startTotp = async () => {
-    const t = await totpApi.setup();
-    const QR = await import("qrcode");
-    const qr = await QR.toDataURL(t.otpauth_url, { margin: 1, width: 180 });
-    setEnableErr(null);
-    setCode("");
-    setOtp("idle");
-    setTotp({ ...t, qr });
+    setTotpLoading(true);
+    try {
+      const t = await totpApi.setup();
+      const QR = await import("qrcode");
+      const qr = await QR.toDataURL(t.otpauth_url, { margin: 1, width: 180 });
+      setEnableErr(null);
+      setCode("");
+      setOtp("idle");
+      setTotp({ ...t, qr });
+    } finally {
+      setTotpLoading(false);
+    }
   };
   const recTotal = me.totp_recovery_codes_total ?? 0;
   const recRem = me.totp_recovery_codes_remaining ?? 0;
@@ -347,30 +353,45 @@ export function AccountPage({ tab }: { tab: string }) {
         {!me.totp_enabled && !totp && (
           <div className="space-y-3">
             <p className="text-[13px] text-muted">开启两步验证后，登录需提供验证器 App 的 6 位验证码，系统同时会生成 10 个一次性恢复码用于应急登录。</p>
-            <Button onClick={() => startTotp().catch((e) => toast.err(errMsg(e)))}>开启两步验证</Button>
+            <Button loading={totpLoading} onClick={() => startTotp().catch((e) => toast.err(errMsg(e)))}>开启两步验证</Button>
           </div>
         )}
         {totp && (
-          <div className="flex flex-col gap-4 sm:flex-row">
-            {totp.qr && <img src={totp.qr} alt="TOTP 二维码" width={180} height={180} className="shrink-0 rounded-lg border border-line bg-white" />}
-            <div className="min-w-0 flex-1 space-y-3 text-[13px]">
-              <p className="text-muted">用 Google Authenticator / 1Password 等扫码，或手动输入密钥：</p>
-              <Secret value={totp.secret} />
-              <form className="space-y-2.5" onSubmit={(e) => (e.preventDefault(), enableTotp())}>
-                <div className="flex flex-wrap items-center gap-3">
-                  <OtpField
-                    value={code}
-                    onChange={(v) => (setCode(v), enableErr && setEnableErr(null), otp === "wrong" && setOtp("idle"))}
-                    onComplete={(v) => enableTotp(v)}
-                    status={otp}
-                    label="开启两步验证 6 位验证码"
+          <div className="space-y-4" data-totp-setup="">
+            <div className="flex flex-col items-start gap-4 sm:flex-row sm:items-center">
+              {totp.qr && (
+                <div className="flex size-40 shrink-0 items-center justify-center self-start rounded-xl border border-line bg-white p-2 shadow-card">
+                  <img
+                    src={totp.qr}
+                    alt="TOTP 二维码"
+                    width={144}
+                    height={144}
+                    className="size-full object-contain"
                   />
+                </div>
+              )}
+              <div className="min-w-0 flex-1 space-y-2 text-[13px]">
+                <p className="text-muted">用 Google Authenticator / 1Password 等验证器 App 扫描二维码，或手动输入下方密钥：</p>
+                <Secret value={totp.secret} />
+              </div>
+            </div>
+            <form className="space-y-2.5 border-t border-line pt-4" onSubmit={(e) => (e.preventDefault(), enableTotp())}>
+              <p className="text-[12.5px] font-medium text-muted">输入验证器生成的 6 位验证码以完成绑定</p>
+              <div className="flex flex-wrap items-center gap-3">
+                <OtpField
+                  value={code}
+                  onChange={(v) => (setCode(v), enableErr && setEnableErr(null), otp === "wrong" && setOtp("idle"))}
+                  onComplete={(v) => enableTotp(v)}
+                  status={otp}
+                  label="开启两步验证 6 位验证码"
+                />
+                <div className="flex items-center gap-2">
                   <Button type="submit" variant="primary" loading={otp === "checking"} disabled={code.length < 6}>确认开启</Button>
                   <Button type="button" variant="ghost" onClick={() => (setTotp(null), setCode(""), setEnableErr(null), setOtp("idle"))}>取消</Button>
                 </div>
-                {enableErr && <p className="text-xs text-danger" role="alert">{enableErr}</p>}
-              </form>
-            </div>
+              </div>
+              {enableErr && <p className="text-xs text-danger" role="alert">{enableErr}</p>}
+            </form>
           </div>
         )}
         {me.totp_enabled && (
