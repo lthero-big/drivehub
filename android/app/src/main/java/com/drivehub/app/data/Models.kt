@@ -126,7 +126,21 @@ data class ShareOpen(
 @Serializable
 data class ShareList(val path: String = "/", val perm: String = "download", val items: List<SharedItem> = emptyList())
 
-@Serializable data class ErrorBody(val error: String = "")
+@Serializable data class ErrorBody(val error: String = "", val code: String? = null)
+
+@Serializable data class OAuthExchangeBody(val code: String, @SerialName("code_verifier") val codeVerifier: String)
+
+/** `result`: session | totp_required | linked. */
+@Serializable
+data class OAuthExchangeResp(
+    val result: String, val provider: String = "", val session: TokenPair? = null,
+    @SerialName("totp_ticket") val totpTicket: String? = null,
+) {
+    override fun toString() = "OAuthExchangeResp($result)"
+}
+
+@Serializable data class LinkTicketResp(@SerialName("start_url") val startUrl: String)
+@Serializable data class LinkedIdentity(val provider: String, val subject: String = "", val email: String? = null)
 
 /** Body of HTTP 426 / 400 from the server's version gate (`Compat` serialised with tag `status`). */
 @Serializable

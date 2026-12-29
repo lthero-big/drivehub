@@ -2,13 +2,15 @@ package com.drivehub.app.data
 
 import android.content.Context
 import com.drivehub.app.BuildConfig
+import com.drivehub.app.core.OAuthStorage
 import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.encodeToString
 import java.io.File
 import java.security.MessageDigest
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 
 /** Server address + tokens (SharedPreferences, app-private). */
-class Prefs(ctx: Context) : TokenStore {
+class Prefs(ctx: Context) : TokenStore, OAuthStorage {
     private val sp = ctx.applicationContext.getSharedPreferences("drivehub", Context.MODE_PRIVATE)
     var serverUrl: String?
         get() = sp.getString("server", null)
@@ -47,7 +49,31 @@ class Prefs(ctx: Context) : TokenStore {
     fun uploadSession(key: String): String? = sp.getString("up:$key", null)
     fun setUploadSession(key: String, id: String?) { sp.edit().apply { if (id == null) remove("up:$key") else putString("up:$key", id) }.apply() }
 
-    fun client(): ApiClient? = serverUrl?.let { ApiClient(it, BuildConfig.VERSION_NAME, BuildConfig.API_VERSION, this) }
+    // commit(): a flow must be gone from disk before its code is redeemed.
+    @android.annotation.SuppressLint("ApplySharedPref")
+    private fun putNow(key: String, v: String?) { sp.edit().putString(key, v).commit() }
+    override var oauthFlow: String?
+        get() = sp.getString("oauth_flow", null)
+        set(v) = putNow("oauth_flow", v)
+    override var totpTicket: String?
+        get() = sp.getString("totp_ticket", null)
+        set(v) = putNow("totp_ticket", v)
+
+    fun isCurrentServer(url: String): Boolean = serverUrl?.let(::canonical).let { it != null && it == canonical(url) }
+    private fun canonical(url: String) = ApiClient.normalizeBase(url).toHttpUrlOrNull()
+
+    /** The saved tokens as seen by a client of [server]: absent and read-only unless it is the current server. */
+    fun tokensFor(server: String): TokenStore = object : TokenStore {
+        override var accessToken: String?
+            get() = this@Prefs.accessToken.takeIf { isCurrentServer(server) }
+            set(v) { if (isCurrentServer(server)) this@Prefs.accessToken = v }
+        override var refreshToken: String?
+            get() = this@Prefs.refreshToken.takeIf { isCurrentServer(server) }
+            set(v) { if (isCurrentServer(server)) this@Prefs.refreshToken = v }
+    }
+
+    fun client(): ApiClient? = serverUrl?.let(::clientFor)
+    fun clientFor(url: String) = ApiClient(url, BuildConfig.VERSION_NAME, BuildConfig.API_VERSION, tokensFor(url))
 }
 
 fun sha1(s: String): String =

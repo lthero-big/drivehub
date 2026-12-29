@@ -6,7 +6,13 @@ import android.graphics.BitmapFactory
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.drivehub.app.BuildConfig
+import com.drivehub.app.OAuthInbox
 import com.drivehub.app.core.Compat
+import com.drivehub.app.core.OAuthCallback
+import com.drivehub.app.core.OAuthFlow
+import com.drivehub.app.core.OAuthFlows
+import com.drivehub.app.core.oauthError
+import com.drivehub.app.core.oauthLabel
 import com.drivehub.app.core.VersionNegotiator
 import com.drivehub.app.core.AppUpdate
 import com.drivehub.app.core.Sha256MismatchException
@@ -18,8 +24,11 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.jsonPrimitive
 import java.io.File
 
 sealed interface Stage {
@@ -40,6 +49,12 @@ data class FilesState(
 
 data class PickupState(val busy: Boolean = false, val error: String? = null, val needPin: Boolean = false,
                        val open: ShareOpen? = null, val path: String = "/", val items: List<SharedItem> = emptyList())
+
+/** 「第三方登录」 on the Me page. [ids] is null until loaded; [busy] is the provider being changed. */
+data class LinkedState(
+    val enabled: List<String> = emptyList(), val ids: List<LinkedIdentity>? = null,
+    val error: String? = null, val busy: String? = null,
+)
 
 data class AppUpdateState(
     val pkg: ClientPackage? = null,
@@ -76,6 +91,10 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     val gridView = MutableStateFlow(prefs.gridView)
     /** Recently opened folders (「浏览」 → 「最近」). */
     val recent = MutableStateFlow(prefs.recentDirs)
+    val linked = MutableStateFlow(LinkedState())
+    /** Page to open in the system browser; the UI opens it once and resets this. */
+    val browserUrl = MutableStateFlow<String?>(null)
+    private val flows = OAuthFlows(prefs)
     private var api: ApiClient? = null
     private var cache: OfflineCache? = null
 
@@ -112,6 +131,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     init {
         boot()
+        viewModelScope.launch { for (cb in OAuthInbox.channel) onOAuthCallback(cb) }
         viewModelScope.launch {
             ApkInstaller.results.collect { r ->
                 appUpdate.value = appUpdate.value.copy(installing = false, error = if (r.success) null else r.userFacing)
@@ -127,7 +147,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    private fun mk(url: String) = ApiClient(url, BuildConfig.VERSION_NAME, BuildConfig.API_VERSION, prefs).also { api = it; cache = OfflineCache(getApplication(), it.base.toString()) }
+    private fun mk(url: String) = prefs.clientFor(url).also { api = it; cache = OfflineCache(getApplication(), it.base.toString()) }
 
     fun boot() {
         val url = prefs.serverUrl
@@ -144,7 +164,13 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             when (r) {
                 is Compat.Ok -> {
                     serverInfo.value = r.info
-                    prefs.serverUrl = c.base.toString().trimEnd('/')
+                    val server = c.base.toString().trimEnd('/')
+                    if (!prefs.isCurrentServer(server)) {
+                        // The saved login belongs to the previous server; never send it to this one.
+                        prefs.accessToken = null; prefs.refreshToken = null
+                        flows.clear()
+                    }
+                    prefs.serverUrl = server
                     var blocked = false
                     if (prefs.accessToken != null || prefs.refreshToken != null) {
                         val ok = withContext(Dispatchers.IO) { runCatching { c.me() } }
@@ -265,10 +291,12 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     private suspend fun goLogin(c: ApiClient) {
         val providers = withContext(Dispatchers.IO) { runCatching { c.authStatus().oauthProviders }.getOrDefault(emptyList()) }
-        stage.value = Stage.Login(providers)
+        linked.value = LinkedState()
+        val ticket = flows.totp(c.base.toString())
+        stage.value = Stage.Login(providers, totpPending = ticket != null, ticket = ticket)
     }
 
-    fun changeServer() { stage.value = Stage.Setup() }
+    fun changeServer() { flows.clear(); linked.value = LinkedState(); stage.value = Stage.Setup() }
 
     // ------------------------------------------------------------------ auth
     fun login(user: String, pw: String, totp: String? = null, recoveryCode: String? = null) {
@@ -279,7 +307,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             val r = withContext(Dispatchers.IO) { runCatching { c.login(user, pw, totp = totp, recoveryCode = recoveryCode) } }
             r.onSuccess {
                 when (it) {
-                    is LoginResult.Success -> { prefs.username = user; enterMain() }
+                    is LoginResult.Success -> { flows.clear(); prefs.username = user; enterMain() }
                     LoginResult.TotpRequired -> stage.value = cur.copy(totpPending = true, ticket = null, busy = false, error = null)
                 }
             }.onFailure { stage.value = cur.copy(busy = false, error = errText(it)) }
@@ -293,8 +321,13 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         stage.value = cur.copy(busy = true, error = null)
         viewModelScope.launch {
             runCatching { withContext(Dispatchers.IO) { c.loginTotp(t, code = code, recoveryCode = recoveryCode) } }
-                .onSuccess { enterMain() }
-                .onFailure { stage.value = cur.copy(busy = false, error = errText(it)) }
+                .onSuccess { flows.clear(); enterMainAs(c) }
+                .onFailure {
+                    val dead = it is ApiException && it.status == 401 && it.message in setOf("invalid ticket", "ticket expired")
+                    if (dead) flows.clear()
+                    stage.value = if (dead) Stage.Login(cur.providers, error = "两步验证已超时，请重新登录")
+                    else cur.copy(busy = false, error = errText(it))
+                }
         }
     }
 
@@ -305,21 +338,125 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     fun cancelTotp() {
         val cur = stage.value as? Stage.Login ?: return
+        flows.clear()
         stage.value = cur.copy(totpPending = false, ticket = null, error = null, busy = false)
     }
 
-    /** Result of the OAuth WebView: tokens, a 2FA ticket, or an error. */
-    fun oauthResult(params: Map<String, String>) {
+    // ------------------------------------------------------------------ Google / GitHub
+    /** Log in with [provider] in the system browser; the result arrives through [OAuthInbox]. */
+    fun oauthLogin(provider: String) {
+        val c = api ?: return
         val cur = stage.value as? Stage.Login ?: return
+        stage.value = cur.copy(error = null)
+        browserUrl.value = c.oauthStartUrl(flows.begin(provider, c.base.toString(), link = false))
+    }
+
+    /** Link [provider] to the signed-in account. */
+    fun oauthLink(provider: String) {
+        val c = api ?: return
+        if (linked.value.busy != null) return
+        linked.value = linked.value.copy(busy = provider)
+        viewModelScope.launch {
+            val flow = flows.begin(provider, c.base.toString(), link = true)
+            val r = withContext(Dispatchers.IO) { runCatching { c.oauthLinkUrl(flow) } }
+            linked.value = linked.value.copy(busy = null)
+            if (stage.value != Stage.Main || api !== c) return@launch
+            r.onSuccess { browserUrl.value = it }.onFailure { flows.clear(); oauthActionFailed(c, it) }
+        }
+    }
+
+    fun oauthUnlink(provider: String) {
+        val c = api ?: return
+        if (linked.value.busy != null) return
+        linked.value = linked.value.copy(busy = provider)
+        viewModelScope.launch {
+            val r = withContext(Dispatchers.IO) { runCatching { c.unlinkIdentity(provider) } }
+            linked.value = linked.value.copy(busy = null)
+            r.onSuccess { message.value = "${oauthLabel(provider)} 已解绑"; loadLinked() }.onFailure { oauthActionFailed(c, it) }
+        }
+    }
+
+    fun loadLinked() {
+        val c = api ?: return
+        viewModelScope.launch {
+            val r = withContext(Dispatchers.IO) { runCatching { c.authStatus().oauthProviders to c.identities() } }
+            if (api !== c) return@launch
+            r.onSuccess { (on, ids) -> linked.value = linked.value.copy(enabled = on, ids = ids, error = null) }
+                .onFailure { linked.value = linked.value.copy(error = oauthErrText(it)) }
+        }
+    }
+
+    fun noBrowser() {
+        flows.clear()
+        oauthNotice("未找到可用的浏览器，请安装或启用浏览器后重试")
+    }
+
+    /** Shown under the login form, or as a message everywhere else. */
+    private fun oauthNotice(text: String) {
+        val cur = stage.value as? Stage.Login
+        if (cur != null) stage.value = cur.copy(busy = false, error = text) else message.value = text
+    }
+
+    private suspend fun oauthActionFailed(c: ApiClient, e: Throwable) {
+        if ((e as? ApiException)?.status == 401 && prefs.refreshToken == null) goLogin(c)
+        oauthNotice(oauthErrText(e))
+    }
+
+    private suspend fun onOAuthCallback(cb: OAuthCallback) {
+        // On a cold start the link arrives before the server connection is up.
+        val at = stage.first { it != Stage.Boot && !(it is Stage.Setup && it.busy) }
+        val flow = when (val t = flows.take(cb.state, api?.base?.toString())) {
+            is OAuthFlows.Taken.Ok -> t.flow
+            OAuthFlows.Taken.None -> { if (at != Stage.Main) oauthNotice(oauthError("OAUTH_STATE_INVALID")); return }
+            OAuthFlows.Taken.Invalid -> { oauthNotice(oauthError("OAUTH_STATE_INVALID")); return }
+        }
         val c = api ?: return
         when {
-            params["access_token"] != null -> {
-                c.tokens.accessToken = params["access_token"]; c.tokens.refreshToken = params["refresh_token"]
-                enterMain()
-            }
-            params["totp_ticket"] != null -> stage.value = cur.copy(totpPending = true, ticket = params["totp_ticket"], error = null)
-            else -> stage.value = cur.copy(error = params["error"] ?: "OAuth failed")
+            cb.code == null -> oauthNotice(oauthError(cb.error))
+            at is Stage.Setup || at is Stage.Blocked -> oauthNotice("未能连接服务器，请连接后重试")
+            flow.link && at != Stage.Main -> oauthNotice(oauthError("OAUTH_LOGIN_REQUIRED"))
+            flow.link -> finishLink(c, cb.code, flow)
+            at is Stage.Login -> finishLogin(c, cb.code, flow)
         }
+    }
+
+    private suspend fun finishLink(c: ApiClient, code: String, flow: OAuthFlow) {
+        withContext(Dispatchers.IO) { runCatching { c.oauthExchange(code, flow) } }
+            .onSuccess { message.value = "${oauthLabel(flow.provider)} 已绑定，下次可直接用它登录"; loadLinked() }
+            .onFailure { oauthActionFailed(c, it) }
+    }
+
+    private suspend fun finishLogin(c: ApiClient, code: String, flow: OAuthFlow) {
+        val before = stage.value as? Stage.Login ?: return
+        stage.value = before.copy(busy = true, error = null, totpPending = false, ticket = null)
+        val r = withContext(Dispatchers.IO) { runCatching { c.oauthExchange(code, flow) } }
+        val cur = stage.value as? Stage.Login
+        if (cur == null || api !== c) return // the user moved on to another server
+        val session = r.getOrNull()?.session
+        val ticket = r.getOrNull()?.totpTicket
+        when {
+            session != null -> { c.store(session); enterMainAs(c) }
+            ticket != null -> {
+                flows.saveTotp(c.base.toString(), ticket)
+                stage.value = cur.copy(totpPending = true, ticket = ticket, busy = false, error = null)
+            }
+            else -> oauthNotice(r.exceptionOrNull()?.let(::oauthErrText) ?: oauthError(null))
+        }
+    }
+
+    /** The user typed no name, so ask the server whose session this is. */
+    private suspend fun enterMainAs(c: ApiClient) {
+        prefs.username = withContext(Dispatchers.IO) {
+            runCatching { c.me()["username"]?.jsonPrimitive?.contentOrNull }.getOrNull()
+        }
+        enterMain()
+    }
+
+    private fun oauthErrText(e: Throwable): String = when {
+        e is ApiException && e.code?.startsWith("OAUTH_") == true -> oauthError(e.code)
+        e is ApiException && e.status == 401 -> "登录已失效，请重新登录"
+        e is ApiException || e is UpgradeRequiredException -> errText(e)
+        else -> "网络连接失败，请检查网络后重试"
     }
 
     fun logout() {
@@ -327,6 +464,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch {
             withContext(Dispatchers.IO) { c?.logout() }
             prefs.accessToken = null; prefs.refreshToken = null
+            flows.clear()
             prefs.lastMount = null; prefs.recentDirs = emptyList(); recent.value = emptyList()
             files.value = FilesState(); shares.value = emptyList()
             if (c != null) goLogin(c) else stage.value = Stage.Setup()
