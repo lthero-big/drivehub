@@ -37,7 +37,7 @@ use std::time::{Duration, Instant, SystemTime};
 use tokio::io::AsyncReadExt;
 use tokio::net::lookup_host;
 use tokio::process::{Child, Command};
-use tokio::sync::{oneshot, watch, Semaphore};
+use tokio::sync::{oneshot, watch, Notify, Semaphore};
 use url::Url;
 use utoipa::IntoParams;
 
@@ -236,19 +236,43 @@ impl CoverErr {
 }
 
 type InFlightVal = Result<CoverResult, CoverErr>;
-type InFlightMap = HashMap<String, watch::Receiver<Option<InFlightVal>>>;
+
+struct InFlightEntry {
+    id: u64,
+    rx: watch::Receiver<Option<InFlightVal>>,
+    waiter_dropped: Arc<Notify>,
+}
+
+type InFlightMap = HashMap<String, InFlightEntry>;
 type NegCacheMap = HashMap<String, (Instant, CoverErr)>;
 
 struct InFlightGuard {
     map: Arc<Mutex<InFlightMap>>,
     key: String,
+    id: u64,
 }
 
 impl Drop for InFlightGuard {
     fn drop(&mut self) {
         if let Ok(mut g) = self.map.lock() {
-            g.remove(&self.key);
+            if g.get(&self.key).is_some_and(|e| e.id == self.id) {
+                g.remove(&self.key);
+            }
         }
+    }
+}
+
+/// Drops the caller's `watch::Receiver` BEFORE notifying the background single-flight task,
+/// so `tx.receiver_count()` is already decremented when the task wakes to check waiters.
+struct WaiterDropGuard {
+    rx: Option<watch::Receiver<Option<InFlightVal>>>,
+    notify: Arc<Notify>,
+}
+
+impl Drop for WaiterDropGuard {
+    fn drop(&mut self) {
+        self.rx.take();
+        self.notify.notify_waiters();
     }
 }
 
@@ -256,6 +280,7 @@ pub struct VideoCoverEngine {
     pub cfg: VideoCoverConfig,
     global_semaphore: Arc<Semaphore>,
     in_flight: Arc<Mutex<InFlightMap>>,
+    next_job_id: AtomicU64,
     neg_cache: Arc<Mutex<NegCacheMap>>,
     evict_lock: tokio::sync::Mutex<()>,
     writes_since_evict: AtomicUsize,
@@ -272,9 +297,66 @@ impl VideoCoverEngine {
             cfg,
             global_semaphore: Arc::new(Semaphore::new(conc)),
             in_flight: Arc::new(Mutex::new(HashMap::new())),
+            next_job_id: AtomicU64::new(1),
             neg_cache: Arc::new(Mutex::new(HashMap::new())),
             evict_lock: tokio::sync::Mutex::new(()),
             writes_since_evict: AtomicUsize::new(0),
+        }
+    }
+
+    /// Atomically checks whether any external HTTP caller is still awaiting `tx`; if none remain,
+    /// removes this job from `in_flight` under the SAME mutex lock so a newly arriving caller can
+    /// never attach to an abandoning job and receive a spurious 503.
+    fn abandon_if_no_waiters(
+        &self,
+        hash: &str,
+        job_id: u64,
+        tx: &watch::Sender<Option<InFlightVal>>,
+    ) -> bool {
+        let mut map = self.in_flight.lock().unwrap();
+        let in_map = map.get(hash).is_some_and(|e| e.id == job_id);
+        let external_waiters = tx.receiver_count().saturating_sub(usize::from(in_map));
+        if external_waiters == 0 {
+            if in_map {
+                map.remove(hash);
+            }
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Awaits `fut` while waking immediately if all external HTTP waiters disconnect.
+    /// Returns `None` once the job has been atomically removed from `in_flight` with 0 waiters.
+    async fn wait_cancellable<T, F>(
+        &self,
+        hash: &str,
+        job_id: u64,
+        tx: &watch::Sender<Option<InFlightVal>>,
+        waiter_dropped: &Notify,
+        fut: F,
+    ) -> Option<T>
+    where
+        F: std::future::Future<Output = T>,
+    {
+        tokio::pin!(fut);
+        loop {
+            // Register Notify listener BEFORE checking `abandon_if_no_waiters` to prevent lost wakeups.
+            let notified = waiter_dropped.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+
+            if self.abandon_if_no_waiters(hash, job_id, tx) {
+                return None;
+            }
+
+            tokio::select! {
+                biased;
+                res = &mut fut => return Some(res),
+                _ = &mut notified => {
+                    // A waiter dropped; loop re-checks `abandon_if_no_waiters`.
+                }
+            }
         }
     }
 
@@ -427,53 +509,70 @@ impl VideoCoverEngine {
         }
 
         // 4. Single-flight deduplication: run generation in a detached task so one caller
-        //    disconnecting never cancels the job for another concurrent waiter.
-        let mut rx = {
+        //    disconnecting never cancels the job for another concurrent waiter, while queued
+        //    jobs whose waiters have all disconnected exit promptly without touching upstream
+        //    or consuming mount pacing intervals.
+        let mut waiter = {
             let mut map = self.in_flight.lock().unwrap();
             if let Some(existing) = map.get(&hash) {
-                existing.clone()
+                WaiterDropGuard {
+                    rx: Some(existing.rx.clone()),
+                    notify: existing.waiter_dropped.clone(),
+                }
             } else {
+                let job_id = self.next_job_id.fetch_add(1, Ordering::Relaxed);
                 let (tx, rx) = watch::channel(None);
-                map.insert(hash.clone(), rx.clone());
+                let waiter_dropped = Arc::new(Notify::new());
+                map.insert(
+                    hash.clone(),
+                    InFlightEntry {
+                        id: job_id,
+                        rx: rx.clone(),
+                        waiter_dropped: waiter_dropped.clone(),
+                    },
+                );
                 let guard = InFlightGuard {
                     map: self.in_flight.clone(),
                     key: hash.clone(),
+                    id: job_id,
                 };
                 let engine = Arc::clone(self);
                 let mount_bg = Arc::clone(&mount);
                 let rel_bg = driver_rel.to_string();
                 let entry_bg = entry.clone();
                 let hash_bg = hash.clone();
+                let notify_bg = waiter_dropped.clone();
                 tokio::spawn(async move {
                     let _guard = guard;
-                    // If every HTTP waiter already disconnected before we acquire any slot,
-                    // abandon cleanly without touching upstream or ffmpeg.
-                    let has_waiters = {
-                        let map = engine.in_flight.lock().unwrap();
-                        tx.receiver_count() > usize::from(map.contains_key(&hash_bg))
-                    };
-                    if !has_waiters {
-                        return;
-                    }
-                    let res = engine
-                        .generate_single(&mount_bg, &rel_bg, &entry_bg, max_edge, &hash_bg)
-                        .await;
-                    match res {
-                        Ok(ok) => {
+                    match engine
+                        .generate_single(
+                            &mount_bg, &rel_bg, &entry_bg, max_edge, &hash_bg, job_id, &tx,
+                            &notify_bg,
+                        )
+                        .await
+                    {
+                        Some(Ok(ok)) => {
                             let _ = tx.send(Some(Ok(ok)));
                         }
-                        Err(err) => {
+                        Some(Err(err)) => {
                             if err.cacheable {
                                 engine.put_negative(hash_bg, err.clone());
                             }
                             let _ = tx.send(Some(Err(err)));
                         }
+                        None => {
+                            // Abandoned with zero remaining waiters (already removed atomically).
+                        }
                     }
                 });
-                rx
+                WaiterDropGuard {
+                    rx: Some(rx),
+                    notify: waiter_dropped,
+                }
             }
         };
 
+        let rx = waiter.rx.as_mut().unwrap();
         loop {
             if let Some(res) = rx.borrow().clone() {
                 return match res {
@@ -493,6 +592,7 @@ impl VideoCoverEngine {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn generate_single(
         &self,
         mount: &Mount,
@@ -500,36 +600,133 @@ impl VideoCoverEngine {
         entry: &Entry,
         max_edge: u32,
         hash: &str,
-    ) -> Result<CoverResult, CoverErr> {
+        job_id: u64,
+        tx: &watch::Sender<Option<InFlightVal>>,
+        waiter_dropped: &Notify,
+    ) -> Option<Result<CoverResult, CoverErr>> {
         if let Some(bytes) = self.read_cached(hash).await {
-            return Ok(CoverResult {
+            return Some(Ok(CoverResult {
                 bytes,
                 source: "cache",
-            });
+            }));
         }
 
-        // Per-mount concurrency + pacing (115 defaults to concurrency 1 & conservative interval).
-        let _mount_permit = mount
-            .runtime
-            .acquire_cover_slot()
-            .await
-            .map_err(|e| CoverErr::from_api(e.into(), false))?;
+        // Checkpoint 0: abandon before waiting for per-mount concurrency permit if nobody waits.
+        if self.abandon_if_no_waiters(hash, job_id, tx) {
+            return None;
+        }
 
-        let _global_permit = self.global_semaphore.acquire().await.map_err(|_| {
-            CoverErr::transient(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                None,
-                "cover semaphore closed",
+        // Acquire per-mount concurrency permit (cancellable while queued).
+        let _mount_permit = match self
+            .wait_cancellable(
+                hash,
+                job_id,
+                tx,
+                waiter_dropped,
+                mount.runtime.acquire_cover_permit(),
             )
-        })?;
+            .await?
+        {
+            Ok(p) => p,
+            Err(e) => return Some(Err(CoverErr::from_api(e.into(), false))),
+        };
 
-        if let Some(bytes) = self.read_cached(hash).await {
-            return Ok(CoverResult {
-                bytes,
-                source: "cache",
-            });
+        // Checkpoint 1: re-check right after acquiring the mount permit, BEFORE pacing sleep.
+        if self.abandon_if_no_waiters(hash, job_id, tx) {
+            return None;
         }
 
+        if let Some(bytes) = self.read_cached(hash).await {
+            return Some(Ok(CoverResult {
+                bytes,
+                source: "cache",
+            }));
+        }
+
+        // Enforce per-mount pacing interval (e.g. 1500ms for 115) without consuming the interval
+        // if all waiters disconnect before upstream is actually contacted.
+        let _global_permit = loop {
+            let wait = match mount.runtime.cover_pacing_wait().await {
+                Ok(w) => w,
+                Err(e) => return Some(Err(CoverErr::from_api(e.into(), false))),
+            };
+            if !wait.is_zero() {
+                self.wait_cancellable(hash, job_id, tx, waiter_dropped, tokio::time::sleep(wait))
+                    .await?;
+                // Re-check immediately after pacing sleep ends.
+                if self.abandon_if_no_waiters(hash, job_id, tx) {
+                    return None;
+                }
+                continue;
+            }
+
+            // Acquire global cover concurrency slot (cancellable while waiting).
+            let global_permit = match self
+                .wait_cancellable(
+                    hash,
+                    job_id,
+                    tx,
+                    waiter_dropped,
+                    self.global_semaphore.acquire(),
+                )
+                .await?
+            {
+                Ok(p) => p,
+                Err(_) => {
+                    return Some(Err(CoverErr::transient(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        None,
+                        "cover semaphore closed",
+                    )));
+                }
+            };
+
+            if let Some(bytes) = self.read_cached(hash).await {
+                return Some(Ok(CoverResult {
+                    bytes,
+                    source: "cache",
+                }));
+            }
+
+            // Checkpoint 2: final atomic waiter check right before committing mount pacing
+            // timestamp and contacting upstream.
+            if self.abandon_if_no_waiters(hash, job_id, tx) {
+                return None;
+            }
+
+            match mount.runtime.try_commit_cover_start().await {
+                Ok(None) => break global_permit,
+                Ok(Some(more_wait)) => {
+                    drop(global_permit);
+                    self.wait_cancellable(
+                        hash,
+                        job_id,
+                        tx,
+                        waiter_dropped,
+                        tokio::time::sleep(more_wait),
+                    )
+                    .await?;
+                }
+                Err(e) => return Some(Err(CoverErr::from_api(e.into(), false))),
+            }
+        };
+
+        // Once upstream reading begins, let the job finish and populate cache even if one caller
+        // disconnects so concurrent waiters remain unaffected.
+        Some(
+            self.fetch_and_cache_upstream(mount, driver_rel, entry, max_edge, hash)
+                .await,
+        )
+    }
+
+    async fn fetch_and_cache_upstream(
+        &self,
+        mount: &Mount,
+        driver_rel: &str,
+        entry: &Entry,
+        max_edge: u32,
+        hash: &str,
+    ) -> Result<CoverResult, CoverErr> {
         // Source 1: Cloud-drive native thumbnail (PikPak, OneDrive, 115 when available).
         match with_op_kind(OpKind::Background, mount.driver.thumbnail(driver_rel)).await {
             Ok(Some(remote)) => match fetch_trusted_thumbnail(&remote).await {

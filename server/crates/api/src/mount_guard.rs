@@ -417,48 +417,79 @@ impl MountRuntime {
         recovered
     }
 
-    /// Acquires this mount's independent video cover concurrency slot and enforces pacing.
-    /// Fails immediately if the mount is currently cooling down.
-    pub async fn acquire_cover_slot(&self) -> Result<OwnedSemaphorePermit> {
-        {
-            let g = self.cooldown.lock().unwrap();
-            if g.active_until.is_some_and(|u| u > Instant::now()) {
-                return Err(Self::rate_limit_error(&g));
-            }
+    fn check_not_cooling_down(&self) -> Result<()> {
+        let g = self.cooldown.lock().unwrap();
+        if g.active_until.is_some_and(|u| u > Instant::now()) {
+            return Err(Self::rate_limit_error(&g));
         }
+        Ok(())
+    }
+
+    /// Acquires this mount's independent video cover concurrency permit without waiting for
+    /// or consuming the pacing interval yet. Fails immediately if cooling down.
+    pub async fn acquire_cover_permit(&self) -> Result<OwnedSemaphorePermit> {
+        self.check_not_cooling_down()?;
         let permit = self
             .cover_semaphore
             .clone()
             .acquire_owned()
             .await
             .map_err(|_| StorageError::Backend("cover semaphore closed".into()))?;
-        {
-            let g = self.cooldown.lock().unwrap();
-            if g.active_until.is_some_and(|u| u > Instant::now()) {
-                return Err(Self::rate_limit_error(&g));
-            }
-        }
-        if !self.cover_min_interval.is_zero() {
-            let mut last = self.last_cover_at.lock().await;
-            if let Some(prev) = *last {
-                let elapsed = prev.elapsed();
-                if elapsed < self.cover_min_interval {
-                    let wait = self.cover_min_interval - elapsed;
-                    drop(last);
-                    tokio::time::sleep(wait).await;
-                    // Re-check cooldown after sleeping.
-                    {
-                        let g = self.cooldown.lock().unwrap();
-                        if g.active_until.is_some_and(|u| u > Instant::now()) {
-                            return Err(Self::rate_limit_error(&g));
-                        }
-                    }
-                    last = self.last_cover_at.lock().await;
-                }
-            }
-            *last = Some(Instant::now());
-        }
+        self.check_not_cooling_down()?;
         Ok(permit)
+    }
+
+    /// Returns how long the caller must wait before making the next upstream cover request on
+    /// this mount, without recording a new timestamp. Fails immediately if cooling down.
+    pub async fn cover_pacing_wait(&self) -> Result<Duration> {
+        self.check_not_cooling_down()?;
+        if self.cover_min_interval.is_zero() {
+            return Ok(Duration::ZERO);
+        }
+        let last = self.last_cover_at.lock().await;
+        if let Some(prev) = *last {
+            let elapsed = prev.elapsed();
+            if elapsed < self.cover_min_interval {
+                return Ok(self.cover_min_interval - elapsed);
+            }
+        }
+        Ok(Duration::ZERO)
+    }
+
+    /// Atomically verifies cooldown & pacing right before starting an upstream cover request.
+    /// Returns `Ok(None)` and records `last_cover_at = now` if ready to proceed; returns
+    /// `Ok(Some(wait))` if another concurrent slot recently started and more wait is needed.
+    pub async fn try_commit_cover_start(&self) -> Result<Option<Duration>> {
+        self.check_not_cooling_down()?;
+        if self.cover_min_interval.is_zero() {
+            return Ok(None);
+        }
+        let mut last = self.last_cover_at.lock().await;
+        if let Some(prev) = *last {
+            let elapsed = prev.elapsed();
+            if elapsed < self.cover_min_interval {
+                return Ok(Some(self.cover_min_interval - elapsed));
+            }
+        }
+        *last = Some(Instant::now());
+        Ok(None)
+    }
+
+    /// Acquires this mount's independent video cover concurrency slot and enforces pacing.
+    /// Fails immediately if the mount is currently cooling down.
+    pub async fn acquire_cover_slot(&self) -> Result<OwnedSemaphorePermit> {
+        let permit = self.acquire_cover_permit().await?;
+        loop {
+            let wait = self.cover_pacing_wait().await?;
+            if !wait.is_zero() {
+                tokio::time::sleep(wait).await;
+                continue;
+            }
+            match self.try_commit_cover_start().await? {
+                None => return Ok(permit),
+                Some(more) => tokio::time::sleep(more).await,
+            }
+        }
     }
 }
 

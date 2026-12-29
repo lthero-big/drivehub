@@ -2440,3 +2440,426 @@ async fn single_flight_follower_succeeds_when_first_requester_disconnects() {
     assert_eq!(h2["content-type"], "image/webp");
     assert!(image::load_from_memory(&b2).is_ok());
 }
+
+#[tokio::test]
+async fn p115_abandoned_queued_covers_do_not_call_upstream_or_delay_next_request() {
+    let tmp = tempfile::tempdir().unwrap();
+    let vid_path = tmp.path().join("v.mp4");
+    make_black_intro_mp4(&vid_path, true);
+    let vid_bytes = Arc::new(std::fs::read(&vid_path).unwrap());
+
+    let v1_entered = Arc::new(tokio::sync::Notify::new());
+    let v1_release = Arc::new(tokio::sync::Notify::new());
+    let downurl_ids = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let cdn_ids = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+
+    #[derive(Clone)]
+    struct QueueMock {
+        base: String,
+        video: Arc<Vec<u8>>,
+        v1_entered: Arc<tokio::sync::Notify>,
+        v1_release: Arc<tokio::sync::Notify>,
+        hold_v1: Arc<AtomicBool>,
+        downurl_ids: Arc<std::sync::Mutex<Vec<String>>>,
+        cdn_ids: Arc<std::sync::Mutex<Vec<String>>>,
+    }
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", l.local_addr().unwrap());
+    let mock = QueueMock {
+        base: base.clone(),
+        video: vid_bytes,
+        v1_entered: v1_entered.clone(),
+        v1_release: v1_release.clone(),
+        hold_v1: Arc::new(AtomicBool::new(true)),
+        downurl_ids: downurl_ids.clone(),
+        cdn_ids: cdn_ids.clone(),
+    };
+
+    let mock_app = Router::new()
+        .route(
+            "/app/1.0/web/1.0/check/sso",
+            get(|| async { Json(json!({"state": 0, "data": {"user_id": 1}})) }),
+        )
+        .route(
+            "/files",
+            get(|State(m): State<QueueMock>| async move {
+                let data: Vec<Value> = (1..=20)
+                    .map(|i| {
+                        json!({
+                            "fid": format!("v{i}"),
+                            "cid": "0",
+                            "n": format!("video_{i:03}.mp4"),
+                            "s": m.video.len(),
+                            "pc": format!("pc_v{i}"),
+                            "te": "1763520000"
+                        })
+                    })
+                    .collect();
+                Json(json!({
+                    "state": true,
+                    "cid": "0",
+                    "count": 20,
+                    "offset": 0,
+                    "data": data
+                }))
+            }),
+        )
+        .route(
+            "/app/chrome/downurl",
+            post(
+                |State(m): State<QueueMock>, Form(f): Form<HashMap<String, String>>| async move {
+                    let (key, body) = p115_server_decode(&f["data"]);
+                    let req: Value = serde_json::from_slice(&body).unwrap();
+                    let pc = req["pickcode"].as_str().unwrap().to_string();
+                    let id = pc.trim_start_matches("pc_").to_string();
+                    m.downurl_ids.lock().unwrap().push(id.clone());
+                    let info = json!({ id.clone(): {
+                        "file_name": format!("{id}.mp4"),
+                        "file_size": m.video.len().to_string(),
+                        "pick_code": pc,
+                        "url": {"url": format!("{}/cdn/{id}", m.base)}
+                    }});
+                    Json(json!({
+                        "state": true,
+                        "msg": "",
+                        "data": p115_server_encode(info.to_string().as_bytes(), &key)
+                    }))
+                },
+            ),
+        )
+        .route(
+            "/cdn/{id}",
+            get(
+                |State(m): State<QueueMock>, Path(id): Path<String>, h: HeaderMap| async move {
+                    m.cdn_ids.lock().unwrap().push(id.clone());
+                    if id == "v1" && m.hold_v1.swap(false, Ordering::SeqCst) {
+                        m.v1_entered.notify_one();
+                        m.v1_release.notified().await;
+                    }
+                    serve_range_bytes(&m.video, &h)
+                },
+            ),
+        )
+        .with_state(mock);
+    tokio::spawn(async move { axum::serve(l, mock_app).await.unwrap() });
+
+    let db = connect("sqlite::memory:").await.unwrap();
+    let st = AppState::new(db, None).await.unwrap();
+    let app = router(st, None);
+    let admin = init_admin(&app).await;
+
+    let (sm, _, vm) = req_json(
+        &app,
+        "POST",
+        "/api/mounts",
+        Some(&admin),
+        Some(json!({
+            "name": "p115q",
+            "kind": "p115",
+            "options": {
+                "cookie": P115_COOKIE,
+                "webapi_endpoint": base,
+                "proapi_endpoint": base,
+                "passport_endpoint": base,
+                "m115_n": TEST_N,
+                "cover_concurrency": "1",
+                "cover_interval_ms": "500"
+            }
+        })),
+    )
+    .await;
+    assert_eq!(sm, StatusCode::OK, "{vm}");
+
+    // Populate VFS directory cache so cover requests don't need stat().
+    let (sl, _, _) = req_json(&app, "GET", "/api/fs/list?path=/p115q", Some(&admin), None).await;
+    assert_eq!(sl, StatusCode::OK);
+
+    // 1. Start v1 -> acquires the single 115 cover slot and pauses inside `/cdn/v1`.
+    let app1 = app.clone();
+    let tok1 = admin.clone();
+    let t_v1 = tokio::spawn(async move {
+        send_req(
+            &app1,
+            Request::builder()
+                .uri("/api/fs/cover?path=/p115q/video_001.mp4")
+                .header("authorization", format!("Bearer {tok1}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+    });
+    v1_entered.notified().await;
+
+    // 2. Enqueue 8 more cover requests (v2..v9) that must queue behind v1, then disconnect all 8!
+    let mut queued = Vec::new();
+    for i in 2..=9 {
+        let a = app.clone();
+        let tok = admin.clone();
+        queued.push(tokio::spawn(async move {
+            send_req(
+                &a,
+                Request::builder()
+                    .uri(format!("/api/fs/cover?path=/p115q/video_{i:03}.mp4"))
+                    .header("authorization", format!("Bearer {tok}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+        }));
+    }
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    for h in queued {
+        h.abort();
+        let _ = h.await;
+    }
+
+    // 3. Release v1 -> finishes normally.
+    v1_release.notify_one();
+    let (sv1, _, _) = t_v1.await.unwrap();
+    assert_eq!(sv1, StatusCode::OK);
+
+    // 4. Immediately request v10 (the tile the user actually stopped on).
+    //    If v2..v9 consumed the 500ms pacing interval, v10 would wait >= 4000ms.
+    let t0 = std::time::Instant::now();
+    let (sv10, hv10, bv10) = send_req(
+        &app,
+        Request::builder()
+            .uri("/api/fs/cover?path=/p115q/video_010.mp4")
+            .header("authorization", format!("Bearer {admin}"))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    let elapsed_v10 = t0.elapsed();
+    assert_eq!(sv10, StatusCode::OK);
+    assert_eq!(hv10["content-type"], "image/webp");
+    assert!(image::load_from_memory(&bv10).is_ok());
+    assert!(
+        elapsed_v10 < Duration::from_millis(2000),
+        "v10 must not wait behind abandoned v2..v9 pacing intervals, elapsed={elapsed_v10:?}"
+    );
+
+    // 5. Also verify abandoning DURING the 500ms pacing sleep (v11 enters sleep, disconnects at 80ms):
+    //    v11 must neither hit 115 nor reset the 500ms interval for v12.
+    let a11 = app.clone();
+    let tok11 = admin.clone();
+    let t_v11 = tokio::spawn(async move {
+        send_req(
+            &a11,
+            Request::builder()
+                .uri("/api/fs/cover?path=/p115q/video_011.mp4")
+                .header("authorization", format!("Bearer {tok11}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+    });
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    t_v11.abort();
+    let _ = t_v11.await;
+
+    let t1 = std::time::Instant::now();
+    let (sv12, _, _) = send_req(
+        &app,
+        Request::builder()
+            .uri("/api/fs/cover?path=/p115q/video_012.mp4")
+            .header("authorization", format!("Bearer {admin}"))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    let elapsed_v12 = t1.elapsed();
+    assert_eq!(sv12, StatusCode::OK);
+    assert!(
+        elapsed_v12 < Duration::from_millis(1500),
+        "v12 must not be delayed by abandoned v11, elapsed={elapsed_v12:?}"
+    );
+
+    // Only v1, v10, v12 should ever have touched 115 downurl API or CDN!
+    let du = downurl_ids.lock().unwrap().clone();
+    assert_eq!(
+        du,
+        vec!["v1".to_string(), "v10".to_string(), "v12".to_string()],
+        "abandoned queued covers must not hit 115 downurl API: {du:?}"
+    );
+    let cdns = cdn_ids.lock().unwrap().clone();
+    assert!(
+        cdns.iter()
+            .all(|id| matches!(id.as_str(), "v1" | "v10" | "v12")),
+        "abandoned queued covers must not hit 115 CDN: {cdns:?}"
+    );
+}
+
+#[tokio::test]
+async fn abandoning_queued_cover_while_new_requester_joins_never_returns_503() {
+    let tmp = tempfile::tempdir().unwrap();
+    let vid_path = tmp.path().join("r.mp4");
+    make_black_intro_mp4(&vid_path, true);
+    let vid_bytes = Arc::new(std::fs::read(&vid_path).unwrap());
+
+    #[derive(Clone)]
+    struct RaceJoinMock {
+        base: String,
+        video: Arc<Vec<u8>>,
+    }
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", l.local_addr().unwrap());
+    let mock = RaceJoinMock {
+        base: base.clone(),
+        video: vid_bytes,
+    };
+
+    let mock_app = Router::new()
+        .route(
+            "/app/1.0/web/1.0/check/sso",
+            get(|| async { Json(json!({"state": 0, "data": {"user_id": 1}})) }),
+        )
+        .route(
+            "/files",
+            get(|State(m): State<RaceJoinMock>| async move {
+                let data: Vec<Value> = (1..=24)
+                    .map(|i| {
+                        json!({
+                            "fid": format!("r{i}"),
+                            "cid": "0",
+                            "n": format!("race_{i:02}.mp4"),
+                            "s": m.video.len(),
+                            "pc": format!("pc_r{i}"),
+                            "te": "1763520000"
+                        })
+                    })
+                    .collect();
+                Json(json!({
+                    "state": true,
+                    "cid": "0",
+                    "count": 24,
+                    "offset": 0,
+                    "data": data
+                }))
+            }),
+        )
+        .route(
+            "/app/chrome/downurl",
+            post(
+                |State(m): State<RaceJoinMock>, Form(f): Form<HashMap<String, String>>| async move {
+                    let (key, body) = p115_server_decode(&f["data"]);
+                    let req: Value = serde_json::from_slice(&body).unwrap();
+                    let pc = req["pickcode"].as_str().unwrap().to_string();
+                    let id = pc.trim_start_matches("pc_").to_string();
+                    let info = json!({ id.clone(): {
+                        "file_name": format!("{id}.mp4"),
+                        "file_size": m.video.len().to_string(),
+                        "pick_code": pc,
+                        "url": {"url": format!("{}/cdn/{id}", m.base)}
+                    }});
+                    Json(json!({
+                        "state": true,
+                        "msg": "",
+                        "data": p115_server_encode(info.to_string().as_bytes(), &key)
+                    }))
+                },
+            ),
+        )
+        .route(
+            "/cdn/{id}",
+            get(|State(m): State<RaceJoinMock>, h: HeaderMap| async move {
+                serve_range_bytes(&m.video, &h)
+            }),
+        )
+        .with_state(mock);
+    tokio::spawn(async move { axum::serve(l, mock_app).await.unwrap() });
+
+    let db = connect("sqlite::memory:").await.unwrap();
+    let st = AppState::new(db, None).await.unwrap();
+    let app = router(st, None);
+    let admin = init_admin(&app).await;
+
+    let (sm, _, vm) = req_json(
+        &app,
+        "POST",
+        "/api/mounts",
+        Some(&admin),
+        Some(json!({
+            "name": "p115j",
+            "kind": "p115",
+            "options": {
+                "cookie": P115_COOKIE,
+                "webapi_endpoint": base,
+                "proapi_endpoint": base,
+                "passport_endpoint": base,
+                "m115_n": TEST_N,
+                "cover_concurrency": "1",
+                "cover_interval_ms": "25"
+            }
+        })),
+    )
+    .await;
+    assert_eq!(sm, StatusCode::OK, "{vm}");
+
+    let (sl, _, _) = req_json(&app, "GET", "/api/fs/list?path=/p115j", Some(&admin), None).await;
+    assert_eq!(sl, StatusCode::OK);
+
+    // Prime pacing interval with race_01 so subsequent requests hit the pacing wait window.
+    let (s0, _, _) = send_req(
+        &app,
+        Request::builder()
+            .uri("/api/fs/cover?path=/p115j/race_01.mp4")
+            .header("authorization", format!("Bearer {admin}"))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(s0, StatusCode::OK);
+
+    // Repeatedly abort Caller A while Caller B joins for the exact same video across varying
+    // timings (0ms..16ms) to exercise both sides of the atomic `abandon_if_no_waiters` lock.
+    for i in 2..=24 {
+        let uri = format!("/api/fs/cover?path=/p115j/race_{i:02}.mp4");
+        let a1 = app.clone();
+        let t1 = admin.clone();
+        let u1 = uri.clone();
+        let caller_a = tokio::spawn(async move {
+            send_req(
+                &a1,
+                Request::builder()
+                    .uri(&u1)
+                    .header("authorization", format!("Bearer {t1}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+        });
+
+        let jitter_ms = (i as u64 % 5) * 4;
+        if jitter_ms > 0 {
+            tokio::time::sleep(Duration::from_millis(jitter_ms)).await;
+        }
+        let a2 = app.clone();
+        let t2 = admin.clone();
+        let u2 = uri.clone();
+        // Fire Caller B and abort Caller A concurrently.
+        let caller_b = tokio::spawn(async move {
+            send_req(
+                &a2,
+                Request::builder()
+                    .uri(&u2)
+                    .header("authorization", format!("Bearer {t2}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+        });
+        caller_a.abort();
+        let _ = caller_a.await;
+
+        let (sb, hb, bb) = caller_b.await.unwrap();
+        assert_eq!(
+            sb,
+            StatusCode::OK,
+            "new requester joining during abandonment must get 200 (never 503) at iter {i}: {}",
+            String::from_utf8_lossy(&bb)
+        );
+        assert_eq!(hb["content-type"], "image/webp");
+        assert!(image::load_from_memory(&bb).is_ok());
+    }
+}
