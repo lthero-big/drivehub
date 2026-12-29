@@ -506,7 +506,8 @@ impl OAuthProvider {
     }
 
     /// `DRIVEHUB_OAUTH_<NAME>_CLIENT_ID` / `_CLIENT_SECRET` (+ optional `_AUTH_URL`,
-    /// `_TOKEN_URL`, `_USERINFO_URL`, `_EMAILS_URL`, `_SCOPE` overrides).
+    /// `_TOKEN_URL`, `_USERINFO_URL`, `_EMAILS_URL`, `_SCOPE` overrides). Credentials are
+    /// blank when unset; None only for unknown providers.
     pub fn from_env(name: &str) -> Option<Self> {
         let up = name.to_uppercase();
         let g = |k: &str| {
@@ -517,8 +518,8 @@ impl OAuthProvider {
         let (a, t, u, e, s) = Self::defaults(name)?;
         Some(Self {
             name: name.into(),
-            client_id: g("CLIENT_ID")?,
-            client_secret: g("CLIENT_SECRET")?,
+            client_id: g("CLIENT_ID").unwrap_or_default(),
+            client_secret: g("CLIENT_SECRET").unwrap_or_default(),
             auth_url: g("AUTH_URL").unwrap_or_else(|| a.into()),
             token_url: g("TOKEN_URL").unwrap_or_else(|| t.into()),
             userinfo_url: g("USERINFO_URL").unwrap_or_else(|| u.into()),
@@ -526,14 +527,6 @@ impl OAuthProvider {
             scope: g("SCOPE").unwrap_or_else(|| s.into()),
         })
     }
-}
-
-#[derive(Debug, Clone)]
-pub struct OAuthState {
-    pub provider: String,
-    pub link_user: Option<i64>,
-    pub redirect_uri: String,
-    pub created: Instant,
 }
 
 #[derive(Clone)]
@@ -554,8 +547,7 @@ pub struct Auth {
     pub refresh_ttl: i64,
     pub limiter: RateLimiter,
     pub mailer: RwLock<Arc<dyn Mailer>>,
-    pub oauth: RwLock<HashMap<String, OAuthProvider>>,
-    pub oauth_states: Mutex<HashMap<String, OAuthState>>,
+    pub oauth: crate::oauth_api::OAuth,
     /// short-lived "password/OAuth ok, TOTP pending" tickets → ticket state
     pub totp_tickets: Mutex<HashMap<String, TotpTicket>>,
     pub public_url: Option<String>,
@@ -596,20 +588,13 @@ impl Auth {
             Some(cfg) => Arc::new(SmtpMailer { cfg }),
             None => Arc::new(LogMailer::default()),
         };
-        let mut oauth = HashMap::new();
-        for n in ["google", "github"] {
-            if let Some(p) = OAuthProvider::from_env(n) {
-                oauth.insert(n.to_string(), p);
-            }
-        }
         let a = Self {
             jwt_secret: secret.into_bytes(),
             access_ttl: ttl("DRIVEHUB_ACCESS_TTL_SECS", 900),
             refresh_ttl: ttl("DRIVEHUB_REFRESH_TTL_SECS", 30 * 86400),
             limiter: RateLimiter::from_env(),
             mailer: RwLock::new(mailer),
-            oauth: RwLock::new(oauth),
-            oauth_states: Mutex::new(HashMap::new()),
+            oauth: crate::oauth_api::OAuth::from_env(),
             totp_tickets: Mutex::new(HashMap::new()),
             public_url: std::env::var("DRIVEHUB_PUBLIC_URL")
                 .ok()
@@ -635,7 +620,24 @@ impl Auth {
         *self.mailer.write().unwrap() = m;
     }
     pub fn set_oauth_provider(&self, p: OAuthProvider) {
-        self.oauth.write().unwrap().insert(p.name.clone(), p);
+        self.oauth.set_env_provider(p);
+    }
+
+    /// Ticket for the second login step of a TOTP account (`POST /api/auth/login/totp`).
+    pub fn issue_totp_ticket(&self, user_id: i64, method: String) -> String {
+        let t = random_token(24);
+        let mut tickets = self.totp_tickets.lock().unwrap();
+        tickets.retain(|_, v| v.created.elapsed() <= Duration::from_secs(300));
+        tickets.insert(
+            t.clone(),
+            TotpTicket {
+                user_id,
+                method,
+                created: Instant::now(),
+                verify_lock: Arc::new(tokio::sync::Mutex::new(())),
+            },
+        );
+        t
     }
 
     pub fn acl(&self) -> Arc<Acl> {

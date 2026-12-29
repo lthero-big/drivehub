@@ -1,9 +1,11 @@
 import { OtpField, type OtpStatus } from "../ui/r5";
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import { HardDrive } from "lucide-react";
+import { OAuthIcon } from "../components/OAuthIcon";
 import { ApiError, call, tokens, type AuthStatus } from "../lib/api";
+import { oauthLabel } from "../lib/oauth";
 import { errMsg } from "../lib/util";
-import { Button, Field, Input } from "../ui/ui";
+import { Button, Field, Input, Spinner } from "../ui/ui";
 import { reducedMotion, type Phase } from "../ui/morph";
 
 const MIN_RUN_MS = 900;
@@ -33,14 +35,16 @@ function Shell({ title, sub, children }: { title: string; sub?: string; children
   );
 }
 
-const ProviderIcon = ({ p }: { p: string }) =>
-  p === "github" ? (
-    <svg viewBox="0 0 24 24" className="size-4" aria-hidden fill="currentColor"><path d="M12 .5a11.5 11.5 0 0 0-3.64 22.41c.58.1.79-.25.79-.56v-2c-3.2.7-3.88-1.37-3.88-1.37-.53-1.33-1.28-1.69-1.28-1.69-1.05-.71.08-.7.08-.7 1.16.08 1.77 1.19 1.77 1.19 1.03 1.77 2.71 1.26 3.37.96.1-.75.4-1.26.73-1.55-2.55-.29-5.24-1.28-5.24-5.69 0-1.26.45-2.29 1.19-3.09-.12-.29-.52-1.46.11-3.05 0 0 .97-.31 3.17 1.18a11 11 0 0 1 5.77 0c2.2-1.49 3.17-1.18 3.17-1.18.63 1.59.23 2.76.11 3.05.74.8 1.19 1.83 1.19 3.09 0 4.42-2.69 5.39-5.26 5.68.41.36.78 1.06.78 2.14v3.17c0 .31.21.67.8.56A11.5 11.5 0 0 0 12 .5Z" /></svg>
-  ) : (
-    <svg viewBox="0 0 24 24" className="size-4" aria-hidden><path fill="#4285F4" d="M23.5 12.3c0-.8-.1-1.6-.2-2.3H12v4.4h6.5a5.6 5.6 0 0 1-2.4 3.6v3h3.9c2.3-2.1 3.5-5.2 3.5-8.7Z" /><path fill="#34A853" d="M12 24c3.2 0 6-1.1 7.9-2.9l-3.9-3c-1.1.7-2.4 1.2-4 1.2-3.1 0-5.7-2.1-6.6-4.9h-4v3.1A12 12 0 0 0 12 24Z" /><path fill="#FBBC05" d="M5.4 14.4a7.2 7.2 0 0 1 0-4.7V6.6h-4a12 12 0 0 0 0 10.9l4-3.1Z" /><path fill="#EA4335" d="M12 4.8c1.7 0 3.3.6 4.5 1.8l3.4-3.4A12 12 0 0 0 1.4 6.6l4 3.1C6.3 6.9 8.9 4.8 12 4.8Z" /></svg>
+/** Shown while the code from a Google / GitHub login is redeemed. */
+export function OAuthPending() {
+  return (
+    <Shell title="正在完成第三方登录">
+      <p role="status" className="flex items-center gap-2 text-[13px] text-fg-3"><Spinner /> 请稍候…</p>
+    </Shell>
   );
+}
 
-export function AuthPage({ status, onDone, totpTicket }: { status: AuthStatus; onDone: () => void; totpTicket?: string | null }) {
+export function AuthPage({ status, onDone, totpTicket, error }: { status: AuthStatus; onDone: () => void; totpTicket?: string | null; error?: string | null }) {
   const init = !status.initialized;
   const [tab, setTab] = useState<"login" | "register" | "forgot">("login");
   const [login, setLogin] = useState("");
@@ -50,7 +54,7 @@ export function AuthPage({ status, onDone, totpTicket }: { status: AuthStatus; o
   const [recoveryCode, setRecoveryCode] = useState("");
   const [useRecovery, setUseRecovery] = useState(false);
   const [needTotp, setNeedTotp] = useState(!!totpTicket);
-  const [msg, setMsg] = useState<{ text: string; ok?: boolean } | null>(null);
+  const [msg, setMsg] = useState<{ text: string; ok?: boolean } | null>(error ? { text: error } : null);
   const [phase, setPhase] = useState<Phase>("idle");
   const [otp, setOtp] = useState<OtpStatus>("idle");
   const form = useRef<HTMLFormElement>(null);
@@ -252,7 +256,7 @@ export function AuthPage({ status, onDone, totpTicket }: { status: AuthStatus; o
               <div className="space-y-2">
                 {status.oauth_providers.map((p) => (
                   <a key={p} href={`/api/auth/oauth/${p}/start`} className="btn-key btn-outline flex h-10 w-full items-center justify-center gap-2 rounded-xl border border-line bg-panel text-sm hover:bg-panel-2">
-                    <ProviderIcon p={p} /> 使用 {p === "github" ? "GitHub" : p === "google" ? "Google" : p} 登录
+                    <OAuthIcon p={p} /> 使用 {oauthLabel(p)} 登录
                   </a>
                 ))}
               </div>

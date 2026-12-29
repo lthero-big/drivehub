@@ -1,11 +1,12 @@
 import { lazy, Suspense, useCallback, useEffect, useMemo, useState } from "react";
 import { call, client, CLIENT_HEADERS, ok, tokens, type AuthStatus, type VersionInfo } from "./lib/api";
 import { Ctx } from "./lib/app";
-import { useRoute } from "./lib/router";
+import { linkNotice, oauthReturn } from "./lib/oauth";
+import { go, useRoute } from "./lib/router";
 import { useSkin, useTheme } from "./lib/theme";
 import { Button, Overlays } from "./ui/ui";
 import { AppSkeleton, PageSkeleton, routeSkeleton, SkFileRows } from "./ui/r6";
-import { AuthPage, TokenPage } from "./pages/Auth";
+import { AuthPage, OAuthPending, TokenPage } from "./pages/Auth";
 import { Layout } from "./components/Layout";
 import { FilesArea } from "./components/Editor";
 import { UploadQueue } from "./components/UploadQueue";
@@ -73,6 +74,7 @@ function DriveHubApp() {
   const [guest, setGuest] = useState(() => sessionStorage.getItem("dh_guest") === "1");
   const [oauthTicket, setOauthTicket] = useState<string | null>(null);
   const [oauthErr, setOauthErr] = useState<string | null>(null);
+  const [oauthBusy, setOauthBusy] = useState(!!oauthReturn);
   const live = useVersion();
 
   const reload = useCallback(() => {
@@ -83,18 +85,14 @@ function DriveHubApp() {
   }, []);
 
   useEffect(() => {
-    // OAuth callback lands on #/oauth?access_token=…|totp_ticket=…|error=…
-    if (route.name === "oauth") {
-      const at = route.q.get("access_token");
-      if (at) {
-        tokens.set({ access_token: at, refresh_token: route.q.get("refresh_token") ?? "" });
-        location.hash = "#/files";
-      } else if (route.q.get("totp_ticket")) setOauthTicket(route.q.get("totp_ticket"));
-      else if (route.q.get("error")) {
-        setOauthErr(route.q.get("error"));
-        location.hash = "#/files";
-      }
-    }
+    oauthReturn?.then((r) => {
+      if (r.kind === "totp") setOauthTicket(r.ticket);
+      else if (r.kind === "linked" || (r.kind === "error" && tokens.get())) {
+        linkNotice.current = { ok: r.kind === "linked", text: r.text };
+        go("#/account/security");
+      } else if (r.kind === "error") setOauthErr(r.text);
+      setOauthBusy(false);
+    });
     ok(client.GET("/api/version")).then(setVer).catch(() => {});
     startVersionWatch();
     fetch("/api/v1/health", { headers: CLIENT_HEADERS }).then(async (r) => {
@@ -159,13 +157,13 @@ function DriveHubApp() {
     return (
       failed ? <div className="flex h-full items-center justify-center"><p className="text-sm text-danger">无法连接服务器，请稍后刷新</p></div> : <AppSkeleton />
     );
+  if (oauthBusy) return <OAuthPending />;
   if (!status.initialized || oauthTicket || (!me && !guest))
     return (
       <Ctx.Provider value={ctx}>
         {banner}
         <UpdateBanner />
-        {oauthErr && <p className="bg-danger/10 px-4 py-2 text-center text-[13px] text-danger">第三方登录失败：{oauthErr}</p>}
-        <AuthPage status={status} onDone={() => (setOauthTicket(null), reload())} totpTicket={oauthTicket} />
+        <AuthPage status={status} onDone={() => (setOauthTicket(null), setOauthErr(null), reload())} totpTicket={oauthTicket} error={oauthErr} />
         {status.initialized && !oauthTicket && (
           <p className="-mt-6 pb-8 text-center text-[13px]">
             <Button variant="ghost" size="sm" onClick={() => (sessionStorage.setItem("dh_guest", "1"), setGuest(true))}>以访客身份浏览公开目录</Button>

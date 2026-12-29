@@ -4,6 +4,7 @@ import { AiProviderIcon } from "../../components/AiProviderIcon";
 import { call } from "../../lib/api";
 import { useApp } from "../../lib/app";
 import { aiAdmin, type AiSettingsView } from "../../lib/gallery";
+import { oauthLabel } from "../../lib/oauth";
 import { go } from "../../lib/router";
 import { useAdminUpdate } from "../../lib/update";
 import { cx, errMsg } from "../../lib/util";
@@ -11,6 +12,7 @@ import { Sk } from "../../ui/r6";
 import { FactsGrid, InlineNote, SectionPanel, SettingRow, SettingSwitch, StatusPill } from "../../ui/settings-ui";
 import { PageHeader, toast } from "../../ui/ui";
 import { AiSettingsPanel } from "./AiSettingsPanel";
+import { OAuthSettings } from "./OAuthSettings";
 import { UpdatePage } from "./Update";
 
 type S = { open_registration: boolean; require_email_verification: boolean };
@@ -49,13 +51,13 @@ export function SettingsPage({ tab }: { tab?: string }) {
     {
       id: "access",
       label: "注册与登录",
-      desc: "开放注册与邮箱验证策略",
+      desc: "注册策略与第三方登录",
       icon: <ShieldCheck className="size-4 stroke-[1.6]" />,
     },
     {
       id: "service",
       label: "服务状态",
-      desc: "邮件通道与 OAuth 配置状态",
+      desc: "邮件通道与第三方登录状态",
       icon: <Mail className="size-4 stroke-[1.6]" />,
     },
     {
@@ -171,11 +173,12 @@ export function SettingsPage({ tab }: { tab?: string }) {
               </SettingRow>
             </SectionPanel>
           )}
+          {active === "access" && <OAuthSettings onChange={reload} />}
 
           {active === "service" && (
             <SectionPanel
               title="服务状态"
-              description="当前服务端邮件发送通道与第三方 OAuth 登录配置"
+              description="当前服务端邮件发送通道与已启用的第三方登录"
               icon={<Mail />}
               badge={
                 <StatusPill tone={status.mail_transport === "smtp" ? "ok" : "warn"}>
@@ -197,18 +200,18 @@ export function SettingsPage({ tab }: { tab?: string }) {
                         ),
                     },
                     {
-                      label: "OAuth 登录提供方",
+                      label: "第三方登录",
                       value: status.oauth_providers.length ? (
-                        status.oauth_providers.join("、")
+                        status.oauth_providers.map(oauthLabel).join("、")
                       ) : (
-                        <span className="font-normal text-fg-3">未配置</span>
+                        <span className="font-normal text-fg-3">未启用</span>
                       ),
                     },
                   ]}
                 />
                 {status.mail_transport !== "smtp" && (
                   <InlineNote tone="info">
-                    当前未配置 SMTP 服务器，注册验证与找回密码邮件将输出到服务端标准日志。可通过环境变量配置 SMTP 与 <code>DRIVEHUB_OAUTH_*</code> 参数。
+                    当前未配置 SMTP 服务器，注册验证与找回密码邮件将输出到服务端标准日志。可通过环境变量配置 SMTP。
                   </InlineNote>
                 )}
               </div>

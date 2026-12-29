@@ -1,6 +1,7 @@
 // Typed API client generated from api/openapi.json (`npm run gen:api`) + auth plumbing.
 import createClient, { type Middleware } from "openapi-fetch";
 import type { components, paths } from "../gen/openapi";
+import { oauthError } from "./oauthErrors";
 import { noteResponse } from "./version";
 
 export type Schemas = components["schemas"];
@@ -61,7 +62,8 @@ export const pathPassword = {
 
 export class ApiError extends Error {
   constructor(public status: number, public body: Record<string, unknown>) {
-    super(String(body?.error ?? `HTTP ${status}`));
+    const code = String(body?.code ?? "");
+    super(code.startsWith("OAUTH_") ? oauthError(code) : String(body?.error ?? `HTTP ${status}`));
   }
 }
 
