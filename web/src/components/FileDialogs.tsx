@@ -3,7 +3,8 @@ import { useEffect, useState } from "react";
 import { Copy, Link2 } from "lucide-react";
 import { client, ok, type FsItem } from "../lib/api";
 import { appLink, copyText } from "../lib/links";
-import { fmtSize, KIND_LABEL, kindOf } from "../lib/util";
+import { fmtSize } from "../lib/util";
+import { resolveFileIcon } from "../lib/fileIcons";
 import { Button, Input, Modal, toast } from "../ui/ui";
 import { FileIcon } from "./FileIcon";
 
@@ -57,7 +58,7 @@ export function DetailsDialog({ item, onClose }: { item: FsItem | null; onClose:
   const rows: [string, React.ReactNode][] = i
     ? [
         ["名称", i.name],
-        ["类型", i.mount_kind ? `存储（${i.mount_kind}）` : KIND_LABEL[kindOf(i.name, i.is_dir)]],
+        ["类型", i.mount_kind ? `存储（${i.mount_kind}）` : resolveFileIcon({ name: i.name, isDir: i.is_dir }).label],
         ["位置", i.path],
         ...(i.is_dir ? ([["包含", count == null ? "…" : `${count} 项`]] as [string, React.ReactNode][]) : ([["大小", `${fmtSize(i.size)}（${i.size.toLocaleString()} 字节）`]] as [string, React.ReactNode][])),
         ["修改时间", i.modified_unix ? new Date(i.modified_unix * 1000).toLocaleString() : "—"],

@@ -370,6 +370,8 @@ function Body({ item, siblings, onPick }: { item: FsItem; siblings: FsItem[]; on
       return ext(item.name) === "zip" ? <ZipView item={item} /> : <Fallback item={item} why="此类压缩包暂不支持在线查看（支持 zip）" />;
     case "office":
       return ext(item.name) === "docx" ? <DocxView item={item} /> : <Fallback item={item} why="此 Office 格式暂不支持在线预览（支持 docx）" />;
+    case "app":
+      return <Fallback item={item} why="安装包暂不支持在线预览，请下载后使用" />;
     default:
       return item.size <= 256 * 1024 ? <CodeView item={item} /> : <Fallback item={item} why="暂不支持预览此类型" />;
   }

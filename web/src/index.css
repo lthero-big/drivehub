@@ -63,6 +63,35 @@
   --folder-front: #f7c04f;
   --folder-front-2: #f2b136;
   --paper: #ffffff;
+
+  /* File-type icon tokens (RHEA-799) — WCAG >= 4.5:1 badge contrast in light mode */
+  --fi-sheet: var(--surface-1);
+  --fi-sheet-edge: var(--line-2);
+  --fi-badge-fg: #ffffff;
+  --fi-shadow: drop-shadow(0 2px 4px rgb(29 27 24 / 0.1));
+  --fi-apk: #15803d;
+  --fi-archive: #9a5b13;
+  --fi-image: #db2777;
+  --fi-video: #6d28d9;
+  --fi-audio: #d9480f;
+  --fi-pdf: #dc2626;
+  --fi-word: #2563eb;
+  --fi-sheet-xls: #047857;
+  --fi-slide: #c2410c;
+  --fi-markdown: #0369a1;
+  --fi-code: #0f766e;
+  --fi-config: #4338ca;
+  --fi-shell: #166534;
+  --fi-text: #57534e;
+  --fi-app: #0e7490;
+  --fi-disk: #7e22ce;
+  --fi-ebook: #9333ea;
+  --fi-database: #1d4ed8;
+  --fi-font: #be123c;
+  --fi-design: #a21caf;
+  --fi-security: #a16207;
+  --fi-torrent: #0f766e;
+  --fi-other: var(--fg-3);
   color-scheme: light;
 }
 
@@ -100,6 +129,35 @@
   --folder-front: #e2a93a;
   --folder-front-2: #c98f22;
   --paper: #e9e9ee;
+
+  /* File-type icon tokens (RHEA-799) — calibrated high-contrast dark mode hues */
+  --fi-sheet: var(--surface-1);
+  --fi-sheet-edge: var(--line-3);
+  --fi-badge-fg: #111110;
+  --fi-shadow: drop-shadow(0 2px 6px rgb(0 0 0 / 0.36));
+  --fi-apk: #4ade80;
+  --fi-archive: #fbbf24;
+  --fi-image: #f472b6;
+  --fi-video: #a78bfa;
+  --fi-audio: #fb923c;
+  --fi-pdf: #f87171;
+  --fi-word: #60a5fa;
+  --fi-sheet-xls: #34d399;
+  --fi-slide: #f59e0b;
+  --fi-markdown: #38bdf8;
+  --fi-code: #2dd4bf;
+  --fi-config: #818cf8;
+  --fi-shell: #4ade80;
+  --fi-text: #a8a29e;
+  --fi-app: #22d3ee;
+  --fi-disk: #c084fc;
+  --fi-ebook: #d8b4fe;
+  --fi-database: #60a5fa;
+  --fi-font: #fb7185;
+  --fi-design: #e879f9;
+  --fi-security: #facc15;
+  --fi-torrent: #2dd4bf;
+  --fi-other: var(--fg-3);
   color-scheme: dark;
 }
 
@@ -468,6 +526,15 @@ table, time, [data-tabular] {
 .group:hover .fi-lg .p3, .fi-lg.fi-open .p3 { transform: translate(27%, -24%) rotate(15deg); }
 @keyframes dh-folder-open { 0% { transform: none; } 45% { transform: scale(1.12); } 100% { transform: scale(1); } }
 .fi-open { animation: dh-folder-open 0.42s cubic-bezier(0.34, 1.56, 0.64, 1); }
+
+/* file-type icons (RHEA-799) */
+.dh-fi-card { filter: var(--fi-shadow); }
+.dh-fi-badge-text {
+  font-family: var(--font-code);
+  font-weight: 700;
+  letter-spacing: 0.03em;
+  user-select: none;
+}
 
 /* action dock (DEPTAI-485 #3) */
 @keyframes dh-genie-in { 0% { opacity: 0; transform: translate(-50%, 70%) scale(0.3, 0.15); filter: blur(6px); } 55% { opacity: 1; filter: blur(0); } 100% { opacity: 1; transform: translate(-50%, 0) scale(1); } }

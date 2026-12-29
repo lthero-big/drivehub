@@ -8,7 +8,7 @@ import { Badge, Empty, IconButton, Input, Select, PageHeader, Pager, usePaged } 
 import { FileIcon } from "../components/FileIcon";
 import { SkTable } from "../ui/r6";
 
-const KINDS: Kind[] = ["image", "video", "audio", "pdf", "office", "markdown", "code", "archive"];
+const KINDS: Kind[] = ["image", "video", "audio", "pdf", "office", "markdown", "code", "archive", "app"];
 const SIZES = [
   ["", "不限大小"],
   ["size:<1m", "< 1 MB"],
@@ -108,8 +108,8 @@ export function SearchPage({ initial }: { initial: string }) {
           ) : (
             <ul className="divide-y divide-line overflow-hidden rounded-2xl border border-line bg-panel shadow-card">
               {pg.slice.map((h) => (
-                <li key={h.path} className="flex items-center gap-3 px-3 py-2 hover:bg-hover">
-                  <FileIcon name={h.name} isDir={h.is_dir} />
+                <li key={h.path} className="group flex items-center gap-3 px-3 py-2 hover:bg-hover">
+                  <FileIcon name={h.name} isDir={h.is_dir} className="size-6" />
                   <button className="min-w-0 flex-1 text-left" onClick={() => (h.is_dir ? go(filesHref(h.path)) : (tabs.open(asItem(h)), go(filesHref(parentOf(h.path)))))}>
                     <p className="truncate text-[13.5px]">{h.name}</p>
                     <p className="truncate text-[11px] text-faint">{parentOf(h.path)}</p>
