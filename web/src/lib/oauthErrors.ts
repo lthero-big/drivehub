@@ -17,7 +17,6 @@ export const OAUTH_ERRORS: Record<string, string> = {
   OAUTH_LAST_LOGIN_METHOD: "这是最后一种可用的登录方式，请先设置密码再解绑",
   OAUTH_LOGIN_REQUIRED: "登录已失效，请重新登录后再绑定",
   OAUTH_SESSION_REQUIRED: "需要使用账号登录后操作，不支持 API Token",
-  OAUTH_TOO_MANY_REQUESTS: "请求过于频繁，请稍后再试",
   OAUTH_CONFIG_INCOMPLETE: "启用和检测前请先填写 Client ID 与 Client Secret",
   OAUTH_CONFIG_CHANGED: "检测期间配置已被修改，请重新检测",
   OAUTH_INVALID_REQUEST: "请求参数无效",

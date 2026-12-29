@@ -36,8 +36,9 @@ pub const PROVIDERS: [&str; 2] = ["github", "google"];
 const STATE_TTL: Duration = Duration::from_secs(600);
 const EXCHANGE_TTL: Duration = Duration::from_secs(90);
 const TICKET_TTL: Duration = Duration::from_secs(60);
+/// Total cap; the oldest entry is evicted when full. Deliberately not per IP: behind a proxy
+/// all users can share one address, so anyone could exhaust it for everybody.
 const MAX_PENDING: usize = 10_000;
-const MAX_STATES_PER_IP: usize = 100;
 /// Fixed Android return address; callers can never choose one.
 const ANDROID_CALLBACK: &str = "drivehub://oauth/callback";
 const COOKIE_PATH: &str = "/api/auth/oauth";
@@ -65,7 +66,6 @@ pub enum Code {
     LastLoginMethod,
     LoginRequired,
     SessionRequired,
-    TooManyRequests,
     ConfigIncomplete,
     ConfigChanged,
     Internal,
@@ -148,11 +148,6 @@ impl Code {
                 S::FORBIDDEN,
                 "OAUTH_SESSION_REQUIRED",
                 "API tokens and app passwords cannot manage login methods",
-            ),
-            Code::TooManyRequests => (
-                S::TOO_MANY_REQUESTS,
-                "OAUTH_TOO_MANY_REQUESTS",
-                "too many pending authorizations",
             ),
             Code::ConfigIncomplete => (
                 S::BAD_REQUEST,
@@ -253,7 +248,6 @@ pub struct Flow {
     pub verifier: String,
     /// sha256 of the value in the initiating browser's cookie.
     pub cookie_hash: String,
-    pub ip: String,
     pub expires: Instant,
 }
 
@@ -1065,10 +1059,9 @@ fn parse_target(q: &StartParams) -> Res<Target> {
     ("code_challenge_method" = Option<String>, Query, description = "Only `S256`"),
     ("app_state" = Option<String>, Query, description = "Android, required: 16-256 URL-safe characters, returned as `state`"),
     ("link_ticket" = Option<String>, Query, description = "Link to the ticket's user instead of logging in"),
-), responses((status = 303, description = "redirect to the provider, or back to the client with `error=<code>`"), (status = 400, body = OAuthErrorBody), (status = 429, body = OAuthErrorBody)))]
+), responses((status = 303, description = "redirect to the provider, or back to the client with `error=<code>`"), (status = 400, body = OAuthErrorBody)))]
 pub async fn oauth_start(
     State(st): State<AppState>,
-    Extension(p): Extension<Principal>,
     headers: HeaderMap,
     Path(provider): Path<String>,
     Query(q): Query<StartParams>,
@@ -1088,16 +1081,6 @@ pub async fn oauth_start(
     let Ok(prov) = oauth.active(&provider) else {
         return Ok(back(Code::ProviderDisabled));
     };
-    let pending_of_ip = {
-        let m = oauth.flows.0.lock().unwrap();
-        let now = Instant::now();
-        m.values()
-            .filter(|f| f.ip == p.ip && f.expires > now)
-            .count()
-    };
-    if pending_of_ip >= MAX_STATES_PER_IP {
-        return Err(Code::TooManyRequests.into());
-    }
     let link_user = match q.get("link_ticket") {
         None => None,
         Some(t) => match oauth.tickets.take(t) {
@@ -1127,7 +1110,6 @@ pub async fn oauth_start(
             redirect_uri,
             verifier,
             cookie_hash,
-            ip: p.ip,
             expires: Instant::now() + STATE_TTL,
         },
     );

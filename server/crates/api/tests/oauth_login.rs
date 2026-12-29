@@ -386,6 +386,24 @@ async fn state_is_single_use_and_bound_to_browser_and_provider() {
     }
 }
 
+/// Behind a proxy all visitors can share one address; abandoned flows must not lock them out.
+#[tokio::test]
+async fn many_pending_flows_from_one_address_do_not_block_login() {
+    let t = T::new().await;
+    let (_, tok) = t.user("octo").await;
+    t.link("github", "octo", &tok).await;
+    let early = t.start("github", "").await;
+    for _ in 0..150 {
+        t.start("github", "").await;
+    }
+    let late = t.start("github", "").await;
+    for s in [early, late] {
+        let c = t.callback("github", &s, "ok-octo").await.back()["code"].clone();
+        let r = t.exchange(&c, &s.cookie, "").await;
+        assert_eq!(r.json()["result"], "session", "{}", r.text);
+    }
+}
+
 #[tokio::test]
 async fn pkce_cookie_attributes_and_cancel() {
     let t = T::new().await;
