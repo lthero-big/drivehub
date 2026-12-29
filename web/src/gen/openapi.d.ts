@@ -409,6 +409,58 @@ export interface paths {
         patch: operations["patch_group"];
         trace?: never;
     };
+    "/api/admin/oauth/providers": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Third-party login configuration (admin). Secrets are never returned. */
+        get: operations["admin_list"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/admin/oauth/providers/{provider}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /** Saves a provider and applies it immediately (admin). Overrides environment variables. */
+        put: operations["admin_save"];
+        post?: never;
+        /** Removes the stored configuration; environment variables apply again if set (admin). */
+        delete: operations["admin_clear"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/admin/oauth/providers/{provider}/check": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Tests the saved credentials with an invalid authorization code (admin). */
+        post: operations["admin_check"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/admin/roles": {
         parameters: {
             query?: never;
@@ -706,7 +758,10 @@ export interface paths {
         get?: never;
         put?: never;
         post?: never;
-        /** Unlinks a provider (refused if it is the only remaining login method). */
+        /**
+         * Unlinks a provider. Refused when no usable login method would remain: a password, or
+         *     another linked provider that is currently enabled.
+         */
         delete: operations["unlink_identity"];
         options?: never;
         head?: never;
@@ -801,6 +856,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/auth/oauth/exchange": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Redeems an exchange code once, within 90 seconds. The web app is recognised by its flow
+         *     cookie, Android by `code_verifier`; finishing a link also needs the initiator's session.
+         */
+        post: operations["oauth_exchange"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/auth/oauth/{provider}/callback": {
         parameters: {
             query?: never;
@@ -809,12 +884,30 @@ export interface paths {
             cookie?: never;
         };
         /**
-         * OAuth callback: exchanges the code, then logs in / links / registers, and redirects to
-         *     the web app with `#/oauth?access_token=…&refresh_token=…` (or `totp_ticket=…`).
+         * Provider callback: verifies the flow and returns to the client with a single-use exchange
+         *     code (`#/oauth?code=…` or `drivehub://oauth/callback?code=…&state=…`), or `error=<code>`.
+         *     Never carries tokens.
          */
         get: operations["oauth_callback"];
         put?: never;
         post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/auth/oauth/{provider}/link-ticket": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Exchanges the login session for a short-lived ticket that starts linking in a browser. */
+        post: operations["oauth_link_ticket"];
         delete?: never;
         options?: never;
         head?: never;
@@ -828,7 +921,11 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** Starts the OAuth authorization-code flow (302 to the provider). */
+        /**
+         * Starts login (or linking, with `link_ticket`): sets the flow cookie and redirects to the
+         *     provider. Must be opened as a browser navigation. Return addresses are fixed: the web app,
+         *     or `drivehub://oauth/callback` for `platform=android`.
+         */
         get: operations["oauth_start"];
         put?: never;
         post?: never;
@@ -3030,6 +3127,24 @@ export interface components {
             source_url: string;
             update_available: boolean;
         };
+        LinkTicketResp: {
+            /** Format: int64 */
+            expires_in: number;
+            /**
+             * @description Start address including the ticket, to be opened in the browser. Android appends
+             *     `platform`, `code_challenge` and `app_state`.
+             */
+            start_url: string;
+            /** @description Single-use; pass as `link_ticket` to the start endpoint. */
+            ticket: string;
+        };
+        LinkedIdentity: {
+            /** Format: int64 */
+            created_at: number;
+            email?: string | null;
+            provider: string;
+            subject: string;
+        };
         ListResp: {
             items: components["schemas"]["FsItem"][];
             page: number;
@@ -3217,6 +3332,60 @@ export interface components {
             /** @description admin | user | guest (default user) */
             role?: string | null;
             username: string;
+        };
+        OAuthCheckResult: {
+            /** Format: int64 */
+            at: number;
+            /** @description CREDENTIALS_OK | INVALID_CREDENTIALS | REDIRECT_MISMATCH | UNREACHABLE | UNEXPECTED_RESPONSE */
+            code: string;
+        };
+        OAuthErrorBody: {
+            /** @description Stable code, e.g. `OAUTH_NOT_LINKED`. */
+            code: string;
+            error: string;
+        };
+        OAuthExchangeBody: {
+            code: string;
+            /** @description Android: the verifier matching the `code_challenge` sent to start. */
+            code_verifier?: string | null;
+        };
+        OAuthExchangeResp: {
+            provider: string;
+            /** @description session | totp_required | linked */
+            result: string;
+            session?: null | components["schemas"]["TokenPair"];
+            /** @description Set for `totp_required`: finish with `POST /api/auth/login/totp`. */
+            totp_ticket?: string | null;
+        };
+        OAuthProviderBody: {
+            client_id: string;
+            /** @description Omit or leave blank to keep the current secret. */
+            client_secret?: string | null;
+            enabled: boolean;
+        };
+        OAuthProviderConfig: {
+            /** @description Enabled with complete, readable credentials. */
+            active: boolean;
+            /** @description Callback address to register at the provider. */
+            callback_url: string;
+            client_id: string;
+            console_url: string;
+            enabled: boolean;
+            env_configured: boolean;
+            last_check?: null | components["schemas"]["OAuthCheckResult"];
+            provider: string;
+            secret_set: boolean;
+            /** @description A secret is stored but cannot be decrypted; it has to be entered again. */
+            secret_unreadable: boolean;
+            /** @description Where the effective configuration comes from: database | env | none */
+            source: string;
+            /** Format: int64 */
+            updated_at?: number | null;
+        };
+        OAuthProvidersResp: {
+            providers: components["schemas"]["OAuthProviderConfig"][];
+            /** @description False when `DRIVEHUB_PUBLIC_URL` is unset and addresses follow the request host. */
+            public_url_configured: boolean;
         };
         OkResp: {
             ok: boolean;
@@ -4523,6 +4692,116 @@ export interface operations {
             };
         };
     };
+    admin_list: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OAuthProvidersResp"];
+                };
+            };
+        };
+    };
+    admin_save: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                provider: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["OAuthProviderBody"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OAuthProviderConfig"];
+                };
+            };
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OAuthErrorBody"];
+                };
+            };
+        };
+    };
+    admin_clear: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                provider: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OAuthProviderConfig"];
+                };
+            };
+        };
+    };
+    admin_check: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                provider: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OAuthProviderConfig"];
+                };
+            };
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OAuthErrorBody"];
+                };
+            };
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OAuthErrorBody"];
+                };
+            };
+        };
+    };
     list_roles: {
         parameters: {
             query?: never;
@@ -4973,12 +5252,13 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
-            /** @description identities */
             200: {
                 headers: {
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["LinkedIdentity"][];
+                };
             };
         };
     };
@@ -4999,6 +5279,30 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content?: never;
+            };
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OAuthErrorBody"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OAuthErrorBody"];
+                };
+            };
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OAuthErrorBody"];
+                };
             };
         };
     };
@@ -5149,6 +5453,61 @@ export interface operations {
             };
         };
     };
+    oauth_exchange: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["OAuthExchangeBody"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OAuthExchangeResp"];
+                };
+            };
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OAuthErrorBody"];
+                };
+            };
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OAuthErrorBody"];
+                };
+            };
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OAuthErrorBody"];
+                };
+            };
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OAuthErrorBody"];
+                };
+            };
+        };
+    };
     oauth_callback: {
         parameters: {
             query?: never;
@@ -5160,8 +5519,8 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
-            /** @description redirect to web app */
-            302: {
+            /** @description redirect to the web app or Android app */
+            303: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -5169,7 +5528,7 @@ export interface operations {
             };
         };
     };
-    oauth_start: {
+    oauth_link_ticket: {
         parameters: {
             query?: never;
             header?: never;
@@ -5180,12 +5539,92 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
-            /** @description redirect to provider */
-            302: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["LinkTicketResp"];
+                };
+            };
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OAuthErrorBody"];
+                };
+            };
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OAuthErrorBody"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OAuthErrorBody"];
+                };
+            };
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OAuthErrorBody"];
+                };
+            };
+        };
+    };
+    oauth_start: {
+        parameters: {
+            query?: {
+                /** @description `web` (default) or `android` */
+                platform?: string;
+                /** @description Android, required: the app's own PKCE S256 challenge */
+                code_challenge?: string;
+                /** @description Only `S256` */
+                code_challenge_method?: string;
+                /** @description Android, required: 16-256 URL-safe characters, returned as `state` */
+                app_state?: string;
+                /** @description Link to the ticket's user instead of logging in */
+                link_ticket?: string;
+            };
+            header?: never;
+            path: {
+                provider: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description redirect to the provider, or back to the client with `error=<code>` */
+            303: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content?: never;
+            };
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OAuthErrorBody"];
+                };
+            };
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OAuthErrorBody"];
+                };
             };
         };
     };
