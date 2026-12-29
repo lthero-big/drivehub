@@ -238,7 +238,7 @@ export function AppearancePanel() {
                 data-appearance-skin={item.id}
                 onClick={() => setSkin(item.id)}
                 className={cx(
-                  "group flex flex-col gap-2.5 rounded-xl border p-3 text-left transition-all",
+                  "group flex flex-col gap-2.5 rounded-xl border p-3 text-left transition-[border-color,background-color,box-shadow] duration-150",
                   selected
                     ? "border-accent bg-accent-soft/50 shadow-elev-1 ring-1 ring-accent/35"
                     : "border-line-2 bg-surface-0 hover:border-line-3 hover:bg-surface-2/60",

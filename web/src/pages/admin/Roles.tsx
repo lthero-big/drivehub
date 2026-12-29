@@ -1,6 +1,6 @@
 // Roles (RBAC): a role is a named bundle of permissions; assigned to users and user groups.
 import { useEffect, useMemo, useState } from "react";
-import { Lock, Pencil, Plus, ShieldCheck, Sparkles, Trash2, User, Users } from "lucide-react";
+import { Lock, Pencil, Plus, ShieldCheck, Trash2, User, Users } from "lucide-react";
 import { PERM_CATEGORIES, PERM_LABEL, PERMS, permsOf, rbac, type Role } from "../../lib/api";
 import { cx, errMsg } from "../../lib/util";
 import { LoadingButton } from "../../ui/motion";
@@ -287,7 +287,7 @@ export function RolesPage() {
         <section className="space-y-3" aria-labelledby="roles-custom-heading">
           <header className="flex items-center justify-between gap-2">
             <div className="flex items-center gap-2">
-              <Sparkles className="size-4 text-fg-3" aria-hidden="true" />
+              <ShieldCheck className="size-4 text-fg-3" aria-hidden="true" />
               <h2 id="roles-custom-heading" className="text-[13.5px] font-semibold tracking-tight text-fg">
                 自定义角色
               </h2>
@@ -299,7 +299,7 @@ export function RolesPage() {
 
           {customRoles.length === 0 ? (
             <div className="dh-st-panel">
-              <Empty icon={<Sparkles className="size-8" />} title="还没有自定义角色">
+              <Empty icon={<ShieldCheck className="size-8" />} title="还没有自定义角色">
                 <p className="mb-3">根据团队协作或运维分工创建精细权限包</p>
                 <Button size="sm" variant="outline" onClick={openCreate}>
                   <Plus className="size-3.5" /> 创建第一个自定义角色

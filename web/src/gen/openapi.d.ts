@@ -5547,6 +5547,11 @@ export interface operations {
                 path: string;
                 /** @description In-browser preview (audited as `preview` instead of `download`) */
                 preview?: boolean | null;
+                /**
+                 * @description Force server-side streaming proxy instead of a 302 direct-link redirect
+                 *     (keeps same-origin Range reads working for PDF preview and cover thumbnails).
+                 */
+                proxy?: boolean | null;
             };
             header?: never;
             path?: never;

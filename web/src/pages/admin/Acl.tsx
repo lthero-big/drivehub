@@ -622,7 +622,7 @@ function GateCard({ here, myGate, act }: { here: string; myGate?: Gate; act: Ctx
               aria-checked={on}
               onClick={() => setGate({ ...gate, modes: on ? gate.modes.filter((x) => x !== k) : [...gate.modes, k] })}
               className={cx(
-                "rounded-xl border px-3 py-2.5 text-left transition-all active:scale-[0.985]",
+                "rounded-xl border px-3 py-2.5 text-left transition-[border-color,background-color,transform] duration-150 active:scale-[0.985]",
                 on
                   ? "border-accent/45 bg-accent-soft/75"
                   : "border-line-1 bg-surface-0/75 hover:border-line-2 hover:bg-surface-2/60",

@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { FolderOpen, Search as SearchIcon, Sparkles } from "lucide-react";
+import { FolderOpen, Search as SearchIcon } from "lucide-react";
 import { client, ok, type FsItem, type SearchHit } from "../lib/api";
 import { filesHref, go } from "../lib/router";
 import { tabs } from "../lib/tabs";
@@ -95,7 +95,7 @@ export function SearchPage({ initial }: { initial: string }) {
       {err && <p className="text-sm text-danger">{err}</p>}
       {res?.msg && (
         <p className="flex items-center gap-2 rounded-lg bg-accent-soft px-3 py-2 text-[13px] text-accent">
-          <Sparkles className="size-4" /> {res.msg}
+          <SearchIcon className="size-4" /> {res.msg}
         </p>
       )}
       {res && !res.msg && (

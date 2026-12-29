@@ -1,16 +1,18 @@
 // File preview (lazy chunk): image gallery, video/audio (+ external players), PDF, Markdown,
 // code/text, zip listing via Range reads, DOCX, and a download fallback.
-import { useEffect, useMemo, useRef, useState, type PointerEvent as RPointerEvent } from "react";
+import { lazy, Suspense, useEffect, useMemo, useRef, useState, type PointerEvent as RPointerEvent } from "react";
 import { ChevronLeft, ChevronRight, Download, ExternalLink, Maximize2, ZoomIn, ZoomOut } from "lucide-react";
 import { fileUrl, rawFetch, type FsItem } from "../lib/api";
 import { cx, ext, fmtSize, kindOf } from "../lib/util";
-import { Button, IconButton, Spinner } from "../ui/ui";
+import { Button, IconButton } from "../ui/ui";
 import { SkPreview } from "../ui/r6";
 import { FoldToolbar } from "../ui/motion";
 import { FileIcon } from "./FileIcon";
 import { CodeViewer } from "./CodeViewer";
 import { AudioPlayer, VideoPlayer } from "./MediaPlayer";
 import { ExternalPlayers } from "./PlayerIcons";
+
+const PdfViewer = lazy(() => import("./PdfViewer"));
 
 const TEXT_MAX = 1 << 20;
 
@@ -360,7 +362,11 @@ function Body({ item, siblings, onPick }: { item: FsItem; siblings: FsItem[]; on
     case "audio":
       return <AudioPlayer item={item} siblings={siblings} onPick={onPick} />;
     case "pdf":
-      return <iframe title={item.name} src={url} className="h-full w-full rounded-lg border border-line bg-white" />;
+      return (
+        <Suspense fallback={<Loading kind="page" />}>
+          <PdfViewer item={item} />
+        </Suspense>
+      );
     case "markdown":
       return <MarkdownView item={item} />;
     case "code":

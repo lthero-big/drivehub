@@ -7,7 +7,7 @@ const root = new URL("../dist/", import.meta.url).pathname;
 const walk = (d) => readdirSync(d).flatMap((f) => (statSync(join(d, f)).isDirectory() ? walk(join(d, f)) : [join(d, f)]));
 let n = 0;
 for (const f of walk(root)) {
-  if (!/\.(js|css|html|svg|json|map)$/.test(f)) continue;
+  if (!/\.(m?js|css|html|svg|json|map)$/.test(f)) continue;
   const buf = readFileSync(f);
   if (buf.length < 1024) continue;
   writeFileSync(f + ".gz", gzipSync(buf, { level: 9 }));

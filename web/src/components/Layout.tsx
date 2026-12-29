@@ -75,27 +75,35 @@ function NavLink({
   href,
   icon,
   children,
+  label,
   active,
   mini,
+  nested,
   onClick,
 }: {
   href: string;
   icon: ReactNode;
   children: ReactNode;
+  label?: string;
   active: boolean;
   mini?: boolean;
+  nested?: boolean;
   onClick?: () => void;
 }) {
+  const tip = label ?? (typeof children === "string" ? children : undefined);
   return (
     <a
       href={href}
       onClick={onClick}
-      title={mini ? String(children) : undefined}
-      aria-label={mini ? String(children) : undefined}
+      title={mini ? tip : undefined}
+      aria-label={mini ? tip : undefined}
       aria-current={active ? "page" : undefined}
       className={cx(
-        "nav-item flex min-h-9 items-center gap-2.5 rounded-xl py-1.5 text-[13.5px] [&>svg]:size-[17px] [&>svg]:shrink-0",
-        mini ? "justify-center px-0" : "px-3",
+        "nav-item flex items-center rounded-xl [&>svg]:shrink-0",
+        nested && !mini
+          ? "min-h-8 gap-2 px-2.5 py-1 text-[13px] [&>svg]:size-4"
+          : "min-h-9 gap-2.5 py-1.5 text-[13.5px] [&>svg]:size-[17px]",
+        mini ? "justify-center px-0" : !nested && "px-3",
         active
           ? "bg-accent-soft font-medium text-accent shadow-[inset_0_0_0_1px_color-mix(in_oklab,var(--accent)_18%,transparent)]"
           : "text-fg-3 hover:bg-hover hover:text-fg",
@@ -352,8 +360,8 @@ export function Layout({
                   aria-label={mini ? m.name : undefined}
                   aria-current={on ? "page" : undefined}
                   className={cx(
-                    "nav-item flex min-h-8.5 items-center gap-2 rounded-xl py-1 text-[13px]",
-                    mini ? "justify-center px-0" : "pr-2.5 pl-2.5",
+                    "nav-item flex min-h-8 items-center gap-2 rounded-xl py-1 text-[13px]",
+                    mini ? "justify-center px-0" : "px-2.5",
                     on
                       ? "bg-accent-soft font-medium text-accent shadow-[inset_0_0_0_1px_color-mix(in_oklab,var(--accent)_16%,transparent)]"
                       : "text-fg-3 hover:bg-hover hover:text-fg",
@@ -432,8 +440,8 @@ export function Layout({
                 tabIndex={pf.favsCollapsed && !mini ? -1 : undefined}
                 data-fav-item
                 className={cx(
-                  "nav-item flex min-h-8.5 items-center gap-2 rounded-xl py-1 text-[13px] text-fg-3 hover:bg-hover hover:text-fg",
-                  mini ? "justify-center px-0" : "pr-2.5 pl-2.5",
+                  "nav-item flex min-h-8 items-center gap-2 rounded-xl py-1 text-[13px] text-fg-3 hover:bg-hover hover:text-fg",
+                  mini ? "justify-center px-0" : "px-2.5",
                 )}
               >
                 <FileIcon name={f.name} isDir={f.is_dir} className="size-4" />
@@ -454,44 +462,44 @@ export function Layout({
           mini={mini}
           divider
         >
-          <div className="min-h-0 space-y-0.5 overflow-hidden">
+          <div className={cx("min-h-0 space-y-0.5 overflow-hidden", !mini && "nav-tree")}>
             {isAdmin && (
-              <NavLink mini={mini} href="#/admin/dashboard" icon={<LayoutDashboard />} active={at("admin", "dashboard")}>
+              <NavLink mini={mini} nested href="#/admin/dashboard" icon={<LayoutDashboard />} active={at("admin", "dashboard")}>
                 仪表盘
               </NavLink>
             )}
             {can("admin_mounts") && (
-              <NavLink mini={mini} href="#/admin/mounts" icon={<HardDrive />} active={at("admin", "mounts")}>
+              <NavLink mini={mini} nested href="#/admin/mounts" icon={<HardDrive />} active={at("admin", "mounts")}>
                 挂载点
               </NavLink>
             )}
             {can("admin_users") && (
-              <NavLink mini={mini} href="#/admin/users" icon={<UserCog />} active={at("admin", "users")}>
+              <NavLink mini={mini} nested href="#/admin/users" icon={<UserCog />} active={at("admin", "users")}>
                 用户
               </NavLink>
             )}
             {can("admin_groups") && (
-              <NavLink mini={mini} href="#/admin/groups" icon={<Users />} active={at("admin", "groups")}>
+              <NavLink mini={mini} nested href="#/admin/groups" icon={<Users />} active={at("admin", "groups")}>
                 用户组
               </NavLink>
             )}
             {can("admin_roles") && (
-              <NavLink mini={mini} href="#/admin/roles" icon={<BadgeCheck />} active={at("admin", "roles")}>
+              <NavLink mini={mini} nested href="#/admin/roles" icon={<BadgeCheck />} active={at("admin", "roles")}>
                 角色
               </NavLink>
             )}
             {can("admin_acl") && (
-              <NavLink mini={mini} href="#/admin/acl" icon={<FolderLock />} active={at("admin", "acl")}>
+              <NavLink mini={mini} nested href="#/admin/acl" icon={<FolderLock />} active={at("admin", "acl")}>
                 目录权限
               </NavLink>
             )}
             {can("admin_audit") && (
-              <NavLink mini={mini} href="#/admin/audit" icon={<ScrollText />} active={at("admin", "audit")}>
+              <NavLink mini={mini} nested href="#/admin/audit" icon={<ScrollText />} active={at("admin", "audit")}>
                 审计日志
               </NavLink>
             )}
             {isAdmin && (
-              <NavLink mini={mini} href="#/admin/update" icon={<ArrowUpCircle />} active={at("admin", "update")}>
+              <NavLink mini={mini} nested label="系统更新" href="#/admin/update" icon={<ArrowUpCircle />} active={at("admin", "update")}>
                 <span className="flex items-center gap-1.5">
                   系统更新
                   {updateAvailable && <span className="size-1.5 rounded-full bg-accent" aria-label="有可用更新" />}
@@ -501,6 +509,7 @@ export function Layout({
             {can("admin_settings") && (
               <NavLink
                 mini={mini}
+                nested
                 href="#/admin/ai"
                 icon={<Cpu />}
                 active={
@@ -514,6 +523,7 @@ export function Layout({
             {can("admin_settings") && (
               <NavLink
                 mini={mini}
+                nested
                 href="#/admin/settings"
                 icon={<Settings />}
                 active={
@@ -605,7 +615,7 @@ export function Layout({
   const crumb = route.name === "files" ? (filesPath === "/" ? "全部文件" : filesPath.split("/").filter(Boolean).slice(-1)[0]) : TITLES[route.name] ?? "DriveHub";
   return (
     <div className="flex h-full bg-bg">
-      <aside aria-label="侧栏" data-collapsed={collapsed ? "" : undefined} className={cx("sidebar scroll-thin hidden shrink-0 overflow-x-hidden overflow-y-auto lg:block", collapsed ? "w-[68px]" : "w-64")}>
+      <aside aria-label="侧栏" data-collapsed={collapsed ? "" : undefined} className={cx("sidebar scroll-thin hidden shrink-0 overflow-x-hidden overflow-y-auto lg:block", collapsed ? "w-16" : "w-64")}>
         {nav(collapsed)}
       </aside>
       {drawer && (

@@ -2596,6 +2596,18 @@
                 "null"
               ]
             }
+          },
+          {
+            "name": "proxy",
+            "in": "query",
+            "description": "Force server-side streaming proxy instead of a 302 direct-link redirect\n(keeps same-origin Range reads working for PDF preview and cover thumbnails).",
+            "required": false,
+            "schema": {
+              "type": [
+                "boolean",
+                "null"
+              ]
+            }
           }
         ],
         "responses": {

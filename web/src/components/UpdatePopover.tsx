@@ -374,7 +374,7 @@ export function UpdatePopover({
           open ? "bg-hover" : "hover:bg-hover/80",
         )}
       >
-        <span className="relative flex size-9 shrink-0 items-center justify-center rounded-xl bg-accent text-accent-fg shadow-card transition-transform duration-150 group-hover:scale-[1.03]">
+        <span className="relative flex size-9 shrink-0 items-center justify-center rounded-xl bg-accent text-accent-fg shadow-card">
           <HardDrive className={cx("size-[18px] transition-opacity", running && "opacity-90")} />
 
           {/* Corner status badge: running spinner / refresh ok dot / breathing update dot */}

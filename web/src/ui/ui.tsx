@@ -173,7 +173,7 @@ export function Checkbox({ checked, onChange, children, label, className, indete
   return (
     <label className={cx("check group inline-flex min-h-10 min-w-10 cursor-pointer items-center justify-center gap-2 rounded-xl select-none", children ? "px-2" : "", className)} onClick={stopClick ? (e) => e.stopPropagation() : undefined}>
       <input type="checkbox" className="peer sr-only" aria-label={label} checked={checked} onChange={(e) => onChange(e.target.checked)} />
-      <span className="check-box flex size-5 shrink-0 items-center justify-center rounded-md border border-faint/70 bg-panel text-accent-fg transition-all duration-200 group-hover:border-accent group-active:scale-90 peer-checked:border-accent peer-checked:bg-accent peer-focus-visible:ring-2 peer-focus-visible:ring-accent/50 peer-focus-visible:ring-offset-2 peer-focus-visible:ring-offset-panel">
+      <span className="check-box flex size-5 shrink-0 items-center justify-center rounded-md border border-faint/70 bg-panel text-accent-fg transition-[border-color,background-color,transform] duration-150 group-hover:border-accent group-active:scale-95 peer-checked:border-accent peer-checked:bg-accent peer-focus-visible:ring-2 peer-focus-visible:ring-accent/50 peer-focus-visible:ring-offset-2 peer-focus-visible:ring-offset-panel">
         {checked ? <Check className="size-3.5 stroke-[3]" /> : indeterminate ? <span className="h-0.5 w-2.5 rounded bg-faint" /> : null}
       </span>
       {children && <span className="text-[13.5px]">{children}</span>}
@@ -189,7 +189,7 @@ export function RadioGroup<T extends string>({ value, onChange, options, label }
       {options.map((o) => (
         <label key={o.value} className="group inline-flex min-h-10 cursor-pointer items-center gap-2 rounded-xl px-2 select-none">
           <input type="radio" name={name} className="peer sr-only" checked={o.value === value} onChange={() => onChange(o.value)} />
-          <span className="flex size-5 items-center justify-center rounded-full border border-faint/70 bg-panel transition-all duration-200 group-hover:border-accent group-active:scale-90 peer-checked:border-accent peer-focus-visible:ring-2 peer-focus-visible:ring-accent/50 peer-focus-visible:ring-offset-2 peer-focus-visible:ring-offset-panel [&>i]:scale-0 peer-checked:[&>i]:scale-100">
+          <span className="flex size-5 items-center justify-center rounded-full border border-faint/70 bg-panel transition-[border-color,transform] duration-150 group-hover:border-accent group-active:scale-95 peer-checked:border-accent peer-focus-visible:ring-2 peer-focus-visible:ring-accent/50 peer-focus-visible:ring-offset-2 peer-focus-visible:ring-offset-panel [&>i]:scale-0 peer-checked:[&>i]:scale-100">
             <i className="size-2.5 rounded-full bg-accent transition-transform duration-200" />
           </span>
           <span className="text-[13.5px]">{o.label}</span>
@@ -316,8 +316,8 @@ export function Field({ label, hint, children }: { label: string; hint?: ReactNo
 export function Switch({ checked, onChange, label }: { checked: boolean; onChange: (v: boolean) => void; label: string }) {
   return (
     <button type="button" role="switch" aria-checked={checked} aria-label={label} onClick={() => onChange(!checked)} className="group inline-flex h-10 min-w-12 shrink-0 items-center justify-center rounded-xl">
-      <span className={cx("relative inline-flex h-7 w-12 items-center rounded-full transition-colors duration-300 group-focus-visible:ring-2 group-focus-visible:ring-accent/50 group-focus-visible:ring-offset-2 group-focus-visible:ring-offset-panel", checked ? "bg-ok" : "bg-active")}>
-        <span className={cx("inline-block size-6 rounded-full bg-white shadow-md transition-all duration-300 ease-[cubic-bezier(.34,1.56,.64,1)] group-active:w-7", checked ? "translate-x-[22px] group-active:translate-x-[18px]" : "translate-x-0.5")} />
+      <span className={cx("relative inline-flex h-7 w-12 items-center rounded-full transition-colors duration-200 group-focus-visible:ring-2 group-focus-visible:ring-accent/50 group-focus-visible:ring-offset-2 group-focus-visible:ring-offset-panel", checked ? "bg-ok" : "bg-active")}>
+        <span className={cx("inline-block size-6 rounded-full bg-white shadow-sm transition-transform duration-200 ease-out", checked ? "translate-x-[22px]" : "translate-x-0.5")} />
       </span>
     </button>
   );

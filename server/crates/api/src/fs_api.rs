@@ -173,6 +173,9 @@ pub struct DownloadQuery {
     pub path: String,
     /// In-browser preview (audited as `preview` instead of `download`)
     pub preview: Option<bool>,
+    /// Force server-side streaming proxy instead of a 302 direct-link redirect
+    /// (keeps same-origin Range reads working for PDF preview and cover thumbnails).
+    pub proxy: Option<bool>,
 }
 
 /// File / directory metadata.
@@ -265,7 +268,8 @@ pub async fn download(
         return Err(ApiError::bad("is a directory"));
     }
     let preview = q.preview.unwrap_or(false);
-    let r = serve_entry(&mount, &rel, &e, &headers, false).await?;
+    let force_proxy = q.proxy.unwrap_or(false);
+    let r = serve_entry_opts(&mount, &rel, &e, &headers, false, force_proxy).await?;
     if counts_as_download(&headers) {
         st.audit_ev(
             crate::audit::AuditEvent::new(
@@ -306,8 +310,19 @@ pub(crate) async fn serve_entry(
     headers: &HeaderMap,
     attachment: bool,
 ) -> ApiResult<Response> {
+    serve_entry_opts(mount, rel, e, headers, attachment, false).await
+}
+
+pub(crate) async fn serve_entry_opts(
+    mount: &crate::vfs::Mount,
+    rel: &str,
+    e: &Entry,
+    headers: &HeaderMap,
+    attachment: bool,
+    force_proxy: bool,
+) -> ApiResult<Response> {
     let rel = rel.to_string();
-    if mount.cfg.mode() != TransferMode::Proxy {
+    if !force_proxy && mount.cfg.mode() != TransferMode::Proxy {
         if let Some(url) = mount.driver.link(&rel, Duration::from_secs(3600)).await? {
             return Ok((
                 StatusCode::FOUND,
