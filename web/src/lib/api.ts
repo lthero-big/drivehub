@@ -155,6 +155,17 @@ export function fileUrl(path: string, opts: { download?: boolean; proxy?: boolea
   return `/api/fs/download?${q}`;
 }
 
+/** URL for server-converted Office PDF preview (supports Range reads & prepare probe). */
+export function previewPdfUrl(path: string, opts: { prepare?: boolean } = {}): string {
+  const q = new URLSearchParams({ path });
+  const t = tokens.get();
+  if (t) q.set("access_token", t.access_token);
+  const pw = pathPassword.get();
+  if (pw) q.set("path_password", pw);
+  if (opts.prepare) q.set("prepare", "true");
+  return `/api/fs/preview/pdf?${q}`;
+}
+
 export function zipUrl(paths: string[], name: string): string {
   const q = new URLSearchParams({ paths: paths.join("\n"), name });
   const t = tokens.get();

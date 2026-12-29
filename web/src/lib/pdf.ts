@@ -32,12 +32,12 @@ export type OpenedPdf = {
 
 export async function openPdfDocument(
   path: string,
-  opts: { disableAutoFetch?: boolean; disableStream?: boolean } = {},
+  opts: { disableAutoFetch?: boolean; disableStream?: boolean; url?: string } = {},
 ): Promise<OpenedPdf> {
   const pdfjs = await loadPdfJs();
   const loadOnce = async (): Promise<OpenedPdf> => {
     const task = pdfjs.getDocument({
-      url: fileUrl(path, { proxy: true }),
+      url: opts.url ?? fileUrl(path, { proxy: true }),
       httpHeaders: authHeaders(),
       cMapUrl: "/pdfjs/cmaps/",
       cMapPacked: true,

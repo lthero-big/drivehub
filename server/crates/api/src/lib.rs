@@ -10,6 +10,7 @@ pub mod gallery;
 pub mod geoip;
 pub mod mount_auth_api;
 pub mod mount_covers;
+pub mod preview;
 pub mod roles_api;
 pub mod search_api;
 pub mod settings;
@@ -73,6 +74,8 @@ pub struct AppState {
     pub gallery: Arc<gallery::GalleryEngine>,
     /// Ephemeral state for 115 QR login and OneDrive OAuth2 authorization (RHEA-777).
     pub mount_auth: Arc<mount_auth_api::MountAuthState>,
+    /// Server-side Office-to-PDF preview converter & cache (RHEA-830).
+    pub preview: Arc<preview::PreviewEngine>,
 }
 
 impl AppState {
@@ -109,10 +112,12 @@ impl AppState {
             update::Updater::new(db.clone(), data_dir, audit_log.clone(), auth.clone()).await;
         let gallery = Arc::new(gallery::GalleryEngine::new(data_dir));
         let mount_auth = Arc::new(mount_auth_api::MountAuthState::new());
+        let preview = Arc::new(preview::PreviewEngine::from_env(data_dir));
         let st = Self {
             updater,
             gallery,
             mount_auth,
+            preview,
             data_dir: data_dir.map(|d| d.to_path_buf()),
             audit_log,
             share_guard: Arc::new(share_api::ShareGuard::from_env()),
@@ -258,6 +263,7 @@ impl AppState {
         fs_api::list,
         fs_api::stat,
         fs_api::download,
+        preview::preview_pdf,
         fs_api::upload,
         fs_api::mkdir,
         fs_api::rename,
@@ -421,6 +427,7 @@ impl AppState {
         fs_api::ListResp,
         fs_api::PathBody,
         fs_api::OkResp,
+        preview::PreviewPdfPrepareResp,
         fs_api::RenameBody,
         fs_api::SrcDst,
         fs_api::MountTestReq,
@@ -611,6 +618,7 @@ pub fn router(mut state: AppState, web_dir: Option<PathBuf>) -> Router {
         .route("/fs/list", get(fs_api::list))
         .route("/fs/stat", get(fs_api::stat))
         .route("/fs/download", get(fs_api::download))
+        .route("/fs/preview/pdf", get(preview::preview_pdf))
         .route("/fs/upload", put(fs_api::upload).post(fs_api::upload))
         .route("/fs/mkdir", post(fs_api::mkdir))
         .route("/fs/rename", post(fs_api::rename))

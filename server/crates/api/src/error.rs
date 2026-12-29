@@ -13,6 +13,8 @@ pub struct ApiError(pub StatusCode, pub String);
 #[derive(Serialize, ToSchema)]
 pub struct ErrorBody {
     pub error: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub code: Option<String>,
 }
 
 impl ApiError {
@@ -29,7 +31,14 @@ impl ApiError {
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
-        (self.0, Json(ErrorBody { error: self.1 })).into_response()
+        (
+            self.0,
+            Json(ErrorBody {
+                error: self.1,
+                code: None,
+            }),
+        )
+            .into_response()
     }
 }
 

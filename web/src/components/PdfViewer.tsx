@@ -163,7 +163,7 @@ function PdfPageCanvas({
   );
 }
 
-export default function PdfViewer({ item }: { item: FsItem }) {
+export default function PdfViewer({ item, pdfUrl }: { item: FsItem; pdfUrl?: string }) {
   const [doc, setDoc] = useState<PDFDocumentProxy | null>(null);
   const [numPages, setNumPages] = useState(0);
   const [pageMetrics, setPageMetrics] = useState<PageMetrics>({ width: 595, height: 842 });
@@ -210,7 +210,7 @@ export default function PdfViewer({ item }: { item: FsItem }) {
     setFitMode(true);
     ratiosRef.current.clear();
 
-    openPdfDocument(item.path)
+    openPdfDocument(item.path, { url: pdfUrl })
       .then(async (opened) => {
         loaded = opened;
         const first = await opened.doc.getPage(1);
@@ -238,7 +238,7 @@ export default function PdfViewer({ item }: { item: FsItem }) {
         void loaded.destroy().catch(() => {});
       }
     };
-  }, [item.path]);
+  }, [item.path, pdfUrl]);
 
   const baseWidth = rotation % 180 !== 0 ? pageMetrics.height : pageMetrics.width;
   const fitScale = Math.max(0.4, Math.min(2.2, containerWidth / Math.max(baseWidth, 1)));
@@ -316,7 +316,7 @@ export default function PdfViewer({ item }: { item: FsItem }) {
         <p className="text-sm font-medium">{item.name}</p>
         <p className="max-w-md text-[13px] text-muted">无法在线渲染此 PDF：{err ?? "文件可能已加密或损坏"}</p>
         <div className="flex flex-wrap items-center justify-center gap-2">
-          <a href={fileUrl(item.path, { proxy: true })} target="_blank" rel="noopener noreferrer">
+          <a href={pdfUrl ?? fileUrl(item.path, { proxy: true })} target="_blank" rel="noopener noreferrer">
             <Button variant="outline">
               <ExternalLink className="size-4" /> 新窗口打开
             </Button>
@@ -400,7 +400,7 @@ export default function PdfViewer({ item }: { item: FsItem }) {
             <RotateCw className="size-4" />
           </IconButton>
           <a
-            href={fileUrl(item.path, { proxy: true })}
+            href={pdfUrl ?? fileUrl(item.path, { proxy: true })}
             target="_blank"
             rel="noopener noreferrer"
             className="inline-flex size-8 items-center justify-center rounded-xl text-fg-3 transition-colors hover:bg-hover hover:text-fg"
