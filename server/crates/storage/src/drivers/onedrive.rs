@@ -15,7 +15,10 @@
 //!   requires multiples of 320 KiB in production)
 //! - Test overrides: `auth_endpoint`, `graph_endpoint`, `retry_base_ms`.
 use super::Src;
-use crate::{norm, ByteRange, ByteStream, DriveSpace, Entry, Result, StorageDriver, StorageError};
+use crate::{
+    loopback_host_of, norm, ByteRange, ByteStream, DriveSpace, Entry, RemoteThumbnail, Result,
+    StorageDriver, StorageError,
+};
 use async_trait::async_trait;
 use bytes::Bytes;
 use futures::{StreamExt, TryStreamExt};
@@ -23,6 +26,23 @@ use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 use tokio::sync::Mutex;
+
+const ONEDRIVE_TRUSTED_THUMB_HOSTS: &[&str] = &[
+    "1drv.com",
+    "1drv.ms",
+    "live.com",
+    "live.net",
+    "sharepoint.com",
+    "sharepointonline.com",
+    "microsoft.com",
+    "microsoftonline.com",
+    "msedge.net",
+    "sfx.ms",
+    "svc.ms",
+    "onedrive.com",
+    "akamaized.net",
+    "office.net",
+];
 
 pub const ENV_CLIENT_ID: &str = "DRIVEHUB_ONEDRIVE_CLIENT_ID";
 pub const ENV_CLIENT_SECRET: &str = "DRIVEHUB_ONEDRIVE_CLIENT_SECRET";
@@ -1090,6 +1110,46 @@ impl StorageDriver for OneDriveDriver {
             .and_then(|x| x.as_str())
             .filter(|s| !s.is_empty())
             .map(String::from))
+    }
+
+    async fn thumbnail(&self, path: &str) -> Result<Option<RemoteThumbnail>> {
+        let p = norm(path)?;
+        if p.is_empty() {
+            return Ok(None);
+        }
+        let full = self.full_path(&p)?;
+        let url = self.item_suffix_url(&full, "thumbnails");
+        let v = match self.graph_json(reqwest::Method::GET, &url, None).await {
+            Ok(v) => v,
+            Err(StorageError::NotFound(_)) => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        let thumb_url = v
+            .get("value")
+            .and_then(|x| x.as_array())
+            .and_then(|arr| arr.first())
+            .and_then(|set| {
+                ["large", "medium", "small"].iter().find_map(|k| {
+                    set.get(*k)
+                        .and_then(|o| o.get("url"))
+                        .and_then(|u| u.as_str())
+                })
+            })
+            .map(str::trim)
+            .filter(|u| u.starts_with("https://") || u.starts_with("http://"))
+            .map(String::from);
+        let Some(thumb_url) = thumb_url else {
+            return Ok(None);
+        };
+        Ok(Some(RemoteThumbnail {
+            url: thumb_url,
+            trusted_hosts: ONEDRIVE_TRUSTED_THUMB_HOSTS
+                .iter()
+                .map(|s| s.to_string())
+                .collect(),
+            allow_loopback_host: loopback_host_of(&self.graph_ep),
+            headers: Vec::new(),
+        }))
     }
 
     async fn space(&self) -> Result<Option<DriveSpace>> {

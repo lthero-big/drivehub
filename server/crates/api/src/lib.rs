@@ -10,6 +10,7 @@ pub mod gallery;
 pub mod geoip;
 pub mod mount_auth_api;
 pub mod mount_covers;
+pub mod mount_guard;
 pub mod oauth_api;
 pub mod roles_api;
 pub mod search_api;
@@ -203,7 +204,7 @@ impl AppState {
         let (st, m) = (self.clone(), mount.to_string());
         tokio::spawn(async move {
             if let Err(e) = search_api::index_mount(&st, &m).await {
-                tracing::warn!(mount = %m, error = %e.1, "reindex failed");
+                tracing::warn!(mount = %m, error = %e.message, "reindex failed");
             }
         });
     }

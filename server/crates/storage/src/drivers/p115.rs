@@ -13,14 +13,30 @@
 //! oss_endpoint, ec_remote_pubkey, upload_part_size, retry_base_ms for tests).
 //! Also implements QR-code login (`qr` module) and `StorageDriver::space()`.
 use super::Src;
-use crate::{norm, ByteRange, ByteStream, DriveSpace, Entry, Result, StorageDriver, StorageError};
+use crate::{
+    loopback_host_of, norm, ByteRange, ByteStream, DriveSpace, Entry, RemoteThumbnail, Result,
+    StorageDriver, StorageError,
+};
 use async_trait::async_trait;
 use bytes::Bytes;
 use futures::{StreamExt, TryStreamExt};
 use serde_json::Value;
 use std::collections::HashMap;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::Mutex;
+
+pub const RATE_LIMITED_CODE: &str = "p115_rate_limited";
+pub const RATE_LIMITED_MSG: &str = "115 访问过于频繁，请稍后再试";
+pub const DEFAULT_RETRY_AFTER_SECS: u64 = 60;
+const INTERNAL_CACHE_TTL: Duration = Duration::from_secs(60);
+
+const P115_TRUSTED_THUMB_HOSTS: &[&str] = &[
+    "115.com",
+    "115cdn.net",
+    "115cdn.com",
+    "115img.com",
+    "anxia.com",
+];
 
 pub const UA_115_BROWSER: &str = "Mozilla/5.0 115Browser/27.0.5.7";
 
@@ -102,13 +118,23 @@ pub mod m115 {
 
     impl Rsa {
         pub fn new(n_hex: &str) -> Self {
+            Self::with_exp(n_hex, "10001")
+        }
+
+        pub fn with_exp(n_hex: &str, exp_hex: &str) -> Self {
             let n = BigUint::parse_bytes(n_hex.as_bytes(), 16).expect("m115 modulus");
+            let e = BigUint::parse_bytes(exp_hex.as_bytes(), 16).expect("m115 exponent");
             let klen = (n.bits() as usize) / 8;
-            Self {
-                n,
-                e: BigUint::from(0x10001u32),
-                klen,
-            }
+            Self { n, e, klen }
+        }
+
+        pub fn raw_pow(&self, input: &[u8]) -> Vec<u8> {
+            let r = BigUint::from_bytes_be(input)
+                .modpow(&self.e, &self.n)
+                .to_bytes_be();
+            let mut out = vec![0u8; self.klen.saturating_sub(r.len())];
+            out.extend(r);
+            out
         }
 
         pub fn encrypt(&self, mut input: &[u8]) -> Vec<u8> {
@@ -188,6 +214,7 @@ struct RFile {
     is_dir: bool,
     size: u64,
     modified: Option<i64>,
+    thumb_url: Option<String>,
 }
 
 /// ec115 envelope for `uplb.115.com/4.0/initupload.php` (port of 115driver/pkg/crypto/ec115):
@@ -319,6 +346,63 @@ fn be(e: impl std::fmt::Display) -> StorageError {
     StorageError::Backend(format!("115: {e}"))
 }
 
+fn rate_limited(retry_after_secs: Option<u64>) -> StorageError {
+    StorageError::RateLimited {
+        code: RATE_LIMITED_CODE.into(),
+        message: RATE_LIMITED_MSG.into(),
+        retry_after_secs: retry_after_secs
+            .unwrap_or(DEFAULT_RETRY_AFTER_SECS)
+            .clamp(1, 3600),
+    }
+}
+
+/// Sanitizes reqwest transport errors so internal endpoint URLs and query parameters never leak.
+fn sanitize_transport_err(ctx: &str, e: &reqwest::Error) -> StorageError {
+    if e.is_timeout() {
+        be(format!("{ctx} 请求超时"))
+    } else if e.is_connect() {
+        be(format!("{ctx} 连接失败"))
+    } else {
+        be(format!("{ctx} 网络请求失败"))
+    }
+}
+
+fn parse_retry_after_header(resp: &reqwest::Response) -> Option<u64> {
+    resp.headers()
+        .get(reqwest::header::RETRY_AFTER)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .map(|s| s.clamp(1, 3600))
+}
+
+fn looks_like_html_or_block(content_type: &str, body: &str) -> bool {
+    let ct = content_type.to_ascii_lowercase();
+    if ct.contains("text/html") || ct.contains("application/xhtml") {
+        return true;
+    }
+    let head: String = body
+        .trim_start()
+        .chars()
+        .take(512)
+        .collect::<String>()
+        .to_ascii_lowercase();
+    if head.starts_with("<!doctype")
+        || head.starts_with("<html")
+        || head.starts_with("<head")
+        || head.starts_with("<body")
+        || head.starts_with("<script")
+        || head.starts_with("<title")
+    {
+        return true;
+    }
+    head.contains("405 not allowed")
+        || head.contains("acw_sc__v2")
+        || head.contains("访问过于频繁")
+        || head.contains("请求过于频繁")
+        || head.contains("操作过于频繁")
+        || head.contains("安全验证")
+}
+
 fn sval(v: &Value, k: &str) -> String {
     match v.get(k) {
         Some(Value::String(s)) => s.clone(),
@@ -372,6 +456,10 @@ pub struct P115Driver {
     retry_base_ms: u64,
     /// (user_id, userkey) from `app/uploadinfo`.
     upinfo: Mutex<Option<(String, String)>>,
+    /// Short-TTL directory listing cache to avoid repeated `/files` calls during path resolution.
+    dir_cache: Mutex<HashMap<String, (Instant, Vec<RFile>)>>,
+    /// Short-TTL download URL cache keyed by pick_code so multi-Range reads mint downurl once.
+    downurl_cache: Mutex<HashMap<String, (Instant, String)>>,
 }
 
 /// 115 QR-code login protocol (SheltonZhu/115driver & OpenList `drivers/115`).
@@ -765,6 +853,76 @@ impl P115Driver {
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(250),
             upinfo: Mutex::new(None),
+            dir_cache: Mutex::new(HashMap::new()),
+            downurl_cache: Mutex::new(HashMap::new()),
+        })
+    }
+
+    async fn invalidate_caches(&self) {
+        self.dir_cache.lock().await.clear();
+        self.downurl_cache.lock().await.clear();
+    }
+
+    fn detect_rate_limited_json(v: &Value) -> bool {
+        for k in ["errno", "errNo", "code", "statuscode"] {
+            if let Some(code) = v
+                .get(k)
+                .and_then(|x| x.as_i64().or_else(|| x.as_str()?.parse().ok()))
+            {
+                if matches!(code, 405 | 429 | 911 | 990009) {
+                    return true;
+                }
+            }
+        }
+        let msg = format!(
+            "{} {} {}",
+            sval(v, "error"),
+            sval(v, "msg"),
+            sval(v, "message")
+        );
+        let lower = msg.to_ascii_lowercase();
+        msg.contains("频繁")
+            || msg.contains("访问受限")
+            || lower.contains("too many")
+            || lower.contains("rate limit")
+    }
+
+    async fn check_and_read_text(&self, resp: reqwest::Response, ctx: &str) -> Result<String> {
+        let status = resp.status();
+        let ct = resp
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_string();
+        let retry_after = parse_retry_after_header(&resp);
+        if status == reqwest::StatusCode::UNAUTHORIZED {
+            return Err(self.invalidate_auth("401").await);
+        }
+        let text = resp
+            .text()
+            .await
+            .map_err(|e| sanitize_transport_err(ctx, &e))?;
+        if status == reqwest::StatusCode::METHOD_NOT_ALLOWED
+            || status == reqwest::StatusCode::TOO_MANY_REQUESTS
+            || looks_like_html_or_block(&ct, &text)
+        {
+            return Err(rate_limited(retry_after));
+        }
+        if !status.is_success() {
+            return Err(be(format!("{ctx} 请求失败（HTTP {}）", status.as_u16())));
+        }
+        Ok(text)
+    }
+
+    async fn parse_json_response(&self, resp: reqwest::Response, ctx: &str) -> Result<Value> {
+        let text = self.check_and_read_text(resp, ctx).await?;
+        serde_json::from_str::<Value>(&text).map_err(|_| {
+            if looks_like_html_or_block("", &text) {
+                rate_limited(None)
+            } else {
+                be(format!("{ctx} 响应格式异常"))
+            }
         })
     }
 
@@ -855,22 +1013,46 @@ impl P115Driver {
             .query(&[("_", ms)])
             .send()
             .await
-            .map_err(be)?;
+            .map_err(|e| sanitize_transport_err("登录校验", &e))?;
         if resp.status() == reqwest::StatusCode::UNAUTHORIZED {
             return Err(StorageError::Config(
                 "115: 登录已失效（Cookie 过期，错误码 401），请重新扫码登录".into(),
             ));
         }
-        let v: Value = resp.json().await.map_err(be)?;
+        let status = resp.status();
+        let ct = resp
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_string();
+        let retry_after = parse_retry_after_header(&resp);
+        let text = resp
+            .text()
+            .await
+            .map_err(|e| sanitize_transport_err("登录校验", &e))?;
+        if status == reqwest::StatusCode::METHOD_NOT_ALLOWED
+            || status == reqwest::StatusCode::TOO_MANY_REQUESTS
+            || looks_like_html_or_block(&ct, &text)
+        {
+            return Err(rate_limited(retry_after));
+        }
+        if !status.is_success() {
+            return Err(be(format!("登录校验请求失败（HTTP {}）", status.as_u16())));
+        }
+        let v: Value = serde_json::from_str(&text).map_err(|_| be("登录校验响应格式异常"))?;
         if v.get("state").and_then(|x| x.as_i64()).unwrap_or(1) != 0 {
+            if Self::detect_rate_limited_json(&v) {
+                return Err(rate_limited(retry_after));
+            }
             if let Some(code) = Self::detect_auth_expired(&v) {
                 return Err(StorageError::Config(format!(
                     "115: 登录已失效（Cookie 过期，错误码 {code}），请重新扫码登录"
                 )));
             }
-            return Err(StorageError::Config(format!(
-                "115: cookie login check failed: {v}"
-            )));
+            return Err(StorageError::Config(
+                "115: Cookie 登录校验未通过，请检查登录状态".into(),
+            ));
         }
         *g = true;
         Ok(())
@@ -879,6 +1061,9 @@ impl P115Driver {
     async fn check_response(&self, v: &Value) -> Result<()> {
         if v.get("state").and_then(|x| x.as_bool()).unwrap_or(false) {
             return Ok(());
+        }
+        if Self::detect_rate_limited_json(v) {
+            return Err(rate_limited(None));
         }
         if let Some(code) = Self::detect_auth_expired(v) {
             return Err(self.invalidate_auth(&code).await);
@@ -902,11 +1087,8 @@ impl P115Driver {
             .form(form)
             .send()
             .await
-            .map_err(be)?;
-        if resp.status() == reqwest::StatusCode::UNAUTHORIZED {
-            return Err(self.invalidate_auth("401").await);
-        }
-        let v: Value = resp.json().await.map_err(be)?;
+            .map_err(|e| sanitize_transport_err("文件操作", &e))?;
+        let v = self.parse_json_response(resp, "文件操作").await?;
         self.check_response(&v).await?;
         Ok(v)
     }
@@ -924,19 +1106,46 @@ impl P115Driver {
             )
             .send()
             .await
-            .map_err(be)?;
-        if resp.status() == reqwest::StatusCode::UNAUTHORIZED {
+            .map_err(|e| sanitize_transport_err("上传初始化", &e))?;
+        let status = resp.status();
+        let ct = resp
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_string();
+        let retry_after = parse_retry_after_header(&resp);
+        if status == reqwest::StatusCode::UNAUTHORIZED {
             drop(g);
             return Err(self.invalidate_auth("401").await);
         }
-        let v: Value = resp.json().await.map_err(be)?;
+        let text = resp
+            .text()
+            .await
+            .map_err(|e| sanitize_transport_err("上传初始化", &e))?;
+        if status == reqwest::StatusCode::METHOD_NOT_ALLOWED
+            || status == reqwest::StatusCode::TOO_MANY_REQUESTS
+            || looks_like_html_or_block(&ct, &text)
+        {
+            return Err(rate_limited(retry_after));
+        }
+        if !status.is_success() {
+            return Err(be(format!(
+                "上传初始化请求失败（HTTP {}）",
+                status.as_u16()
+            )));
+        }
+        let v: Value = serde_json::from_str(&text).map_err(|_| be("上传初始化响应格式异常"))?;
+        if Self::detect_rate_limited_json(&v) {
+            return Err(rate_limited(retry_after));
+        }
         if let Some(code) = Self::detect_auth_expired(&v) {
             drop(g);
             return Err(self.invalidate_auth(&code).await);
         }
         let (uid, key) = (sval(&v, "user_id"), sval(&v, "userkey"));
         if uid.is_empty() || uid == "0" || key.is_empty() {
-            return Err(be(format!("uploadinfo: {v}")));
+            return Err(be("上传初始化未返回有效凭证"));
         }
         *g = Some((uid.clone(), key.clone()));
         Ok((uid, key))
@@ -996,20 +1205,40 @@ impl P115Driver {
                 .body(body)
                 .send()
                 .await
-                .map_err(be)?;
-            if resp.status() == reqwest::StatusCode::UNAUTHORIZED {
+                .map_err(|e| sanitize_transport_err("上传初始化", &e))?;
+            let st = resp.status();
+            let ct = resp
+                .headers()
+                .get(reqwest::header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("")
+                .to_string();
+            let retry_after = parse_retry_after_header(&resp);
+            if st == reqwest::StatusCode::UNAUTHORIZED {
                 return Err(self.invalidate_auth("401").await);
             }
-            if !resp.status().is_success() {
-                let st = resp.status();
-                let msg = resp.text().await.unwrap_or_default();
-                return Err(be(format!("initupload HTTP {st}: {msg}")));
+            let raw = resp
+                .bytes()
+                .await
+                .map_err(|e| sanitize_transport_err("上传初始化", &e))?;
+            let preview = String::from_utf8_lossy(&raw[..raw.len().min(512)]);
+            if st == reqwest::StatusCode::METHOD_NOT_ALLOWED
+                || st == reqwest::StatusCode::TOO_MANY_REQUESTS
+                || looks_like_html_or_block(&ct, &preview)
+            {
+                return Err(rate_limited(retry_after));
             }
-            let raw = resp.bytes().await.map_err(be)?;
+            if !st.is_success() {
+                return Err(be(format!("initupload HTTP {}", st.as_u16())));
+            }
             let plain = ec
                 .decrypt(&raw)
                 .ok_or_else(|| be("initupload: bad ec115 reply"))?;
-            let v: Value = serde_json::from_slice(&plain).map_err(be)?;
+            let v: Value =
+                serde_json::from_slice(&plain).map_err(|_| be("initupload: 响应格式异常"))?;
+            if Self::detect_rate_limited_json(&v) {
+                return Err(rate_limited(retry_after));
+            }
             if let Some(code) = Self::detect_auth_expired(&v) {
                 return Err(self.invalidate_auth(&code).await);
             }
@@ -1161,16 +1390,16 @@ impl P115Driver {
             )
             .send()
             .await
-            .map_err(be)?;
-        if tok_resp.status() == reqwest::StatusCode::UNAUTHORIZED {
-            return Err(self.invalidate_auth("401").await);
+            .map_err(|e| sanitize_transport_err("获取上传令牌", &e))?;
+        let tok = self.parse_json_response(tok_resp, "获取上传令牌").await?;
+        if Self::detect_rate_limited_json(&tok) {
+            return Err(rate_limited(None));
         }
-        let tok: Value = tok_resp.json().await.map_err(be)?;
         if let Some(code) = Self::detect_auth_expired(&tok) {
             return Err(self.invalidate_auth(&code).await);
         }
         if sval(&tok, "StatusCode") != "200" {
-            return Err(be(format!("gettoken: {tok}")));
+            return Err(be("gettoken 返回异常状态"));
         }
         use base64::Engine;
         let b64 = |s: String| base64::engine::general_purpose::STANDARD.encode(s);
@@ -1329,10 +1558,23 @@ impl P115Driver {
             .iter()
             .any(|f| f.name == name && !f.is_dir)
         {
+            self.invalidate_caches().await;
             Ok(())
         } else {
             Err(be(format!("upload of {path} not visible after completion")))
         }
+    }
+
+    async fn list_id_cached(&self, cid: &str) -> Result<Vec<RFile>> {
+        {
+            let cache = self.dir_cache.lock().await;
+            if let Some((ts, files)) = cache.get(cid) {
+                if ts.elapsed() < INTERNAL_CACHE_TTL {
+                    return Ok(files.clone());
+                }
+            }
+        }
+        self.list_id(cid).await
     }
 
     async fn list_id(&self, cid: &str) -> Result<Vec<RFile>> {
@@ -1358,11 +1600,8 @@ impl P115Driver {
                 ])
                 .send()
                 .await
-                .map_err(be)?;
-            if resp.status() == reqwest::StatusCode::UNAUTHORIZED {
-                return Err(self.invalidate_auth("401").await);
-            }
-            let v: Value = resp.json().await.map_err(be)?;
+                .map_err(|e| sanitize_transport_err("列目录", &e))?;
+            let v = self.parse_json_response(resp, "列目录").await?;
             self.check_response(&v).await?;
             // 115 answers the root listing for unknown cids; upstream treats a cid mismatch as empty/missing.
             if sval(&v, "cid") != cid {
@@ -1376,6 +1615,10 @@ impl P115Driver {
             {
                 let fid = sval(f, "fid");
                 let is_dir = fid.is_empty();
+                let thumb_url = ["u", "thumb", "thumb_url"]
+                    .iter()
+                    .map(|k| sval(f, k))
+                    .find(|u| u.starts_with("https://") || u.starts_with("http://"));
                 out.push(RFile {
                     id: if is_dir { sval(f, "cid") } else { fid },
                     pick_code: sval(f, "pc"),
@@ -1386,12 +1629,18 @@ impl P115Driver {
                         .parse()
                         .ok()
                         .or_else(|| sval(f, "t").parse().ok()),
+                    thumb_url,
                 });
             }
             let count = v.get("count").and_then(|x| x.as_u64()).unwrap_or(0);
             offset =
                 v.get("offset").and_then(|x| x.as_u64()).unwrap_or(offset) + self.page_size as u64;
             if offset >= count {
+                let mut cache = self.dir_cache.lock().await;
+                if cache.len() >= 256 {
+                    cache.retain(|_, (ts, _)| ts.elapsed() < INTERNAL_CACHE_TTL);
+                }
+                cache.insert(cid.to_string(), (Instant::now(), out.clone()));
                 return Ok(out);
             }
         }
@@ -1406,17 +1655,24 @@ impl P115Driver {
             is_dir: true,
             size: 0,
             modified: None,
+            thumb_url: None,
         };
         for part in p.split('/').filter(|s| !s.is_empty()) {
             if !cur.is_dir {
                 return Err(StorageError::NotFound(p.clone()));
             }
-            cur = self
-                .list_id(&cur.id)
-                .await?
-                .into_iter()
-                .find(|f| f.name == part)
-                .ok_or_else(|| StorageError::NotFound(p.clone()))?;
+            let list = self.list_id_cached(&cur.id).await?;
+            cur = match list.into_iter().find(|f| f.name == part) {
+                Some(found) => found,
+                None => {
+                    // Cache might be stale; refresh once before returning NotFound.
+                    self.list_id(&cur.id)
+                        .await?
+                        .into_iter()
+                        .find(|f| f.name == part)
+                        .ok_or_else(|| StorageError::NotFound(p.clone()))?
+                }
+            };
         }
         Ok(cur)
     }
@@ -1450,6 +1706,7 @@ impl P115Driver {
                             &[("pid".into(), id.clone()), ("cname".into(), part.into())],
                         )
                         .await?;
+                    self.invalidate_caches().await;
                     sval(&v, "cid")
                 }
             };
@@ -1459,6 +1716,14 @@ impl P115Driver {
 
     /// Direct URL for a pick code (m115-wrapped `app/chrome/downurl`).
     pub async fn download_url(&self, pick_code: &str) -> Result<String> {
+        {
+            let cache = self.downurl_cache.lock().await;
+            if let Some((ts, url)) = cache.get(pick_code) {
+                if ts.elapsed() < INTERNAL_CACHE_TTL {
+                    return Ok(url.clone());
+                }
+            }
+        }
         self.login_check().await?;
         let key: [u8; 16] = m115::filler(16).try_into().unwrap();
         let data = m115::encode(
@@ -1482,22 +1747,26 @@ impl P115Driver {
             .form(&[("data", data)])
             .send()
             .await
-            .map_err(be)?;
-        if resp.status() == reqwest::StatusCode::UNAUTHORIZED {
-            return Err(self.invalidate_auth("401").await);
-        }
-        let v: Value = resp.json().await.map_err(be)?;
+            .map_err(|e| sanitize_transport_err("获取下载链接", &e))?;
+        let v = self.parse_json_response(resp, "获取下载链接").await?;
         self.check_response(&v).await?;
         let enc = sval(&v, "data");
         let plain = m115::decode(&self.rsa, &enc, &key).ok_or_else(|| be("m115 decode failed"))?;
-        let info: Value = serde_json::from_slice(&plain).map_err(be)?;
-        info.as_object()
+        let info: Value = serde_json::from_slice(&plain).map_err(|_| be("下载链接响应格式异常"))?;
+        let url = info
+            .as_object()
             .and_then(|m| m.values().next())
             .and_then(|i| i.pointer("/url/url"))
             .and_then(|u| u.as_str())
             .filter(|s| !s.is_empty())
             .map(String::from)
-            .ok_or_else(|| be("download url missing"))
+            .ok_or_else(|| be("download url missing"))?;
+        let mut cache = self.downurl_cache.lock().await;
+        if cache.len() >= 256 {
+            cache.retain(|_, (ts, _)| ts.elapsed() < INTERNAL_CACHE_TTL);
+        }
+        cache.insert(pick_code.to_string(), (Instant::now(), url.clone()));
+        Ok(url)
     }
 }
 
@@ -1562,27 +1831,56 @@ impl StorageDriver for P115Driver {
         if f.is_dir {
             return Err(StorageError::Config("cannot read a directory".into()));
         }
-        let url = self.download_url(&f.pick_code).await?;
-        // 115 CDN checks the UA (and cookie) used to obtain the link.
-        let mut rb = self.download_req(reqwest::Method::GET, &url);
-        if let Some(r) = range {
-            rb = rb.header(
-                "Range",
-                match r.end {
-                    Some(e) if e > r.start => format!("bytes={}-{}", r.start, e - 1),
-                    _ => format!("bytes={}-", r.start),
-                },
-            );
-        }
-        let resp = rb.send().await.map_err(be)?;
-        if !resp.status().is_success() {
+        for attempt in 0..2 {
+            let url = self.download_url(&f.pick_code).await?;
+            // 115 CDN checks the UA (and cookie) used to obtain the link.
+            let mut rb = self.download_req(reqwest::Method::GET, &url);
+            if let Some(r) = range {
+                rb = rb.header(
+                    "Range",
+                    match r.end {
+                        Some(e) if e > r.start => format!("bytes={}-{}", r.start, e - 1),
+                        _ => format!("bytes={}-", r.start),
+                    },
+                );
+            }
+            let resp = rb
+                .send()
+                .await
+                .map_err(|e| sanitize_transport_err("文件读取", &e))?;
             let st = resp.status();
-            let host = resp.url().host_str().unwrap_or("").to_string();
-            let body = resp.text().await.unwrap_or_default();
-            let snippet: String = body.chars().take(200).collect();
-            return Err(be(format!("download HTTP {st} host={host}: {snippet}")));
+            let ct = resp
+                .headers()
+                .get(reqwest::header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("")
+                .to_string();
+            let retry_after = parse_retry_after_header(&resp);
+            if st == reqwest::StatusCode::METHOD_NOT_ALLOWED
+                || st == reqwest::StatusCode::TOO_MANY_REQUESTS
+            {
+                return Err(rate_limited(retry_after));
+            }
+            if !st.is_success() {
+                let body = resp.text().await.unwrap_or_default();
+                if looks_like_html_or_block(&ct, &body) {
+                    return Err(rate_limited(retry_after));
+                }
+                // Evict cached downurl on expired CDN link (403/410) and retry once.
+                if attempt == 0
+                    && (st == reqwest::StatusCode::FORBIDDEN || st == reqwest::StatusCode::GONE)
+                {
+                    self.downurl_cache.lock().await.remove(&f.pick_code);
+                    continue;
+                }
+                return Err(be(format!("文件读取失败（HTTP {}）", st.as_u16())));
+            }
+            if ct.to_ascii_lowercase().contains("text/html") {
+                return Err(rate_limited(retry_after));
+            }
+            return Ok(resp.bytes_stream().map_err(std::io::Error::other).boxed());
         }
-        Ok(resp.bytes_stream().map_err(std::io::Error::other).boxed())
+        Err(be("文件读取失败"))
     }
 
     async fn write(&self, path: &str, data: Bytes) -> Result<()> {
@@ -1629,6 +1927,7 @@ impl StorageDriver for P115Driver {
             )
             .await?;
         }
+        self.invalidate_caches().await;
         Ok(())
     }
 
@@ -1692,10 +1991,11 @@ impl StorageDriver for P115Driver {
 
     async fn delete(&self, path: &str) -> Result<()> {
         match self.resolve(path).await {
-            Ok(f) if f.id != self.root_id => self
-                .form("/rb/delete", &[("fid[0]".into(), f.id)])
-                .await
-                .map(|_| ()),
+            Ok(f) if f.id != self.root_id => {
+                self.form("/rb/delete", &[("fid[0]".into(), f.id)]).await?;
+                self.invalidate_caches().await;
+                Ok(())
+            }
             Ok(_) => Err(StorageError::Config("115: refusing to delete root".into())),
             Err(StorageError::NotFound(_)) => Ok(()),
             Err(e) => Err(e),
@@ -1713,6 +2013,28 @@ impl StorageDriver for P115Driver {
         Ok(None)
     }
 
+    async fn thumbnail(&self, path: &str) -> Result<Option<RemoteThumbnail>> {
+        let f = self.resolve(path).await?;
+        if f.is_dir {
+            return Ok(None);
+        }
+        let Some(url) = f.thumb_url else {
+            return Ok(None);
+        };
+        Ok(Some(RemoteThumbnail {
+            url,
+            trusted_hosts: P115_TRUSTED_THUMB_HOSTS
+                .iter()
+                .map(|s| s.to_string())
+                .collect(),
+            allow_loopback_host: loopback_host_of(&self.webapi),
+            headers: vec![
+                ("User-Agent".into(), UA_DEFAULT.into()),
+                ("Referer".into(), "https://115.com/".into()),
+            ],
+        }))
+    }
+
     async fn space(&self) -> Result<Option<DriveSpace>> {
         self.login_check().await?;
         let resp = self
@@ -1722,11 +2044,8 @@ impl StorageDriver for P115Driver {
             )
             .send()
             .await
-            .map_err(be)?;
-        if resp.status() == reqwest::StatusCode::UNAUTHORIZED {
-            return Err(self.invalidate_auth("401").await);
-        }
-        let v: Value = resp.json().await.map_err(be)?;
+            .map_err(|e| sanitize_transport_err("空间查询", &e))?;
+        let v = self.parse_json_response(resp, "空间查询").await?;
         self.check_response(&v).await?;
         let info = v
             .pointer("/data/space_info")

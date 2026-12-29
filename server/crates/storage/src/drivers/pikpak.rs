@@ -11,7 +11,10 @@
 //! upload_part_size (bytes, default 16 MiB: single PUT up to it, OSS multipart above).
 //! A rotated refresh_token is reported through `set_option_sink` for persistence.
 use super::Src;
-use crate::{norm, ByteRange, ByteStream, DriveSpace, Entry, Result, StorageDriver, StorageError};
+use crate::{
+    loopback_host_of, norm, ByteRange, ByteStream, DriveSpace, Entry, RemoteThumbnail, Result,
+    StorageDriver, StorageError,
+};
 use async_trait::async_trait;
 use bytes::Bytes;
 use futures::{StreamExt, TryStreamExt};
@@ -20,8 +23,20 @@ use md5::{Digest, Md5};
 use serde_json::{json, Value};
 use sha1::Sha1;
 use std::collections::HashMap;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::Mutex;
+
+const PIKPAK_CACHE_TTL: Duration = Duration::from_secs(60);
+const PIKPAK_TRUSTED_THUMB_HOSTS: &[&str] = &[
+    "mypikpak.com",
+    "mypikpak.net",
+    "pikpak.me",
+    "xunlei.com",
+    "sandai.net",
+    "aliyuncs.com",
+    "googleusercontent.com",
+    "cloudfront.net",
+];
 
 const WEB_ALGORITHMS: &[&str] = &[
     "C9qPpZLN8ucRTaTiUMWYS9cQvWOE",
@@ -178,6 +193,7 @@ pub struct PikPakDriver {
     part_size: u64,
     retry_base_ms: u64,
     sink: std::sync::Mutex<Option<crate::OptionSink>>,
+    dir_cache: Mutex<HashMap<String, (Instant, Vec<RFile>)>>,
 }
 
 async fn gcid_src(src: &Src) -> Result<String> {
@@ -254,16 +270,24 @@ struct RFile {
     is_dir: bool,
     size: u64,
     modified: Option<i64>,
+    thumb_url: Option<String>,
 }
 
 fn rfile(v: &Value) -> RFile {
     let s = |k: &str| v.get(k).and_then(|x| x.as_str()).unwrap_or("").to_string();
+    let thumb_url = v
+        .get("thumbnail_link")
+        .and_then(|x| x.as_str())
+        .map(str::trim)
+        .filter(|u| u.starts_with("https://") || u.starts_with("http://"))
+        .map(String::from);
     RFile {
         id: s("id"),
         name: s("name"),
         is_dir: s("kind") == "drive#folder",
         size: s("size").parse().unwrap_or(0),
         modified: parse_rfc3339(&s("modified_time")),
+        thumb_url,
     }
 }
 
@@ -375,7 +399,12 @@ impl PikPakDriver {
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(250),
             sink: std::sync::Mutex::new(None),
+            dir_cache: Mutex::new(HashMap::new()),
         })
+    }
+
+    async fn invalidate_cache(&self) {
+        self.dir_cache.lock().await.clear();
     }
 
     fn parse_u64_field(v: &Value) -> Option<u64> {
@@ -681,9 +710,26 @@ impl PikPakDriver {
                 .unwrap_or("")
                 .to_string();
             if page.is_empty() {
+                let mut cache = self.dir_cache.lock().await;
+                if cache.len() >= 256 {
+                    cache.retain(|_, (ts, _)| ts.elapsed() < PIKPAK_CACHE_TTL);
+                }
+                cache.insert(id.to_string(), (Instant::now(), out.clone()));
                 return Ok(out);
             }
         }
+    }
+
+    async fn list_id_cached(&self, id: &str) -> Result<Vec<RFile>> {
+        {
+            let cache = self.dir_cache.lock().await;
+            if let Some((ts, files)) = cache.get(id) {
+                if ts.elapsed() < PIKPAK_CACHE_TTL {
+                    return Ok(files.clone());
+                }
+            }
+        }
+        self.list_id(id).await
     }
 
     /// Resolves a mount-relative path to its remote object (root → synthetic dir).
@@ -695,6 +741,7 @@ impl PikPakDriver {
             is_dir: true,
             size: 0,
             modified: None,
+            thumb_url: None,
         };
         if p.is_empty() {
             return Ok(cur);
@@ -703,12 +750,16 @@ impl PikPakDriver {
             if !cur.is_dir {
                 return Err(StorageError::NotFound(p.clone()));
             }
-            cur = self
-                .list_id(&cur.id)
-                .await?
-                .into_iter()
-                .find(|f| f.name == part)
-                .ok_or_else(|| StorageError::NotFound(p.clone()))?;
+            let list = self.list_id_cached(&cur.id).await?;
+            cur = match list.into_iter().find(|f| f.name == part) {
+                Some(found) => found,
+                None => self
+                    .list_id(&cur.id)
+                    .await?
+                    .into_iter()
+                    .find(|f| f.name == part)
+                    .ok_or_else(|| StorageError::NotFound(p.clone()))?,
+            };
         }
         Ok(cur)
     }
@@ -741,6 +792,7 @@ impl PikPakDriver {
                             Some(json!({"kind": "drive#folder", "parent_id": id, "name": part})),
                         )
                         .await?;
+                    self.invalidate_cache().await;
                     v.pointer("/file/id")
                         .and_then(|x| x.as_str())
                         .unwrap_or("")
@@ -961,9 +1013,14 @@ impl PikPakDriver {
             // No resumable section = instant (hash-matched) upload.
             None | Some(Value::Null) => {
                 on_progress(src.len());
+                self.invalidate_cache().await;
                 Ok(())
             }
-            Some(params) => self.oss_upload(params, &src, on_progress).await,
+            Some(params) => {
+                self.oss_upload(params, &src, on_progress).await?;
+                self.invalidate_cache().await;
+                Ok(())
+            }
         }
     }
 
@@ -975,6 +1032,7 @@ impl PikPakDriver {
             Some(json!({"ids": [id]})),
         )
         .await?;
+        self.invalidate_cache().await;
         Ok(())
     }
 }
@@ -1122,6 +1180,7 @@ impl StorageDriver for PikPakDriver {
             )
             .await?;
         }
+        self.invalidate_cache().await;
         Ok(())
     }
 
@@ -1198,6 +1257,43 @@ impl StorageDriver for PikPakDriver {
             return Ok(None);
         }
         Ok(Some(self.download_url(&f.id).await?))
+    }
+
+    async fn thumbnail(&self, path: &str) -> Result<Option<RemoteThumbnail>> {
+        let f = self.resolve(path).await?;
+        if f.is_dir {
+            return Ok(None);
+        }
+        let url = match f.thumb_url {
+            Some(u) => Some(u),
+            None => {
+                let v = self
+                    .api(
+                        reqwest::Method::GET,
+                        &format!("/drive/v1/files/{}", f.id),
+                        &[("_magic", "2021"), ("thumbnail_size", "SIZE_LARGE")],
+                        None,
+                    )
+                    .await?;
+                v.get("thumbnail_link")
+                    .and_then(|x| x.as_str())
+                    .map(str::trim)
+                    .filter(|u| u.starts_with("https://") || u.starts_with("http://"))
+                    .map(String::from)
+            }
+        };
+        let Some(url) = url else {
+            return Ok(None);
+        };
+        Ok(Some(RemoteThumbnail {
+            url,
+            trusted_hosts: PIKPAK_TRUSTED_THUMB_HOSTS
+                .iter()
+                .map(|s| s.to_string())
+                .collect(),
+            allow_loopback_host: loopback_host_of(&self.api_ep),
+            headers: vec![("User-Agent".into(), self.p.user_agent.into())],
+        }))
     }
 
     async fn space(&self) -> Result<Option<DriveSpace>> {

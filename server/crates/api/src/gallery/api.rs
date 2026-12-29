@@ -1579,7 +1579,7 @@ pub async fn public_search(
             Err(e) => {
                 tracing::warn!(
                     slug = %g.slug,
-                    error = %e.1,
+                    error = %e.message,
                     "semantic query embedding failed, falling back to keyword search"
                 );
                 ("keyword".to_string(), None)
@@ -2034,7 +2034,7 @@ pub async fn admin_ai_logs_retry(
                     task_type,
                     gallery_id,
                     photo_rel,
-                    error: Some(e.1),
+                    error: Some(e.message),
                 });
             }
         }
