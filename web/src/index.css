@@ -827,6 +827,17 @@ body.dh-dragging * { cursor: grabbing !important; }
 .dh-queue-stack { transition: opacity var(--dur-fast) ease; }
 body.dh-dragging .dh-queue-stack, body.dh-dragging .dh-queue-stack * { pointer-events: none !important; }
 body.dh-dragging .dh-queue-stack { opacity: 0.3; }
+@media (max-width: 639px) {
+  .dh-file-browser {
+    padding-bottom: var(--dh-move-queue-space, 0px);
+  }
+  .dh-file-browser[data-has-dock="true"] {
+    padding-bottom: calc(var(--dh-move-queue-space, 0px) + 5rem);
+  }
+  .dock {
+    bottom: calc(1rem + var(--dh-move-queue-space, 0px));
+  }
+}
 .drag-ghost-src { opacity: 0.45; }
 .drop-folder { outline: 2px dashed var(--accent); outline-offset: -2px; background: var(--accent-soft) !important; }
 .drop-crumb { outline: 2px dashed var(--accent); outline-offset: -2px; background: var(--accent-soft) !important; color: var(--accent) !important; }

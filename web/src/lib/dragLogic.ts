@@ -261,16 +261,18 @@ export type ListQueryKey = {
   perPage: number;
   sortBy: string;
   sortDesc: boolean;
+  view?: string;
 };
 
-/** Checks whether two file-list queries target the exact same directory, page, size, and sort. */
+/** Checks whether two file-list queries target the exact same directory, page, size, sort, and view. */
 export function isSameListQuery(a: ListQueryKey, b: ListQueryKey): boolean {
   return (
     a.path === b.path &&
     a.page === b.page &&
     a.perPage === b.perPage &&
     a.sortBy === b.sortBy &&
-    a.sortDesc === b.sortDesc
+    a.sortDesc === b.sortDesc &&
+    (a.view ?? "") === (b.view ?? "")
   );
 }
 
