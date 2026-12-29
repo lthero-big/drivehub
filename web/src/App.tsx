@@ -214,8 +214,10 @@ function DriveHubApp() {
           </Layout>
         </div>
       </div>
-      <div className="dh-queue-stack pointer-events-none fixed right-3 bottom-3 z-40 flex w-[calc(100vw-1.5rem)] max-w-sm flex-col gap-2">
+      <div className="dh-queue-stack pointer-events-none fixed top-3 left-1/2 z-40 flex w-[calc(100vw-1.5rem)] max-w-sm -translate-x-1/2 flex-col gap-2">
         <MoveQueue />
+      </div>
+      <div className="dh-queue-stack pointer-events-none fixed right-3 bottom-3 z-40 flex w-[calc(100vw-1.5rem)] max-w-sm flex-col gap-2">
         <UploadQueue />
       </div>
       <CommandPalette open={palette} onClose={() => setPalette(false)} setTheme={setTheme} />

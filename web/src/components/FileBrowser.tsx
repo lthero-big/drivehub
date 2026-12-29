@@ -21,9 +21,11 @@ import {
   HOVER_ENTER_MS,
   HOVER_PAGE_MS,
   invalidDropMessage,
+  isSameListQuery,
   resolveNextPage,
   validateDropTarget,
   type DropInvalidReason,
+  type ListQueryKey,
 } from "../lib/dragLogic";
 import { moveQueue, useMoveQueue } from "../lib/moveQueue";
 import { useApp } from "../lib/app";
@@ -273,6 +275,14 @@ export function FileBrowser({ path, hidden }: { path: string; hidden?: boolean }
   const areaRef = useRef<HTMLDivElement>(null);
   const toolbarRef = useRef<HTMLDivElement>(null);
   const pendingPageRef = useRef<number | null>(null);
+  const loadSeqRef = useRef<number>(0);
+  const pathRef = useRef(path);
+  pathRef.current = path;
+  const pageRef = useRef(page);
+  const queryRef = useRef<ListQueryKey>({ path, page, perPage: PAGE, sortBy: sort.by, sortDesc: sort.desc });
+  const viewRef = useRef<View>(view);
+  viewRef.current = view;
+  const galleryDirtyRef = useRef(false);
   const dragSessionRef = useRef<DragSession | null>(null);
   const dragCleanupRef = useRef<(() => void) | null>(null);
   const trashGulpTimerRef = useRef<number>(0);
@@ -284,12 +294,21 @@ export function FileBrowser({ path, hidden }: { path: string; hidden?: boolean }
 
   const load = useCallback(
     async (refresh = false, pg = 1) => {
+      const seq = ++loadSeqRef.current;
+      const req: ListQueryKey = { path, page: pg, perPage: PAGE, sortBy: sort.by, sortDesc: sort.desc };
+      queryRef.current = req;
+      pageRef.current = pg;
       setErr(null);
       try {
         const r = await ok(client.GET("/api/fs/list", { params: { query: { path, page: pg, per_page: PAGE, sort: sort.by, order: sort.desc ? "desc" : "asc", refresh } } }));
+        if (loadSeqRef.current !== seq || !isSameListQuery(req, queryRef.current)) return;
         const maxPg = Math.max(1, Math.ceil(r.total / PAGE));
         if (pg > maxPg) {
+          const req2: ListQueryKey = { ...req, page: maxPg };
+          queryRef.current = req2;
+          pageRef.current = maxPg;
           const r2 = await ok(client.GET("/api/fs/list", { params: { query: { path, page: maxPg, per_page: PAGE, sort: sort.by, order: sort.desc ? "desc" : "asc", refresh } } }));
+          if (loadSeqRef.current !== seq || !isSameListQuery(req2, queryRef.current)) return;
           setTotal(r2.total);
           setPage(maxPg);
           setItems(r2.items);
@@ -299,7 +318,9 @@ export function FileBrowser({ path, hidden }: { path: string; hidden?: boolean }
           setItems(r.items);
         }
         if (me) tagStore.ofDir(path).then(setTagMap, () => setTagMap({}));
+        if (!moveQueue.hasPending()) moveQueue.acknowledgeDone();
       } catch (e) {
+        if (loadSeqRef.current !== seq) return;
         setErr({ msg: errMsg(e), status: e instanceof ApiError ? e.status : 0 });
         setItems([]);
       }
@@ -331,44 +352,97 @@ export function FileBrowser({ path, hidden }: { path: string; hidden?: boolean }
     reloadTimer.current = window.setTimeout(() => load(true), 400);
   };
 
-  const silentRefresh = useCallback(async () => {
-    const curPath = pathRef.current;
-    const curPage = pageRef.current;
-    const sc = findScrollContainer(areaRef.current);
-    const savedScrollTop = sc.scrollTop;
+  const fetchGalleryItems = useCallback(
+    async (targetPath: string, sortBy: Sort["by"], sortDesc: boolean, refresh: boolean): Promise<FsItem[]> => {
+      const acc: FsItem[] = [];
+      let pg = 1;
+      let expected = Infinity;
+      while (acc.length < expected) {
+        const r = await ok(
+          client.GET("/api/fs/list", {
+            params: {
+              query: {
+                path: targetPath,
+                page: pg,
+                per_page: 1000,
+                sort: sortBy,
+                order: sortDesc ? "desc" : "asc",
+                refresh,
+              },
+            },
+          }),
+        );
+        expected = r.total;
+        acc.push(...r.items);
+        if (!r.items.length || acc.length >= expected) break;
+        pg += 1;
+      }
+      return acc;
+    },
+    [],
+  );
+
+  /**
+   * Silently refreshes the active view after background moves settle:
+   * - Preserves the user's current scroll position (never rewrites stale pre-request scrollTop).
+   * - Checks path, page, perPage, sort, and loadSeq; if any changed mid-flight, discards stale data
+   *   and retries for the latest query.
+   * - Syncs `galleryAll` when in gallery view (or invalidates it when in list/grid view).
+   * - Returns `true` only when fresh server data was applied, so failed refreshes never unhide moved files.
+   */
+  const silentRefresh = useCallback(async (attempt = 0): Promise<boolean> => {
+    const req: ListQueryKey = { ...queryRef.current };
+    const startSeq = loadSeqRef.current;
+    const isGallery = viewRef.current === "gallery";
+    const isStillCurrent = () => loadSeqRef.current === startSeq && isSameListQuery(req, queryRef.current);
+
     try {
-      const r = await ok(
+      const listPromise = ok(
         client.GET("/api/fs/list", {
           params: {
             query: {
-              path: curPath,
-              page: curPage,
-              per_page: PAGE,
-              sort: sort.by,
-              order: sort.desc ? "desc" : "asc",
+              path: req.path,
+              page: req.page,
+              per_page: req.perPage,
+              sort: req.sortBy as Sort["by"],
+              order: req.sortDesc ? "desc" : "asc",
               refresh: true,
             },
           },
         }),
       );
-      if (pathRef.current !== curPath) return;
-      const maxPg = Math.max(1, Math.ceil(r.total / PAGE));
-      if (curPage > maxPg) {
+      const galleryPromise = isGallery
+        ? fetchGalleryItems(req.path, req.sortBy as Sort["by"], req.sortDesc, true)
+        : Promise.resolve<FsItem[] | null>(null);
+
+      const [r, freshGallery] = await Promise.all([listPromise, galleryPromise]);
+
+      if (!isStillCurrent() || (isGallery && viewRef.current !== "gallery")) {
+        return attempt < 4 ? silentRefresh(attempt + 1) : false;
+      }
+
+      const maxPg = Math.max(1, Math.ceil(r.total / req.perPage));
+      if (req.page > maxPg) {
+        const req2: ListQueryKey = { ...req, page: maxPg };
         const r2 = await ok(
           client.GET("/api/fs/list", {
             params: {
               query: {
-                path: curPath,
-                page: maxPg,
-                per_page: PAGE,
-                sort: sort.by,
-                order: sort.desc ? "desc" : "asc",
+                path: req2.path,
+                page: req2.page,
+                per_page: req2.perPage,
+                sort: req2.sortBy as Sort["by"],
+                order: req2.sortDesc ? "desc" : "asc",
                 refresh: true,
               },
             },
           }),
         );
-        if (pathRef.current !== curPath) return;
+        if (!isStillCurrent()) {
+          return attempt < 4 ? silentRefresh(attempt + 1) : false;
+        }
+        queryRef.current = req2;
+        pageRef.current = maxPg;
         setTotal(r2.total);
         setPage(maxPg);
         setItems(r2.items);
@@ -376,23 +450,27 @@ export function FileBrowser({ path, hidden }: { path: string; hidden?: boolean }
         setTotal(r.total);
         setItems(r.items);
       }
-      if (me) tagStore.ofDir(curPath).then(setTagMap, () => setTagMap({}));
-      requestAnimationFrame(() => {
-        if (pathRef.current === curPath) {
-          const maxScroll = Math.max(0, sc.scrollHeight - sc.clientHeight);
-          sc.scrollTop = Math.min(savedScrollTop, maxScroll);
-        }
-      });
+
+      if (isGallery && freshGallery !== null) {
+        galleryDirtyRef.current = false;
+        setGalleryAll(freshGallery);
+      } else {
+        galleryDirtyRef.current = true;
+        setGalleryAll(null);
+      }
+
+      if (me) tagStore.ofDir(req.path).then(setTagMap, () => setTagMap({}));
+      return true;
     } catch {
-      /* ignore transient silent refresh errors */
+      return false;
     }
-  }, [PAGE, sort.by, sort.desc, me]);
+  }, [fetchGalleryItems, me]);
 
   useEffect(
     () =>
       moveQueue.onSettled((ev) => {
-        silentRefresh().finally(() => {
-          moveQueue.acknowledgeDone(ev.succeeded);
+        silentRefresh().then((applied) => {
+          if (applied) moveQueue.acknowledgeDone(ev.succeeded);
         });
       }),
     [silentRefresh],
@@ -434,20 +512,11 @@ export function FileBrowser({ path, hidden }: { path: string; hidden?: boolean }
   useEffect(() => {
     if (view !== "gallery") return;
     let live = true;
-    (async () => {
-      const acc: FsItem[] = [];
-      let pg = 1, total = Infinity;
-      while (live && acc.length < total) {
-        const r = await ok(client.GET("/api/fs/list", { params: { query: { path, page: pg, per_page: 1000, sort: sort.by, order: sort.desc ? "desc" : "asc" } } }));
-        total = r.total;
-        acc.push(...r.items);
-        if (!r.items.length || acc.length >= total) break;
-        pg += 1;
-      }
-      if (live) setGalleryAll(acc);
-    })().catch(() => { if (live) setGalleryAll([]); });
+    fetchGalleryItems(path, sort.by, sort.desc, galleryDirtyRef.current)
+      .then((acc) => { if (live) (galleryDirtyRef.current = false, setGalleryAll(acc)); })
+      .catch(() => { if (live) setGalleryAll([]); });
     return () => { live = false; };
-  }, [view, path, sort.by, sort.desc, fsVersion]);
+  }, [view, path, sort.by, sort.desc, fsVersion, fetchGalleryItems]);
   const galleryItems = useMemo(() => {
     const src = (galleryAll ?? all).filter((i) => !gone.has(i.path) && !moveState.hiddenPaths.has(i.path) && isMedia(i));
     let l = q.trim() ? src.filter((i) => i.name.toLowerCase().includes(q.trim().toLowerCase())) : src;
@@ -589,7 +658,8 @@ export function FileBrowser({ path, hidden }: { path: string; hidden?: boolean }
   const transfer = async (kind: "move" | "copy", dst: string) => {
     setPicker(null);
     if (kind === "move") {
-      enqueueMove(selected.map((i) => i.path), dst);
+      const pathsToMove = view === "gallery" ? [...sel] : selected.map((i) => i.path);
+      enqueueMove(pathsToMove, dst);
       return;
     }
     let tasks = 0;
@@ -666,10 +736,6 @@ export function FileBrowser({ path, hidden }: { path: string; hidden?: boolean }
   };
 
   // ---- internal drag (Pointer Events: zero-jitter ghost, edge auto-scroll, crumbs, hover-enter, hover-page, trash) ----
-  const pathRef = useRef(path);
-  pathRef.current = path;
-  const pageRef = useRef(page);
-  pageRef.current = page;
   const totalPagesRef = useRef(1);
   totalPagesRef.current = Math.max(1, Math.ceil(total / PAGE));
   const itemsRef = useRef(items);
@@ -1344,7 +1410,7 @@ export function FileBrowser({ path, hidden }: { path: string; hidden?: boolean }
   };
 
   return (
-    <div className={cx("relative flex flex-1 flex-col", hidden && "hidden", selected.length > 0 && "pb-20")} onContextMenu={onBlankContext} onDragOver={(e) => hasExternalFiles(e.dataTransfer) && (e.preventDefault(), !isRoot && setDragging(true))} onDragLeave={(e) => e.currentTarget === e.target && setDragging(false)} onDrop={onDrop}>
+    <div className={cx("relative flex flex-1 flex-col", hidden && "hidden", (selected.length > 0 || !!dragPaths) && "pb-20")} onContextMenu={onBlankContext} onDragOver={(e) => hasExternalFiles(e.dataTransfer) && (e.preventDefault(), !isRoot && setDragging(true))} onDragLeave={(e) => e.currentTarget === e.target && setDragging(false)} onDrop={onDrop}>
       <div ref={toolbarRef} data-file-toolbar className="dh-glass-bar sticky top-[var(--tabs-h,0px)] z-10 -mx-4 flex flex-wrap items-center gap-2 px-4 py-2 sm:-mx-8 sm:px-8">
         <div className="min-w-0 basis-full sm:flex-1 sm:basis-auto">
           <Crumbs path={path} dropCrumb={dropCrumb} />

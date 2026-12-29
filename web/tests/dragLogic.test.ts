@@ -15,6 +15,7 @@ import {
   GHOST_OFFSET_X,
   GHOST_OFFSET_Y,
   invalidDropMessage,
+  isSameListQuery,
   isSameOrDescendant,
   mountOf,
   normalizePath,
@@ -331,4 +332,14 @@ test("computeRowClickSelection supports desktop whole-card toggle when selecting
     isCoarsePointer: true,
   });
   assert.deepEqual(rTouch, { action: "open" });
+});
+
+test("isSameListQuery detects changes in path, page, perPage, sortBy, and sortDesc", () => {
+  const base = { path: "/local/BigDir", page: 1, perPage: 60, sortBy: "name", sortDesc: false };
+  assert.equal(isSameListQuery(base, { ...base }), true);
+  assert.equal(isSameListQuery(base, { ...base, page: 2 }), false);
+  assert.equal(isSameListQuery(base, { ...base, path: "/local/Other" }), false);
+  assert.equal(isSameListQuery(base, { ...base, perPage: 30 }), false);
+  assert.equal(isSameListQuery(base, { ...base, sortBy: "size" }), false);
+  assert.equal(isSameListQuery(base, { ...base, sortDesc: true }), false);
 });

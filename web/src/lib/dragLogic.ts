@@ -255,6 +255,25 @@ export function invalidDropMessage(reason: DropInvalidReason, targetLabel?: stri
   }
 }
 
+export type ListQueryKey = {
+  path: string;
+  page: number;
+  perPage: number;
+  sortBy: string;
+  sortDesc: boolean;
+};
+
+/** Checks whether two file-list queries target the exact same directory, page, size, and sort. */
+export function isSameListQuery(a: ListQueryKey, b: ListQueryKey): boolean {
+  return (
+    a.path === b.path &&
+    a.page === b.page &&
+    a.perPage === b.perPage &&
+    a.sortBy === b.sortBy &&
+    a.sortDesc === b.sortDesc
+  );
+}
+
 /** Extracts the mount name (first path segment) from a normalized VFS path. */
 export function mountOf(path: string): string {
   const norm = normalizePath(path);

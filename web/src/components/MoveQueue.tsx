@@ -19,10 +19,12 @@ export function MoveQueue() {
     return () => window.clearTimeout(t);
   }, [totalCount, activeCount, errorCount, doneCount]);
 
-  // Automatically expand failure details when errors occur and queue finishes
+  // Automatically expand failure details when errors occur; reset collapsed when queue clears or succeeds cleanly
   useEffect(() => {
-    if (errorCount > 0 && activeCount === 0) setExpanded(true);
-  }, [errorCount, activeCount]);
+    if (totalCount === 0) setExpanded(false);
+    else if (errorCount > 0 && activeCount === 0) setExpanded(true);
+    else if (errorCount === 0 && activeCount === 0) setExpanded(false);
+  }, [totalCount, errorCount, activeCount]);
 
   if (!totalCount) return null;
 
