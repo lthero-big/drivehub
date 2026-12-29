@@ -145,10 +145,21 @@ impl Drop for File {
 }
 
 fn spool_path() -> std::path::PathBuf {
-    let dir = std::env::var("DRIVEHUB_DAV_SPOOL")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|_| std::env::temp_dir());
-    let _ = std::fs::create_dir_all(&dir);
+    let mut candidates = Vec::new();
+    if let Some(v) = std::env::var_os("DRIVEHUB_DAV_SPOOL").filter(|v| !v.is_empty()) {
+        candidates.push(std::path::PathBuf::from(v));
+    }
+    candidates.push(std::env::temp_dir());
+    if let Some(v) = std::env::var_os("DRIVEHUB_DATA_DIR").filter(|v| !v.is_empty()) {
+        candidates.push(std::path::PathBuf::from(v).join("tmp"));
+    }
+    #[cfg(unix)]
+    candidates.push(std::path::PathBuf::from("/tmp"));
+
+    let dir = candidates
+        .into_iter()
+        .find(|d| std::fs::create_dir_all(d).is_ok())
+        .unwrap_or_else(std::env::temp_dir);
     let n: u64 = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap()
