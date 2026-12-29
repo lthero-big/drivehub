@@ -1,4 +1,4 @@
-import { Children, forwardRef, isValidElement, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ButtonHTMLAttributes, type InputHTMLAttributes, type ReactElement, type ReactNode } from "react";
+import { Children, forwardRef, isValidElement, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ButtonHTMLAttributes, type CSSProperties, type InputHTMLAttributes, type ReactElement, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { Check, ChevronDown, ChevronLeft, ChevronRight, Loader2, X } from "lucide-react";
 import { cx } from "../lib/util";
@@ -237,7 +237,31 @@ export function pageList(page: number, pages: number): (number | "…")[] {
 
 /** Unified pagination (DEPTAI-485 r6 #8): range label · page size · numbered pages · jump to page.
  *  Works for client lists (usePaged) and server lists (pass total / size / setPage / setSize). */
-export function Pager({ page, pages, setPage, total, size, setSize, sizes = PAGE_SIZES, unit = "条" }: { page: number; pages: number; setPage: (n: number) => void; total: number; size: number; setSize?: (n: number) => void; sizes?: number[]; unit?: string }) {
+export function Pager({
+  page,
+  pages,
+  setPage,
+  total,
+  size,
+  setSize,
+  sizes = PAGE_SIZES,
+  unit = "条",
+  dragHoverKey,
+  dragHoverSeq = 0,
+  dragHoverDurationMs = 600,
+}: {
+  page: number;
+  pages: number;
+  setPage: (n: number) => void;
+  total: number;
+  size: number;
+  setSize?: (n: number) => void;
+  sizes?: number[];
+  unit?: string;
+  dragHoverKey?: string | null;
+  dragHoverSeq?: number;
+  dragHoverDurationMs?: number;
+}) {
   const [jump, setJump] = useState("");
   const minSize = Math.min(...sizes);
   if (total <= 0) return null;
@@ -245,6 +269,15 @@ export function Pager({ page, pages, setPage, total, size, setSize, sizes = PAGE
   const from = (page - 1) * size + 1;
   const to = Math.min(total, page * size);
   const go = (n: number) => setPage(Math.max(1, Math.min(pages, n)));
+  const hoverBar = (key: string) =>
+    dragHoverKey === key ? (
+      <span
+        key={`${key}-${dragHoverSeq}`}
+        aria-hidden
+        className="drop-dwell-bar"
+        style={{ "--dwell-ms": `${dragHoverDurationMs}ms` } as CSSProperties}
+      />
+    ) : null;
   return (
     <nav aria-label="分页" data-pager className="ctl-sm flex flex-wrap items-center justify-between gap-x-4 gap-y-2 pt-3 text-[13px] text-muted">
       <span className="flex items-center gap-2">
@@ -257,14 +290,51 @@ export function Pager({ page, pages, setPage, total, size, setSize, sizes = PAGE
       </span>
       {pages > 1 && (
         <span className="flex flex-wrap items-center gap-1">
-          <IconButton size="sm" label="上一页" disabled={page <= 1} onClick={() => go(page - 1)}><ChevronLeft className="size-4" /></IconButton>
+          <IconButton
+            size="sm"
+            label="上一页"
+            disabled={page <= 1}
+            data-drag-page={page > 1 ? "prev" : undefined}
+            data-drag-hover={dragHoverKey === "prev" ? "true" : undefined}
+            className={cx("relative overflow-hidden", dragHoverKey === "prev" && "drop-pager-hover")}
+            onClick={() => go(page - 1)}
+          >
+            <ChevronLeft className="size-4" />
+            {hoverBar("prev")}
+          </IconButton>
           {pageList(page, pages).map((n, i) =>
             n === "…" ? <span key={`e${i}`} className="w-6 text-center text-faint">…</span> : (
-              <button key={n} type="button" aria-current={n === page ? "page" : undefined} aria-label={`第 ${n} 页`} onClick={() => go(n)}
-                className={cx("btn-key h-8 min-w-8 rounded-lg px-2 tabular-nums", n === page ? "bg-accent font-semibold text-accent-fg" : "hover:bg-hover hover:text-fg")}>{n}</button>
+              <button
+                key={n}
+                type="button"
+                aria-current={n === page ? "page" : undefined}
+                aria-label={`第 ${n} 页`}
+                data-drag-page={n !== page ? String(n) : undefined}
+                data-drag-hover={dragHoverKey === String(n) ? "true" : undefined}
+                onClick={() => go(n)}
+                className={cx(
+                  "btn-key relative h-8 min-w-8 overflow-hidden rounded-lg px-2 tabular-nums",
+                  n === page ? "bg-accent font-semibold text-accent-fg" : "hover:bg-hover hover:text-fg",
+                  dragHoverKey === String(n) && "drop-pager-hover",
+                )}
+              >
+                {n}
+                {hoverBar(String(n))}
+              </button>
             ),
           )}
-          <IconButton size="sm" label="下一页" disabled={page >= pages} onClick={() => go(page + 1)}><ChevronRight className="size-4" /></IconButton>
+          <IconButton
+            size="sm"
+            label="下一页"
+            disabled={page >= pages}
+            data-drag-page={page < pages ? "next" : undefined}
+            data-drag-hover={dragHoverKey === "next" ? "true" : undefined}
+            className={cx("relative overflow-hidden", dragHoverKey === "next" && "drop-pager-hover")}
+            onClick={() => go(page + 1)}
+          >
+            <ChevronRight className="size-4" />
+            {hoverBar("next")}
+          </IconButton>
           {pages > 5 && (
             <form className="ml-1 flex items-center gap-1" onSubmit={(e) => (e.preventDefault(), jump && go(Number(jump)), setJump(""))}>
               <span className="ctl-label">跳至</span>
