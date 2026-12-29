@@ -5,8 +5,7 @@ Kotlin + Jetpack Compose（Material 3）客户端，代码在 `android/`，版�
 ## 功能（一期）
 - 服务器地址配置；启动时**版本协商**：`GET /api/version` → App 低于 `min_app_version` 提示「请升级 App」，App 的 API 大版本高于服务端提示「服务器过旧」，
   非 DriveHub 地址 / 无法连接也有明确提示；之后所有请求都带 `x-drivehub-client: app/<ver>` + `x-drivehub-api: 1`，服务端 426 同样会被转成升级提示。
-- 登录：密码、TOTP 两步验证（`totp_required` → 验证码）、OAuth（WebView 走 `/api/auth/oauth/<provider>/start`，截获回跳的 `#/oauth?access_token=…` / `totp_ticket=…`；
-  provider 列表来自 `/api/auth/status`，需服务端已配置 client id）。Access token 过期自动 refresh。
+- 登录：密码、TOTP 两步验证（`totp_required` → 验证码）、第三方登录（当前 App 仍使用旧的 WebView 方式，**与新服务端不兼容，暂不可用**；密码登录不受影响，新接口见下文）。Access token 过期自动 refresh。
 - 浏览、搜索、预览（图片 / 视频与音频 ExoPlayer 边下边播 / PDF `PdfRenderer` / 文本）、新建文件夹、重命名、删除。
 - 上传 / 下载走 WorkManager：上传用 `/api/fs/uploads` 会话（会话 id 持久化，进程被杀后从服务端 `offset` 续传），下载用 HTTP `Range` 续传 `.part`；前台通知、网络约束、指数退避重试；下载目录 = `Android/data/com.drivehub.app/files/Download`。
 - 分享创建（预览 / 下载 / 收集上传、有效期、随机 PIN）与管理（列表、复制取件码、撤销、删除）；取件码领取（含 PIN 与文件夹浏览、下载）。
@@ -16,6 +15,29 @@ Kotlin + Jetpack Compose（Material 3）客户端，代码在 `android/`，版�
 ## API 客户端
 未使用 OpenAPI 代码生成器：`android/app/.../data/ApiClient.kt` 是基于 `api/openapi.json` 手写的 OkHttp + kotlinx-serialization 客户端（只覆盖 App 用到的接口），
 模型见 `Models.kt`。服务端 `version`/`min_app_version` 能力在 DEPTAI-466 已存在，本任务未改服务端。
+
+## 第三方登录接口（服务端已提供，App 尚未接入）
+
+规则：只有已绑定的账号能登录，不按邮箱绑定，也不创建用户。授权必须在系统浏览器中打开（流程由浏览器 Cookie 绑定），不能用内嵌 WebView，也不能由 App 自己请求 start。
+
+**登录**
+1. 每次随机生成 `code_verifier`（43–128 个 URL 安全字符）和 `app_state`（16–256 个字符，仅限 `A-Z a-z 0-9 - . _ ~`）。
+2. 浏览器打开 `GET /api/auth/oauth/{provider}/start?platform=android&code_challenge=<S256>&app_state=<state>`。`code_challenge` = 无填充 base64url(SHA-256(`code_verifier`))。回跳地址固定，出现其他参数（如 `redirect_uri`）返回 400。
+3. 回跳 `drivehub://oauth/callback?code=<兑换码>&state=<app_state>`；失败时为 `?error=<错误码>&state=<app_state>`。先核对 `state`。
+4. `POST /api/auth/oauth/exchange`，请求体 `{"code": "…", "code_verifier": "…"}`。兑换码 90 秒内有效，只能尝试一次；verifier 错误也会作废。
+
+| `result` | 处理 |
+|---|---|
+| `session` | `session` 中是登录令牌 |
+| `totp_required` | 用 `totp_ticket` 调用 `POST /api/auth/login/totp`（验证码或恢复码） |
+| `linked` | 绑定完成 |
+
+**绑定**：`POST /api/auth/oauth/{provider}/link-ticket`（Bearer）返回 `ticket`（60 秒、单次）和 `start_url`；在 `start_url` 后追加上面第 2 步的三个参数，用浏览器打开。兑换时**必须带同一用户的 Bearer 令牌**，此时才写入绑定。长期令牌不会出现在 URL 中。
+
+**查询与解绑**：`GET /api/auth/identities`、`DELETE /api/auth/identities/{provider}`。绑定与解绑只接受登录会话，不接受 API Token。
+
+**错误**：响应体为 `{"error": "…", "code": "OAUTH_…"}`，按 `code` 显示文案，全部错误码与中文文案见 `web/src/lib/oauthErrors.ts`。常见：`OAUTH_NOT_LINKED`、`OAUTH_CANCELLED`、`OAUTH_STATE_INVALID`、`OAUTH_CODE_INVALID`、`OAUTH_TICKET_INVALID`、`OAUTH_IDENTITY_IN_USE`、`OAUTH_PROVIDER_ALREADY_LINKED`、`OAUTH_LAST_LOGIN_METHOD`、`OAUTH_ACCOUNT_DISABLED`。
+state 无法识别（过期、重放）时服务端不知道来源是 App，会回到网页显示错误，App 需允许用户直接重试。
 
 ## 构建
 ```bash
