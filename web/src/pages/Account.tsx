@@ -2,11 +2,12 @@ import { OtpField, type OtpStatus } from "../ui/r5";
 import { prefs, usePrefs } from "../lib/prefs";
 import { useCallback, useEffect, useState, type ReactNode } from "react";
 import { AlertTriangle, Copy, HardDrive, KeyRound, LogOut, Monitor, Plus, RefreshCw, ShieldCheck, SlidersHorizontal, Trash2, User as UserIcon, Users as UsersIcon } from "lucide-react";
-import { ApiError, call, tokens, totpApi } from "../lib/api";
+import { ApiError, call, tokens, totpApi, type Schemas } from "../lib/api";
 import { useApp } from "../lib/app";
 import { go } from "../lib/router";
 import { errMsg, fmtSize, fmtTime } from "../lib/util";
 import { BentoFocusGrid, type BentoFocusTile } from "../components/BentoFocusGrid";
+import { OAuthAccounts } from "../components/OAuthAccounts";
 import { AppearancePanel } from "../components/SkinSwitcher";
 import {
   buildTotpVerifyBody,
@@ -22,7 +23,7 @@ import { ConfirmButton, Badge, Button, Card, Field, IconButton, Input, PageHeade
 type Tok = { id: number; name: string; prefix: string; created_at: number; last_used: number | null; expires_at: number | null };
 type App = { id: number; name: string; created_at: number; last_used: number | null };
 type Sess = { id: string; user_agent: string; ip: string; method: string; created_at: number; last_used: number; current: boolean };
-type Ident = { provider: string; email: string | null; created_at: number };
+type Ident = Schemas["LinkedIdentity"];
 
 const copy = (s: string) => navigator.clipboard?.writeText(s).then(() => toast.ok("已复制"));
 
@@ -44,7 +45,7 @@ export function AccountPage({ tab }: { tab: string }) {
   const [toks, setToks] = useState<Tok[]>([]);
   const [apps, setApps] = useState<App[]>([]);
   const [sess, setSess] = useState<Sess[]>([]);
-  const [ids, setIds] = useState<Ident[]>([]);
+  const [ids, setIds] = useState<Ident[] | null>(null);
   const [secret, setSecret] = useState<{ kind: string; v: string } | null>(null);
   const [totp, setTotp] = useState<{ secret: string; otpauth_url: string; qr?: string } | null>(null);
   const [totpLoading, setTotpLoading] = useState(false);
@@ -219,14 +220,6 @@ export function AccountPage({ tab }: { tab: string }) {
         : recLow
           ? `恢复码仅剩 ${recRem}/${recTotal}`
           : `恢复码剩余 ${recRem}/${recTotal}`;
-  const link = async (p: string) => {
-    try {
-      const r = await call<{ url: string }>("GET", `/api/auth/oauth/${p}/start?link=true&format=json`);
-      location.href = r.url;
-    } catch (e) {
-      toast.err(errMsg(e));
-    }
-  };
   const quota = me.quota_bytes;
   const tabs: { id: Tab; label: string; icon: ReactNode }[] = [
     { id: "profile", label: "概览", icon: <UserIcon /> },
@@ -543,29 +536,14 @@ export function AccountPage({ tab }: { tab: string }) {
         )}
       </Card>
 
-      {status.oauth_providers.length > 0 && (
-        <Card title="第三方登录">
-          <ul className="space-y-2 text-[13px]">
-            {status.oauth_providers.map((p) => {
-              const linked = ids.find((i) => i.provider === p);
-              return (
-                <li key={p} className="flex items-center gap-2">
-                  <span className="w-20 font-medium capitalize">{p}</span>
-                  {linked ? (
-                    <>
-                      <Badge tone="ok">已绑定</Badge>
-                      <span className="text-muted">{linked.email}</span>
-                      <Button size="sm" className="ml-auto" onClick={() => act(() => call("DELETE", `/api/auth/identities/${p}`), "已解绑")}>解绑</Button>
-                    </>
-                  ) : (
-                    <Button size="sm" className="ml-auto" onClick={() => link(p)}>绑定</Button>
-                  )}
-                </li>
-              );
-            })}
-          </ul>
-        </Card>
-      )}
+      <OAuthAccounts
+        enabled={status.oauth_providers}
+        ids={ids}
+        onChange={async () => {
+          await load();
+          reload();
+        }}
+      />
         </>
       ),
     },

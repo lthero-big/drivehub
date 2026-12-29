@@ -219,6 +219,7 @@ const ACTION_CN: Record<string, string> = {
   login: "登录", login_failed: "登录失败", logout: "退出", download: "下载", preview: "预览", upload: "上传", mkdir: "新建文件夹", rename: "重命名", move: "移动", copy: "复制", delete: "删除",
   share_create: "创建分享", share_update: "修改分享", share_revoke: "停用分享", share_visit: "访问分享", share_download: "分享下载", share_upload: "分享上传", share_direct: "直链下载", share_pin_fail: "提取码错误",
   user_create: "创建用户", user_update: "修改用户", role_create: "创建角色", role_update: "修改角色", tag: "打标签",
+  oauth_login: "第三方登录", oauth_link: "绑定第三方账号", oauth_unlink: "解绑第三方账号", oauth_config: "修改第三方登录配置", oauth_check: "检测第三方登录凭据",
 };
 
 /** Scroll-driven audit timeline (motion-timeline-scroll): the orange line grows with scrolling —

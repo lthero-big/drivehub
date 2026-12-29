@@ -10,6 +10,13 @@
 - **PPT / DOC 服务端转 PDF 预览（`.pptx` / `.ppt` / `.doc`）**：新增 `GET /api/fs/preview/pdf`（支持 `Range` 与 `prepare=true` 探测，完整复用文件 `READ | DOWNLOAD` 权限、挂载可见性、目录密码门禁、用户根目录隔离、挂载限速与审计日志）；支持扩展名与魔数/内部结构校验、加密文档识别、`.pptx` 外部非超链接资源剥离、优先使用 Linux 网络命名空间（`unshare`）隔离的独立临时配置与无密钥环境变量沙箱、进程组超时强杀、Single-Flight 并发去重、并发/队列限制及 `<data_dir>/preview_cache/` 原子写入与容量淘汰；未安装 LibreOffice 时服务正常启动并返回稳定错误码 `preview_converter_unavailable`。
 - **部署与文档**：`deploy/base.Dockerfile` 增加最小无头组件 `libreoffice-writer-nogui` 与 `libreoffice-impress-nogui`；补充 `docs/deploy.md` 安装与降级说明、`README.md` 预览环境变量与 `THIRD_PARTY.md`。
 
+### Google / GitHub 登录加固与后台配置（RHEA-827）
+- **后台配置**：在「后台设置 → 注册与登录」配置、启用和检测 Google / GitHub 登录，保存后立即生效；Secret 加密保存且不回显。未在后台保存时继续使用 `DRIVEHUB_OAUTH_*`（迁移 `0017_oauth_providers.sql`）。
+- **登录规则变更**：只有手动绑定过的账号能登录。不再按邮箱自动绑定，也不再自动注册，与是否开放注册无关。
+- **安全**：授权使用 PKCE，并绑定发起的浏览器；回跳地址不再携带登录令牌，改为 90 秒内有效的一次性兑换码。绑定只能由发起者本人的登录会话完成，API Token 不能绑定或解绑。
+- **解绑保护**：没有密码时，不能解绑最后一种可用的登录方式；已停用的提供方不计入。修复同一提供方绑定过两个账号时，解绑可能导致无法登录的问题。
+- **升级须知**：旧版 Android App 的第三方登录将失效，需等待后续版本；**密码登录不受影响**。已有绑定继续有效，但旧版曾按邮箱自动绑定，建议用户到「账户 → 安全」核对。
+
 ## [0.2.0] - 2026-12-29
 
 ### 多网盘挂载加固与原生驱动（RHEA-776 / RHEA-777，PR #31 / #32）

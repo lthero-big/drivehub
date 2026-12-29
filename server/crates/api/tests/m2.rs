@@ -1,6 +1,6 @@
 //! M2 integration tests (DEPTAI-471/472/473): auth, registration toggle, rate limit, TOTP,
 //! refresh/sessions/force logout, API tokens, app passwords, mail (log + fake SMTP),
-//! mock OAuth (login, auto-link, explicit link), ACL deny + audit, quota, jail, gates,
+//! TOTP after mock OAuth login (the OAuth flow itself: `oauth_login.rs`), ACL deny + audit, quota, jail, gates,
 //! and API vs WebDAV vs search permission consistency.
 use axum::body::Body;
 use axum::http::{header, Request, StatusCode};
@@ -836,115 +836,59 @@ fn frag(loc: &str) -> Vec<(String, String)> {
         .collect()
 }
 
+/// Start → callback → exchange as one browser; links when `tok` is given, else logs in.
 async fn oauth_round(t: &T, prov: &str, code: &str, tok: Option<&str>) -> Vec<(String, String)> {
-    let start = if tok.is_some() {
-        format!("/api/auth/oauth/{prov}/start?link=true&format=json")
-    } else {
-        format!("/api/auth/oauth/{prov}/start")
-    };
-    let r = t.call("GET", &start, tok, None).await;
-    let url = if tok.is_some() {
-        r.json()["url"].as_str().unwrap().to_string()
-    } else {
-        assert_eq!(r.status, StatusCode::SEE_OTHER);
-        r.headers[header::LOCATION].to_str().unwrap().to_string()
-    };
-    let u = url::Url::parse(&url).unwrap();
-    let q: std::collections::HashMap<_, _> = u.query_pairs().into_owned().collect();
-    assert_eq!(q["client_id"], format!("{prov}-cid"));
-    assert!(q["redirect_uri"].ends_with(&format!("/api/auth/oauth/{prov}/callback")));
+    let mut start = format!("/api/auth/oauth/{prov}/start");
+    if tok.is_some() {
+        let r = t
+            .call(
+                "POST",
+                &format!("/api/auth/oauth/{prov}/link-ticket"),
+                tok,
+                None,
+            )
+            .await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+        start += &format!("?link_ticket={}", r.json()["ticket"].as_str().unwrap());
+    }
+    let r = t.call("GET", &start, None, None).await;
+    assert_eq!(r.status, StatusCode::SEE_OTHER);
+    let cookie = r.headers[header::SET_COOKIE].to_str().unwrap();
+    let cookie = cookie.split(';').next().unwrap().to_string();
+    let u = url::Url::parse(r.headers[header::LOCATION].to_str().unwrap()).unwrap();
+    let state = u.query_pairs().find(|(k, _)| k == "state").unwrap().1;
     let r = t
         .raw(
             Request::get(format!(
-                "/api/auth/oauth/{prov}/callback?code={code}&state={}",
-                q["state"]
+                "/api/auth/oauth/{prov}/callback?code={code}&state={state}"
             ))
-            .header("host", "dh.test")
+            .header("cookie", &cookie)
             .body(Body::empty())
             .unwrap(),
         )
         .await;
     assert_eq!(r.status, StatusCode::SEE_OTHER);
-    frag(r.headers[header::LOCATION].to_str().unwrap())
-}
-
-#[tokio::test]
-async fn oauth_mock_login_autolink_and_explicit_link() {
-    let t = T::new().await;
-    let base = mock_oauth().await;
-    t.st.auth
-        .set_oauth_provider(provider("github", &base, true));
-    t.st.auth
-        .set_oauth_provider(provider("google", &base, false));
-    let s = t.call("GET", "/api/auth/status", None, None).await.json();
-    assert_eq!(s["oauth_providers"], json!(["github", "google"]));
-    // unknown user + closed registration → error
-    let f = oauth_round(&t, "github", "good-gh", None).await;
-    assert_eq!(f[0].0, "error", "{f:?}");
-    // bad code → error
-    assert_eq!(oauth_round(&t, "github", "bad", None).await[0].0, "error");
-    // invalid state → error
+    let f = frag(r.headers[header::LOCATION].to_str().unwrap());
+    if f[0].0 != "code" {
+        return f;
+    }
+    let mut b = Request::post("/api/auth/oauth/exchange")
+        .header("cookie", &cookie)
+        .header("content-type", "application/json");
+    if let Some(t) = tok {
+        b = b.header(header::AUTHORIZATION, format!("Bearer {t}"));
+    }
     let r = t
-        .raw(
-            Request::get("/api/auth/oauth/github/callback?code=good-gh&state=forged")
-                .body(Body::empty())
-                .unwrap(),
-        )
+        .raw(b.body(json!({"code": f[0].1}).to_string().into()).unwrap())
         .await;
-    assert!(r.headers[header::LOCATION]
-        .to_str()
-        .unwrap()
-        .contains("error="));
-    // existing local account with the same verified e-mail → auto-linked
-    let (uid, tok) = t.user("octo", "user").await;
-    let f = oauth_round(&t, "github", "good-gh", None).await;
-    let at = &f
-        .iter()
-        .find(|(k, _)| k == "access_token")
-        .expect("tokens")
-        .1;
-    let me = t.call("GET", "/api/auth/me", Some(at), None).await.json();
-    assert_eq!(me["id"], uid);
-    assert_eq!(me["identities"], json!(["github"]));
-    // explicit link of a second login method while logged in
-    let f = oauth_round(&t, "google", "good-g", Some(&tok)).await;
-    assert_eq!(f[0], ("linked".to_string(), "google".to_string()));
-    let ids = t
-        .call("GET", "/api/auth/identities", Some(&tok), None)
-        .await
-        .json();
-    assert_eq!(ids.as_array().unwrap().len(), 2);
-    // google login now resolves to the same user
-    let f = oauth_round(&t, "google", "good-g", None).await;
-    let at = &f.iter().find(|(k, _)| k == "access_token").unwrap().1;
-    assert_eq!(
-        t.call("GET", "/api/auth/me", Some(at), None).await.json()["id"],
-        uid
-    );
-    // linking an identity owned by someone else is refused
-    let (_, other) = t.user("mallory", "user").await;
-    assert_eq!(
-        oauth_round(&t, "google", "good-g", Some(&other)).await[0].0,
-        "error"
-    );
-    // open registration → new OAuth-only user
-    t.adm("DELETE", &format!("/api/admin/users/{uid}"), None)
-        .await;
-    t.adm(
-        "PUT",
-        "/api/admin/settings",
-        Some(json!({"open_registration": true})),
-    )
-    .await;
-    let f = oauth_round(&t, "github", "good-gh", None).await;
-    let at = &f
-        .iter()
-        .find(|(k, _)| k == "access_token")
-        .expect("new user")
-        .1;
-    let me = t.call("GET", "/api/auth/me", Some(at), None).await.json();
-    assert_eq!(me["username"], "octo");
-    assert_eq!(me["has_password"], false);
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    let j = r.json();
+    let (k, v) = match j["result"].as_str().unwrap() {
+        "session" => ("access_token", &j["session"]["access_token"]),
+        "totp_required" => ("totp_ticket", &j["totp_ticket"]),
+        _ => ("linked", &j["provider"]),
+    };
+    vec![(k.into(), v.as_str().unwrap().into())]
 }
 
 /// ACL setup shared by the deny / consistency tests.
@@ -1639,6 +1583,8 @@ async fn totp_recovery_codes_lifecycle_login_oauth_audit_and_exhaustion() {
 
     let (octo_id, octo_tok) = t.user("octo", "user").await;
     let (_bob_id, bob_tok) = t.user("bob", "user").await;
+    let f = oauth_round(&t, "github", "good-gh", Some(&octo_tok)).await;
+    assert_eq!(f[0].0, "linked", "{f:?}");
 
     // Before TOTP enabled: remaining/total are 0.
     let me0 = t
@@ -2069,6 +2015,7 @@ async fn totp_recovery_codes_rate_limit_no_bypass() {
 
     // OAuth login/totp: alternating TOTP and recovery code failures also hits 429.
     let (_, otok) = t.user("octo", "user").await;
+    oauth_round(&t, "github", "good-gh", Some(&otok)).await;
     let (osecret, ocodes) = enable_totp_for(&t, &otok).await;
     let f = oauth_round(&t, "github", "good-gh", None).await;
     let ticket = f[0].1.clone();
@@ -2767,42 +2714,18 @@ async fn oauth_totp_ticket_concurrent_different_recovery_codes_consumes_only_one
         .collect();
 
     // Perform OAuth login to obtain one totp_ticket.
-    let start_res = app
-        .clone()
-        .oneshot(
-            Request::get("/api/auth/oauth/github/start")
-                .header("host", "dh.test")
-                .body(Body::empty())
-                .unwrap(),
-        )
+    sqlx::query("INSERT INTO identities (provider, subject, user_id, email, created_at) SELECT 'github', '4242', id, email, 1 FROM users")
+        .execute(&st.db)
         .await
         .unwrap();
-    assert_eq!(start_res.status(), StatusCode::SEE_OTHER);
-    let loc = start_res.headers()[header::LOCATION]
-        .to_str()
-        .unwrap()
-        .to_string();
-    let u = url::Url::parse(&loc).unwrap();
-    let state_param = u
-        .query_pairs()
-        .find(|(k, _)| k == "state")
-        .unwrap()
-        .1
-        .into_owned();
-    let cb_res = app
-        .clone()
-        .oneshot(
-            Request::get(format!(
-                "/api/auth/oauth/github/callback?code=good-gh&state={state_param}"
-            ))
-            .header("host", "dh.test")
-            .body(Body::empty())
-            .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(cb_res.status(), StatusCode::SEE_OTHER);
-    let f = frag(cb_res.headers()[header::LOCATION].to_str().unwrap());
+    let t = T {
+        app: app.clone(),
+        st: st.clone(),
+        outbox: Arc::new(LogMailer::default()),
+        _dir: tempfile::tempdir().unwrap(),
+        admin: String::new(),
+    };
+    let f = oauth_round(&t, "github", "good-gh", None).await;
     assert_eq!(f[0].0, "totp_ticket", "{f:?}");
     let ticket = f[0].1.clone();
 

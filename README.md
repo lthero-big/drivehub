@@ -42,7 +42,7 @@ Rust 单二进制后端 · React + TypeScript 暖纸设计系统 · Android 原�
 - **文搜图 & 三视图找相似**：按 `/` 或 `Cmd/Ctrl+K` 唤起居中模糊 **Spotlight 搜索面板**，支持自然语言语义 + 关键词混合检索；拼接墙、相纸叠卡与 3D 环廊全面打通秒级「找相似」（无向量时自动降级色彩匹配），并配备弹性悬停结果轨与持久导览结果列表。
 
 ### 4. 企业级权限、分享与跨端运维
-- **账户与安全**：Argon2id 密码哈希、JWT + Refresh 令牌轮换、TOTP 两步验证、Google / GitHub OAuth、个人 API Token、登录限流、多设备会话管理与完整审计日志。
+- **账户与安全**：Argon2id 密码哈希、JWT + Refresh 令牌轮换、TOTP 两步验证、Google / GitHub 登录（后台配置、手动绑定）、个人 API Token、登录限流、多设备会话管理与完整审计日志。
 - **细粒度子树 ACL**：按匿名 / 已登录 / 用户组 / 用户逐层叠加 `read / download / upload / create / edit / delete / share` 权限，支持目录密码门控、用户根目录隔离与分享取件码。
 - **暖纸多皮肤 & Android 客户端**：Web 端内置「暖纸 Paper / Bento 瓷片 / 瑞士网格 Swiss」三套皮肤；配套原生 Android App（Kotlin + Compose），支持暖纸极简视觉、目录内搜索、WorkManager 断点续传、离线目录缓存与应用内更新。
 - **安全自动更新**：发布清单采用 **Ed25519 分离签名**校验，支持二进制热备回滚（`VACUUM INTO` 自动备份 + 健康检查失败自动回退）与 Docker 授权一键换新。
@@ -189,8 +189,8 @@ DRIVEHUB_BIND=0.0.0.0:8470 DRIVEHUB_WEB_DIR=web/dist cargo run --bin drivehub
 | `DRIVEHUB_GEMINI_BASE_URL` | Google 官方端点 | 可选 Gemini API 代理/中转地址 |
 | `DRIVEHUB_OPENAI_API_KEY` | – | 可选 OpenAI-compatible 视觉说明密钥（兼容 `OPENAI_API_KEY`） |
 | `DRIVEHUB_SMTP_HOST` / `_PORT` / `_USERNAME` / `_PASSWORD` / `_FROM` | log 通道 | SMTP 邮件发信配置（未配置时写入服务端日志） |
-| `DRIVEHUB_OAUTH_GOOGLE_CLIENT_ID` / `_CLIENT_SECRET` | – | Google OAuth 登录（回调 `<PUBLIC_URL>/api/auth/oauth/google/callback`） |
-| `DRIVEHUB_OAUTH_GITHUB_CLIENT_ID` / `_CLIENT_SECRET` | – | GitHub OAuth 登录（回调 `<PUBLIC_URL>/api/auth/oauth/github/callback`） |
+| `DRIVEHUB_OAUTH_GOOGLE_CLIENT_ID` / `_CLIENT_SECRET` | – | Google 登录（后台「注册与登录」中保存的配置优先；回调 `<PUBLIC_URL>/api/auth/oauth/google/callback`） |
+| `DRIVEHUB_OAUTH_GITHUB_CLIENT_ID` / `_CLIENT_SECRET` | – | GitHub 登录（后台「注册与登录」中保存的配置优先；回调 `<PUBLIC_URL>/api/auth/oauth/github/callback`） |
 | `DRIVEHUB_UPDATE_CHECK` | `true` | 设为 `false` 可完全关闭在线更新检查（适用于内网离线环境） |
 | `DRIVEHUB_UPDATE_CHANNEL` | `stable` | 自动更新通道（`stable` \| `beta`） |
 | `DRIVEHUB_UPDATE_DOCKER_SOCKET` | – | 显式挂载并配置 `docker.sock` 路径后允许容器内一键热更新 |
@@ -219,7 +219,7 @@ DRIVEHUB_BIND=0.0.0.0:8470 DRIVEHUB_WEB_DIR=web/dist cargo run --bin drivehub
 | `VERSION` | Server / Web / Android / Docker 统一版本号来源（`scripts/bump-version.sh` 同步） |
 
 **延伸文档**
-- 部署、升级回滚、Nginx 反代与统一发版流程：[docs/deploy.md](docs/deploy.md)
+- 部署、Google / GitHub 登录配置、升级回滚、Nginx 反代与统一发版流程：[docs/deploy.md](docs/deploy.md)
 - PikPak / 115 原生网盘驱动说明：[docs/native-drivers.md](docs/native-drivers.md)
 - Android 客户端功能与构建指南：[docs/android.md](docs/android.md)
 - 版本更新日志：[CHANGELOG.md](CHANGELOG.md)
@@ -234,7 +234,7 @@ DRIVEHUB_BIND=0.0.0.0:8470 DRIVEHUB_WEB_DIR=web/dist cargo run --bin drivehub
 
 ### 主要接口分组
 - **挂载与文件**：`/api/mounts`、`/api/fs/{list,stat,download,upload,uploads,mkdir,rename,copy,move,delete}`、`/api/tasks`、`/api/search`、`/api/tags/*`
-- **认证与权限**：`/api/auth/{status,init,register,login,refresh,logout,sessions,totp/*,tokens,app-passwords,oauth/*}`、`/api/admin/{users,groups,roles,settings,audit}`、`/api/acl/{rules,gates,effective}`、`/dav/`
+- **认证与权限**：`/api/auth/{status,init,register,login,refresh,logout,sessions,totp/*,tokens,app-passwords,oauth/*}`、`/api/admin/{users,groups,roles,settings,oauth/providers,audit}`、`/api/acl/{rules,gates,effective}`、`/dav/`
 - **分享与统计**：`/api/shares`、`/api/s/{code}`、`/api/stats/*`
 - **公开相册与 AI**：`/api/g/{slug}`、`/api/g/{slug}/{thumb,photo,search,similar}`、`/api/galleries/*`、`/api/admin/ai/{settings,test}`
 - **自动更新**：`/api/admin/update/{status,check,apply,settings}`（基于 Ed25519 签名清单 `release-manifest.json` + `.sig`，升级前 `VACUUM INTO` 自动快照并在健康检查失败时自动回滚）
