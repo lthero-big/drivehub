@@ -24,22 +24,24 @@ export function fmtTime(unix: number | null | undefined): string {
 }
 
 export const ext = (name: string) => {
-  const i = name.lastIndexOf(".");
-  return i > 0 ? name.slice(i + 1).toLowerCase() : "";
+  const trimmed = name.trim();
+  const i = trimmed.lastIndexOf(".");
+  return i > 0 && i < trimmed.length - 1 ? trimmed.slice(i + 1).toLowerCase() : "";
 };
 
-export type Kind = "folder" | "image" | "video" | "audio" | "pdf" | "markdown" | "code" | "text" | "archive" | "office" | "other";
+export type Kind = "folder" | "image" | "video" | "audio" | "pdf" | "markdown" | "code" | "text" | "archive" | "office" | "app" | "other";
 
 const KINDS: [Kind, string[]][] = [
   ["image", ["jpg", "jpeg", "png", "gif", "webp", "avif", "bmp", "ico", "svg"]],
   ["video", ["mp4", "m4v", "webm", "mov", "mkv", "m3u8"]],
   ["audio", ["mp3", "m4a", "aac", "wav", "ogg", "oga", "opus", "flac"]],
   ["pdf", ["pdf"]],
-  ["markdown", ["md", "markdown"]],
-  ["code", ["rs", "go", "py", "js", "ts", "tsx", "jsx", "java", "kt", "c", "h", "cpp", "hpp", "cs", "sh", "sql", "css", "vue", "rb", "php", "swift", "lua", "json", "toml", "yaml", "yml", "xml", "html", "htm", "ini", "conf"]],
-  ["text", ["txt", "log", "csv", "tsv", "srt", "vtt"]],
-  ["archive", ["zip", "rar", "7z", "tar", "gz", "tgz", "xz", "bz2"]],
+  ["markdown", ["md", "markdown", "mdx"]],
+  ["code", ["rs", "go", "py", "js", "ts", "tsx", "jsx", "mjs", "cjs", "java", "kt", "c", "h", "cpp", "hpp", "cs", "sh", "bash", "zsh", "ps1", "bat", "sql", "css", "scss", "vue", "svelte", "rb", "php", "swift", "lua", "json", "toml", "yaml", "yml", "xml", "html", "htm", "ini", "conf"]],
+  ["text", ["txt", "log", "csv", "tsv", "srt", "vtt", "ass"]],
+  ["archive", ["zip", "rar", "7z", "tar", "gz", "tgz", "xz", "bz2", "zst"]],
   ["office", ["doc", "docx", "xls", "xlsx", "ppt", "pptx", "odt", "ods", "odp"]],
+  ["app", ["apk", "xapk", "aab", "ipa", "exe", "msi", "dmg", "pkg", "deb", "rpm", "appimage"]],
 ];
 const BY_EXT = new Map<string, Kind>();
 for (const [k, list] of KINDS) for (const e of list) BY_EXT.set(e, k);
@@ -60,6 +62,7 @@ export const KIND_LABEL: Record<Kind, string> = {
   text: "文本",
   archive: "压缩包",
   office: "Office",
+  app: "安装包",
   other: "文件",
 };
 

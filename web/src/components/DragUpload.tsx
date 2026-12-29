@@ -84,7 +84,7 @@ export function PhRow({ p }: { p: Ph }) {
   useAbsorb(ref);
   return (
     <div ref={ref} role="row" data-up-placeholder={p.name} data-status={p.status} className={cx("grid grid-cols-[2.75rem_1fr_auto] items-center gap-2 border-b border-line bg-brand-soft/60 px-3 py-2 sm:grid-cols-[2.75rem_1fr_17rem_2.5rem]", p.status === "done" && "up-done")}>
-      <span className="grid place-items-center">{p.status === "done" ? <Check className="size-5 text-ok tick-pop" /> : p.status === "error" ? <AlertCircle className="size-5 text-danger" /> : p.isDir ? <FolderIcon size={22} /> : <FileIcon name={p.name} isDir={false} />}</span>
+      <span className="grid place-items-center">{p.status === "done" ? <Check className="size-5 text-ok tick-pop" /> : p.status === "error" ? <AlertCircle className="size-5 text-danger" /> : p.isDir ? <FolderIcon size={22} /> : <FileIcon name={p.name} isDir={false} mime={p.file?.type} className="size-6" />}</span>
       <span className="min-w-0"><span className="block truncate text-[13.5px]">{p.name}</span></span>
       <span className="hidden min-w-0 flex-col gap-1 sm:flex"><Progress p={p} /><span className={cx("truncate text-[11px] tabular-nums", p.status === "error" ? "text-danger" : "text-muted")}>{stateText(p)}</span></span>
       <span className="flex justify-end"><Actions p={p} /></span>
@@ -100,7 +100,7 @@ export function PhCard({ p }: { p: Ph }) {
   return (
     <li ref={ref} data-up-placeholder={p.name} data-status={p.status} className={cx("relative flex flex-col overflow-hidden rounded-xl border border-brand/40 bg-panel", p.status === "done" && "up-done")}>
       <div className="relative flex aspect-[4/3] items-center justify-center overflow-hidden bg-panel-2">
-        {preview ? <img src={preview} alt="" draggable={false} className={cx("size-full object-cover transition", p.status !== "done" && "opacity-50 blur-[1px]")} /> : p.isDir ? <FolderIcon size={60} /> : <FileIcon name={p.name} isDir={false} className="size-10" />}
+        {preview ? <img src={preview} alt="" draggable={false} className={cx("size-full object-cover transition", p.status !== "done" && "opacity-50 blur-[1px]")} /> : p.isDir ? <FolderIcon size={60} /> : <FileIcon name={p.name} isDir={false} mime={p.file?.type} className="size-12" />}
         <span className="absolute top-1.5 right-1.5 rounded-full bg-panel px-1.5 py-0.5 text-[10px] font-semibold tabular-nums shadow-card">{p.status === "done" ? "✓" : p.status === "error" ? "!" : `${pctOf(p)}%`}</span>
       </div>
       <div className="space-y-1 px-2 py-1.5">

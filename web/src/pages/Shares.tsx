@@ -1,12 +1,14 @@
 import { useEffect, useState } from "react";
 import { LoadingButton } from "../ui/motion";
-import { ArrowRight, BarChart3, Copy, Inbox, Link2, Pencil, QrCode, RefreshCw, Trash2, XCircle } from "lucide-react";
+import { ArrowRight, BarChart3, Copy, Files, Inbox, Link2, Pencil, QrCode, RefreshCw, Trash2 } from "lucide-react";
+import { FileIcon } from "../components/FileIcon";
+import { extractExt, resolveFileIcon } from "../lib/fileIcons";
 import { call, type FsItem } from "../lib/api";
 import { go } from "../lib/router";
 import { useApp } from "../lib/app";
 import { shareTrash, undoableDelete } from "../lib/trash";
 import { abs, copy, PERM_NAMES, qrDataUrl, STATUS_NAMES, type Share } from "../lib/shares";
-import { errMsg, fmtSize, fmtTime } from "../lib/util";
+import { baseName, errMsg, fmtSize, fmtTime } from "../lib/util";
 import { Badge, Button, confirmDlg, Empty, Field, IconButton, Input, Modal, PageHeader, Pager, Select, Switch, toast, usePaged } from "../ui/ui";
 import { PickupBox } from "./SharePublic";
 import { SkTable } from "../ui/r6";
@@ -76,7 +78,20 @@ export function SharesPage() {
               {ps.slice.map((s) => (
                 <tr key={s.id} className="hover:bg-hover" data-share-row={s.id}>
                   <td className="px-2 py-0.5"><Switch checked={!s.revoked} onChange={(on) => act(() => call("PATCH", `/api/shares/${s.id}`, { revoked: !on }).then(() => toast.ok(on ? "分享已生效" : "分享已失效")))} label={s.revoked ? `启用分享 ${s.name}` : `停用分享 ${s.name}`} /></td>
-                  <td className="max-w-60 truncate px-3 py-1.5" title={s.items.join("\n")}>{s.name}{all && <span className="text-muted"> · {s.owner}</span>}</td>
+                  <td className="max-w-60 px-3 py-1.5" title={s.items.join("\n")}>
+                    <span className="flex min-w-0 items-center gap-2">
+                      {s.kind === "room" || s.perm === "upload" ? (
+                        <FileIcon name={s.name} isDir className="size-4" />
+                      ) : s.items.length > 1 ? (
+                        <Files className="size-4 shrink-0 text-muted" aria-hidden />
+                      ) : (() => {
+                        const target = baseName(s.items[0] ?? s.name);
+                        const hasExt = !!extractExt(target) || resolveFileIcon({ name: target }).type !== "other";
+                        return <FileIcon name={target} isDir={!hasExt} className="size-4" />;
+                      })()}
+                      <span className="truncate">{s.name}{all && <span className="text-muted"> · {s.owner}</span>}</span>
+                    </span>
+                  </td>
                   <td className="px-3 py-1.5">{s.kind === "room" ? <Badge tone="accent">快传房间</Badge> : <span className="text-muted">分享</span>}</td>
                   <td className="px-3 py-1.5"><Badge tone={tone(s.status)}>{STATUS_NAMES[s.status]}</Badge></td>
                   <td className="px-3 py-1.5">{s.kind === "room" ? [s.allow_upload ? "上传" : null, s.allow_download !== false ? "下载" : null].filter(Boolean).join(" + ") || "—" : PERM_NAMES[s.perm]}</td>

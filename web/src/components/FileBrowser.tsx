@@ -721,7 +721,7 @@ export function FileBrowser({ path, hidden }: { path: string; hidden?: boolean }
           {view !== "gallery" && pageMedia.length > 0 && (
             <div className="dh-hero-mosaic hidden sm:grid" data-hero-mosaic aria-hidden>
               {pageMedia.map((i) => (
-                <MediaCover key={i.path} path={i.path} name={i.name} tags={tagMap[i.path]} alt="" className="size-full" />
+                <MediaCover key={i.path} path={i.path} name={i.name} tags={tagMap[i.path]} alt="" className="size-full" iconClass="size-6" />
               ))}
             </div>
           )}
@@ -775,7 +775,7 @@ export function FileBrowser({ path, hidden }: { path: string; hidden?: boolean }
                   <Checkbox label={`选择 ${i.name}`} checked={sel.has(i.path)} onChange={() => toggle(i)} stopClick className={cx(!sel.has(i.path) && "sm:opacity-0 sm:group-hover:opacity-100 sm:focus-within:opacity-100")} />
                 </span>
                 <span role="gridcell" className="flex min-w-0 items-center gap-2.5">
-                  {i.is_dir && !i.mount_kind ? <FolderIcon size={22} open={opening === i.path} /> : isMedia(i) ? <MediaCover path={i.path} name={i.name} tags={tagMap[i.path]} className="size-8 shrink-0 rounded-md" /> : <FileIcon name={i.name} isDir={i.is_dir} mountKind={i.mount_kind} />}
+                  {i.is_dir && !i.mount_kind ? <FolderIcon size={22} open={opening === i.path} /> : isMedia(i) ? <MediaCover path={i.path} name={i.name} tags={tagMap[i.path]} className="size-8 shrink-0 rounded-md" iconClass="size-6" /> : <FileIcon name={i.name} isDir={i.is_dir} mountKind={i.mount_kind} className="size-6" />}
                   <span className="min-w-0">
                     <a data-row-link href={i.is_dir ? filesHref(i.path) : undefined} onClick={(e) => { if (!i.is_dir) return; if (e.metaKey || e.ctrlKey || e.shiftKey) e.preventDefault(); }} className="block truncate text-[13.5px]">
                       {i.name}
@@ -804,7 +804,7 @@ export function FileBrowser({ path, hidden }: { path: string; hidden?: boolean }
               return (
                 <li key={i.path} {...dragProps(i)} aria-selected={sel.has(i.path)} onClick={(e) => click(e, i, idx)} onDoubleClick={() => open(i)} onContextMenu={(e) => onItemContext(e, i)} className={cx("dh-file-tile group relative flex cursor-default flex-col overflow-hidden rounded-[20px] bg-panel", cover && "dh-file-tile-media", sel.has(i.path) ? "ring-2 ring-accent/35" : "ring-1 ring-line/80", dragCls(i))}>
                   <div className={cx("flex items-center justify-center overflow-hidden bg-panel-2", cover ? "aspect-[4/5]" : "aspect-[4/3]")}>
-                    {cover ? <MediaCover path={i.path} name={i.name} tags={tagMap[i.path]} alt={i.name} className="size-full" /> : i.is_dir && !i.mount_kind ? <FolderIcon size={64} open={opening === i.path} className="mt-3" /> : <FileIcon name={i.name} isDir={i.is_dir} mountKind={i.mount_kind} className="size-11" />}
+                    {cover ? <MediaCover path={i.path} name={i.name} tags={tagMap[i.path]} alt={i.name} className="size-full" iconClass="size-14" /> : i.is_dir && !i.mount_kind ? <FolderIcon size={64} open={opening === i.path} className="mt-3" /> : <FileIcon name={i.name} isDir={i.is_dir} mountKind={i.mount_kind} className="size-14" />}
                   </div>
                   {cover ? (
                     <div className="pointer-events-none absolute inset-x-0 bottom-0 bg-gradient-to-t from-black/75 via-black/30 to-transparent px-2.5 pb-2.5 pt-12">

@@ -60,7 +60,7 @@ export function CommandPalette({ open, onClose, setTheme }: { open: boolean; onC
   const items = useMemo<Item[]>(() => {
     const nav: Item[] = [
       { id: "files", group: "跳转", label: "全部文件", kw: "files qbwj", icon: <FolderOpen />, run: () => go("#/files") },
-      ...mounts.map((m) => ({ id: `m:${m.path}`, group: "跳转", label: m.name, hint: m.mount_kind ?? "", icon: <HardDrive />, run: () => go(filesHref(m.path)) })),
+      ...mounts.map((m) => ({ id: `m:${m.path}`, group: "跳转", label: m.name, hint: m.mount_kind ?? "", icon: <FileIcon name={m.name} isDir mountKind={m.mount_kind} className="size-4" />, run: () => go(filesHref(m.path)) })),
       { id: "search", group: "跳转", label: "高级搜索", kw: "search gjss", icon: <Search />, run: () => go(`#/search?q=${encodeURIComponent(q)}`) },
       { id: "tasks", group: "跳转", label: "任务中心", kw: "tasks rwzx", icon: <ListChecks />, run: () => go("#/tasks") },
       ...(me

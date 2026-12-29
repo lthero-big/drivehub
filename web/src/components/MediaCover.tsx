@@ -62,31 +62,36 @@ export function posterOf(path: string): Promise<string | null> {
 }
 
 export function MediaCover({
-  path, name, tags, alt, className, imgClass,
+  path, name, tags, alt, className, imgClass, iconClass = "size-12",
 }: {
-  path: string; name: string; tags?: Tag[]; alt?: string; className?: string; imgClass?: string;
+  path: string; name: string; tags?: Tag[]; alt?: string; className?: string; imgClass?: string; iconClass?: string;
 }) {
   const kind = kindOf(name);
   const blur = isBlurred(tags);
   const [poster, setPoster] = useState<string | null>(() => posters.get(path) ?? null);
+  const [imgErr, setImgErr] = useState(false);
+  useEffect(() => {
+    setImgErr(false);
+  }, [path]);
   useEffect(() => {
     if (kind !== "video") return;
     let live = true;
     if (!poster) posterOf(path).then((u) => { if (live) setPoster(u); });
     return () => { live = false; };
   }, [kind, path, poster]);
+  const fallback = <FileIcon name={name} isDir={false} className={iconClass} />;
   const img = (src: string) => (
-    <img src={src} alt={alt ?? ""} loading="lazy" decoding="async" draggable={false} className={cx("size-full object-cover", imgClass)} />
+    <img src={src} alt={alt ?? ""} loading="lazy" decoding="async" draggable={false} onError={() => setImgErr(true)} className={cx("size-full object-cover", imgClass)} />
   );
   const frame = (child: ReactNode) => (
-    <div className={cx("dh-cover", blur && "dh-cover-blur", className)} data-cover={kind} data-blur={blur ? "" : undefined}>
+    <div className={cx("dh-cover flex items-center justify-center", blur && "dh-cover-blur", className)} data-cover={kind} data-blur={blur ? "" : undefined}>
       {child}
       {blur && <span className="dh-cover-hint">已模糊</span>}
     </div>
   );
-  if (kind === "image") return frame(img(fileUrl(path)));
+  if (kind === "image") return frame(imgErr ? fallback : img(fileUrl(path)));
   if (kind === "video") {
-    return frame(poster ? img(poster) : <FileIcon name={name} isDir={false} className="size-10" />);
+    return frame(poster && !imgErr ? img(poster) : fallback);
   }
-  return <FileIcon name={name} isDir={false} className="size-10" />;
+  return fallback;
 }

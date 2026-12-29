@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
-import { Download, Eye, File, Folder, KeyRound, Link2, Upload } from "lucide-react";
+import { Download, Eye, KeyRound, Link2, Upload } from "lucide-react";
+import { FileIcon } from "../components/FileIcon";
 import { CLIENT_HEADERS, tokens } from "../lib/api";
 import { abs, copy, PERM_NAMES } from "../lib/shares";
 import { errMsg, fmtSize, fmtTime } from "../lib/util";
@@ -146,8 +147,8 @@ export function SharePublicPage() {
           {!list ? <SkFileRows rows={5} /> : list.length === 0 ? <Empty title="空文件夹" /> : (
             <ul className="divide-y divide-line text-[13px]">
               {list.map((i) => (
-                <li key={i.path} className="flex items-center gap-2 py-1.5">
-                  {i.is_dir ? <Folder className="size-4 text-accent" /> : <File className="size-4 text-muted" />}
+                <li key={i.path} className="group flex items-center gap-2.5 py-2">
+                  <FileIcon name={i.name} isDir={i.is_dir} className="size-5" />
                   {i.is_dir ? <button className="flex-1 truncate text-left hover:underline" onClick={() => browse(i.path)}>{i.name}</button> : <span className="flex-1 truncate">{i.name}</span>}
                   <span className="text-xs text-muted tabular-nums">{i.is_dir ? "" : fmtSize(i.size)}</span>
                   {!i.is_dir && (

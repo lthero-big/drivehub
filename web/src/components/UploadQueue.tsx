@@ -80,7 +80,7 @@ export function UploadQueue() {
             const ttlLeft = autoDismiss(j) ? Math.max(0, TTL_MS - (Date.now() - (j.doneAt ?? Date.now()))) : 0;
             return (
               <li key={j.id} data-leaving={leaving.has(j.id) ? "" : undefined} className="up-item flex items-center gap-2 px-3 py-2">
-                <FileIcon name={j.file.name} isDir={false} className="size-4" />
+                <FileIcon name={j.file.name} isDir={false} mime={j.file.type} className="size-5" />
                 <div className="min-w-0 flex-1">
                   <p className="truncate text-[12.5px]" title={j.path}>
                     {baseName(j.path)}

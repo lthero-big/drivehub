@@ -222,3 +222,10 @@ html[data-skin="swiss"] .dh-set-ico,
 html[data-skin="swiss"] .dh-hero-mosaic {
   border-radius: 0px;
 }
+html[data-skin="swiss"] {
+  --fi-shadow: none;
+}
+html[data-skin="swiss"] .dh-fi-pill {
+  rx: 0;
+  ry: 0;
+}
