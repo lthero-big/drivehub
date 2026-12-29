@@ -1,20 +1,21 @@
 //! Auth HTTP API (DEPTAI-471): init / register / login (+TOTP) / refresh / logout /
-//! sessions / password reset / e-mail verification / API tokens / app passwords / OAuth.
+//! sessions / password reset / e-mail verification / API tokens / app passwords.
+//! Google / GitHub login lives in `oauth_api`.
 #![allow(clippy::type_complexity)]
 use crate::auth::*;
 use crate::error::{ApiError, ApiResult};
 use crate::settings::Settings;
 use crate::AppState;
 use axum::{
-    extract::{Path, Query, State},
+    extract::{Path, State},
     http::{header, HeaderMap, StatusCode},
-    response::{IntoResponse, Redirect, Response},
+    response::{IntoResponse, Response},
     Extension, Json,
 };
 use drivehub_core::acl::{self, Role};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use utoipa::ToSchema;
 
 #[derive(Debug, Serialize, ToSchema)]
@@ -39,7 +40,7 @@ pub struct AuthStatus {
     pub me: Option<Value>,
 }
 
-fn ua(h: &HeaderMap) -> String {
+pub(crate) fn ua(h: &HeaderMap) -> String {
     h.get(header::USER_AGENT)
         .and_then(|v| v.to_str().ok())
         .unwrap_or("")
@@ -48,7 +49,7 @@ fn ua(h: &HeaderMap) -> String {
         .collect()
 }
 
-fn public_base(st: &AppState, h: &HeaderMap) -> String {
+pub(crate) fn public_base(st: &AppState, h: &HeaderMap) -> String {
     if let Some(u) = &st.auth.public_url {
         return u.clone();
     }
@@ -233,14 +234,12 @@ pub async fn status(
         }
         None => None,
     };
-    let mut providers: Vec<String> = st.auth.oauth.read().unwrap().keys().cloned().collect();
-    providers.sort();
     Ok(Json(AuthStatus {
         initialized: st.auth.initialized(),
         open_registration: s.open_registration,
         require_email_verification: s.require_email_verification,
         mail_transport: st.auth.mailer().kind().into(),
-        oauth_providers: providers,
+        oauth_providers: st.auth.oauth.active_names(),
         me,
     }))
 }
@@ -1425,375 +1424,4 @@ pub async fn delete_app_password(
     }
     st.auth.forget_basic();
     Ok(Json(json!({"ok": true})))
-}
-
-// ------------------------------------------------------------------ OAuth
-
-/// Linked external login methods of the current user.
-#[utoipa::path(get, path = "/api/auth/identities", responses((status = 200, description = "identities")))]
-pub async fn identities(
-    State(st): State<AppState>,
-    Extension(p): Extension<Principal>,
-) -> ApiResult<Json<Vec<Value>>> {
-    let u = p.require_user()?;
-    let rows: Vec<(String, String, Option<String>, i64)> = sqlx::query_as(
-        "SELECT provider, subject, email, created_at FROM identities WHERE user_id = ?",
-    )
-    .bind(u.id)
-    .fetch_all(&st.db)
-    .await?;
-    Ok(Json(
-        rows.into_iter()
-            .map(|(p, s, e, c)| json!({"provider": p, "subject": s, "email": e, "created_at": c}))
-            .collect(),
-    ))
-}
-
-/// Unlinks a provider (refused if it is the only remaining login method).
-#[utoipa::path(delete, path = "/api/auth/identities/{provider}", params(("provider" = String, Path)), responses((status = 200, description = "unlinked")))]
-pub async fn unlink_identity(
-    State(st): State<AppState>,
-    Extension(p): Extension<Principal>,
-    Path(provider): Path<String>,
-) -> ApiResult<Json<Value>> {
-    let u = p.require_user()?;
-    let has_pw: Option<String> = sqlx::query_scalar("SELECT password_hash FROM users WHERE id = ?")
-        .bind(u.id)
-        .fetch_one(&st.db)
-        .await?;
-    let n: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM identities WHERE user_id = ?")
-        .bind(u.id)
-        .fetch_one(&st.db)
-        .await?;
-    if has_pw.is_none() && n <= 1 {
-        return Err(ApiError::bad(
-            "cannot remove the last login method; set a password first",
-        ));
-    }
-    sqlx::query("DELETE FROM identities WHERE user_id = ? AND provider = ?")
-        .bind(u.id)
-        .bind(&provider)
-        .execute(&st.db)
-        .await?;
-    Ok(Json(json!({"ok": true})))
-}
-
-#[derive(Debug, Deserialize)]
-pub struct StartQuery {
-    /// link the provider to the logged-in account instead of logging in
-    pub link: Option<bool>,
-    /// `json` → return `{"url": …}` instead of a 302 (for SPAs that send a Bearer token)
-    pub format: Option<String>,
-}
-
-/// Starts the OAuth authorization-code flow (302 to the provider).
-#[utoipa::path(get, path = "/api/auth/oauth/{provider}/start", params(("provider" = String, Path)), responses((status = 302, description = "redirect to provider")))]
-pub async fn oauth_start(
-    State(st): State<AppState>,
-    Extension(p): Extension<Principal>,
-    headers: HeaderMap,
-    Path(provider): Path<String>,
-    Query(q): Query<StartQuery>,
-) -> ApiResult<Response> {
-    let prov = st
-        .auth
-        .oauth
-        .read()
-        .unwrap()
-        .get(&provider)
-        .cloned()
-        .ok_or_else(|| ApiError::not_found("oauth provider not configured"))?;
-    let link_user = if q.link.unwrap_or(false) {
-        Some(p.require_user()?.id)
-    } else {
-        None
-    };
-    let state = random_token(24);
-    let redirect_uri = format!(
-        "{}/api/auth/oauth/{provider}/callback",
-        public_base(&st, &headers)
-    );
-    {
-        let mut m = st.auth.oauth_states.lock().unwrap();
-        m.retain(|_, v| v.created.elapsed() < Duration::from_secs(600));
-        m.insert(
-            state.clone(),
-            OAuthState {
-                provider: provider.clone(),
-                link_user,
-                redirect_uri: redirect_uri.clone(),
-                created: Instant::now(),
-            },
-        );
-    }
-    let mut u = url::Url::parse(&prov.auth_url).map_err(|e| ApiError::bad(e.to_string()))?;
-    u.query_pairs_mut()
-        .append_pair("response_type", "code")
-        .append_pair("client_id", &prov.client_id)
-        .append_pair("redirect_uri", &redirect_uri)
-        .append_pair("scope", &prov.scope)
-        .append_pair("state", &state);
-    if q.format.as_deref() == Some("json") {
-        return Ok(Json(json!({"url": u.to_string()})).into_response());
-    }
-    Ok(Redirect::to(u.as_str()).into_response())
-}
-
-#[derive(Debug, Deserialize)]
-pub struct CallbackQuery {
-    pub code: Option<String>,
-    pub state: Option<String>,
-    pub error: Option<String>,
-}
-
-struct ExtUser {
-    subject: String,
-    email: Option<String>,
-    email_verified: bool,
-    login: Option<String>,
-}
-
-async fn fetch_ext_user(
-    prov: &OAuthProvider,
-    code: &str,
-    redirect_uri: &str,
-) -> anyhow::Result<ExtUser> {
-    let http = reqwest::Client::builder()
-        .timeout(Duration::from_secs(15))
-        .user_agent("DriveHub")
-        .build()?;
-    let tok: Value = http
-        .post(&prov.token_url)
-        .header("accept", "application/json")
-        .form(&[
-            ("grant_type", "authorization_code"),
-            ("code", code),
-            ("redirect_uri", redirect_uri),
-            ("client_id", &prov.client_id),
-            ("client_secret", &prov.client_secret),
-        ])
-        .send()
-        .await?
-        .error_for_status()?
-        .json()
-        .await?;
-    let at = tok["access_token"]
-        .as_str()
-        .ok_or_else(|| anyhow::anyhow!("token endpoint returned no access_token: {tok}"))?;
-    let info: Value = http
-        .get(&prov.userinfo_url)
-        .bearer_auth(at)
-        .header("accept", "application/json")
-        .send()
-        .await?
-        .error_for_status()?
-        .json()
-        .await?;
-    let subject = match (&info["sub"], &info["id"]) {
-        (Value::String(s), _) => s.clone(),
-        (_, Value::Number(n)) => n.to_string(),
-        (_, Value::String(s)) => s.clone(),
-        _ => anyhow::bail!("userinfo has no subject"),
-    };
-    let mut email = info["email"].as_str().map(|s| s.to_lowercase());
-    let mut verified = info["email_verified"].as_bool().unwrap_or(false);
-    if let Some(eu) = &prov.emails_url {
-        if let Ok(r) = http
-            .get(eu)
-            .bearer_auth(at)
-            .header("accept", "application/json")
-            .send()
-            .await
-        {
-            if let Ok(list) = r.json::<Vec<Value>>().await {
-                if let Some(e) = list
-                    .iter()
-                    .find(|e| {
-                        e["primary"].as_bool() == Some(true)
-                            && e["verified"].as_bool() == Some(true)
-                    })
-                    .or_else(|| list.iter().find(|e| e["verified"].as_bool() == Some(true)))
-                {
-                    email = e["email"].as_str().map(|s| s.to_lowercase());
-                    verified = true;
-                }
-            }
-        }
-    }
-    Ok(ExtUser {
-        subject,
-        email,
-        email_verified: verified,
-        login: info["login"].as_str().map(String::from),
-    })
-}
-
-fn front_redirect(st: &AppState, headers: &HeaderMap, frag: &str) -> Response {
-    let base = st
-        .auth
-        .public_url
-        .clone()
-        .unwrap_or_else(|| public_base(st, headers));
-    Redirect::to(&format!("{base}/#/oauth?{frag}")).into_response()
-}
-
-/// OAuth callback: exchanges the code, then logs in / links / registers, and redirects to
-/// the web app with `#/oauth?access_token=…&refresh_token=…` (or `totp_ticket=…`).
-#[utoipa::path(get, path = "/api/auth/oauth/{provider}/callback", params(("provider" = String, Path)), responses((status = 302, description = "redirect to web app")))]
-pub async fn oauth_callback(
-    State(st): State<AppState>,
-    Extension(p): Extension<Principal>,
-    headers: HeaderMap,
-    Path(provider): Path<String>,
-    Query(q): Query<CallbackQuery>,
-) -> ApiResult<Response> {
-    let enc = |s: &str| url::form_urlencoded::byte_serialize(s.as_bytes()).collect::<String>();
-    let err = |m: &str| front_redirect(&st, &headers, &format!("error={}", enc(m)));
-    if let Some(e) = q.error {
-        return Ok(err(&e));
-    }
-    let (Some(code), Some(state)) = (q.code, q.state) else {
-        return Ok(err("missing code/state"));
-    };
-    let Some(s) = st.auth.oauth_states.lock().unwrap().remove(&state) else {
-        return Ok(err("invalid or expired state"));
-    };
-    if s.provider != provider || s.created.elapsed() > Duration::from_secs(600) {
-        return Ok(err("invalid state"));
-    }
-    let prov = st.auth.oauth.read().unwrap().get(&provider).cloned();
-    let Some(prov) = prov else {
-        return Ok(err("provider not configured"));
-    };
-    let ext = match fetch_ext_user(&prov, &code, &s.redirect_uri).await {
-        Ok(x) => x,
-        Err(e) => {
-            tracing::warn!(%provider, error = %e, "oauth exchange failed");
-            return Ok(err("oauth exchange failed"));
-        }
-    };
-    let existing: Option<i64> =
-        sqlx::query_scalar("SELECT user_id FROM identities WHERE provider = ? AND subject = ?")
-            .bind(&provider)
-            .bind(&ext.subject)
-            .fetch_optional(&st.db)
-            .await?;
-    let link = |uid: i64| {
-        let st = st.clone();
-        let (provider, subject, email) = (provider.clone(), ext.subject.clone(), ext.email.clone());
-        async move {
-            sqlx::query("INSERT OR IGNORE INTO identities (provider, subject, user_id, email, created_at) VALUES (?,?,?,?,?)")
-                .bind(provider)
-                .bind(subject)
-                .bind(uid)
-                .bind(email)
-                .bind(now())
-                .execute(&st.db)
-                .await
-        }
-    };
-    let uid = match (existing, s.link_user) {
-        (Some(owner), Some(me)) if owner != me => {
-            return Ok(err("this account is already linked to another user"))
-        }
-        (Some(owner), _) => owner,
-        (None, Some(me)) => {
-            link(me).await?;
-            st.audit(&p, CH_AUTH, "oauth_link", "", true, &provider);
-            return Ok(front_redirect(
-                &st,
-                &headers,
-                &format!("linked={}", enc(&provider)),
-            ));
-        }
-        (None, None) => {
-            let by_email: Option<i64> = match (&ext.email, ext.email_verified) {
-                (Some(e), true) => {
-                    sqlx::query_scalar("SELECT id FROM users WHERE lower(email) = lower(?)")
-                        .bind(e)
-                        .fetch_optional(&st.db)
-                        .await?
-                }
-                _ => None,
-            };
-            match by_email {
-                Some(uid) => {
-                    link(uid).await?;
-                    uid
-                }
-                None => {
-                    if !st.auth.initialized() || !Settings::load(&st.db).await?.open_registration {
-                        return Ok(err("registration is closed"));
-                    }
-                    let base = ext
-                        .login
-                        .clone()
-                        .or_else(|| {
-                            ext.email
-                                .as_ref()
-                                .map(|e| e.split('@').next().unwrap_or("").to_string())
-                        })
-                        .unwrap_or_else(|| format!("{provider}-user"));
-                    let mut name = base.clone();
-                    let mut i = 1;
-                    loop {
-                        let taken: Option<i64> =
-                            sqlx::query_scalar("SELECT id FROM users WHERE username = ?")
-                                .bind(&name)
-                                .fetch_optional(&st.db)
-                                .await?;
-                        if taken.is_none() {
-                            break;
-                        }
-                        i += 1;
-                        name = format!("{base}{i}");
-                    }
-                    let email = if ext.email_verified {
-                        ext.email.as_deref()
-                    } else {
-                        None
-                    };
-                    let uid = create_user(&st, &name, email, None, Role::User, ext.email_verified)
-                        .await?;
-                    link(uid).await?;
-                    uid
-                }
-            }
-        }
-    };
-    let row: (i64, Option<String>) =
-        sqlx::query_as("SELECT disabled, totp_secret FROM users WHERE id = ?")
-            .bind(uid)
-            .fetch_one(&st.db)
-            .await?;
-    if row.0 != 0 {
-        return Ok(err("account disabled"));
-    }
-    let method = format!("oauth:{provider}");
-    if row.1.is_some() {
-        let t = random_token(24);
-        let mut tickets = st.auth.totp_tickets.lock().unwrap();
-        tickets.retain(|_, v| v.created.elapsed() <= Duration::from_secs(300));
-        tickets.insert(
-            t.clone(),
-            TotpTicket {
-                user_id: uid,
-                method,
-                created: Instant::now(),
-                verify_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
-            },
-        );
-        return Ok(front_redirect(&st, &headers, &format!("totp_ticket={t}")));
-    }
-    let tp = create_session(&st, uid, &ua(&headers), &p.ip, &method).await?;
-    st.audit(&p, CH_AUTH, "oauth_login", "", true, &provider);
-    Ok(front_redirect(
-        &st,
-        &headers,
-        &format!(
-            "access_token={}&refresh_token={}",
-            enc(&tp.access_token),
-            enc(&tp.refresh_token)
-        ),
-    ))
 }

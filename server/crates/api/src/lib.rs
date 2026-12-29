@@ -10,6 +10,7 @@ pub mod gallery;
 pub mod geoip;
 pub mod mount_auth_api;
 pub mod mount_covers;
+pub mod oauth_api;
 pub mod roles_api;
 pub mod search_api;
 pub mod settings;
@@ -96,6 +97,7 @@ impl AppState {
             data_dir.map(|d| d.join("index")).as_deref(),
         )?);
         let auth = Arc::new(auth::Auth::load(&db).await?);
+        auth.oauth.load_db(&db, &crypto).await?;
         geoip::init(data_dir);
         let upload_dir = data_dir.map(|d| d.join("uploads")).unwrap_or_else(|| {
             std::env::temp_dir().join(format!(
@@ -314,10 +316,16 @@ impl AppState {
         auth_api::list_app_passwords,
         auth_api::create_app_password,
         auth_api::delete_app_password,
-        auth_api::identities,
-        auth_api::unlink_identity,
-        auth_api::oauth_start,
-        auth_api::oauth_callback,
+        oauth_api::identities,
+        oauth_api::unlink_identity,
+        oauth_api::oauth_link_ticket,
+        oauth_api::oauth_start,
+        oauth_api::oauth_callback,
+        oauth_api::oauth_exchange,
+        oauth_api::admin_list,
+        oauth_api::admin_save,
+        oauth_api::admin_clear,
+        oauth_api::admin_check,
         admin_api::get_settings,
         admin_api::put_settings,
         admin_api::list_users,
@@ -460,6 +468,15 @@ impl AppState {
         auth_api::RecoveryCodesResp,
         auth_api::NewTokenBody,
         auth_api::NameBody,
+        oauth_api::OAuthErrorBody,
+        oauth_api::OAuthCheckResult,
+        oauth_api::OAuthProviderConfig,
+        oauth_api::OAuthProvidersResp,
+        oauth_api::OAuthProviderBody,
+        oauth_api::LinkTicketResp,
+        oauth_api::OAuthExchangeBody,
+        oauth_api::OAuthExchangeResp,
+        oauth_api::LinkedIdentity,
         admin_api::NewUserBody,
         admin_api::PatchUserBody,
         admin_api::GroupBody,
@@ -697,15 +714,29 @@ pub fn router(mut state: AppState, web_dir: Option<PathBuf>) -> Router {
             "/auth/app-passwords/{id}",
             delete(auth_api::delete_app_password),
         )
-        .route("/auth/identities", get(auth_api::identities))
+        .route("/auth/identities", get(oauth_api::identities))
         .route(
             "/auth/identities/{provider}",
-            delete(auth_api::unlink_identity),
+            delete(oauth_api::unlink_identity),
         )
-        .route("/auth/oauth/{provider}/start", get(auth_api::oauth_start))
+        .route("/auth/oauth/exchange", post(oauth_api::oauth_exchange))
+        .route(
+            "/auth/oauth/{provider}/link-ticket",
+            post(oauth_api::oauth_link_ticket),
+        )
+        .route("/auth/oauth/{provider}/start", get(oauth_api::oauth_start))
         .route(
             "/auth/oauth/{provider}/callback",
-            get(auth_api::oauth_callback),
+            get(oauth_api::oauth_callback),
+        )
+        .route("/admin/oauth/providers", get(oauth_api::admin_list))
+        .route(
+            "/admin/oauth/providers/{provider}",
+            axum::routing::put(oauth_api::admin_save).delete(oauth_api::admin_clear),
+        )
+        .route(
+            "/admin/oauth/providers/{provider}/check",
+            post(oauth_api::admin_check),
         )
         .route(
             "/admin/settings",

@@ -1374,6 +1374,158 @@
         }
       }
     },
+    "/api/admin/oauth/providers": {
+      "get": {
+        "tags": [
+          "oauth_api"
+        ],
+        "summary": "Third-party login configuration (admin). Secrets are never returned.",
+        "operationId": "admin_list",
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OAuthProvidersResp"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/admin/oauth/providers/{provider}": {
+      "put": {
+        "tags": [
+          "oauth_api"
+        ],
+        "summary": "Saves a provider and applies it immediately (admin). Overrides environment variables.",
+        "operationId": "admin_save",
+        "parameters": [
+          {
+            "name": "provider",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/OAuthProviderBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OAuthProviderConfig"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OAuthErrorBody"
+                }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "tags": [
+          "oauth_api"
+        ],
+        "summary": "Removes the stored configuration; environment variables apply again if set (admin).",
+        "operationId": "admin_clear",
+        "parameters": [
+          {
+            "name": "provider",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OAuthProviderConfig"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/admin/oauth/providers/{provider}/check": {
+      "post": {
+        "tags": [
+          "oauth_api"
+        ],
+        "summary": "Tests the saved credentials with an invalid authorization code (admin).",
+        "operationId": "admin_check",
+        "parameters": [
+          {
+            "name": "provider",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OAuthProviderConfig"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OAuthErrorBody"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OAuthErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/admin/roles": {
       "get": {
         "tags": [
@@ -1871,13 +2023,23 @@
     "/api/auth/identities": {
       "get": {
         "tags": [
-          "auth_api"
+          "oauth_api"
         ],
         "summary": "Linked external login methods of the current user.",
         "operationId": "identities",
         "responses": {
           "200": {
-            "description": "identities"
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/LinkedIdentity"
+                  }
+                }
+              }
+            }
           }
         }
       }
@@ -1885,9 +2047,9 @@
     "/api/auth/identities/{provider}": {
       "delete": {
         "tags": [
-          "auth_api"
+          "oauth_api"
         ],
-        "summary": "Unlinks a provider (refused if it is the only remaining login method).",
+        "summary": "Unlinks a provider. Refused when no usable login method would remain: a password, or\nanother linked provider that is currently enabled.",
         "operationId": "unlink_identity",
         "parameters": [
           {
@@ -1902,6 +2064,36 @@
         "responses": {
           "200": {
             "description": "unlinked"
+          },
+          "403": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OAuthErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OAuthErrorBody"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OAuthErrorBody"
+                }
+              }
+            }
           }
         }
       }
@@ -2045,12 +2237,83 @@
         }
       }
     },
+    "/api/auth/oauth/exchange": {
+      "post": {
+        "tags": [
+          "oauth_api"
+        ],
+        "summary": "Redeems an exchange code once, within 90 seconds. The web app is recognised by its flow\ncookie, Android by `code_verifier`; finishing a link also needs the initiator's session.",
+        "operationId": "oauth_exchange",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/OAuthExchangeBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OAuthExchangeResp"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OAuthErrorBody"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OAuthErrorBody"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OAuthErrorBody"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OAuthErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/auth/oauth/{provider}/callback": {
       "get": {
         "tags": [
-          "auth_api"
+          "oauth_api"
         ],
-        "summary": "OAuth callback: exchanges the code, then logs in / links / registers, and redirects to\nthe web app with `#/oauth?access_token=…&refresh_token=…` (or `totp_ticket=…`).",
+        "summary": "Provider callback: verifies the flow and returns to the client with a single-use exchange\ncode (`#/oauth?code=…` or `drivehub://oauth/callback?code=…&state=…`), or `error=<code>`.\nNever carries tokens.",
         "operationId": "oauth_callback",
         "parameters": [
           {
@@ -2063,19 +2326,19 @@
           }
         ],
         "responses": {
-          "302": {
-            "description": "redirect to web app"
+          "303": {
+            "description": "redirect to the web app or Android app"
           }
         }
       }
     },
-    "/api/auth/oauth/{provider}/start": {
-      "get": {
+    "/api/auth/oauth/{provider}/link-ticket": {
+      "post": {
         "tags": [
-          "auth_api"
+          "oauth_api"
         ],
-        "summary": "Starts the OAuth authorization-code flow (302 to the provider).",
-        "operationId": "oauth_start",
+        "summary": "Exchanges the login session for a short-lived ticket that starts linking in a browser.",
+        "operationId": "oauth_link_ticket",
         "parameters": [
           {
             "name": "provider",
@@ -2087,8 +2350,144 @@
           }
         ],
         "responses": {
-          "302": {
-            "description": "redirect to provider"
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LinkTicketResp"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OAuthErrorBody"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OAuthErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OAuthErrorBody"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OAuthErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/auth/oauth/{provider}/start": {
+      "get": {
+        "tags": [
+          "oauth_api"
+        ],
+        "summary": "Starts login (or linking, with `link_ticket`): sets the flow cookie and redirects to the\nprovider. Must be opened as a browser navigation. Return addresses are fixed: the web app,\nor `drivehub://oauth/callback` for `platform=android`.",
+        "operationId": "oauth_start",
+        "parameters": [
+          {
+            "name": "provider",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "platform",
+            "in": "query",
+            "description": "`web` (default) or `android`",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "code_challenge",
+            "in": "query",
+            "description": "Android, required: the app's own PKCE S256 challenge",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "code_challenge_method",
+            "in": "query",
+            "description": "Only `S256`",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "app_state",
+            "in": "query",
+            "description": "Android, required: 16-256 URL-safe characters, returned as `state`",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "link_ticket",
+            "in": "query",
+            "description": "Link to the ticket's user instead of logging in",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "303": {
+            "description": "redirect to the provider, or back to the client with `error=<code>`"
+          },
+          "400": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OAuthErrorBody"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OAuthErrorBody"
+                }
+              }
+            }
           }
         }
       }
@@ -9052,6 +9451,55 @@
           }
         }
       },
+      "LinkTicketResp": {
+        "type": "object",
+        "required": [
+          "ticket",
+          "expires_in",
+          "start_url"
+        ],
+        "properties": {
+          "expires_in": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "start_url": {
+            "type": "string",
+            "description": "Start address including the ticket, to be opened in the browser. Android appends\n`platform`, `code_challenge` and `app_state`."
+          },
+          "ticket": {
+            "type": "string",
+            "description": "Single-use; pass as `link_ticket` to the start endpoint."
+          }
+        }
+      },
+      "LinkedIdentity": {
+        "type": "object",
+        "required": [
+          "provider",
+          "subject",
+          "created_at"
+        ],
+        "properties": {
+          "created_at": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "email": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "provider": {
+            "type": "string"
+          },
+          "subject": {
+            "type": "string"
+          }
+        }
+      },
       "ListResp": {
         "type": "object",
         "required": [
@@ -9609,6 +10057,200 @@
           },
           "username": {
             "type": "string"
+          }
+        }
+      },
+      "OAuthCheckResult": {
+        "type": "object",
+        "required": [
+          "code",
+          "at"
+        ],
+        "properties": {
+          "at": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "code": {
+            "type": "string",
+            "description": "CREDENTIALS_OK | INVALID_CREDENTIALS | REDIRECT_MISMATCH | UNREACHABLE | UNEXPECTED_RESPONSE"
+          }
+        }
+      },
+      "OAuthErrorBody": {
+        "type": "object",
+        "required": [
+          "error",
+          "code"
+        ],
+        "properties": {
+          "code": {
+            "type": "string",
+            "description": "Stable code, e.g. `OAUTH_NOT_LINKED`."
+          },
+          "error": {
+            "type": "string"
+          }
+        }
+      },
+      "OAuthExchangeBody": {
+        "type": "object",
+        "required": [
+          "code"
+        ],
+        "properties": {
+          "code": {
+            "type": "string"
+          },
+          "code_verifier": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Android: the verifier matching the `code_challenge` sent to start."
+          }
+        }
+      },
+      "OAuthExchangeResp": {
+        "type": "object",
+        "required": [
+          "result",
+          "provider"
+        ],
+        "properties": {
+          "provider": {
+            "type": "string"
+          },
+          "result": {
+            "type": "string",
+            "description": "session | totp_required | linked"
+          },
+          "session": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/TokenPair",
+                "description": "Set for `session`."
+              }
+            ]
+          },
+          "totp_ticket": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Set for `totp_required`: finish with `POST /api/auth/login/totp`."
+          }
+        }
+      },
+      "OAuthProviderBody": {
+        "type": "object",
+        "required": [
+          "enabled",
+          "client_id"
+        ],
+        "properties": {
+          "client_id": {
+            "type": "string"
+          },
+          "client_secret": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Omit or leave blank to keep the current secret."
+          },
+          "enabled": {
+            "type": "boolean"
+          }
+        }
+      },
+      "OAuthProviderConfig": {
+        "type": "object",
+        "required": [
+          "provider",
+          "source",
+          "enabled",
+          "active",
+          "client_id",
+          "secret_set",
+          "secret_unreadable",
+          "env_configured",
+          "callback_url",
+          "console_url"
+        ],
+        "properties": {
+          "active": {
+            "type": "boolean",
+            "description": "Enabled with complete, readable credentials."
+          },
+          "callback_url": {
+            "type": "string",
+            "description": "Callback address to register at the provider."
+          },
+          "client_id": {
+            "type": "string"
+          },
+          "console_url": {
+            "type": "string"
+          },
+          "enabled": {
+            "type": "boolean"
+          },
+          "env_configured": {
+            "type": "boolean"
+          },
+          "last_check": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/OAuthCheckResult"
+              }
+            ]
+          },
+          "provider": {
+            "type": "string"
+          },
+          "secret_set": {
+            "type": "boolean"
+          },
+          "secret_unreadable": {
+            "type": "boolean",
+            "description": "A secret is stored but cannot be decrypted; it has to be entered again."
+          },
+          "source": {
+            "type": "string",
+            "description": "Where the effective configuration comes from: database | env | none"
+          },
+          "updated_at": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
+          }
+        }
+      },
+      "OAuthProvidersResp": {
+        "type": "object",
+        "required": [
+          "public_url_configured",
+          "providers"
+        ],
+        "properties": {
+          "providers": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/OAuthProviderConfig"
+            }
+          },
+          "public_url_configured": {
+            "type": "boolean",
+            "description": "False when `DRIVEHUB_PUBLIC_URL` is unset and addresses follow the request host."
           }
         }
       },
