@@ -9,6 +9,7 @@ pub mod fs_api;
 pub mod gallery;
 pub mod geoip;
 pub mod mount_auth_api;
+pub mod mount_covers;
 pub mod roles_api;
 pub mod search_api;
 pub mod settings;
@@ -280,6 +281,10 @@ impl AppState {
         mount_auth_api::onedrive_oauth_config,
         mount_auth_api::onedrive_oauth_start,
         mount_auth_api::onedrive_oauth_callback,
+        mount_covers::search_mount_covers,
+        mount_covers::cache_mount_cover,
+        mount_covers::upload_mount_cover,
+        mount_covers::serve_mount_cover,
         fs_api::tasks,
         fs_api::task,
         search_api::search,
@@ -426,6 +431,10 @@ impl AppState {
         mount_auth_api::OneDriveOAuthConfigResp,
         mount_auth_api::OneDriveOAuthStartReq,
         mount_auth_api::OneDriveOAuthStartResp,
+        mount_covers::CoverSearchItem,
+        mount_covers::CoverSearchResp,
+        mount_covers::CoverCacheReq,
+        mount_covers::StoredCoverResp,
         vfs::MountConfig,
         vfs::MountSpace,
         vfs::MountHealthItem,
@@ -634,6 +643,18 @@ pub fn router(mut state: AppState, web_dir: Option<PathBuf>) -> Router {
             "/mounts/onedrive/callback",
             get(mount_auth_api::onedrive_oauth_callback),
         )
+        .route(
+            "/mounts/covers/search",
+            get(mount_covers::search_mount_covers),
+        )
+        .route(
+            "/mounts/covers/cache",
+            post(mount_covers::cache_mount_cover),
+        )
+        .route(
+            "/mounts/covers/upload",
+            post(mount_covers::upload_mount_cover),
+        )
         .route("/mounts/{name}", delete(fs_api::remove_mount))
         .route("/mounts/{name}/check", post(fs_api::check_mount))
         .route("/tasks", get(fs_api::tasks))
@@ -840,6 +861,10 @@ pub fn router(mut state: AppState, web_dir: Option<PathBuf>) -> Router {
         .route(
             "/client/android/download",
             get(update_api::android_download),
+        )
+        .route(
+            "/mounts/covers/file/{filename}",
+            get(mount_covers::serve_mount_cover),
         )
         .route("/g", get(gallery::api::public_list))
         .route("/g/{slug}", get(gallery::api::public_get))

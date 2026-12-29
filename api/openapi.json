@@ -4564,6 +4564,200 @@
         }
       }
     },
+    "/api/mounts/covers/cache": {
+      "post": {
+        "tags": [
+          "mount_covers"
+        ],
+        "summary": "Fetches a remote HTTPS cover image safely, verifies it, and caches it locally (admin only).",
+        "operationId": "cache_mount_cover",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CoverCacheReq"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StoredCoverResp"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/mounts/covers/file/{filename}": {
+      "get": {
+        "tags": [
+          "mount_covers"
+        ],
+        "summary": "Serves a locally cached mount cover image with strict filename validation & immutable caching.",
+        "operationId": "serve_mount_cover",
+        "parameters": [
+          {
+            "name": "filename",
+            "in": "path",
+            "description": "Cached cover filename",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Cover image bytes"
+          },
+          "404": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/mounts/covers/search": {
+      "get": {
+        "tags": [
+          "mount_covers"
+        ],
+        "summary": "Searches online official icons/covers for a mount point (admin only).",
+        "operationId": "search_mount_covers",
+        "parameters": [
+          {
+            "name": "q",
+            "in": "query",
+            "description": "Search keyword (e.g. \"OneDrive\", \"115网盘\", \"阿里云盘\", \"dropbox.com\")",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CoverSearchResp"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/mounts/covers/upload": {
+      "post": {
+        "tags": [
+          "mount_covers"
+        ],
+        "summary": "Uploads a local image file as a mount cover (raw image body, max 5 MiB, admin only).",
+        "operationId": "upload_mount_cover",
+        "requestBody": {
+          "content": {
+            "application/octet-stream": {
+              "schema": {
+                "type": "array",
+                "items": {
+                  "type": "integer",
+                  "format": "int32",
+                  "minimum": 0
+                }
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StoredCoverResp"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/mounts/health": {
       "get": {
         "tags": [
@@ -8255,6 +8449,87 @@
         ],
         "description": "Outcome of negotiating a client against this server."
       },
+      "CoverCacheReq": {
+        "type": "object",
+        "required": [
+          "url"
+        ],
+        "properties": {
+          "url": {
+            "type": "string",
+            "description": "Remote https:// image URL returned by search or pasted by admin."
+          }
+        }
+      },
+      "CoverSearchItem": {
+        "type": "object",
+        "required": [
+          "kind",
+          "source",
+          "title",
+          "image_url",
+          "thumb_url",
+          "format"
+        ],
+        "properties": {
+          "brand_color": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "format": {
+            "type": "string"
+          },
+          "height": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "minimum": 0
+          },
+          "image_url": {
+            "type": "string"
+          },
+          "kind": {
+            "type": "string",
+            "description": "icon | poster | website"
+          },
+          "source": {
+            "type": "string",
+            "description": "itunes | svgl | website | favicon"
+          },
+          "thumb_url": {
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          },
+          "width": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "minimum": 0
+          }
+        }
+      },
+      "CoverSearchResp": {
+        "type": "object",
+        "required": [
+          "items"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/CoverSearchItem"
+            }
+          }
+        }
+      },
       "CreateGalleryBody": {
         "type": "object",
         "description": "Request body for `POST /api/galleries`.",
@@ -8456,6 +8731,20 @@
           "size"
         ],
         "properties": {
+          "cover_fit": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Optional cover display fit (`auto` | `contain` | `cover`)."
+          },
+          "cover_url": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Optional custom cached cover URL (`/api/mounts/covers/file/...`)."
+          },
           "is_dir": {
             "type": "boolean"
           },
@@ -8465,6 +8754,13 @@
               "null"
             ],
             "format": "int64"
+          },
+          "mount_brand": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Inferred or user-selected mount brand (e.g. `onedrive`, `p115`, `pikpak`, `openlist`, `rclone`, `fs`)."
           },
           "mount_kind": {
             "type": [
@@ -10474,6 +10770,31 @@
           "src": {
             "type": "string",
             "description": "Source virtual path"
+          }
+        }
+      },
+      "StoredCoverResp": {
+        "type": "object",
+        "required": [
+          "cover_url",
+          "filename",
+          "format",
+          "bytes"
+        ],
+        "properties": {
+          "bytes": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "cover_url": {
+            "type": "string",
+            "description": "Local served path `/api/mounts/covers/file/<filename>`"
+          },
+          "filename": {
+            "type": "string"
+          },
+          "format": {
+            "type": "string"
           }
         }
       },

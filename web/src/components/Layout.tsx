@@ -5,7 +5,6 @@ import {
   BarChart3,
   ChevronRight,
   ChevronsUpDown,
-  Cloud,
   Cpu,
   FolderLock,
   FolderOpen,
@@ -42,32 +41,20 @@ import type { ThemePref } from "../lib/theme";
 import { cx } from "../lib/util";
 import { updateStore } from "../lib/update";
 import { IconButton, Menu, MenuItem } from "../ui/ui";
-import { PROVIDER_META, type ProviderKind } from "../ui/settings-ui";
 import { FileIcon } from "./FileIcon";
+import { MountBadge } from "./MountBrandVisual";
 import { SkinMenu } from "./SkinSwitcher";
 import { UpdatePopover } from "./UpdatePopover";
 
-function SidebarMountBadge({ kind, mini }: { kind?: string | null; mini?: boolean }) {
-  const norm = kind === "115" ? "p115" : kind;
-  const meta = norm && norm in PROVIDER_META ? PROVIDER_META[norm as ProviderKind] : undefined;
-  const color = meta?.color ?? "var(--accent)";
-  const Icon = meta?.icon ?? Cloud;
+function SidebarMountBadge({ item, mini }: { item: FsItem; mini?: boolean }) {
   return (
-    <span
-      aria-hidden="true"
-      data-nav-mount-icon={norm ?? "mount"}
-      style={{
-        color,
-        backgroundColor: `color-mix(in oklab, ${color} 14%, var(--surface-1))`,
-        boxShadow: `inset 0 0 0 1px color-mix(in oklab, ${color} 22%, transparent)`,
-      }}
-      className={cx(
-        "inline-flex shrink-0 items-center justify-center font-bold tracking-tight select-none",
-        mini ? "size-7 rounded-lg [&>svg]:size-3.5 text-[9.5px]" : "size-5 rounded-md [&>svg]:size-3 text-[8.5px]",
-      )}
-    >
-      {meta?.monogram ? <span className="font-mono leading-none tabular-nums">{meta.monogram}</span> : <Icon />}
-    </span>
+    <MountBadge
+      name={item.name}
+      kind={item.mount_kind}
+      brand={item.mount_brand}
+      coverUrl={item.cover_url}
+      size={mini ? "sm" : "xs"}
+    />
   );
 }
 
@@ -367,7 +354,7 @@ export function Layout({
                       : "text-fg-3 hover:bg-hover hover:text-fg",
                   )}
                 >
-                  <SidebarMountBadge kind={m.mount_kind} mini={mini} />
+                  <SidebarMountBadge item={m} mini={mini} />
                   {!mini && <span className="truncate">{m.name}</span>}
                 </a>
               );

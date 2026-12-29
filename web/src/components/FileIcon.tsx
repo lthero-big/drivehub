@@ -1,7 +1,7 @@
 import type { CSSProperties, ReactNode } from "react";
-import { Cloud, HardDrive, Server } from "lucide-react";
 import { resolveFileIcon, type FileIconType } from "../lib/fileIcons";
 import { cx } from "../lib/util";
+import { MountBadge } from "./MountBrandVisual";
 
 /** Layered folder: back plate, three papers, front lid (hover = lid tips back + papers rise / fan out). */
 export function FolderIcon({ size = 20, open, className }: { size?: number; open?: boolean; className?: string }) {
@@ -234,8 +234,14 @@ export function FileIcon({ name, isDir, mountKind, mime, className, size }: File
     return <FolderIcon size={px} />;
   }
   if (mountKind) {
-    const I = mountKind === "fs" ? HardDrive : mountKind === "s3" ? Cloud : Server;
-    return <I className={cx(c, "text-accent")} aria-hidden data-file-icon-type="mount" />;
+    return (
+      <MountBadge
+        name={name}
+        kind={mountKind}
+        size={px >= 40 ? "lg" : px >= 28 ? "md" : "xs"}
+        className={c}
+      />
+    );
   }
 
   const meta = resolveFileIcon({ name, isDir: false, mime });

@@ -1660,6 +1660,74 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/mounts/covers/cache": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Fetches a remote HTTPS cover image safely, verifies it, and caches it locally (admin only). */
+        post: operations["cache_mount_cover"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/mounts/covers/file/{filename}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Serves a locally cached mount cover image with strict filename validation & immutable caching. */
+        get: operations["serve_mount_cover"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/mounts/covers/search": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Searches online official icons/covers for a mount point (admin only). */
+        get: operations["search_mount_covers"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/mounts/covers/upload": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Uploads a local image file as a mount cover (raw image body, max 5 MiB, admin only). */
+        post: operations["upload_mount_cover"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/mounts/health": {
         parameters: {
             query?: never;
@@ -2798,6 +2866,28 @@ export interface components {
             /** @enum {string} */
             status: "invalid";
         };
+        CoverCacheReq: {
+            /** @description Remote https:// image URL returned by search or pasted by admin. */
+            url: string;
+        };
+        CoverSearchItem: {
+            brand_color?: string | null;
+            format: string;
+            /** Format: int32 */
+            height?: number | null;
+            image_url: string;
+            /** @description icon | poster | website */
+            kind: string;
+            /** @description itunes | svgl | website | favicon */
+            source: string;
+            thumb_url: string;
+            title: string;
+            /** Format: int32 */
+            width?: number | null;
+        };
+        CoverSearchResp: {
+            items: components["schemas"]["CoverSearchItem"][];
+        };
         /** @description Request body for `POST /api/galleries`. */
         CreateGalleryBody: {
             allow_download?: boolean | null;
@@ -2850,9 +2940,15 @@ export interface components {
             email: string;
         };
         FsItem: {
+            /** @description Optional cover display fit (`auto` | `contain` | `cover`). */
+            cover_fit?: string | null;
+            /** @description Optional custom cached cover URL (`/api/mounts/covers/file/...`). */
+            cover_url?: string | null;
             is_dir: boolean;
             /** Format: int64 */
             modified_unix?: number | null;
+            /** @description Inferred or user-selected mount brand (e.g. `onedrive`, `p115`, `pikpak`, `openlist`, `rclone`, `fs`). */
+            mount_brand?: string | null;
             /** @description Set on virtual-root entries (mount points). */
             mount_kind?: string | null;
             name: string;
@@ -3428,6 +3524,13 @@ export interface components {
             dst: string;
             /** @description Source virtual path */
             src: string;
+        };
+        StoredCoverResp: {
+            bytes: number;
+            /** @description Local served path `/api/mounts/covers/file/<filename>` */
+            cover_url: string;
+            filename: string;
+            format: string;
         };
         TagBody: {
             /** @description gray | red | orange | yellow | green | teal | blue | indigo | purple | pink */
@@ -6818,6 +6921,151 @@ export interface operations {
                 };
             };
             400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
+    cache_mount_cover: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CoverCacheReq"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["StoredCoverResp"];
+                };
+            };
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
+    serve_mount_cover: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Cached cover filename */
+                filename: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Cover image bytes */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
+    search_mount_covers: {
+        parameters: {
+            query: {
+                /** @description Search keyword (e.g. "OneDrive", "115网盘", "阿里云盘", "dropbox.com") */
+                q: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CoverSearchResp"];
+                };
+            };
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
+    upload_mount_cover: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/octet-stream": number[];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["StoredCoverResp"];
+                };
+            };
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            403: {
                 headers: {
                     [name: string]: unknown;
                 };

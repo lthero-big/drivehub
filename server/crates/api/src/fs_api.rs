@@ -32,8 +32,62 @@ pub struct FsItem {
     /// Set on virtual-root entries (mount points).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mount_kind: Option<String>,
+    /// Inferred or user-selected mount brand (e.g. `onedrive`, `p115`, `pikpak`, `openlist`, `rclone`, `fs`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mount_brand: Option<String>,
+    /// Optional custom cached cover URL (`/api/mounts/covers/file/...`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cover_url: Option<String>,
+    /// Optional cover display fit (`auto` | `contain` | `cover`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cover_fit: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub read_only: Option<bool>,
+}
+
+fn infer_mount_brand(cfg: &MountConfig) -> String {
+    if let Some(b) = cfg
+        .options
+        .get("cover_brand")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+    {
+        return b.to_lowercase();
+    }
+    let k = cfg.kind.to_lowercase();
+    if k == "115" || k == "p115" {
+        return "p115".into();
+    }
+    if matches!(k.as_str(), "onedrive" | "pikpak" | "fs" | "s3") {
+        return k;
+    }
+    let ep = cfg
+        .options
+        .get("endpoint")
+        .map(|s| s.to_lowercase())
+        .unwrap_or_default();
+    if ep.contains("openlist") || ep.contains(":8471") || ep.contains("/dav") {
+        return "openlist".into();
+    }
+    if ep.contains("rclone") || ep.contains(":8090") {
+        return "rclone".into();
+    }
+    k
+}
+
+fn mount_cover_meta(cfg: &MountConfig) -> (Option<String>, Option<String>, Option<String>) {
+    let brand = Some(infer_mount_brand(cfg));
+    let cover_url = cfg
+        .options
+        .get("cover_url")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let cover_fit = cfg
+        .options
+        .get("cover_fit")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    (brand, cover_url, cover_fit)
 }
 
 fn vjoin(mount: &str, rel: &str) -> String {
@@ -52,6 +106,9 @@ pub(crate) fn item(mount: &str, e: &Entry) -> FsItem {
         size: e.size,
         modified_unix: e.modified_unix,
         mount_kind: None,
+        mount_brand: None,
+        cover_url: None,
+        cover_fit: None,
         read_only: None,
     }
 }
@@ -103,14 +160,20 @@ pub async fn list(
             .mounts()
             .into_iter()
             .filter(|m| m.cfg.listed() && st.can_see_mount(&p, &m.cfg.name))
-            .map(|m| FsItem {
-                name: m.cfg.name.clone(),
-                path: format!("/{}", m.cfg.name),
-                is_dir: true,
-                size: 0,
-                modified_unix: None,
-                mount_kind: Some(m.cfg.kind.clone()),
-                read_only: Some(m.cfg.read_only),
+            .map(|m| {
+                let (mount_brand, cover_url, cover_fit) = mount_cover_meta(&m.cfg);
+                FsItem {
+                    name: m.cfg.name.clone(),
+                    path: format!("/{}", m.cfg.name),
+                    is_dir: true,
+                    size: 0,
+                    modified_unix: None,
+                    mount_kind: Some(m.cfg.kind.clone()),
+                    mount_brand,
+                    cover_url,
+                    cover_fit,
+                    read_only: Some(m.cfg.read_only),
+                }
             })
             .collect(),
         Resolved::InMount { mount, rel } => {
@@ -199,6 +262,9 @@ pub async fn stat(
             size: 0,
             modified_unix: None,
             mount_kind: None,
+            mount_brand: None,
+            cover_url: None,
+            cover_fit: None,
             read_only: Some(true),
         })),
         Resolved::InMount { mount, rel } => {
@@ -206,8 +272,12 @@ pub async fn stat(
             let mut it = item(&mount.cfg.name, &e);
             it.path = user_path;
             if rel.is_empty() {
+                let (mount_brand, cover_url, cover_fit) = mount_cover_meta(&mount.cfg);
                 it.name = mount.cfg.name.clone();
                 it.mount_kind = Some(mount.cfg.kind.clone());
+                it.mount_brand = mount_brand;
+                it.cover_url = cover_url;
+                it.cover_fit = cover_fit;
                 it.read_only = Some(mount.cfg.read_only);
             }
             Ok(Json(it))

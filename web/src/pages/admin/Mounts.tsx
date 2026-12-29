@@ -78,6 +78,8 @@ import {
 } from "../../ui/settings-ui";
 import { SegmentedDrag } from "../../ui/motion";
 import { SkCards } from "../../ui/r6";
+import { MountBadge } from "../../components/MountBrandVisual";
+import { MountCoverPicker } from "../../components/MountCoverPicker";
 
 type TransferMode = "auto" | "direct" | "proxy";
 type Kind = "fs" | "s3" | "webdav" | "rclone" | "openlist" | "pikpak" | "p115" | "onedrive";
@@ -1077,8 +1079,12 @@ export function MountsPage() {
               {/* Main header row: brand icon + name + clean source summary + status & quick actions */}
               <div className="flex flex-col gap-3 p-4 sm:flex-row sm:items-start sm:gap-3.5 sm:px-5">
                 <div className="flex min-w-0 flex-1 items-start gap-3.5">
-                  <ProviderIcon
-                    kind={brand}
+                  <MountBadge
+                    name={m.name}
+                    kind={m.kind}
+                    brand={brand}
+                    explicitBrand={(m.options as Record<string, string> | undefined)?.cover_brand}
+                    coverUrl={(m.options as Record<string, string> | undefined)?.cover_url}
                     size="lg"
                     className={cx(!enabled && "opacity-60 saturate-50")}
                   />
@@ -1410,7 +1416,14 @@ export function MountsPage() {
               </div>
             ) : (
               <div className="flex items-center gap-3 rounded-xl border border-line-1 bg-surface-0/75 px-3.5 py-2.5">
-                <ProviderIcon kind={edit.ui} size="md" />
+                <MountBadge
+                  name={edit.name}
+                  kind={edit.kind}
+                  brand={edit.ui}
+                  explicitBrand={opts.cover_brand}
+                  coverUrl={opts.cover_url}
+                  size="md"
+                />
                 <div className="min-w-0 flex-1">
                   <p className="truncate text-[14px] font-semibold text-fg">{edit.name}</p>
                   <p className="text-[12px] text-fg-3">
@@ -1901,6 +1914,28 @@ export function MountsPage() {
                 </DisclosureRow>
               </SectionPanel>
             )}
+
+            {/* Section 2.5: Brand icon & custom cover picker (same-layer, inspired by thub) */}
+            <MountCoverPicker
+              name={edit.name}
+              kind={edit.kind}
+              brand={edit.ui}
+              coverUrl={opts.cover_url}
+              coverBrand={opts.cover_brand}
+              coverFit={opts.cover_fit}
+              onChange={(patch) => {
+                setEdit((prev) => {
+                  if (!prev) return prev;
+                  const nextOpts = { ...((prev.options ?? {}) as Record<string, string>) };
+                  for (const [k, v] of Object.entries(patch)) {
+                    if (v === undefined) continue;
+                    if (v === "") delete nextOpts[k];
+                    else nextOpts[k] = v;
+                  }
+                  return { ...prev, options: nextOpts };
+                });
+              }}
+            />
 
             {/* Section 3: Transfer, indexing & visibility behavior */}
             <SectionPanel title="传输、索引与访问控制">
