@@ -14,6 +14,7 @@ import { ghostAbort, ghostEnd, ghostHint, ghostMove, ghostStart, type GhostTone 
 import {
   canHoverEnterFolder,
   computeAutoScrollVelocity,
+  computeGalleryTileClickSelection,
   computeRowClickSelection,
   computeScrollDelta,
   DRAG_THRESHOLD_PX,
@@ -1830,8 +1831,7 @@ export function FileBrowser({ path, hidden }: { path: string; hidden?: boolean }
                 itemProps={(i) => dragProps(i)}
                 itemClassName={(i) => cx(sel.has(i.path) && "dh-bento-selected", dragCls(i))}
                 onSelectClick={(e, i, idx) => {
-                  if (!(e.metaKey || e.ctrlKey || e.shiftKey || sel.size > 0)) return false;
-                  const res = computeRowClickSelection({
+                  const res = computeGalleryTileClickSelection({
                     sel,
                     anchor: anchor.current,
                     listPaths: galleryItems.map((x) => x.path),
@@ -1839,7 +1839,6 @@ export function FileBrowser({ path, hidden }: { path: string; hidden?: boolean }
                     clickedIdx: idx,
                     shiftKey: e.shiftKey,
                     metaOrCtrlKey: e.metaKey || e.ctrlKey,
-                    isCoarsePointer: window.matchMedia("(pointer: coarse)").matches,
                   });
                   if (res.action === "select") {
                     setSel(res.sel);

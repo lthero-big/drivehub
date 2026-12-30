@@ -10,6 +10,7 @@ import {
   computeDragFollowerLayout,
   computeDragFollowerPosition,
   computeEffectiveTop,
+  computeGalleryTileClickSelection,
   computeGhostPosition,
   computeRowClickSelection,
   computeScrollDelta,
@@ -415,6 +416,62 @@ test("computeRowClickSelection supports desktop whole-card toggle when selecting
     isCoarsePointer: true,
   });
   assert.deepEqual(rTouch, { action: "open" });
+});
+
+test("computeGalleryTileClickSelection keeps plain click expanding even when items are selected, and only selects with modifier keys", () => {
+  const paths = ["/local/p1.png", "/local/p2.png", "/local/p3.png", "/local/p4.png"];
+
+  // Already selected (e.g. after cancelled drag or right-click menu): plain click still expands!
+  const plainWithSelection = computeGalleryTileClickSelection({
+    sel: new Set(["/local/p1.png"]),
+    anchor: -1,
+    listPaths: paths,
+    clickedPath: "/local/p2.png",
+    clickedIdx: 1,
+    shiftKey: false,
+    metaOrCtrlKey: false,
+  });
+  assert.deepEqual(plainWithSelection, { action: "expand" });
+
+  // Plain click with multiple items selected: still expands!
+  const plainWithMulti = computeGalleryTileClickSelection({
+    sel: new Set(["/local/p1.png", "/local/p3.png"]),
+    anchor: 2,
+    listPaths: paths,
+    clickedPath: "/local/p2.png",
+    clickedIdx: 1,
+    shiftKey: false,
+    metaOrCtrlKey: false,
+  });
+  assert.deepEqual(plainWithMulti, { action: "expand" });
+
+  // Ctrl/Cmd click toggles item in/out of selection
+  const ctrlAdd = computeGalleryTileClickSelection({
+    sel: new Set(["/local/p1.png"]),
+    anchor: 0,
+    listPaths: paths,
+    clickedPath: "/local/p3.png",
+    clickedIdx: 2,
+    shiftKey: false,
+    metaOrCtrlKey: true,
+  });
+  assert.equal(ctrlAdd.action, "select");
+  assert.deepEqual([...ctrlAdd.sel], ["/local/p1.png", "/local/p3.png"]);
+  assert.equal(ctrlAdd.anchor, 2);
+
+  // Shift click selects range even when anchor was unset (single item selected via drag/context menu)
+  const shiftFromSingle = computeGalleryTileClickSelection({
+    sel: new Set(["/local/p1.png"]),
+    anchor: -1,
+    listPaths: paths,
+    clickedPath: "/local/p3.png",
+    clickedIdx: 2,
+    shiftKey: true,
+    metaOrCtrlKey: false,
+  });
+  assert.equal(shiftFromSingle.action, "select");
+  assert.deepEqual([...shiftFromSingle.sel], ["/local/p1.png", "/local/p2.png", "/local/p3.png"]);
+  assert.equal(shiftFromSingle.anchor, 0);
 });
 
 test("isSameListQuery detects changes in path, page, perPage, sortBy, sortDesc, and view", () => {

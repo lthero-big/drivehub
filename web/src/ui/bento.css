@@ -31,8 +31,16 @@
   outline-offset: -2px;
   z-index: 1;
 }
-.dh-bento-tile.dh-bento-selected {
-  box-shadow: inset 0 0 0 2px var(--accent);
+.dh-bento-tile.dh-bento-selected:not(.drag-slot)::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: 2;
+  pointer-events: none;
+  border-radius: inherit;
+  box-shadow:
+    inset 0 0 0 3px var(--accent),
+    inset 0 0 0 4.5px color-mix(in oklab, var(--surface-1) 85%, transparent);
 }
 .dh-bento-tile.drag-slot > * {
   opacity: 0 !important;

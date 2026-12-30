@@ -466,6 +466,52 @@ export function computeRowClickSelection(input: RowClickInput): RowClickOutcome 
   return { action: "select", sel: new Set([clickedPath]), anchor: clickedIdx };
 }
 
+export type GalleryTileClickInput = {
+  sel: ReadonlySet<string>;
+  anchor: number;
+  listPaths: readonly string[];
+  clickedPath: string;
+  clickedIdx: number;
+  shiftKey: boolean;
+  metaOrCtrlKey: boolean;
+};
+
+export type GalleryTileClickOutcome =
+  | { action: "expand" }
+  | { action: "select"; sel: Set<string>; anchor: number };
+
+/**
+ * Click decision for Bento gallery tiles:
+ * - Plain click ALWAYS expands the tile in place, even if items are already selected
+ *   (e.g. after a cancelled drag or right-click menu).
+ * - Only modifier clicks (Ctrl/Cmd toggle, Shift range) modify tile selection.
+ */
+export function computeGalleryTileClickSelection(
+  input: GalleryTileClickInput,
+): GalleryTileClickOutcome {
+  const { sel, anchor, listPaths, clickedPath, clickedIdx, shiftKey, metaOrCtrlKey } = input;
+  if (!shiftKey && !metaOrCtrlKey) {
+    return { action: "expand" };
+  }
+  const effectiveAnchor =
+    anchor >= 0
+      ? anchor
+      : sel.size === 1
+        ? listPaths.indexOf([...sel][0])
+        : -1;
+  const res = computeRowClickSelection({
+    sel,
+    anchor: effectiveAnchor,
+    listPaths,
+    clickedPath,
+    clickedIdx,
+    shiftKey,
+    metaOrCtrlKey,
+    isCoarsePointer: false,
+  });
+  return res.action === "select" ? res : { action: "expand" };
+}
+
 // ---- Optimistic background move queue (pure scheduler, zero DOM/React deps) ----
 
 export type MoveStatus = "queued" | "running" | "task_pending" | "done" | "error";
