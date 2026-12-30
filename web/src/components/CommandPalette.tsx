@@ -1,6 +1,6 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { useSpring } from "../ui/r5";
-import { Command, FolderOpen, Images, Moon, Palette, Search, Settings, Sun, Users, HardDrive, ListChecks, Shield, ScrollText, User, LayoutDashboard, Monitor, Share2, BarChart3, BadgeCheck, SlidersHorizontal } from "lucide-react";
+import { ArrowUpCircle, BadgeCheck, BarChart3, Command, Cpu, FolderOpen, HardDrive, Images, LayoutDashboard, ListChecks, Mail, Monitor, Moon, Palette, ScrollText, Search, Share2, Shield, ShieldCheck, SlidersHorizontal, Sun, User, Users } from "lucide-react";
 import { client, ok, type FsItem, type SearchHit } from "../lib/api";
 import { useApp } from "../lib/app";
 import { filesHref, go } from "../lib/router";
@@ -79,7 +79,10 @@ export function CommandPalette({ open, onClose, setTheme }: { open: boolean; onC
       ...(can("admin_roles") ? [{ id: "roles", group: "管理", label: "角色与权限", kw: "roles permissions jsyqx", icon: <BadgeCheck />, run: () => go("#/admin/roles") }] : []),
       ...(can("admin_acl") ? [{ id: "acl", group: "管理", label: "目录权限 (ACL)", kw: "acl mlqx", icon: <Shield />, run: () => go("#/admin/acl") }] : []),
       ...(can("admin_audit") ? [{ id: "audit", group: "管理", label: "审计日志", kw: "audit sjrz", icon: <ScrollText />, run: () => go("#/admin/audit") }] : []),
-      ...(can("admin_settings") ? [{ id: "settings", group: "管理", label: "全局设置", kw: "settings qjsz", icon: <Settings />, run: () => go("#/admin/settings") }] : []),
+      ...(isAdmin ? [{ id: "update", group: "管理", label: "系统更新", kw: "update upgrade xtgx", icon: <ArrowUpCircle />, run: () => go("#/admin/update") }] : []),
+      ...(can("admin_settings") ? [{ id: "ai", group: "管理", label: "AI 中心", kw: "ai models center aizx", icon: <Cpu />, run: () => go("#/admin/ai") }] : []),
+      ...(can("admin_settings") ? [{ id: "access", group: "管理", label: "注册与登录", kw: "access register login oauth zcydl", icon: <ShieldCheck />, run: () => go("#/admin/access") }] : []),
+      ...(can("admin_settings") ? [{ id: "service", group: "管理", label: "服务状态", kw: "service status mail smtp fwzt", icon: <Mail />, run: () => go("#/admin/service") }] : []),
       { id: "t-light", group: "外观", label: "浅色模式", kw: "light theme qsms", icon: <Sun />, run: () => setTheme("light") },
       { id: "t-dark", group: "外观", label: "深色模式", kw: "dark theme ssms", icon: <Moon />, run: () => setTheme("dark") },
       { id: "t-sys", group: "外观", label: "跟随系统", kw: "system theme gsxt", icon: <Monitor />, run: () => setTheme("system") },

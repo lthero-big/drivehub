@@ -462,7 +462,7 @@ try {
   // --- Scenario 3f: Navigate to #/admin/update and verify shared store deduplication ---
   const statusReqsBeforeNav = mock.requests.filter((r) => r === "GET /api/admin/update/status").length;
   await cdp.eval(`document.querySelector('[data-update-settings-link]').click()`);
-  await cdp.waitFor(`location.hash === '#/admin/update' && document.body.textContent.includes('更新设置')`, 5000);
+  await cdp.waitFor(`location.hash === '#/admin/update' && !!document.querySelector('[data-update-page]')`, 5000);
   await sleep(400);
   const statusReqsAfterNav = mock.requests.filter((r) => r === "GET /api/admin/update/status").length;
   const updatePageShowsUpgraded = await cdp.eval(`document.body.textContent.includes('服务端已更新到 0.1.1')`);

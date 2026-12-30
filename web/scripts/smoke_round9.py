@@ -264,7 +264,7 @@ with sync_playwright() as pw:
     page.wait_for_timeout(500)
     if page.locator("h1").count():
         shot(page, "desktop-05-account")
-    page.goto(BASE + "/#/admin/settings/access")
+    page.goto(BASE + "/#/admin/access")
     page.wait_for_timeout(600)
     shot(page, "desktop-05-settings")
 

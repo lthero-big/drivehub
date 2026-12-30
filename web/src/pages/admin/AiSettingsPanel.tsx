@@ -63,7 +63,7 @@ interface ModelListState {
 
 /**
  * Multi-provider AI Model & Channel configuration panel.
- * Embedded in AI Center (`#/admin/ai/models`) and kept backward-compatible under `#/admin/settings/ai`.
+ * Embedded in AI Center (`#/admin/ai/models`); legacy `#/admin/settings/ai` redirects here.
  */
 export function AiSettingsPanel({
   onChangeView,

@@ -14,6 +14,7 @@ import {
   ListChecks,
   LogIn,
   LogOut,
+  Mail,
   Menu as MenuIcon,
   Monitor,
   Moon,
@@ -21,9 +22,9 @@ import {
   PanelLeftOpen,
   ScrollText,
   Search,
-  Settings,
   Share2,
   Shield,
+  ShieldCheck,
   Star,
   Sun,
   User,
@@ -306,7 +307,7 @@ export function Layout({
   const toFolder = () => tabs.activate(null);
 
   const nav = (mini: boolean) => (
-    <nav className={cx("flex h-full flex-col gap-3 py-3", mini ? "px-2" : "px-3")} aria-label="主导航">
+    <nav className={cx("flex min-h-full flex-col gap-3 py-3", mini ? "px-2" : "px-3")} aria-label="主导航">
       <div className={cx("flex items-center gap-1.5 pt-0.5 pb-0.5", mini ? "justify-center" : "px-0.5")}>
         <UpdatePopover mini={mini} serverVersion={serverVersion} updateAvailable={updateAvailable} onNavigate={() => setDrawer(false)} />
         {!mini && (
@@ -453,7 +454,7 @@ export function Layout({
         >
           <div className={cx("min-h-0 space-y-0.5 overflow-hidden", !mini && "nav-tree")}>
             {isAdmin && (
-              <NavLink mini={mini} nested href="#/admin/dashboard" icon={<LayoutDashboard />} active={at("admin", "dashboard")}>
+              <NavLink mini={mini} nested href="#/admin/dashboard" icon={<LayoutDashboard />} active={at("admin", "dashboard") || at("admin", "")}>
                 仪表盘
               </NavLink>
             )}
@@ -501,10 +502,7 @@ export function Layout({
                 nested
                 href="#/admin/ai"
                 icon={<Cpu />}
-                active={
-                  route.name === "admin" &&
-                  (route.rest === "ai" || route.rest.startsWith("ai/") || route.rest === "settings/ai")
-                }
+                active={route.name === "admin" && (route.rest === "ai" || route.rest.startsWith("ai/"))}
               >
                 AI 中心
               </NavLink>
@@ -513,15 +511,22 @@ export function Layout({
               <NavLink
                 mini={mini}
                 nested
-                href="#/admin/settings"
-                icon={<Settings />}
-                active={
-                  route.name === "admin" &&
-                  route.rest.startsWith("settings") &&
-                  route.rest !== "settings/ai"
-                }
+                href="#/admin/access"
+                icon={<ShieldCheck />}
+                active={at("admin", "access")}
               >
-                后台设置
+                注册与登录
+              </NavLink>
+            )}
+            {can("admin_settings") && (
+              <NavLink
+                mini={mini}
+                nested
+                href="#/admin/service"
+                icon={<Mail />}
+                active={at("admin", "service")}
+              >
+                服务状态
               </NavLink>
             )}
           </div>

@@ -2,7 +2,7 @@
 /**
  * RHEA-335 end-to-end real-server + real-Chrome verification for DriveHub Creative Gallery AI Experience:
  *   - Real DriveHub Rust binary + local mock Gemini Vision & Multimodal Embedding server (`gemini_base_url`)
- *   - Admin AI settings (`#/admin/settings/ai`): masked key source, leave-blank preserves key, OpenAI collapsible,
+ *   - Admin AI settings (`#/admin/ai/models`): masked key source, leave-blank preserves key, OpenAI collapsible,
  *     connectivity probe (Vision + Embedding 768d + latency ms)
  *   - Admin batch management (`#/galleries`): unconfigured guidance link, AI coverage badges (x/N, y/N),
  *     batch AI captioning + batch vector embedding with live progress bars
@@ -567,10 +567,10 @@ async function main() {
     const initCov = await cdp.eval(`document.querySelector('[data-gallery-ai-coverage="kyoto-ai"]').textContent`);
     assert(initCov.includes("AI 说明 0/9") && initCov.includes("向量索引 0/9"), "Initial AI coverage shown on #/galleries", initCov);
 
-    // Clicking batch AI before config shows guidance link to #/admin/settings/ai
+    // Clicking batch AI before config shows guidance link to #/admin/ai/models
     await cdp.click('[data-ai-caption-batch="kyoto-ai"]');
     await cdp.waitFor(`document.querySelector('[data-ai-setup-banner="kyoto-ai"] [data-ai-setup-link]')`);
-    assert(true, "Unconfigured AI batch click guides admin to #/admin/settings/ai");
+    assert(true, "Unconfigured AI batch click guides admin to #/admin/ai/models");
 
     await cdp.click('[data-ai-setup-banner="kyoto-ai"] [data-ai-setup-link]');
     await cdp.waitFor(`document.querySelector('[data-ai-settings-panel]')`);

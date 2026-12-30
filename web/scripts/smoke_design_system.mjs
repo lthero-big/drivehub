@@ -148,6 +148,9 @@ const server = http.createServer((req, res) => {
     if (p === "/api/admin/settings") {
       return json(res, 200, { open_registration: false, require_email_verification: true });
     }
+    if (p === "/api/admin/oauth/providers") {
+      return json(res, 200, { public_url_configured: true, providers: [] });
+    }
     if (p === "/api/admin/update/status") {
       return json(res, 200, {
         current_version: "0.1.1",
@@ -550,8 +553,12 @@ try {
   await sleep(300);
   await cdp.shot("11-admin-roles-paper-dark");
 
-  await goto("#/admin/settings");
-  await cdp.waitFor(`document.querySelector('[data-settings-page]')`);
+  await goto("#/admin/access");
+  await cdp.waitFor(`document.querySelector('[data-access-page]')`);
+  await sleep(300);
+
+  await goto("#/admin/service");
+  await cdp.waitFor(`document.querySelector('[data-service-page]')`);
   await sleep(300);
 
   // 8. Login (AuthPage) under Paper Light & Swiss Dark

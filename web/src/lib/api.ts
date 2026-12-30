@@ -313,7 +313,7 @@ export const PERM_CATALOG: PermDef[] = [
   { name: "admin_acl", category: "admin", label: "目录权限", hint: "管理目录规则与访问门槛", global: true },
   { name: "admin_mounts", category: "admin", label: "挂载点", hint: "管理存储挂载与重建索引", global: true },
   { name: "admin_audit", category: "admin", label: "审计", hint: "查看审计日志与全部访问统计", global: true },
-  { name: "admin_settings", category: "admin", label: "系统设置", hint: "修改后台设置", global: true },
+  { name: "admin_settings", category: "admin", label: "系统设置", hint: "管理注册与登录、服务状态与 AI 中心", global: true },
 ];
 export const PERMS = PERM_CATALOG.map((p) => p.name);
 /** Per-path permissions (meaningful on any directory). */

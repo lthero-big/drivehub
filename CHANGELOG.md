@@ -5,6 +5,11 @@
 
 ## [Unreleased]
 
+### 管理后台入口扁平化（RHEA-889）
+- **取消「后台设置」层级**：侧栏「管理后台」移除「后台设置」入口，在原位置拆分为独立的「注册与登录」（`#/admin/access`）与「服务状态」（`#/admin/service`），与「系统更新」（`#/admin/update`）和「AI 中心」（`#/admin/ai`）并列，消除重复入口并移除 `SettingsPage` 外壳及 `UpdatePage` 的 `embedded` 参数。
+- **旧地址兼容跳转与路由权限守卫**：`#/admin/settings`、`#/admin/settings/access` → `#/admin/access`，`#/admin/settings/service` → `#/admin/service`，`#/admin/settings/ai` → `#/admin/ai/models`，`#/admin/settings/update` → `#/admin/update`，使用 `location.replace` 避免浏览器后退键陷入循环；各管理路由均按与侧栏一致的权限条件拦截无权访问，避免渲染内容或触发管理接口请求。
+- **命令面板与提示链接同步**：⌘K 命令面板移除「全局设置」，改为与侧栏一致的「系统更新」「AI 中心」「注册与登录」「服务状态」；展厅编辑面板与文档中的 AI/OAuth 配置路径同步更新。
+
 ### Office 文档在线预览（RHEA-830）
 - **Excel / ODS 浏览器端表格预览（`.xlsx` / `.xls` / `.ods`）**：引入 SheetJS CE `0.20.3`（Apache-2.0，官方发布源并锁定校验和）在按需加载的专用 Web Worker 中解析表格，支持工作表切换、合并单元格、日期与数字显示格式、已保存的公式结果（不执行公式或宏）、`.xlsx` 冻结行列解析与通用「冻结首行」开关、大表双向虚拟滚动与键盘导航；单元格按纯文本渲染，超链接仅放行 `http` / `https` / `mailto`，单文件上限 `20 MiB`、单表上限 `200,000` 单元格（`.csv` 保持现有文本预览）。
 - **PPT / DOC / ODT / ODP 服务端转 PDF 预览（`.pptx` / `.ppt` / `.doc` / `.odt` / `.odp`）**：新增 `GET /api/fs/preview/pdf`（支持 `Range` 与 `prepare=true` 探测，完整复用文件 `READ | DOWNLOAD` 权限、挂载可见性、目录密码门禁、用户根目录隔离、挂载限速与审计日志）；支持扩展名与魔数/内部结构校验、加密文档识别、`.pptx` / `.odt` / `.odp` 外部非超链接资源与宏剥离、优先使用 Linux 网络命名空间（`unshare`）隔离的独立临时配置与无密钥环境变量沙箱、进程组超时强杀、Single-Flight 并发去重、并发/队列限制及 `<data_dir>/preview_cache/` 原子写入与容量淘汰；未安装 LibreOffice 时服务正常启动并返回稳定错误码 `preview_converter_unavailable`。

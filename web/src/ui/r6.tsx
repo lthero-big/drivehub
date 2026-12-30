@@ -209,7 +209,7 @@ export function routeSkeleton(name: string, rest = ""): SkKind {
     const sub = rest.split("/")[0];
     if (sub === "dashboard" || sub === "" || sub === "ai") return "dashboard";
     if (sub === "roles" || sub === "mounts" || sub === "groups") return "cards";
-    if (sub === "settings") return "form";
+    if (sub === "access" || sub === "service" || sub === "update" || sub === "settings") return "form";
     if (sub === "acl") return "acl";
   }
   return "table";
