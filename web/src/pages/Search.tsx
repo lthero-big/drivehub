@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { FolderOpen, Search as SearchIcon } from "lucide-react";
 import { client, ok, type FsItem, type SearchHit } from "../lib/api";
+import { mediaPool } from "../lib/mediaPool";
 import { filesHref, go } from "../lib/router";
 import { tabs } from "../lib/tabs";
 import { cx, errMsg, extsOf, fmtSize, fmtTime, KIND_LABEL, parentOf, type Kind } from "../lib/util";
@@ -110,14 +111,21 @@ export function SearchPage({ initial }: { initial: string }) {
               {pg.slice.map((h) => (
                 <li key={h.path} className="group flex items-center gap-3 px-3 py-2 hover:bg-hover">
                   <FileIcon name={h.name} isDir={h.is_dir} className="size-6" />
-                  <button className="min-w-0 flex-1 text-left" onClick={() => (h.is_dir ? go(filesHref(h.path)) : (tabs.open(asItem(h)), go(filesHref(parentOf(h.path)))))}>
+                  <button
+                    className="min-w-0 flex-1 text-left"
+                    onClick={() =>
+                      h.is_dir
+                        ? (mediaPool.prepareSwitch(null), go(filesHref(h.path)))
+                        : (mediaPool.prepareSwitch(h.path, { nextName: h.name }), tabs.open(asItem(h)), go(filesHref(parentOf(h.path))))
+                    }
+                  >
                     <p className="truncate text-sm">{h.name}</p>
                     <p className="truncate text-[11px] text-faint">{parentOf(h.path)}</p>
                   </button>
                   <Badge>{h.mount}</Badge>
                   <span className="hidden w-20 text-right text-xs text-muted sm:block">{h.is_dir ? "" : fmtSize(h.size)}</span>
                   <span className="hidden w-32 text-xs text-muted md:block">{fmtTime(h.modified_unix)}</span>
-                  <IconButton label="打开所在文件夹" onClick={() => go(filesHref(h.is_dir ? h.path : parentOf(h.path)))}>
+                  <IconButton label="打开所在文件夹" onClick={() => (mediaPool.prepareSwitch(null), go(filesHref(h.is_dir ? h.path : parentOf(h.path))))}>
                     <FolderOpen className="size-4" />
                   </IconButton>
                 </li>

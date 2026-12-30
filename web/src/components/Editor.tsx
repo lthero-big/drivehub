@@ -478,9 +478,20 @@ function MediaTabView({
     if (r && panel.current) void genie(panel.current, r, "max");
   }, [visible, entry.path]);
 
-  const onAudioPick = useCallback((picked: FsItem) => {
-    tabs.open(picked, kindOf(picked.name) === "audio" ? true : undefined);
-  }, []);
+  const onAudioPick = useCallback(
+    (picked: FsItem) => {
+      if (kindOf(picked.name) === "audio") {
+        // Replace ONLY this player's own tab & Dock entry so background track auto-advance
+        // never steals focus from the user's active tab, folder view, route, or Dock state.
+        dock.rename(entry.path, picked.path);
+        mediaPool.replaceEntry(entry.slotId, picked);
+        tabs.replaceTab(entry.path, picked);
+      } else {
+        tabs.open(picked);
+      }
+    },
+    [entry.slotId, entry.path],
+  );
 
   return (
     <section

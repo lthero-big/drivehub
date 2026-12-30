@@ -3,6 +3,7 @@
 
 export const LOADING_SHOW_DELAY_MS = 300;
 export const LOADING_SLOW_TIMEOUT_MS = 15_000;
+export const STALL_WATCHDOG_MS = 1_000;
 
 export type MediaLoadPhase =
   | "idle"
@@ -88,6 +89,8 @@ export type MediaLoadingController = {
   onTimeAdvance: () => void;
   onWaiting: () => void;
   onStalled: (opts?: { paused?: boolean; readyState?: number }) => void;
+  /** Called by the playback progress watchdog when unpaused, unended media makes no progress for ~1s (e.g. Firefox silent stall). */
+  onPlaybackStall: () => void;
   onSeeking: () => void;
   onSeeked: (opts?: { paused?: boolean; readyState?: number }) => void;
   onPause: (opts?: { seeking?: boolean }) => void;
@@ -256,6 +259,11 @@ export function createMediaLoadingController(opts?: {
       if (state.hasLoadedOnce && (paused || readyState >= 3)) return;
       enterWaiting(state.hasLoadedOnce ? "buffering" : "loading");
     },
+    onPlaybackStall() {
+      if (isErrorPhase(state.phase) || isWaitingPhase(state.phase)) return;
+      // Watchdog already waited ~1s (> 300ms delay) with zero progress, so show buffering immediately and start 15s slow timer.
+      enterWaiting(state.hasLoadedOnce ? "buffering" : "loading", { immediateVisible: true, restartSlow: true });
+    },
     onSeeking() {
       if (isErrorPhase(state.phase)) return;
       enterWaiting("seeking", { restartSlow: true });
@@ -330,6 +338,97 @@ export function createMediaLoadingController(opts?: {
       disposed = true;
       clearTimers();
       listeners.clear();
+    },
+  };
+}
+
+export type PlaybackPositionTracker = {
+  /** Record a timeupdate sample; rejects anomalous jumps (such as Firefox jumping to duration on disconnect/error). */
+  recordTimeUpdate: (input: {
+    currentTime: number;
+    duration: number;
+    playbackRate: number;
+    nowMs: number;
+    hasError: boolean;
+    phase: MediaLoadPhase;
+  }) => boolean;
+  /** Record an explicit user seek or remembered-position restore. */
+  recordExplicitSeek: (targetTime: number, nowMs: number) => void;
+  /** True when an `ended` event fired far before the end of the media (premature EOF / disconnect jump). */
+  isPrematureEnd: (input: { duration: number; bufferedEnd?: number | null; phase?: MediaLoadPhase }) => boolean;
+  /** Last verified normal playback position (safe for Retry resume and dh_pos saving). */
+  getSafeTime: () => number;
+  reset: () => void;
+};
+
+export function createPlaybackPositionTracker(): PlaybackPositionTracker {
+  let safeTime = 0;
+  let lastUpdateAt = 0;
+  let hasRecorded = false;
+
+  return {
+    recordTimeUpdate({ currentTime, duration, playbackRate, nowMs, hasError, phase }) {
+      if (!isFinite(currentTime) || currentTime < 0) return false;
+      if (hasError || isErrorPhase(phase)) return false;
+
+      const finiteDur = isFinite(duration) && duration > 0 ? duration : 0;
+      const nearEnd = finiteDur > 0 && currentTime >= finiteDur - 0.5;
+
+      if (!hasRecorded) {
+        // Reject an unprompted initial jump straight to the end of a media file before any playback.
+        if (finiteDur > 5 && nearEnd) return false;
+        safeTime = currentTime;
+        lastUpdateAt = nowMs;
+        hasRecorded = true;
+        return true;
+      }
+
+      // While stalled/buffering, a sudden jump to near-EOF is a truncated-stream artifact, not real progress.
+      if (phase === "buffering" && nearEnd && safeTime < finiteDur - 1.0) {
+        return false;
+      }
+
+      const elapsedSec = Math.max(0, (nowMs - lastUpdateAt) / 1000);
+      const rate = isFinite(playbackRate) && playbackRate > 0 ? playbackRate : 1;
+      const maxNormalAdvance = Math.max(2.5, elapsedSec * Math.max(1, rate) + 1.5);
+      const delta = currentTime - safeTime;
+
+      // Reject sudden unrequested forward jump (e.g. Firefox jumping 6.3s -> 90s on disconnect) or error reset to 0.
+      if (delta > maxNormalAdvance || delta < -1.0) {
+        return false;
+      }
+
+      safeTime = currentTime;
+      lastUpdateAt = nowMs;
+      return true;
+    },
+    recordExplicitSeek(targetTime, nowMs) {
+      if (!isFinite(targetTime) || targetTime < 0) return;
+      safeTime = targetTime;
+      lastUpdateAt = nowMs;
+      hasRecorded = true;
+    },
+    isPrematureEnd({ duration, bufferedEnd, phase }) {
+      if (!isFinite(duration) || duration <= 5) return false;
+      if (safeTime >= duration - 2.0) return false;
+      // If the media is actually buffered all the way to the end and wasn't stalled/buffering,
+      // allow normal completion (e.g. direct jump near end of a fully buffered track).
+      if (
+        bufferedEnd != null &&
+        isFinite(bufferedEnd) &&
+        bufferedEnd >= duration - 1.5 &&
+        phase !== "buffering" &&
+        phase !== "loading"
+      ) {
+        return false;
+      }
+      return true;
+    },
+    getSafeTime: () => safeTime,
+    reset() {
+      safeTime = 0;
+      lastUpdateAt = 0;
+      hasRecorded = false;
     },
   };
 }

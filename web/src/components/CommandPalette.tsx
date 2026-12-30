@@ -3,6 +3,7 @@ import { useSpring } from "../ui/r5";
 import { ArrowUpCircle, BadgeCheck, BarChart3, Command, Cpu, FolderOpen, HardDrive, Images, LayoutDashboard, ListChecks, Mail, Monitor, Moon, Palette, ScrollText, Search, Share2, Shield, ShieldCheck, SlidersHorizontal, Sun, User, Users } from "lucide-react";
 import { client, ok, type FsItem, type SearchHit } from "../lib/api";
 import { useApp } from "../lib/app";
+import { mediaPool } from "../lib/mediaPool";
 import { filesHref, go } from "../lib/router";
 import { tabs } from "../lib/tabs";
 import { SKINS, setSkinPref, type ThemePref } from "../lib/theme";
@@ -59,30 +60,30 @@ export function CommandPalette({ open, onClose, setTheme }: { open: boolean; onC
 
   const items = useMemo<Item[]>(() => {
     const nav: Item[] = [
-      { id: "files", group: "跳转", label: "全部文件", kw: "files qbwj", icon: <FolderOpen />, run: () => go("#/files") },
-      ...mounts.map((m) => ({ id: `m:${m.path}`, group: "跳转", label: m.name, hint: m.mount_kind ?? "", icon: <FileIcon name={m.name} isDir mountKind={m.mount_kind} className="size-4" />, run: () => go(filesHref(m.path)) })),
-      { id: "search", group: "跳转", label: "高级搜索", kw: "search gjss", icon: <Search />, run: () => go(`#/search?q=${encodeURIComponent(q)}`) },
-      { id: "tasks", group: "跳转", label: "任务中心", kw: "tasks rwzx", icon: <ListChecks />, run: () => go("#/tasks") },
+      { id: "files", group: "跳转", label: "全部文件", kw: "files qbwj", icon: <FolderOpen />, run: () => (mediaPool.prepareSwitch(null), go("#/files")) },
+      ...mounts.map((m) => ({ id: `m:${m.path}`, group: "跳转", label: m.name, hint: m.mount_kind ?? "", icon: <FileIcon name={m.name} isDir mountKind={m.mount_kind} className="size-4" />, run: () => (mediaPool.prepareSwitch(null), go(filesHref(m.path))) })),
+      { id: "search", group: "跳转", label: "高级搜索", kw: "search gjss", icon: <Search />, run: () => (mediaPool.prepareSwitch(null), go(`#/search?q=${encodeURIComponent(q)}`)) },
+      { id: "tasks", group: "跳转", label: "任务中心", kw: "tasks rwzx", icon: <ListChecks />, run: () => (mediaPool.prepareSwitch(null), go("#/tasks")) },
       ...(me
         ? [
-            { id: "shares", group: "跳转", label: "我的分享", kw: "shares wdfx", icon: <Share2 />, run: () => go("#/shares") },
-            { id: "galleries", group: "跳转", label: "公开相册", kw: "galleries gallery gkxc photo", icon: <Images />, run: () => go("#/galleries") },
-            { id: "stats", group: "跳转", label: "访问统计", kw: "stats fwtj", icon: <BarChart3 />, run: () => go("#/stats") },
-            { id: "account", group: "跳转", label: "账户与安全", kw: "account security zhyaq", icon: <User />, run: () => go("#/account") },
-            { id: "prefs", group: "跳转", label: "界面偏好（原地打开文件等）", kw: "prefs settings jmph", icon: <SlidersHorizontal />, run: () => go("#/account/prefs") },
+            { id: "shares", group: "跳转", label: "我的分享", kw: "shares wdfx", icon: <Share2 />, run: () => (mediaPool.prepareSwitch(null), go("#/shares")) },
+            { id: "galleries", group: "跳转", label: "公开相册", kw: "galleries gallery gkxc photo", icon: <Images />, run: () => (mediaPool.prepareSwitch(null), go("#/galleries")) },
+            { id: "stats", group: "跳转", label: "访问统计", kw: "stats fwtj", icon: <BarChart3 />, run: () => (mediaPool.prepareSwitch(null), go("#/stats")) },
+            { id: "account", group: "跳转", label: "账户与安全", kw: "account security zhyaq", icon: <User />, run: () => (mediaPool.prepareSwitch(null), go("#/account")) },
+            { id: "prefs", group: "跳转", label: "界面偏好（原地打开文件等）", kw: "prefs settings jmph", icon: <SlidersHorizontal />, run: () => (mediaPool.prepareSwitch(null), go("#/account/prefs")) },
           ]
         : []),
-      ...(isAdmin ? [{ id: "dash", group: "管理", label: "仪表盘", kw: "dashboard ybp", icon: <LayoutDashboard />, run: () => go("#/admin/dashboard") }] : []),
-      ...(can("admin_mounts") ? [{ id: "mounts", group: "管理", label: "挂载点", kw: "mounts gzd", icon: <HardDrive />, run: () => go("#/admin/mounts") }] : []),
-      ...(can("admin_users") ? [{ id: "users", group: "管理", label: "用户", kw: "users yh", icon: <User />, run: () => go("#/admin/users") }] : []),
-      ...(can("admin_groups") ? [{ id: "groups", group: "管理", label: "用户组", kw: "groups yhz", icon: <Users />, run: () => go("#/admin/groups") }] : []),
-      ...(can("admin_roles") ? [{ id: "roles", group: "管理", label: "角色与权限", kw: "roles permissions jsyqx", icon: <BadgeCheck />, run: () => go("#/admin/roles") }] : []),
-      ...(can("admin_acl") ? [{ id: "acl", group: "管理", label: "目录权限 (ACL)", kw: "acl mlqx", icon: <Shield />, run: () => go("#/admin/acl") }] : []),
-      ...(can("admin_audit") ? [{ id: "audit", group: "管理", label: "审计日志", kw: "audit sjrz", icon: <ScrollText />, run: () => go("#/admin/audit") }] : []),
-      ...(isAdmin ? [{ id: "update", group: "管理", label: "系统更新", kw: "update upgrade xtgx", icon: <ArrowUpCircle />, run: () => go("#/admin/update") }] : []),
-      ...(can("admin_settings") ? [{ id: "ai", group: "管理", label: "AI 中心", kw: "ai models center aizx", icon: <Cpu />, run: () => go("#/admin/ai") }] : []),
-      ...(can("admin_settings") ? [{ id: "access", group: "管理", label: "注册与登录", kw: "access register login oauth zcydl", icon: <ShieldCheck />, run: () => go("#/admin/access") }] : []),
-      ...(can("admin_settings") ? [{ id: "service", group: "管理", label: "服务状态", kw: "service status mail smtp fwzt", icon: <Mail />, run: () => go("#/admin/service") }] : []),
+      ...(isAdmin ? [{ id: "dash", group: "管理", label: "仪表盘", kw: "dashboard ybp", icon: <LayoutDashboard />, run: () => (mediaPool.prepareSwitch(null), go("#/admin/dashboard")) }] : []),
+      ...(can("admin_mounts") ? [{ id: "mounts", group: "管理", label: "挂载点", kw: "mounts gzd", icon: <HardDrive />, run: () => (mediaPool.prepareSwitch(null), go("#/admin/mounts")) }] : []),
+      ...(can("admin_users") ? [{ id: "users", group: "管理", label: "用户", kw: "users yh", icon: <User />, run: () => (mediaPool.prepareSwitch(null), go("#/admin/users")) }] : []),
+      ...(can("admin_groups") ? [{ id: "groups", group: "管理", label: "用户组", kw: "groups yhz", icon: <Users />, run: () => (mediaPool.prepareSwitch(null), go("#/admin/groups")) }] : []),
+      ...(can("admin_roles") ? [{ id: "roles", group: "管理", label: "角色与权限", kw: "roles permissions jsyqx", icon: <BadgeCheck />, run: () => (mediaPool.prepareSwitch(null), go("#/admin/roles")) }] : []),
+      ...(can("admin_acl") ? [{ id: "acl", group: "管理", label: "目录权限 (ACL)", kw: "acl mlqx", icon: <Shield />, run: () => (mediaPool.prepareSwitch(null), go("#/admin/acl")) }] : []),
+      ...(can("admin_audit") ? [{ id: "audit", group: "管理", label: "审计日志", kw: "audit sjrz", icon: <ScrollText />, run: () => (mediaPool.prepareSwitch(null), go("#/admin/audit")) }] : []),
+      ...(isAdmin ? [{ id: "update", group: "管理", label: "系统更新", kw: "update upgrade xtgx", icon: <ArrowUpCircle />, run: () => (mediaPool.prepareSwitch(null), go("#/admin/update")) }] : []),
+      ...(can("admin_settings") ? [{ id: "ai", group: "管理", label: "AI 中心", kw: "ai models center aizx", icon: <Cpu />, run: () => (mediaPool.prepareSwitch(null), go("#/admin/ai")) }] : []),
+      ...(can("admin_settings") ? [{ id: "access", group: "管理", label: "注册与登录", kw: "access register login oauth zcydl", icon: <ShieldCheck />, run: () => (mediaPool.prepareSwitch(null), go("#/admin/access")) }] : []),
+      ...(can("admin_settings") ? [{ id: "service", group: "管理", label: "服务状态", kw: "service status mail smtp fwzt", icon: <Mail />, run: () => (mediaPool.prepareSwitch(null), go("#/admin/service")) }] : []),
       { id: "t-light", group: "外观", label: "浅色模式", kw: "light theme qsms", icon: <Sun />, run: () => setTheme("light") },
       { id: "t-dark", group: "外观", label: "深色模式", kw: "dark theme ssms", icon: <Moon />, run: () => setTheme("dark") },
       { id: "t-sys", group: "外观", label: "跟随系统", kw: "system theme gsxt", icon: <Monitor />, run: () => setTheme("system") },
@@ -111,7 +112,12 @@ export function CommandPalette({ open, onClose, setTheme }: { open: boolean; onC
       label: h.name,
       hint: `${h.path}${h.is_dir ? "" : ` · ${fmtSize(h.size)}`}`,
       icon: <FileIcon name={h.name} isDir={h.is_dir} className="size-4" />,
-      run: () => (h.is_dir ? go(filesHref(h.path)) : (tabs.open({ path: h.path, name: h.name, size: h.size, modified_unix: h.modified_unix, is_dir: false }), go(filesHref(h.path.slice(0, h.path.lastIndexOf("/")) || "/")))),
+      run: () =>
+        h.is_dir
+          ? (mediaPool.prepareSwitch(null), go(filesHref(h.path)))
+          : (mediaPool.prepareSwitch(h.path, { nextName: h.name }),
+            tabs.open({ path: h.path, name: h.name, size: h.size, modified_unix: h.modified_unix, is_dir: false }),
+            go(filesHref(h.path.slice(0, h.path.lastIndexOf("/")) || "/"))),
     }));
     return [...files, ...filtered];
   }, [q, hits, mounts, isAdmin, me, setTheme]); // eslint-disable-line react-hooks/exhaustive-deps

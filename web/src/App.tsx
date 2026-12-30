@@ -1,7 +1,8 @@
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { call, client, CLIENT_HEADERS, ok, tokens, type AuthStatus, type VersionInfo } from "./lib/api";
 import { Ctx } from "./lib/app";
-import { mediaPool } from "./lib/mediaPool";
+import { mediaPool, shouldClearMediaPoolOnUserChange } from "./lib/mediaPool";
+import { tabs } from "./lib/tabs";
 import { linkNotice, oauthReturn } from "./lib/oauth";
 import { canAccessAdminRoute, go, legacyRouteRedirect, replaceRoute, useRoute } from "./lib/router";
 import { useSkin, useTheme } from "./lib/theme";
@@ -131,17 +132,21 @@ function DriveHubApp() {
   }, []);
 
   const me = status?.me ?? null;
-  const prevUserIdRef = useRef<number | null | undefined>(undefined);
+  const prevUserIdRef = useRef<number | null>(null);
   useEffect(() => {
     const uid = me?.id ?? null;
-    if (prevUserIdRef.current !== undefined && prevUserIdRef.current !== uid) {
+    if (shouldClearMediaPoolOnUserChange(prevUserIdRef.current, uid)) {
       mediaPool.clearAll();
+      if (uid !== null) {
+        const cur = tabs.get();
+        mediaPool.syncTabs(cur.tabs, cur.active);
+      }
     }
     prevUserIdRef.current = uid;
   }, [me?.id]);
   useEffect(() => {
-    if (!me && !guest) mediaPool.clearAll();
-  }, [me, guest]);
+    if (status && !me && !guest) mediaPool.clearAll();
+  }, [status, me, guest]);
   const ctx = useMemo(
     () =>
       status && {

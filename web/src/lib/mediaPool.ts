@@ -92,15 +92,38 @@ export function releaseMediaElement(el: HTMLMediaElement | null | undefined) {
   }
 }
 
+export type ExternalAudioHandle = {
+  pause: () => void;
+  stop?: () => void;
+};
+
+/**
+ * Only clear the media pool when an authenticated user logs out (`id -> null`)
+ * or switches to a different account (`idA -> idB`). Initial auth hydration
+ * (`null -> id`) on page reload must preserve the synced pool.
+ */
+export function shouldClearMediaPoolOnUserChange(
+  prevUserId: number | null,
+  nextUserId: number | null,
+): boolean {
+  return prevUserId !== null && prevUserId !== nextUserId;
+}
+
 export type MediaPool = {
   get: () => MediaPoolSnapshot;
   subscribe: (listener: () => void) => () => void;
   syncTabs: (openTabs: MediaTabLike[], activePath: string | null) => void;
+  /** Update an existing retained slot in-place (e.g. background or foreground audio playlist track advance). */
+  replaceEntry: (slotId: string, nextTab: MediaTabLike) => void;
   setVisiblePath: (path: string | null) => void;
   getVisiblePath: () => string | null;
   registerHandle: (slotId: string, handle: MediaPlayerHandle) => () => void;
+  /** Register an external audio player (such as FileBrowser WaveList inlineAudio) for bidirectional mutual exclusion & logout stop. */
+  registerExternalAudio: (handle: ExternalAudioHandle) => () => void;
   notifyPlay: (path: string) => void;
   notifyPause: (path: string) => void;
+  /** Pause every retained media player (e.g. when WaveList inlineAudio starts playing). */
+  pauseAll: (opts?: { exitPiP?: boolean }) => void;
   markPiPDismissed: (path: string) => void;
   /** Call synchronously inside user click handlers when switching tabs or leaving the files view. */
   prepareSwitch: (nextVisiblePath: string | null, opts?: { nextName?: string }) => void;
@@ -121,6 +144,7 @@ export function createMediaPool(opts?: {
   let visiblePath: string | null = null;
   let snapshot: MediaPoolSnapshot = { entries, playingPath: null };
   const handles = new Map<string, MediaPlayerHandle>();
+  const externalAudios = new Set<ExternalAudioHandle>();
   const listeners = new Set<() => void>();
 
   const commit = (next: MediaEntry[]) => {
@@ -169,6 +193,38 @@ export function createMediaPool(opts?: {
       return () => {
         if (handles.get(slotId) === handle) handles.delete(slotId);
       };
+    },
+    registerExternalAudio(handle) {
+      externalAudios.add(handle);
+      return () => {
+        externalAudios.delete(handle);
+      };
+    },
+    replaceEntry(slotId, nextTab) {
+      const idx = entries.findIndex((e) => e.slotId === slotId);
+      if (idx < 0) return;
+      const oldPath = entries[idx].path;
+      const next: MediaEntry[] = [];
+      for (let i = 0; i < entries.length; i++) {
+        const e = entries[i];
+        if (i === idx) {
+          next.push({
+            ...e,
+            path: nextTab.path,
+            name: nextTab.name,
+            size: nextTab.size,
+            modified_unix: nextTab.modified_unix,
+            pipDismissed: false,
+          });
+        } else if (e.path === nextTab.path) {
+          // Deduplicate if the target track already occupied a separate slot
+          releaseSlot(e.slotId);
+        } else {
+          next.push(e);
+        }
+      }
+      if (visiblePath === oldPath) visiblePath = nextTab.path;
+      commit(next);
     },
     syncTabs(openTabs, activePath) {
       const openMap = new Map<string, MediaTabLike>();
@@ -268,7 +324,16 @@ export function createMediaPool(opts?: {
       const target = findByPath(path);
       if (!target) return;
 
-      // Mutual exclusion: pause every other player (and exit its PiP if active).
+      // Mutual exclusion: pause every external audio player (e.g. WaveList inlineAudio).
+      for (const extAudio of externalAudios) {
+        try {
+          extAudio.pause();
+        } catch {
+          /* ignore */
+        }
+      }
+
+      // Mutual exclusion: pause every other retained player (and exit its PiP if active).
       for (const e of entries) {
         if (e.path === path) continue;
         const h = handles.get(e.slotId);
@@ -291,6 +356,22 @@ export function createMediaPool(opts?: {
         return e;
       });
       if (changed) commit(next);
+    },
+    pauseAll(pauseOpts) {
+      const exitPiP = pauseOpts?.exitPiP ?? true;
+      for (const e of entries) {
+        const h = handles.get(e.slotId);
+        if (e.playing || h?.isPlaying()) {
+          try {
+            h?.pause({ exitPiP });
+          } catch {
+            /* ignore */
+          }
+        }
+      }
+      if (entries.some((e) => e.playing)) {
+        commit(entries.map((e) => (e.playing ? { ...e, playing: false } : e)));
+      }
     },
     notifyPause(path) {
       const idx = entries.findIndex((e) => e.path === path);
@@ -366,6 +447,14 @@ export function createMediaPool(opts?: {
     clearAll() {
       for (const e of entries) releaseSlot(e.slotId);
       handles.clear();
+      for (const extAudio of externalAudios) {
+        try {
+          if (extAudio.stop) extAudio.stop();
+          else extAudio.pause();
+        } catch {
+          /* ignore */
+        }
+      }
       visiblePath = null;
       if (entries.length > 0 || snapshot.playingPath !== null) {
         commit([]);
