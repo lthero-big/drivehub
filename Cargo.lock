@@ -922,6 +922,7 @@ dependencies = [
  "image",
  "kamadak-exif",
  "lettre",
+ "libc",
  "rand 0.8.8",
  "reqwest",
  "semver",

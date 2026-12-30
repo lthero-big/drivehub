@@ -3278,6 +3278,139 @@
         }
       }
     },
+    "/api/fs/preview/pdf": {
+      "get": {
+        "tags": [
+          "preview"
+        ],
+        "summary": "Converts a supported Office document (`.pptx`, `.ppt`, `.doc`, `.odt`, `.odp`) into PDF via LibreOffice\nand serves the cached PDF with `Range` support. Enforces full file ACL, mount visibility,\ndirectory password gates, and audit logging on every request (including cache hits).",
+        "operationId": "preview_pdf",
+        "parameters": [
+          {
+            "name": "path",
+            "in": "query",
+            "description": "Virtual file path `/mount/...`",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "prepare",
+            "in": "query",
+            "description": "When true, prepares/validates the PDF conversion and returns JSON metadata instead of PDF bytes.",
+            "required": false,
+            "schema": {
+              "type": [
+                "boolean",
+                "null"
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Converted PDF bytes (or JSON readiness when prepare=true)"
+          },
+          "206": {
+            "description": "Partial PDF content"
+          },
+          "401": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "415": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "416": {
+            "description": "Invalid Range"
+          },
+          "422": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "504": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/fs/rename": {
       "post": {
         "tags": [
@@ -10877,6 +11010,27 @@
             "type": "integer",
             "format": "int64",
             "description": "Keep events this many days (0 = forever)."
+          }
+        }
+      },
+      "PreviewPdfPrepareResp": {
+        "type": "object",
+        "required": [
+          "ready",
+          "size",
+          "cached"
+        ],
+        "properties": {
+          "cached": {
+            "type": "boolean"
+          },
+          "ready": {
+            "type": "boolean"
+          },
+          "size": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
           }
         }
       },

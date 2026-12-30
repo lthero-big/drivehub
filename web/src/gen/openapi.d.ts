@@ -1352,6 +1352,27 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/fs/preview/pdf": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Converts a supported Office document (`.pptx`, `.ppt`, `.doc`, `.odt`, `.odp`) into PDF via LibreOffice
+         *     and serves the cached PDF with `Range` support. Enforces full file ACL, mount visibility,
+         *     directory password gates, and audit logging on every request (including cache hits).
+         */
+        get: operations["preview_pdf"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/fs/rename": {
         parameters: {
             query?: never;
@@ -3563,6 +3584,12 @@ export interface components {
              * @description Keep events this many days (0 = forever).
              */
             retention_days: number;
+        };
+        PreviewPdfPrepareResp: {
+            cached: boolean;
+            ready: boolean;
+            /** Format: int64 */
+            size: number;
         };
         /** @description EXIF metadata exposed on public gallery items (GPS omitted when `strip_gps = 1`). */
         PublicExif: {
@@ -6320,6 +6347,115 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["OkResp"];
+                };
+            };
+        };
+    };
+    preview_pdf: {
+        parameters: {
+            query: {
+                /** @description Virtual file path `/mount/...` */
+                path: string;
+                /** @description When true, prepares/validates the PDF conversion and returns JSON metadata instead of PDF bytes. */
+                prepare?: boolean | null;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Converted PDF bytes (or JSON readiness when prepare=true) */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Partial PDF content */
+            206: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            415: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description Invalid Range */
+            416: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            504: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
                 };
             };
         };

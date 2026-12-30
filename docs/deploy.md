@@ -99,7 +99,30 @@ sudo install -m755 drivehub /opt/drivehub/drivehub && sudo cp -r web /opt/driveh
 DRIVEHUB_BIND=0.0.0.0:8470 DRIVEHUB_DATA_DIR=/var/lib/drivehub DRIVEHUB_WEB_DIR=/opt/drivehub/web /opt/drivehub/drivehub
 ```
 
-运行时依赖：`rclone`（rclone 挂载桥）、`ffmpeg`（视频缩略图/转码），与 base 镜像一致。systemd 示例：
+运行时依赖：`rclone`（rclone 挂载桥）、`ffmpeg`（视频缩略图/转码），与 base 镜像一致。
+
+### 可选依赖：Office 文档预览（LibreOffice）
+
+`.pptx`、`.ppt`、`.doc`、`.odt`、`.odp` 在线预览由服务端调用无头 LibreOffice 转换为 PDF 并缓存（`.xlsx` / `.xls` / `.ods` / `.docx` 在浏览器内直接解析，无需 LibreOffice）。
+
+- **Debian / Ubuntu 安装最小无头组件与中文字体**：
+  ```bash
+  sudo apt-get update
+  sudo apt-get install -y --no-install-recommends \
+    libreoffice-writer-nogui libreoffice-impress-nogui fonts-noto-cjk
+  ```
+- **验证安装**：
+  ```bash
+  soffice --version
+  fc-list :lang=zh | head -n 5
+  ```
+  启动 DriveHub 后，日志将打印 `office PDF preview converter ready`（含检测到的版本与网络命名空间隔离模式）。
+- **未安装时的行为**：
+  DriveHub 正常启动，其余所有功能（含 `.docx`、`.xlsx`、`.xls`、PDF、图片、音视频、压缩包等预览）不受影响；请求 `GET /api/fs/preview/pdf` 时接口返回 `503` 及稳定错误码 `preview_converter_unavailable`，前端界面提示「服务器未启用此格式的预览」并保留下载按钮。
+- **网络隔离说明**：
+  在支持 Linux 非特权网络命名空间（`unshare -rn`）或具备 `CAP_SYS_ADMIN`（`unshare -n`）的环境中，DriveHub 会自动在无外部网络路由的隔离命名空间中运行 `soffice`；若受限容器环境禁止创建网络命名空间，则自动降级为独立临时 Profile 安全策略（禁用宏、禁用外部链接自动更新、黑洞代理）叠加 `.pptx` 外部非超链接资源剥离，并在启动日志中记录 `net_isolation=profile-only-fallback`。
+
+systemd 示例：
 
 ```ini
 [Unit]
