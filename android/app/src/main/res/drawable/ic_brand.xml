@@ -1,0 +1,29 @@
+<!-- DriveHub mark, 1:1 with the approved 512px icon.svg. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="64dp"
+    android:height="64dp"
+    android:viewportWidth="512"
+    android:viewportHeight="512">
+    <path
+        android:fillColor="#171513"
+        android:pathData="M114,0h284a114,114 0,0 1,114 114v284a114,114 0,0 1,-114 114h-284a114,114 0,0 1,-114 -114v-284a114,114 0,0 1,114 -114z" />
+    <path
+        android:pathData="M114,2h284a112,112 0,0 1,112 112v284a112,112 0,0 1,-112 112h-284a112,112 0,0 1,-112 -112v-284a112,112 0,0 1,112 -112z"
+        android:strokeWidth="4"
+        android:strokeColor="#38332E" />
+    <path
+        android:fillColor="#A29B91"
+        android:pathData="M172,138H340L396,226H116Z"
+        android:strokeWidth="28"
+        android:strokeColor="#A29B91"
+        android:strokeLineJoin="round" />
+    <path
+        android:fillColor="#FAF9F7"
+        android:pathData="M116,258h280a28,28 0,0 1,28 28v76a28,28 0,0 1,-28 28h-280a28,28 0,0 1,-28 -28v-76a28,28 0,0 1,28 -28z" />
+    <path
+        android:fillColor="#171513"
+        android:pathData="M144,312h108a12,12 0,0 1,12 12v0a12,12 0,0 1,-12 12h-108a12,12 0,0 1,-12 -12v-0a12,12 0,0 1,12 -12z" />
+    <path
+        android:fillColor="#F0522B"
+        android:pathData="M338,324a26,26 0,1 1,52 0a26,26 0,1 1,-52 0z" />
+</vector>

@@ -8,7 +8,6 @@ import {
   CheckCircle2,
   Copy,
   ExternalLink,
-  HardDrive,
   Loader2,
   RefreshCw,
   RotateCcw,
@@ -31,6 +30,7 @@ import {
 import { cx, errMsg, fmtSize, fmtTime } from "../lib/util";
 import { useVersion, WEB_BUILD } from "../lib/version";
 import { Button, IconButton, Progress, toast } from "../ui/ui";
+import { BrandMark } from "./BrandMark";
 
 type PopPlacement = "bottom" | "right";
 
@@ -374,9 +374,7 @@ export function UpdatePopover({
           open ? "bg-hover" : "hover:bg-hover/80",
         )}
       >
-        <span className="relative flex size-9 shrink-0 items-center justify-center rounded-xl bg-accent text-accent-fg shadow-card">
-          <HardDrive className={cx("size-[18px] transition-opacity", running && "opacity-90")} />
-
+        <BrandMark>
           {/* Corner status badge: running spinner / refresh ok dot / breathing update dot */}
           {running ? (
             <span
@@ -397,7 +395,7 @@ export function UpdatePopover({
               <span className="relative inline-flex size-3 rounded-full bg-brand ring-2 ring-bg" />
             </span>
           ) : null}
-        </span>
+        </BrandMark>
 
         {!mini && (
           <span className="flex min-w-0 flex-1 items-center gap-1.5">
