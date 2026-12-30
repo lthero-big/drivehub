@@ -294,6 +294,7 @@ function assembleP115(opts: Record<string, string>, isNew: boolean): Record<stri
 
 function isP115AuthExpiredError(err?: string | null): boolean {
   if (!err) return false;
+  if (err.includes("访问过于频繁") || err.includes("访问受限")) return false;
   return (
     err.includes("Cookie 过期") ||
     err.includes("登录已失效") ||
@@ -301,6 +302,24 @@ function isP115AuthExpiredError(err?: string | null): boolean {
     err.includes("错误码 401") ||
     err.includes("cookie login check failed")
   );
+}
+
+function formatRetryTime(retryAt?: number | null, retryAfterSecs?: number | null): string | null {
+  const secs =
+    retryAfterSecs != null && retryAfterSecs > 0
+      ? retryAfterSecs
+      : retryAt != null
+        ? Math.max(0, retryAt - Math.floor(Date.now() / 1000))
+        : null;
+  if (!retryAt && (secs == null || secs <= 0)) return null;
+  const target = retryAt ? new Date(retryAt * 1000) : new Date(Date.now() + (secs ?? 0) * 1000);
+  const pad = (x: number) => String(x).padStart(2, "0");
+  const clock = `${pad(target.getHours())}:${pad(target.getMinutes())}:${pad(target.getSeconds())}`;
+  if (secs != null && secs > 0) {
+    const rel = secs >= 60 ? `约 ${Math.ceil(secs / 60)} 分钟后` : `约 ${secs} 秒后`;
+    return `预计 ${clock}（${rel}）恢复重试`;
+  }
+  return `预计 ${clock} 恢复重试`;
 }
 
 function isOneDriveAuthExpiredError(err?: string | null): boolean {
@@ -733,6 +752,9 @@ export function MountsPage() {
                     health_error: res.health_error ?? null,
                     health_checked_at: res.health_checked_at ?? null,
                     health_latency_ms: res.latency_ms ?? null,
+                    health_retry_at: (res as MountHealthItem & { retry_at?: number | null }).retry_at ?? null,
+                    health_retry_after_secs:
+                      (res as MountHealthItem & { retry_after_secs?: number | null }).retry_after_secs ?? null,
                     space: res.space ?? null,
                   }
                 : m,
@@ -742,6 +764,8 @@ export function MountsPage() {
       if (res.health_status === "ok") {
         const lat = res.latency_ms != null ? `（${res.latency_ms} ms）` : "";
         toast.ok(`「${name}」连接正常${lat}`);
+      } else if (res.health_status === "rate_limited") {
+        toast.err(`「${name}」访问受限：${res.health_error || "115 访问过于频繁，请稍后再试"}`);
       } else {
         toast.err(`「${name}」检测异常：${res.health_error || "未知错误"}`);
       }
@@ -1123,6 +1147,10 @@ export function MountsPage() {
                       >
                         运行正常
                       </StatusPill>
+                    ) : healthStatus === "rate_limited" ? (
+                      <StatusPill tone="warn" title={m.health_error ?? "访问受限"}>
+                        访问受限
+                      </StatusPill>
                     ) : healthStatus === "error" ? (
                       <StatusPill tone="danger" title={m.health_error ?? "连接异常"}>
                         连接异常
@@ -1199,6 +1227,26 @@ export function MountsPage() {
                   </div>
                 </div>
               </div>
+
+              {/* Rate-limited cooldown notice (never misreported as cookie expiry) */}
+              {healthStatus === "rate_limited" && (
+                <InlineNote tone="warn" className="mx-4 mb-3 break-words sm:mx-5">
+                  <div className="flex items-start gap-2" data-mount-rate-limited="">
+                    <Clock className="mt-0.5 size-3.5 shrink-0 text-warn" aria-hidden="true" />
+                    <div className="min-w-0 space-y-0.5">
+                      <p className="font-medium text-fg">
+                        {m.health_error || "115 访问过于频繁，请稍后再试"}
+                      </p>
+                      <p className="text-[12px] text-fg-3">
+                        {formatRetryTime(
+                          (m as MountConfig & { health_retry_at?: number | null }).health_retry_at,
+                          (m as MountConfig & { health_retry_after_secs?: number | null }).health_retry_after_secs,
+                        ) ?? "已自动暂停后台与封面请求，冷却结束后自动恢复"}
+                      </p>
+                    </div>
+                  </div>
+                </InlineNote>
+              )}
 
               {/* Health error diagnostics + driver-specific recovery shortcuts */}
               {healthStatus === "error" && m.health_error && (

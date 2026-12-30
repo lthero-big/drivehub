@@ -15,8 +15,30 @@ use futures::{stream::BoxStream, StreamExt, TryStreamExt};
 use opendal::{ErrorKind, Operator};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::future::Future;
 use std::path::PathBuf;
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+tokio::task_local! {
+    static UPSTREAM_API_TOUCHED: Arc<AtomicBool>;
+}
+
+/// Runs `fut` while tracking whether a storage driver actually completed a real upstream API
+/// call (as opposed to returning from an internal cache or reading a CDN download URL).
+pub async fn track_upstream_api<F: Future>(fut: F) -> (F::Output, bool) {
+    let flag = Arc::new(AtomicBool::new(false));
+    let out = UPSTREAM_API_TOUCHED.scope(flag.clone(), fut).await;
+    (out, flag.load(Ordering::SeqCst))
+}
+
+/// Marks the current tracked operation as having completed a real upstream API request.
+pub fn mark_upstream_api_success() {
+    let _ = UPSTREAM_API_TOUCHED.try_with(|flag| flag.store(true, Ordering::SeqCst));
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Entry {
@@ -67,6 +89,41 @@ impl TransferMode {
     }
 }
 
+/// Optional remote thumbnail image descriptor offered by a storage backend.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteThumbnail {
+    pub url: String,
+    /// Allowed domain suffixes for SSRF protection (e.g. `["mypikpak.com", "mypikpak.net"]`).
+    pub trusted_hosts: Vec<String>,
+    /// Explicit `host:port` allowed over loopback HTTP when a test endpoint override is configured.
+    pub allow_loopback_host: Option<String>,
+    /// Optional extra request headers required by the drive's thumbnail CDN; never logged.
+    pub headers: Vec<(String, String)>,
+}
+
+/// Extracts `host:port` (or `host`) when `endpoint` points to a loopback address (`127.0.0.1`,
+/// `localhost`, `::1`) so mock tests can fetch local thumbnails while production stays HTTPS-only.
+pub fn loopback_host_of(endpoint: &str) -> Option<String> {
+    let rest = endpoint
+        .trim()
+        .strip_prefix("http://")
+        .or_else(|| endpoint.trim().strip_prefix("https://"))?;
+    let authority = rest.split('/').next()?.trim();
+    if authority.is_empty() {
+        return None;
+    }
+    let host = if let Some(after) = authority.strip_prefix('[') {
+        after.split(']').next()?
+    } else {
+        authority.split(':').next()?
+    };
+    if host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1" || host == "::1" {
+        Some(authority.to_ascii_lowercase())
+    } else {
+        None
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum StorageError {
     #[error("not found: {0}")]
@@ -77,6 +134,12 @@ pub enum StorageError {
     Unsupported(String),
     #[error("invalid config: {0}")]
     Config(String),
+    #[error("{message}")]
+    RateLimited {
+        code: String,
+        message: String,
+        retry_after_secs: u64,
+    },
     #[error("backend: {0}")]
     Backend(String),
 }
@@ -131,6 +194,10 @@ pub trait StorageDriver: Send + Sync {
     async fn link(&self, path: &str, expire: Duration) -> Result<Option<String>>;
     /// Storage capacity / quota information when supported by the backend.
     async fn space(&self) -> Result<Option<DriveSpace>> {
+        Ok(None)
+    }
+    /// Optional remote thumbnail image descriptor for media files (e.g. PikPak, OneDrive, 115).
+    async fn thumbnail(&self, _path: &str) -> Result<Option<RemoteThumbnail>> {
         Ok(None)
     }
     /// Registers a callback for option values the driver rotates at runtime (e.g. a

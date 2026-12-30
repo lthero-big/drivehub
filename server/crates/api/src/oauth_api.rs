@@ -219,7 +219,7 @@ impl Fail {
         match self {
             Fail::Code(c) => c,
             Fail::Api(e) => {
-                tracing::error!(error = %e.1, "oauth flow failed");
+                tracing::error!(error = %e.message, "oauth flow failed");
                 Code::Internal
             }
         }

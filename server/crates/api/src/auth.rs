@@ -1245,7 +1245,7 @@ pub async fn authn(State(st): State<AppState>, mut req: Request, next: Next) -> 
             next.run(req).await
         }
         Err(e) => {
-            if req.uri().path().starts_with("/dav") && e.0 == StatusCode::UNAUTHORIZED {
+            if req.uri().path().starts_with("/dav") && e.status == StatusCode::UNAUTHORIZED {
                 return dav_challenge();
             }
             e.into_response()

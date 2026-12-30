@@ -194,6 +194,19 @@ DRIVEHUB_BIND=0.0.0.0:8470 DRIVEHUB_WEB_DIR=web/dist cargo run --bin drivehub
 | `DRIVEHUB_UPDATE_CHECK` | `true` | 设为 `false` 可完全关闭在线更新检查（适用于内网离线环境） |
 | `DRIVEHUB_UPDATE_CHANNEL` | `stable` | 自动更新通道（`stable` \| `beta`） |
 | `DRIVEHUB_UPDATE_DOCKER_SOCKET` | – | 显式挂载并配置 `docker.sock` 路径后允许容器内一键热更新 |
+| `DRIVEHUB_FFMPEG_BIN` | `ffmpeg` | 视频封面截帧使用的 `ffmpeg` 可执行路径（未安装时其余功能正常，视频显示默认图标） |
+| `DRIVEHUB_VIDEO_COVER_CONCURRENCY` | `4` | 服务端视频封面全局最大并发数（范围 `1–16`） |
+| `DRIVEHUB_VIDEO_COVER_P115_CONCURRENCY` | `1` | 115 挂载视频封面独立并发上限（避免并发击穿触发风控） |
+| `DRIVEHUB_VIDEO_COVER_P115_INTERVAL_MS` | `1500` | 115 挂载视频封面请求最小间隔（毫秒） |
+| `DRIVEHUB_VIDEO_COVER_MOUNT_CONCURRENCY` | `2` | 其他远端网盘单挂载视频封面并发上限（本地 `fs` 默认 `4`） |
+| `DRIVEHUB_VIDEO_COVER_MOUNT_INTERVAL_MS` | `200` | 其他远端网盘视频封面请求最小间隔（毫秒） |
+| `DRIVEHUB_VIDEO_COVER_CACHE_MAX_BYTES` | `536870912`（512 MiB） | 视频封面磁盘缓存容量上限（`<data_dir>/video_covers`，超出按 LRU 淘汰） |
+| `DRIVEHUB_VIDEO_COVER_NEG_TTL_SECS` | `300` | 损坏/不支持视频的短时失败缓存时长（秒；网盘限流与临时故障不长期负缓存） |
+| `DRIVEHUB_VIDEO_COVER_TIMEOUT_SECS` | `15` | 单次 `ffmpeg` 截帧超时时长（秒，超时强制终止整个进程组） |
+| `DRIVEHUB_VIDEO_COVER_MAX_READ_BYTES` | `16777216`（16 MiB） | 远端视频单次截帧最大读取字节上限 |
+| `DRIVEHUB_P115_COOLDOWN_BASE_SECS` | `60` | 115 触发 `405`/HTML 拦截后的初始冷却时长（秒，连续触发指数退避） |
+| `DRIVEHUB_P115_COOLDOWN_MAX_SECS` | `1800` | 115 限流冷却时长上限（秒） |
+| `DRIVEHUB_P115_PROBE_INTERVAL_SECS` | `15` | 115 冷却期间用户主动打开无缓存目录或重试的最小低频试探间隔（秒） |
 
 ---
 

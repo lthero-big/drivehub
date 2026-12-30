@@ -15,7 +15,10 @@
 //!   requires multiples of 320 KiB in production)
 //! - Test overrides: `auth_endpoint`, `graph_endpoint`, `retry_base_ms`.
 use super::Src;
-use crate::{norm, ByteRange, ByteStream, DriveSpace, Entry, Result, StorageDriver, StorageError};
+use crate::{
+    loopback_host_of, norm, ByteRange, ByteStream, DriveSpace, Entry, RemoteThumbnail, Result,
+    StorageDriver, StorageError,
+};
 use async_trait::async_trait;
 use bytes::Bytes;
 use futures::{StreamExt, TryStreamExt};
@@ -23,6 +26,23 @@ use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 use tokio::sync::Mutex;
+
+const ONEDRIVE_TRUSTED_THUMB_HOSTS: &[&str] = &[
+    "1drv.com",
+    "1drv.ms",
+    "live.com",
+    "live.net",
+    "sharepoint.com",
+    "sharepointonline.com",
+    "microsoft.com",
+    "microsoftonline.com",
+    "msedge.net",
+    "sfx.ms",
+    "svc.ms",
+    "onedrive.com",
+    "akamaized.net",
+    "office.net",
+];
 
 pub const ENV_CLIENT_ID: &str = "DRIVEHUB_ONEDRIVE_CLIENT_ID";
 pub const ENV_CLIENT_SECRET: &str = "DRIVEHUB_ONEDRIVE_CLIENT_SECRET";
@@ -41,6 +61,12 @@ const CHUNK_GRANULARITY: u64 = 320 * 1024;
 
 fn be(e: impl std::fmt::Display) -> StorageError {
     StorageError::Backend(format!("onedrive: {e}"))
+}
+
+/// Sanitizes reqwest transport errors by stripping request URLs (which may contain
+/// pre-authenticated download tokens such as `tempauth=...`).
+fn be_reqwest(e: reqwest::Error) -> StorageError {
+    be(e.without_url())
 }
 
 fn non_empty_env(name: &str) -> Option<String> {
@@ -129,7 +155,7 @@ fn parse_rfc3339(s: &str) -> Option<i64> {
 
 /// Microsoft OAuth2 helpers used by DriveHub's mount authorization endpoints.
 pub mod oauth {
-    use super::{be, encode_query_component, DEFAULT_SCOPE, DEFAULT_TENANT};
+    use super::{be_reqwest, encode_query_component, DEFAULT_SCOPE, DEFAULT_TENANT};
     use crate::{Result, StorageError};
     use serde_json::Value;
 
@@ -199,9 +225,14 @@ pub mod oauth {
         if let Some(secret) = client_secret.map(str::trim).filter(|s| !s.is_empty()) {
             form.push(("client_secret", secret.to_string()));
         }
-        let resp = http.post(&url).form(&form).send().await.map_err(be)?;
+        let resp = http
+            .post(&url)
+            .form(&form)
+            .send()
+            .await
+            .map_err(be_reqwest)?;
         let status = resp.status();
-        let v: Value = resp.json().await.map_err(be)?;
+        let v: Value = resp.json().await.map_err(be_reqwest)?;
         if !status.is_success() {
             let code_s = v
                 .get("error")
@@ -331,7 +362,7 @@ impl OneDriveDriver {
         let http = reqwest::Client::builder()
             .timeout(Duration::from_secs(120))
             .build()
-            .map_err(be)?;
+            .map_err(be_reqwest)?;
         Ok(Self {
             http,
             client_id,
@@ -439,9 +470,15 @@ impl OneDriveDriver {
         if let Some(secret) = &self.client_secret {
             form.push(("client_secret", secret.clone()));
         }
-        let resp = self.http.post(&url).form(&form).send().await.map_err(be)?;
+        let resp = self
+            .http
+            .post(&url)
+            .form(&form)
+            .send()
+            .await
+            .map_err(be_reqwest)?;
         let status = resp.status();
-        let v: Value = resp.json().await.map_err(be)?;
+        let v: Value = resp.json().await.map_err(be_reqwest)?;
         if !status.is_success() {
             let err_code = v
                 .get("error")
@@ -545,7 +582,7 @@ impl OneDriveDriver {
                     let _ = e;
                     continue;
                 }
-                Err(e) => return Err(be(e)),
+                Err(e) => return Err(be_reqwest(e)),
             };
             let st = resp.status();
             if st.as_u16() == 401 && !refreshed_after_401 {
@@ -581,7 +618,7 @@ impl OneDriveDriver {
         body: Option<&Value>,
     ) -> Result<Value> {
         let resp = self.graph_request(method, url, body, None).await?;
-        let text = resp.text().await.map_err(be)?;
+        let text = resp.text().await.map_err(be_reqwest)?;
         if text.trim().is_empty() {
             return Ok(json!({}));
         }
@@ -763,7 +800,9 @@ impl OneDriveDriver {
                         attempt += 1;
                         let _ = e;
                     }
-                    Err(e) => return Err(be(format!("upload chunk {range_hdr}: {e}"))),
+                    Err(e) => {
+                        return Err(be(format!("upload chunk {range_hdr}: {}", e.without_url())))
+                    }
                 }
             }
             off += len;
@@ -804,13 +843,18 @@ impl OneDriveDriver {
 
     async fn poll_copy_monitor(&self, monitor_url: &str) -> Result<()> {
         for attempt in 0..60u32 {
-            let resp = self.http.get(monitor_url).send().await.map_err(be)?;
+            let resp = self
+                .http
+                .get(monitor_url)
+                .send()
+                .await
+                .map_err(be_reqwest)?;
             let st = resp.status();
             if !st.is_success() {
                 let body = resp.text().await.unwrap_or_default();
                 return Err(Self::map_graph_error(st, &body));
             }
-            let v: Value = resp.json().await.map_err(be)?;
+            let v: Value = resp.json().await.map_err(be_reqwest)?;
             let status = v
                 .get("status")
                 .and_then(|x| x.as_str())
@@ -930,7 +974,7 @@ impl StorageDriver for OneDriveDriver {
             if let Some(h) = &range_hdr {
                 rb = rb.header("Range", h);
             }
-            let r = rb.send().await.map_err(be)?;
+            let r = rb.send().await.map_err(be_reqwest)?;
             if !r.status().is_success() {
                 let st = r.status();
                 let body = r.text().await.unwrap_or_default();
@@ -945,7 +989,7 @@ impl StorageDriver for OneDriveDriver {
             if let Some(h) = &range_hdr {
                 rb = rb.header("Range", h);
             }
-            let r = rb.send().await.map_err(be)?;
+            let r = rb.send().await.map_err(be_reqwest)?;
             if !r.status().is_success() {
                 let st = r.status();
                 let body = r.text().await.unwrap_or_default();
@@ -955,7 +999,9 @@ impl StorageDriver for OneDriveDriver {
         };
 
         let partial = resp.status().as_u16() == 206;
-        let s = resp.bytes_stream().map_err(std::io::Error::other);
+        let s = resp
+            .bytes_stream()
+            .map_err(|e| std::io::Error::other(e.without_url()));
         if let (Some(r), false) = (range, partial) {
             let all: Vec<Bytes> = s.try_collect().await.map_err(be)?;
             let buf: Vec<u8> = all.concat();
@@ -1090,6 +1136,46 @@ impl StorageDriver for OneDriveDriver {
             .and_then(|x| x.as_str())
             .filter(|s| !s.is_empty())
             .map(String::from))
+    }
+
+    async fn thumbnail(&self, path: &str) -> Result<Option<RemoteThumbnail>> {
+        let p = norm(path)?;
+        if p.is_empty() {
+            return Ok(None);
+        }
+        let full = self.full_path(&p)?;
+        let url = self.item_suffix_url(&full, "thumbnails");
+        let v = match self.graph_json(reqwest::Method::GET, &url, None).await {
+            Ok(v) => v,
+            Err(StorageError::NotFound(_)) => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        let thumb_url = v
+            .get("value")
+            .and_then(|x| x.as_array())
+            .and_then(|arr| arr.first())
+            .and_then(|set| {
+                ["large", "medium", "small"].iter().find_map(|k| {
+                    set.get(*k)
+                        .and_then(|o| o.get("url"))
+                        .and_then(|u| u.as_str())
+                })
+            })
+            .map(str::trim)
+            .filter(|u| u.starts_with("https://") || u.starts_with("http://"))
+            .map(String::from);
+        let Some(thumb_url) = thumb_url else {
+            return Ok(None);
+        };
+        Ok(Some(RemoteThumbnail {
+            url: thumb_url,
+            trusted_hosts: ONEDRIVE_TRUSTED_THUMB_HOSTS
+                .iter()
+                .map(|s| s.to_string())
+                .collect(),
+            allow_loopback_host: loopback_host_of(&self.graph_ep),
+            headers: Vec::new(),
+        }))
     }
 
     async fn space(&self) -> Result<Option<DriveSpace>> {

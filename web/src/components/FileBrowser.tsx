@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type DragEvent, type MouseEvent as RMouseEvent, type PointerEvent as RPointerEvent, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import {
-  ArrowDownAZ, Check, CheckSquare, ChevronRight, ClipboardCopy, Copy, Download, ExternalLink, Eye, FileArchive, FolderInput, FolderPlus, FolderUp, Grid2x2, Images, Info, KeyRound, Link2, List,
+  ArrowDownAZ, Check, CheckSquare, ChevronRight, ClipboardCopy, Clock, Copy, Download, ExternalLink, Eye, FileArchive, FolderInput, FolderPlus, FolderUp, Grid2x2, Images, Info, KeyRound, Link2, List,
   MoreHorizontal, Pencil, RefreshCw, Share2, Shield, Star, StarOff, Trash2, Upload, X, Lock, Tag as TagIcon,
 } from "lucide-react";
 import { ApiError, client, fileUrl, ok, pathPassword, rawFetch, zipUrl, type FsItem } from "../lib/api";
@@ -46,6 +46,7 @@ import { usePrefs } from "../lib/prefs";
 import { ChipGroup, useHoverReveal } from "../ui/r5";
 import { FileIcon, FolderIcon } from "./FileIcon";
 import { MediaCover } from "./MediaCover";
+import { cachedVideoCover, clearMountCoverPause, coverCacheKey, mountOfPath, pauseMountCovers } from "../lib/videoCover";
 import { MountBadge, MountCardCover, resolveMountBrand } from "./MountBrandVisual";
 import { BentoGallery } from "./BentoGallery";
 import { isBlurred } from "../lib/tags";
@@ -239,7 +240,14 @@ export function FileBrowser({ path, hidden }: { path: string; hidden?: boolean }
   const [total, setTotal] = useState(0);
   const [page, setPage] = useState(1);
   const [PAGE, setPAGE] = useState(pageSize0);
-  const [err, setErr] = useState<{ msg: string; status: number } | null>(null);
+  const [err, setErr] = useState<{ msg: string; status: number; code?: string; retryAfter?: number } | null>(null);
+  const [listMeta, setListMeta] = useState<{
+    stale: boolean;
+    warning: string | null;
+    warningCode: string | null;
+    retryAfterSecs: number | null;
+    mountKind: string | null;
+  }>({ stale: false, warning: null, warningCode: null, retryAfterSecs: null, mountKind: null });
   const [view, setView] = useStored<View>("dh_view", "list");
   const [sort, setSort] = useStored<Sort>("dh_sort", { by: "name", desc: false });
   const [cols, setCols] = useStored<number>("dh_gallery_cols", 4);
@@ -301,15 +309,26 @@ export function FileBrowser({ path, hidden }: { path: string; hidden?: boolean }
       pageRef.current = pg;
       setErr(null);
       try {
-        const r = await ok(client.GET("/api/fs/list", { params: { query: { path, page: pg, per_page: PAGE, sort: sort.by, order: sort.desc ? "desc" : "asc", refresh } } }));
+        type ListRespExt = {
+          total: number;
+          items: FsItem[];
+          stale?: boolean;
+          warning?: string | null;
+          warning_code?: string | null;
+          retry_after_secs?: number | null;
+          mount_kind?: string | null;
+        };
+        const r = (await ok(client.GET("/api/fs/list", { params: { query: { path, page: pg, per_page: PAGE, sort: sort.by, order: sort.desc ? "desc" : "asc", refresh } } }))) as ListRespExt;
         if (loadSeqRef.current !== seq || !isSameListQuery(req, queryRef.current)) return;
         const maxPg = Math.max(1, Math.ceil(r.total / PAGE));
+        let finalRes = r;
         if (pg > maxPg) {
           const req2: ListQueryKey = { ...req, page: maxPg };
           queryRef.current = req2;
           pageRef.current = maxPg;
-          const r2 = await ok(client.GET("/api/fs/list", { params: { query: { path, page: maxPg, per_page: PAGE, sort: sort.by, order: sort.desc ? "desc" : "asc", refresh } } }));
+          const r2 = (await ok(client.GET("/api/fs/list", { params: { query: { path, page: maxPg, per_page: PAGE, sort: sort.by, order: sort.desc ? "desc" : "asc", refresh } } }))) as ListRespExt;
           if (loadSeqRef.current !== seq || !isSameListQuery(req2, queryRef.current)) return;
+          finalRes = r2;
           setTotal(r2.total);
           setPage(maxPg);
           setItems(r2.items);
@@ -318,11 +337,37 @@ export function FileBrowser({ path, hidden }: { path: string; hidden?: boolean }
           setPage(pg);
           setItems(r.items);
         }
+        setListMeta({
+          stale: !!finalRes.stale,
+          warning: finalRes.warning ?? null,
+          warningCode: finalRes.warning_code ?? null,
+          retryAfterSecs: finalRes.retry_after_secs ?? null,
+          mountKind: finalRes.mount_kind ?? null,
+        });
+        const mnt = mountOfPath(path);
+        if (mnt) {
+          if (finalRes.warning_code === "p115_rate_limited" && finalRes.retry_after_secs) {
+            pauseMountCovers(mnt, finalRes.retry_after_secs);
+          } else if (!finalRes.stale) {
+            clearMountCoverPause(mnt);
+          }
+        }
         if (me) tagStore.ofDir(path).then(setTagMap, () => setTagMap({}));
         if (!moveQueue.hasPending()) moveQueue.acknowledgeDone();
       } catch (e) {
         if (loadSeqRef.current !== seq) return;
-        setErr({ msg: errMsg(e), status: e instanceof ApiError ? e.status : 0 });
+        const apiErr = e instanceof ApiError ? e : null;
+        const mnt = mountOfPath(path);
+        if (mnt && (apiErr?.errorCode === "p115_rate_limited" || apiErr?.status === 429)) {
+          pauseMountCovers(mnt, apiErr.retryAfterSecs ?? 60);
+        }
+        setListMeta((prev) => ({ ...prev, stale: false, warning: null, warningCode: null, retryAfterSecs: null }));
+        setErr({
+          msg: errMsg(e),
+          status: apiErr?.status ?? 0,
+          code: apiErr?.errorCode,
+          retryAfter: apiErr?.retryAfterSecs,
+        });
         setItems([]);
       }
     },
@@ -1505,24 +1550,69 @@ export function FileBrowser({ path, hidden }: { path: string; hidden?: boolean }
           {view !== "gallery" && pageMedia.length > 0 && (
             <div className="dh-hero-mosaic hidden sm:grid" data-hero-mosaic aria-hidden>
               {pageMedia.map((i) => (
-                <MediaCover key={i.path} path={i.path} name={i.name} tags={tagMap[i.path]} alt="" className="size-full" iconClass="size-6" />
+                <MediaCover
+                  key={i.path}
+                  path={i.path}
+                  name={i.name}
+                  size={i.size}
+                  modifiedUnix={i.modified_unix}
+                  mountKind={listMeta.mountKind ?? undefined}
+                  tags={tagMap[i.path]}
+                  alt=""
+                  className="size-full"
+                  iconClass="size-6"
+                />
               ))}
             </div>
           )}
         </div>
+        {listMeta.stale && listMeta.warning && !err && (
+          <div
+            role="status"
+            data-stale-banner=""
+            className="mb-4 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-warn/30 bg-warn-soft px-4 py-2.5 text-[13px] text-fg"
+          >
+            <span className="flex min-w-0 items-center gap-2">
+              <Clock className="size-4 shrink-0 text-warn" aria-hidden="true" />
+              <span className="min-w-0">
+                {listMeta.warning}
+                {listMeta.retryAfterSecs ? `（预计 ${listMeta.retryAfterSecs} 秒后可刷新）` : ""}
+              </span>
+            </span>
+            <Button size="sm" onClick={() => load(true)} data-stale-retry="">
+              <RefreshCw className="size-3.5" /> 重试
+            </Button>
+          </div>
+        )}
         {items === null && (view === "grid" ? <SkFileGrid /> : <SkFileRows />)}
         {err && (
-          <Empty icon={err.status === 401 || err.status === 403 ? <Lock className="size-10" /> : undefined} title={err.status === 401 ? "需要登录或目录密码" : err.status === 403 ? "没有访问权限" : "加载失败"}>
-            <p>{err.msg}</p>
-            {(err.status === 401 || err.status === 403) && (
-              <form className="mx-auto mt-3 flex max-w-xs gap-2" onSubmit={(e) => (e.preventDefault(), pathPassword.set(pw), load(true))}>
-                <Input type="password" placeholder="目录密码" value={pw} onChange={(e) => setPw(e.target.value)} aria-label="目录密码" />
-                <Button type="submit" variant="primary">
-                  <KeyRound className="size-4" />
-                </Button>
-              </form>
-            )}
-          </Empty>
+          err.status === 429 || err.code === "p115_rate_limited" ? (
+            <Empty icon={<Clock className="size-10 text-warn" />} title="115 访问过于频繁，请稍后再试">
+              <div className="space-y-3" data-rate-limited="">
+                <p>
+                  已自动暂停该网盘的后台与封面请求，避免持续触发风控
+                  {err.retryAfter ? `（预计 ${err.retryAfter} 秒后可重试）` : ""}。
+                </p>
+                <div className="flex justify-center">
+                  <Button size="sm" variant="primary" onClick={() => load(true)} data-rate-limited-retry="">
+                    <RefreshCw className="size-3.5" /> 重试
+                  </Button>
+                </div>
+              </div>
+            </Empty>
+          ) : (
+            <Empty icon={err.status === 401 || err.status === 403 ? <Lock className="size-10" /> : undefined} title={err.status === 401 ? "需要登录或目录密码" : err.status === 403 ? "没有访问权限" : "加载失败"}>
+              <p>{err.msg}</p>
+              {(err.status === 401 || err.status === 403) && (
+                <form className="mx-auto mt-3 flex max-w-xs gap-2" onSubmit={(e) => (e.preventDefault(), pathPassword.set(pw), load(true))}>
+                  <Input type="password" placeholder="目录密码" value={pw} onChange={(e) => setPw(e.target.value)} aria-label="目录密码" />
+                  <Button type="submit" variant="primary">
+                    <KeyRound className="size-4" />
+                  </Button>
+                </form>
+              )}
+            </Empty>
+          )
         )}
         {items && !err && list.length === 0 && phs.length === 0 && (
           <Empty icon={<Upload className="size-10" />} title={isRoot ? "还没有存储" : "这个文件夹是空的"}>
@@ -1542,7 +1632,30 @@ export function FileBrowser({ path, hidden }: { path: string; hidden?: boolean }
               <span />
             </div>
             {phs.map((p) => <PhRow key={"ph:" + p.key} p={p} />)}
-            {list.map((i, idx) => (
+            {list.map((i, idx) => {
+              const rowKind = i.is_dir ? "folder" : kindOf(i.name);
+              const isP115Mount = listMeta.mountKind === "p115" || listMeta.mountKind === "115";
+              const cachedCover =
+                rowKind === "video"
+                  ? (cachedVideoCover(coverCacheKey(i.path, i.size, i.modified_unix, 480)) ?? null)
+                  : null;
+              const hoverBinding = dragPaths || !pf.hoverPreview
+                ? {}
+                : rowKind === "image"
+                  ? hover.bind(fileUrl(i.path), { kind: "image", blur: isBlurred(tagMap[i.path]) })
+                  : rowKind === "video"
+                    ? isP115Mount
+                      ? cachedCover
+                        ? hover.bind(cachedCover, { kind: "image", blur: isBlurred(tagMap[i.path]) })
+                        : {}
+                      : hover.bind(fileUrl(i.path), {
+                          kind: "video",
+                          poster: cachedCover,
+                          delayMs: 350,
+                          blur: isBlurred(tagMap[i.path]),
+                        })
+                    : {};
+              return (
               <div
                 role="row"
                 {...dragProps(i)}
@@ -1552,7 +1665,7 @@ export function FileBrowser({ path, hidden }: { path: string; hidden?: boolean }
                 onClick={(e) => click(e, i, idx)}
                 onDoubleClick={(e) => onItemDoubleClick(e, i)}
                 onContextMenu={(e) => onItemContext(e, i)}
-                {...hover.bind(!dragPaths && pf.hoverPreview && !i.is_dir && (kindOf(i.name) === "image" || kindOf(i.name) === "video") ? fileUrl(i.path) : null, { blur: isBlurred(tagMap[i.path]) })}
+                {...hoverBinding}
                 className={cx("group relative grid grid-cols-[2.75rem_1fr_2.5rem] items-center gap-2 border-b border-line/70 px-3 py-2.5 last:border-b-0 sm:grid-cols-[2.75rem_1fr_7rem_10rem_2.5rem]", sel.size > 0 ? "cursor-pointer" : "cursor-default", sel.has(i.path) ? "bg-accent-soft" : "hover:bg-hover", dragCls(i))}
               >
                 <span role="gridcell" onClick={(e) => e.stopPropagation()}>
@@ -1565,7 +1678,16 @@ export function FileBrowser({ path, hidden }: { path: string; hidden?: boolean }
                     ) : i.is_dir ? (
                       <FolderIcon size={22} open={opening === i.path || hoverEnterFolder === i.path} />
                     ) : hasCover(i) ? (
-                      <MediaCover path={i.path} name={i.name} tags={tagMap[i.path]} className="size-8 shrink-0 rounded-md" iconClass="size-6" />
+                      <MediaCover
+                        path={i.path}
+                        name={i.name}
+                        size={i.size}
+                        modifiedUnix={i.modified_unix}
+                        mountKind={listMeta.mountKind ?? undefined}
+                        tags={tagMap[i.path]}
+                        className="size-8 shrink-0 rounded-md"
+                        iconClass="size-6"
+                      />
                     ) : (
                       <FileIcon name={i.name} isDir={i.is_dir} mountKind={i.mount_kind} className="size-6" />
                     )}
@@ -1594,7 +1716,8 @@ export function FileBrowser({ path, hidden }: { path: string; hidden?: boolean }
                   />
                 )}
               </div>
-            ))}
+              );
+            })}
           </div>
         )}
 
@@ -1608,7 +1731,17 @@ export function FileBrowser({ path, hidden }: { path: string; hidden?: boolean }
                 <li key={i.path} {...dragProps(i)} aria-selected={sel.has(i.path)} onClick={(e) => click(e, i, idx)} onDoubleClick={(e) => onItemDoubleClick(e, i)} onContextMenu={(e) => onItemContext(e, i)} className={cx("dh-file-tile group relative flex flex-col overflow-hidden rounded-[20px] bg-panel", sel.size > 0 ? "cursor-pointer" : "cursor-default", cover && "dh-file-tile-media", sel.has(i.path) ? "ring-2 ring-accent/35" : "ring-1 ring-line/80", dragCls(i))}>
                   <div className={cx("flex items-center justify-center overflow-hidden bg-panel-2", cover ? "aspect-[4/5]" : "aspect-[4/3]")}>
                     {cover || pdfCover ? (
-                      <MediaCover path={i.path} name={i.name} tags={tagMap[i.path]} alt={i.name} className="size-full" iconClass="size-14" />
+                      <MediaCover
+                        path={i.path}
+                        name={i.name}
+                        size={i.size}
+                        modifiedUnix={i.modified_unix}
+                        mountKind={listMeta.mountKind ?? undefined}
+                        tags={tagMap[i.path]}
+                        alt={i.name}
+                        className="size-full"
+                        iconClass="size-14"
+                      />
                     ) : i.mount_kind ? (
                       <MountCardCover name={i.name} kind={i.mount_kind} brand={i.mount_brand} coverUrl={i.cover_url} coverFit={i.cover_fit} />
                     ) : i.is_dir ? (
@@ -1668,7 +1801,15 @@ export function FileBrowser({ path, hidden }: { path: string; hidden?: boolean }
             {galleryItems.length === 0 ? (
               <Empty icon={<Images className="size-10" />} title={galleryAll === null ? "正在加载相册…" : "此文件夹没有图片或视频"} />
             ) : (
-              <BentoGallery items={galleryItems} tagMap={tagMap} cols={colsUsed} onOpen={(i) => tabs.open(i)} onContext={onItemContext} itemProps={(i) => dragProps(i)} />
+              <BentoGallery
+                items={galleryItems}
+                tagMap={tagMap}
+                cols={colsUsed}
+                mountKind={listMeta.mountKind ?? undefined}
+                onOpen={(i) => tabs.open(i)}
+                onContext={onItemContext}
+                itemProps={(i) => dragProps(i)}
+              />
             )}
           </>
         )}

@@ -1836,7 +1836,7 @@ impl AiEngine {
                 let secret = cfg
                     .provider_cred(provider)
                     .and_then(|c| c.api_key.as_deref());
-                let clean_err = sanitize_err_snippet(&e.1, secret);
+                let clean_err = sanitize_err_snippet(&e.message, secret);
                 let _ = record_usage_log(
                     db,
                     NewUsageLog {
@@ -1854,7 +1854,7 @@ impl AiEngine {
                     },
                 )
                 .await;
-                Err(ApiError(e.0, clean_err))
+                Err(ApiError(e.status, clean_err))
             }
         }
     }
@@ -1986,7 +1986,8 @@ impl AiEngine {
                 {
                     Ok(r) => r,
                     Err(e)
-                        if e.1.contains("HTTP 400") && e.1.to_lowercase().contains("dimension") =>
+                        if e.message.contains("HTTP 400")
+                            && e.message.to_lowercase().contains("dimension") =>
                     {
                         let fallback_body = json!({
                             "model": cfg.embed_model,
@@ -2160,7 +2161,7 @@ impl AiEngine {
                 let secret = cfg
                     .provider_cred(provider)
                     .and_then(|c| c.api_key.as_deref());
-                let clean_err = sanitize_err_snippet(&e.1, secret);
+                let clean_err = sanitize_err_snippet(&e.message, secret);
                 let _ = record_usage_log(
                     db,
                     NewUsageLog {
@@ -2178,7 +2179,7 @@ impl AiEngine {
                     },
                 )
                 .await;
-                Err(ApiError(e.0, clean_err))
+                Err(ApiError(e.status, clean_err))
             }
         }
     }
@@ -2240,7 +2241,7 @@ impl AiEngine {
                 let secret = cfg
                     .provider_cred(provider)
                     .and_then(|c| c.api_key.as_deref());
-                let clean_err = sanitize_err_snippet(&e.1, secret);
+                let clean_err = sanitize_err_snippet(&e.message, secret);
                 let _ = record_usage_log(
                     db,
                     NewUsageLog {
@@ -2258,7 +2259,7 @@ impl AiEngine {
                     },
                 )
                 .await;
-                return Err(ApiError(e.0, clean_err));
+                return Err(ApiError(e.status, clean_err));
             }
         };
         let latency_ms = t0.elapsed().as_millis() as u64;
@@ -2346,7 +2347,7 @@ impl AiEngine {
                     provider,
                     model,
                     latency_ms: t0.elapsed().as_millis() as u64,
-                    error: Some(e.1),
+                    error: Some(e.message),
                 },
             }
         };
@@ -2409,7 +2410,7 @@ impl AiEngine {
                     let secret = cfg
                         .provider_cred(&provider)
                         .and_then(|c| c.api_key.as_deref());
-                    let clean_err = sanitize_err_snippet(&e.1, secret);
+                    let clean_err = sanitize_err_snippet(&e.message, secret);
                     let _ = record_usage_log(
                         db,
                         NewUsageLog {
@@ -2482,7 +2483,7 @@ impl AiEngine {
                     let mut m = jobs.lock().unwrap();
                     if let Some(s) = m.get_mut(&gid) {
                         s.running = false;
-                        s.last_error = Some(e.1);
+                        s.last_error = Some(e.message);
                     }
                     return;
                 }
@@ -2617,11 +2618,11 @@ impl AiEngine {
                             match res {
                                 Ok(()) => s.done += 1,
                                 Err(e) => {
-                                    if e.0 == StatusCode::PAYMENT_REQUIRED {
+                                    if e.status == StatusCode::PAYMENT_REQUIRED {
                                         budget_tripped.store(true, Ordering::SeqCst);
                                     }
                                     s.failed += 1;
-                                    s.last_error = Some(e.1);
+                                    s.last_error = Some(e.message);
                                 }
                             }
                         }
@@ -2678,7 +2679,7 @@ impl AiEngine {
                     let mut m = jobs.lock().unwrap();
                     if let Some(s) = m.get_mut(&gid) {
                         s.running = false;
-                        s.last_error = Some(e.1);
+                        s.last_error = Some(e.message);
                     }
                     return;
                 }
@@ -2825,11 +2826,11 @@ impl AiEngine {
                             match res {
                                 Ok(()) => s.done += 1,
                                 Err(e) => {
-                                    if e.0 == StatusCode::PAYMENT_REQUIRED {
+                                    if e.status == StatusCode::PAYMENT_REQUIRED {
                                         budget_tripped.store(true, Ordering::SeqCst);
                                     }
                                     s.failed += 1;
-                                    s.last_error = Some(e.1);
+                                    s.last_error = Some(e.message);
                                 }
                             }
                         }
