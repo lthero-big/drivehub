@@ -35,6 +35,8 @@ fun MeScreen(vm: AppViewModel, onPickup: () -> Unit) {
     val mode by vm.themeMode.collectAsStateWithLifecycle()
     val thumbs by vm.thumbnails.collectAsStateWithLifecycle()
     val upd by vm.appUpdate.collectAsStateWithLifecycle()
+    val linked by vm.linked.collectAsStateWithLifecycle()
+    LaunchedEffect(vm) { vm.loadLinked() }
     val c = Dh.c
     val user = vm.prefs.username.orEmpty()
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
@@ -76,6 +78,7 @@ fun MeScreen(vm: AppViewModel, onPickup: () -> Unit) {
                 GroupRow(Icons.Default.Key, "取件码领取", "用取件码或链接领取文件", first = true, onClick = onPickup)
                 GroupRow(Icons.Default.SystemUpdate, "检查更新", "App ${BuildConfig.VERSION_NAME}") { vm.refreshAppUpdate() }
             }
+            OAuthAccounts(linked, vm::oauthLink, vm::oauthUnlink, vm::loadLinked)
             SectionLabel("账户")
             GroupCard {
                 GroupRow(Icons.Default.Dns, "更换服务器", vm.prefs.serverUrl ?: "", first = true) { vm.changeServer() }

@@ -5,7 +5,7 @@ Kotlin + Jetpack Compose（Material 3）客户端，代码在 `android/`，版�
 ## 功能（一期）
 - 服务器地址配置；启动时**版本协商**：`GET /api/version` → App 低于 `min_app_version` 提示「请升级 App」，App 的 API 大版本高于服务端提示「服务器过旧」，
   非 DriveHub 地址 / 无法连接也有明确提示；之后所有请求都带 `x-drivehub-client: app/<ver>` + `x-drivehub-api: 1`，服务端 426 同样会被转成升级提示。
-- 登录：密码、TOTP 两步验证（`totp_required` → 验证码）、第三方登录（当前 App 仍使用旧的 WebView 方式，**与新服务端不兼容，暂不可用**；密码登录不受影响，新接口见下文）。Access token 过期自动 refresh。
+- 登录：密码、TOTP 两步验证（`totp_required` → 验证码）、Google / GitHub 登录（系统浏览器授权后回到 App，见下文）。Access token 过期自动 refresh。
 - 浏览、搜索、预览（图片 / 视频与音频 ExoPlayer 边下边播 / PDF `PdfRenderer` / 文本）、新建文件夹、重命名、删除。
 - 上传 / 下载走 WorkManager：上传用 `/api/fs/uploads` 会话（会话 id 持久化，进程被杀后从服务端 `offset` 续传），下载用 HTTP `Range` 续传 `.part`；前台通知、网络约束、指数退避重试；下载目录 = `Android/data/com.drivehub.app/files/Download`。
 - 分享创建（预览 / 下载 / 收集上传、有效期、随机 PIN）与管理（列表、复制取件码、撤销、删除）；取件码领取（含 PIN 与文件夹浏览、下载）。
@@ -16,7 +16,19 @@ Kotlin + Jetpack Compose（Material 3）客户端，代码在 `android/`，版�
 未使用 OpenAPI 代码生成器：`android/app/.../data/ApiClient.kt` 是基于 `api/openapi.json` 手写的 OkHttp + kotlinx-serialization 客户端（只覆盖 App 用到的接口），
 模型见 `Models.kt`。服务端 `version`/`min_app_version` 能力在 DEPTAI-466 已存在，本任务未改服务端。
 
-## 第三方登录接口（服务端已提供，App 尚未接入）
+## 第三方登录（Google / GitHub）
+
+- **登录**：登录页只显示服务器已启用的提供方。点击后在系统浏览器（优先 Custom Tabs）中授权，再回到 App；已启用两步验证的账号继续输入验证码或恢复码。
+- **绑定与解绑**：「我的 → 第三方登录」。必须先用密码登录并绑定，之后才能用第三方账号登录。
+- **版本要求**：0.2.0 及更早的 App 使用内嵌 WebView，与新服务端不兼容，**需升级 App 后才能使用第三方登录**；新版 App 的第三方登录也需要新版服务端。密码登录都不受影响。
+
+实现要点：
+- `OAuthCallbackActivity` 接收 `drivehub://oauth/callback`，在内存中转交后立即关闭；它不进入「最近任务」，启动主界面时不带链接，因此不会重放旧回跳。
+- 进行中的流程（`core/OAuth.kt` 的 `OAuthFlows`）保存在 App 私有存储，进程被回收后仍可继续，10 分钟过期。兑换前先删除，每个流程最多兑换一次；state 不匹配或服务器已更换时不兑换。
+- 两步验证票据同样保存 5 分钟，切换到验证器 App 不会丢失登录进度。
+- 登录令牌只对当前服务器可见（`Prefs.tokensFor`）；连接到不同的服务器时清除旧令牌。
+
+### 接口
 
 规则：只有已绑定的账号能登录，不按邮箱绑定，也不创建用户。授权必须在系统浏览器中打开（流程由浏览器 Cookie 绑定），不能用内嵌 WebView，也不能由 App 自己请求 start。
 
@@ -84,6 +96,8 @@ App 启动协商版本后会请求 `GET /api/client/android/latest`：
 - `UiModelTest`：三档主题与旧主题键回退、Dropit Paper 色值、上次网盘 / 最近文件夹规则、文件类型筛选、缩略图策略与缓存键、挂载品牌映射。
 - 界面截图（可选）：`./gradlew testDebugUnitTest -Pscreenshots` 用 Robolectric + Roborazzi 在 JVM 上渲染浅色暖纸与深色暖炭下的主要页面，输出到 `app/build/screenshots/`（缩略图为代替照片的合成色块）。不加 `-Pscreenshots` 时会跳过。
 - `ApiClientTest`（MockWebServer：版本协商、426 映射、登录 / 2FA、refresh、Range 续传、续传上传、取件码 PIN、Android 更新发现 / SHA-256 与大小校验失败会删文件）与 `VersionTest` / `AppUpdateTest`（semver、协商规则、是否有新版本）。
+- `OAuthTest` / `OAuthViewModelTest`：回跳解析、PKCE、流程保存与过期、重复回跳、进程回收、更换服务器、两步验证、绑定与解绑。
+- `LiveOAuthTest`：用 mock 提供方对真实服务端跑两家的登录、两步验证、绑定和解绑（不经过 Android 浏览器和深链）。服务端须使用全新数据目录并只创建 `admin` 用户，用 `DRIVEHUB_OAUTH_<GOOGLE|GITHUB>_CLIENT_ID` / `_CLIENT_SECRET`（任意值）和 `_AUTH_URL`、`_TOKEN_URL`、`_USERINFO_URL`、GitHub 的 `_EMAILS_URL` 指向 `http://127.0.0.1:<端口>` 的 `/auth`、`/token`、`/user`、`/emails`；测试端设置 `DRIVEHUB_TEST_OAUTH_PORT=<端口>` 及 `DRIVEHUB_TEST_BASE / _PW`。未设置时自动跳过。
 - `LiveServerTest`：设置 `DRIVEHUB_TEST_BASE / _USER / _PW`（挂载 `/phone`）后对真实服务端跑核心流程与「不兼容版本」；未设置时自动跳过。
 - `scripts/smoke-android-api.sh`：对任意服务端实例用 App 的请求头跑 API 冒烟（版本协商含 426、旧客户端仍能访问 `/api/client/android/latest|download`、登录 + 2FA、列目录、搜索、分块上传与续传、下载 Range、分享、取件码）。
 

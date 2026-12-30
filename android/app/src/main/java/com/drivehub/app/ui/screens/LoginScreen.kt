@@ -1,12 +1,6 @@
-@file:OptIn(androidx.compose.material3.ExperimentalMaterial3Api::class)
-
 package com.drivehub.app.ui.screens
 
-import android.annotation.SuppressLint
-import android.net.Uri
-import android.webkit.WebResourceRequest
-import android.webkit.WebView
-import android.webkit.WebViewClient
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -20,13 +14,13 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
-import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.viewinterop.AndroidView
+import com.drivehub.app.core.oauthLabel
 import com.drivehub.app.ui.AppViewModel
 import com.drivehub.app.ui.Stage
 import com.drivehub.app.ui.components.*
@@ -43,8 +37,7 @@ fun LoginScreen(vm: AppViewModel, s: Stage.Login) {
     var recoveryCode by remember(s.totpPending, s.ticket) { mutableStateOf("") }
     var useRecovery by remember(s.totpPending, s.ticket) { mutableStateOf(false) }
     var localError by remember(s.totpPending, s.ticket, useRecovery) { mutableStateOf<String?>(null) }
-    var oauth by remember { mutableStateOf<String?>(null) }
-    oauth?.let { p -> OAuthScreen(vm, p) { oauth = null }; return }
+    BackHandler(s.totpPending && !s.busy) { vm.cancelTotp() }
     val submit = {
         if (!s.busy) {
             when {
@@ -163,49 +156,16 @@ fun LoginScreen(vm: AppViewModel, s: Stage.Login) {
                 }
                 s.providers.forEach { p ->
                     Row(
-                        Modifier.fillMaxWidth().padding(bottom = 10.dp).height(48.dp).clip(Radius.lg).background(c.surface).border(Hair, c.line, Radius.lg).clickable { oauth = p },
+                        Modifier.fillMaxWidth().padding(bottom = 10.dp).height(48.dp).clip(Radius.lg).background(c.surface).border(Hair, c.line, Radius.lg).clickable(enabled = !s.busy, role = Role.Button) { vm.oauthLogin(p) },
                         horizontalArrangement = Arrangement.Center, verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        Icon(Icons.Default.Key, null, Modifier.size(18.dp), c.fg2)
+                        OAuthIcon(p)
                         Spacer(Modifier.width(8.dp))
-                        Text("使用 $p 登录", color = c.fg, style = MaterialTheme.typography.labelLarge)
+                        Text("使用 ${oauthLabel(p)} 登录", color = c.fg, style = MaterialTheme.typography.labelLarge)
                     }
                 }
             }
             TextButton({ vm.changeServer() }, Modifier.padding(top = 6.dp)) { Text("更换服务器", color = c.fg2) }
         }
-    }
-}
-
-@SuppressLint("SetJavaScriptEnabled")
-@Composable
-fun OAuthScreen(vm: AppViewModel, provider: String, onClose: () -> Unit) {
-    val c = Dh.c
-    val start = vm.client()?.oauthStartUrl(provider) ?: return
-    Column(Modifier.fillMaxSize().statusBarsPadding()) {
-        TopAppBar(
-            title = { Text("OAuth · $provider", maxLines = 1, overflow = TextOverflow.Ellipsis) },
-            navigationIcon = { IconButton(onClose) { Icon(Icons.Default.Close, "关闭") } },
-            colors = TopAppBarDefaults.topAppBarColors(containerColor = c.bg, titleContentColor = c.fg, navigationIconContentColor = c.fg),
-            windowInsets = WindowInsets(0),
-        )
-        AndroidView(factory = { ctx ->
-            WebView(ctx).apply {
-                settings.javaScriptEnabled = true
-                webViewClient = object : WebViewClient() {
-                    private fun handle(url: String): Boolean {
-                        val i = url.indexOf("#/oauth?")
-                        if (i < 0) return false
-                        val params = url.substring(i + 8).split('&').filter { it.contains('=') }.associate {
-                            Uri.decode(it.substringBefore('=').replace('+', ' ')) to Uri.decode(it.substringAfter('=').replace('+', ' '))
-                        }
-                        vm.oauthResult(params); onClose(); return true
-                    }
-                    override fun shouldOverrideUrlLoading(v: WebView, r: WebResourceRequest) = handle(r.url.toString())
-                    override fun onPageStarted(v: WebView, url: String, f: android.graphics.Bitmap?) { if (handle(url)) v.stopLoading() }
-                }
-                loadUrl(start)
-            }
-        }, modifier = Modifier.fillMaxSize())
     }
 }

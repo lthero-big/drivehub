@@ -1,6 +1,8 @@
 package com.drivehub.app.data
 
 import com.drivehub.app.core.Compat
+import com.drivehub.app.core.OAuthFlow
+import com.drivehub.app.core.Pkce
 import com.drivehub.app.core.VersionNegotiator
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
@@ -22,6 +24,8 @@ import java.util.concurrent.TimeUnit
 
 class ApiException(val status: Int, val body: String, message: String) : IOException(message) {
     val needPin get() = body.contains("need_pin")
+    /** Stable machine-readable code, e.g. `OAUTH_NOT_LINKED`. */
+    val code: String? get() = runCatching { AppJson.decodeFromString<ErrorBody>(body).code }.getOrNull()
     val needCaptcha get() = body.contains("need_captcha")
 }
 
@@ -194,8 +198,31 @@ class ApiClient(
 
     fun store(tp: TokenPair) { tokens.accessToken = tp.accessToken; tokens.refreshToken = tp.refreshToken }
 
-    /** Start URL for the browser/WebView OAuth flow; the redirect ends in `#/oauth?access_token=…`. */
-    fun oauthStartUrl(provider: String): String = url("api/auth/oauth/$provider/start").toString()
+    /** Page to open in the system browser to log in; it returns to `drivehub://oauth/callback`. */
+    fun oauthStartUrl(flow: OAuthFlow): String = oauthStart(url("api/auth/oauth/${flow.provider}/start"), flow)
+
+    /** Same for linking: trades the login session for a single-use ticket, so no token enters the URL. */
+    fun oauthLinkUrl(flow: OAuthFlow): String {
+        val r = exec({ builder(url("api/auth/oauth/${flow.provider}/link-ticket")).post(ByteArray(0).toRequestBody(null)) })
+            .use { json.decodeFromString<LinkTicketResp>(it.body!!.string()) }
+        return oauthStart(r.startUrl.toHttpUrl(), flow)
+    }
+
+    private fun oauthStart(u: HttpUrl, flow: OAuthFlow): String = u.newBuilder()
+        .setQueryParameter("platform", "android")
+        .setQueryParameter("code_challenge", Pkce.challenge(flow.verifier))
+        .setQueryParameter("app_state", flow.state)
+        .build().toString()
+
+    /** Redeems a callback code (single attempt). Does not store the session. Linking needs our login token. */
+    fun oauthExchange(code: String, flow: OAuthFlow): OAuthExchangeResp = try {
+        postJson(url("api/auth/oauth/exchange"), OAuthExchangeBody(code, flow.verifier), auth = flow.link)
+    } catch (_: kotlinx.serialization.SerializationException) {
+        throw IOException("unexpected response") // the original message quotes the body, tokens included
+    }
+
+    fun identities(): List<LinkedIdentity> = getJson(url("api/auth/identities"))
+    fun unlinkIdentity(provider: String) { exec({ builder(url("api/auth/identities/$provider")).delete() }).close() }
 
     fun me(): kotlinx.serialization.json.JsonObject =
         getJson<kotlinx.serialization.json.JsonElement>(url("api/auth/me")).jsonObject

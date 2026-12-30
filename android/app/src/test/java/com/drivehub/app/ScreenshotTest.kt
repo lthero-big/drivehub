@@ -17,10 +17,13 @@ import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import com.drivehub.app.data.FsItem
+import com.drivehub.app.core.oauthError
+import com.drivehub.app.data.LinkedIdentity
 import com.drivehub.app.data.Share
 import com.drivehub.app.ui.AppRoot
 import com.drivehub.app.ui.AppViewModel
 import com.drivehub.app.ui.FilesState
+import com.drivehub.app.ui.LinkedState
 import com.drivehub.app.ui.Stage
 import com.drivehub.app.ui.components.*
 import com.drivehub.app.ui.kindOf
@@ -130,6 +133,18 @@ class ScreenshotTest {
         val v = vm(FilesState()).apply { stage.value = Stage.Login(listOf("github")) }
         shot("15_login_light", L) { AppRoot(v) }
     }
+    // Google / GitHub login (RHEA-828)
+    private fun loginVm(st: Stage.Login) = vm(FilesState()).apply { stage.value = st }
+    private val both = listOf("github", "google")
+    @Test fun oauthLoginLight() { val v = loginVm(Stage.Login(both)); shot("17_oauth_login_light", L) { AppRoot(v) } }
+    @Test fun oauthNotLinkedDark() { val v = loginVm(Stage.Login(both, error = oauthError("OAUTH_NOT_LINKED"))); shot("18_oauth_not_linked_dark", D) { AppRoot(v) } }
+    @Test fun oauthTotpLight() { val v = loginVm(Stage.Login(both, totpPending = true, ticket = "t")); shot("19_oauth_totp_light", L) { AppRoot(v) } }
+    private fun accounts(name: String, mode: ThemeMode) {
+        val v = vm(FilesState()).apply { linked.value = LinkedState(both, listOf(LinkedIdentity("google", "1", "demo@example.com"))) }
+        shot(name, mode) { MeScreen(v) {} }
+    }
+    @Test @Config(qualifiers = "w400dp-h1100dp-xxhdpi") fun oauthAccountsLight() = accounts("20_oauth_accounts_light", L)
+    @Test @Config(qualifiers = "w400dp-h1100dp-xxhdpi") fun oauthAccountsDark() = accounts("21_oauth_accounts_dark", D)
     @Test fun shareCreatedDark() {
         val s = Share(1, "Ab3dE", perm = "download", pickupCode = "K7Q2M9", url = "https://drive.example.com/s/Ab3dE")
         shot("16_share_created_dark", D, screen = true) { ShareCreatedDialog(s) {} }
