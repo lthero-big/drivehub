@@ -296,7 +296,7 @@ with sync_playwright() as pw:
 
     # ---------- #2 titles + #7 native controls across pages ----------
     pages = [("/files" + TMP, "[role=row]"), ("/shares", "h1"), ("/stats", "h1"), ("/search", "#main"), ("/admin", "h1"), ("/admin/users", "h1"), ("/admin/groups", "h1"), ("/admin/roles", "h1"),
-             ("/admin/acl", "h1"), ("/admin/audit", "h1"), ("/admin/mounts", "h1"), ("/admin/settings", "h1"), ("/account", "#main"), ("/tasks", "#main")]
+             ("/admin/acl", "h1"), ("/admin/audit", "h1"), ("/admin/mounts", "h1"), ("/admin/access", "h1"), ("/admin/service", "h1"), ("/admin/update", "h1"), ("/admin/ai", "h1"), ("/account", "#main"), ("/tasks", "#main")]
     natives, sizes = {}, {}
     for h_, sel in pages:
         goto(page, h_, sel)

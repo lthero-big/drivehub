@@ -145,9 +145,9 @@ def main():
             btn.first.evaluate("e => e.addEventListener('click', ev => ev.stopImmediatePropagation(), true)") if False else None
         page.keyboard.press("Escape")
         page.goto(BASE + "/#/admin/acl"); page.wait_for_timeout(1200); shot(page, "A5-acl")
-        page.goto(BASE + "/#/admin/settings"); page.wait_for_timeout(800)
-        page.get_by_role("tab", name="服务状态").click(); page.wait_for_timeout(150); shot(page, "B-tabs-segmented-mid"); page.wait_for_timeout(600)
-        shot(page, "B-tabs-segmented")
+        page.goto(BASE + "/#/admin/access"); page.wait_for_timeout(800)
+        page.goto(BASE + "/#/admin/service"); page.wait_for_timeout(600)
+        shot(page, "B-admin-service")
         br.close()
     real = [x for x in errors if "favicon" not in x and "401" not in x]
     check("no console errors", not real)

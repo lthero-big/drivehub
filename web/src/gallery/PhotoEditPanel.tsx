@@ -91,7 +91,7 @@ export function PhotoEditPanel({
     } catch (e) {
       const msg = errMsg(e);
       if (/not configured/i.test(msg)) {
-        toast.err("尚未配置 AI 视觉模型，请前往「后台设置 → AI 模型」配置");
+        toast.err("尚未配置 AI 视觉模型，请前往「AI 中心 → 模型与通道」配置");
       } else {
         toast.err(msg);
       }
@@ -193,13 +193,13 @@ export function PhotoEditPanel({
           <p className="text-[11px]" style={{ color: "var(--gal-ink-3)" }}>
             未检测到 AI 视觉配置，可在{" "}
             <a
-              href="/#/admin/settings/ai"
+              href="/#/admin/ai/models"
               target="_blank"
               rel="noreferrer"
               className="underline underline-offset-2"
               style={{ color: "var(--gal-accent)" }}
             >
-              后台设置 → AI 模型
+              AI 中心 → 模型与通道
             </a>{" "}
             填写 API Key。
           </p>

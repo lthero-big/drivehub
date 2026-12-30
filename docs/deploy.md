@@ -74,7 +74,7 @@ curl -fsS http://127.0.0.1:8470/api/version
 第三方登录只对**已绑定的用户**开放：用户先用密码登录，再到「账户 → 安全」绑定。未绑定的账号不能登录，也不会自动注册；邮箱相同、开放注册已打开时也一样。
 
 1. 设置 `DRIVEHUB_PUBLIC_URL` 为用户实际访问的地址（如 `https://drive.example.com`）并重启。未设置时，回调地址会随访问域名变化。反向代理需转发 `Host` 与 `X-Forwarded-Proto`。
-2. 在开发者后台创建应用，登记回调地址（须完全一致，也可从后台设置页复制）：
+2. 在开发者后台创建应用，登记回调地址（须完全一致，也可从「注册与登录」页复制）：
 
    | 提供方 | 创建位置 | 回调地址 |
    |---|---|---|
@@ -82,7 +82,7 @@ curl -fsS http://127.0.0.1:8470/api/version
    | Google | [Google Cloud Console → 凭据](https://console.cloud.google.com/apis/credentials) → 创建 OAuth 客户端 ID，类型选「Web 应用」；首次需先配置同意屏幕 | `<PUBLIC_URL>/api/auth/oauth/google/callback` |
 
    Google 要求回调地址使用 HTTPS（`localhost` 除外）。同意屏幕处于「测试」状态时，只有测试用户能授权。
-3. 在「管理后台 → 后台设置 → 注册与登录」填写 Client ID 与 Client Secret，启用并保存，立即生效；再点「检测凭据」。检测通过只说明凭据可用，回调地址请以一次实际登录为准。
+3. 在「管理后台 → 注册与登录」填写 Client ID 与 Client Secret，启用并保存，立即生效；再点「检测凭据」。检测通过只说明凭据可用，回调地址请以一次实际登录为准。
 
 **配置优先级**：后台保存过的提供方以数据库为准，否则使用 `DRIVEHUB_OAUTH_<GOOGLE|GITHUB>_CLIENT_ID` / `_CLIENT_SECRET`。「清除配置」后恢复使用环境变量；要停用环境变量提供的登录，关闭启用开关并保存即可。
 

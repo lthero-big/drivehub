@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { ArrowUpCircle, Copy, Download, RefreshCw, RotateCcw, Server, Settings2 } from "lucide-react";
 import { WEB_VERSION } from "../../lib/api";
+import { useApp } from "../../lib/app";
 import {
   isUpdateBusy,
   UPDATE_BUSY_STATES,
@@ -22,7 +23,7 @@ import {
   SettingSwitch,
   StatusPill,
 } from "../../ui/settings-ui";
-import { Button, confirmDlg, Progress, Spinner, toast } from "../../ui/ui";
+import { Button, confirmDlg, PageHeader, Progress, Spinner, toast } from "../../ui/ui";
 
 const MODES = [
   ["notify", "仅通知", "发现新版本时提示（及 Webhook/邮件通知），由管理员手动更新"],
@@ -43,8 +44,9 @@ function Notes({ md }: { md: string }) {
   return <div className="prose-dh text-sm" dangerouslySetInnerHTML={{ __html: html }} />;
 }
 
-export function UpdatePage({ embedded }: { embedded?: boolean }) {
-  const { overview: o, busy, offline, upgraded } = useAdminUpdate(true);
+export function UpdatePage() {
+  const { isAdmin } = useApp();
+  const { overview: o, busy, offline, upgraded } = useAdminUpdate(isAdmin);
   const live = useVersion();
   const [s, setS] = useState<UpdateSettings | null>(null);
 
@@ -93,8 +95,11 @@ export function UpdatePage({ embedded }: { embedded?: boolean }) {
 
   if (!o || !s) {
     return (
-      <div className="flex justify-center py-20">
-        {offline ? <p className="text-sm text-muted">服务正在重启…</p> : <Spinner />}
+      <div className="max-w-4xl space-y-5" data-update-page="">
+        <PageHeader title="系统更新" desc="检查发行版本、管理更新策略与查看升级进度" />
+        <div className="flex justify-center py-20">
+          {offline ? <p className="text-sm text-muted">服务正在重启…</p> : <Spinner />}
+        </div>
       </div>
     );
   }
@@ -108,7 +113,8 @@ export function UpdatePage({ embedded }: { embedded?: boolean }) {
   const docker = m?.artifacts.find((a) => a.kind === "docker");
 
   return (
-    <div className={cx("space-y-4", !embedded && "max-w-4xl")}>
+    <div className="max-w-4xl space-y-5" data-update-page="">
+      <PageHeader title="系统更新" desc="检查发行版本、管理更新策略与查看升级进度" />
       <SectionPanel
         title="系统版本"
         description="检查发行版本并执行签名校验与安全更新"

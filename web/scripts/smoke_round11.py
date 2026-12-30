@@ -77,36 +77,27 @@ with sync_playwright() as pw:
     check("3 token form visible", page.get_by_text("API Token").count() >= 1 or page.get_by_text("WebDAV").count() >= 1)
     shot(page, "desktop-03-account-tokens")
 
-    # --- 4 admin settings home ---
-    page.goto(BASE + "/#/admin/settings")
-    page.wait_for_selector("[data-settings-bento]", timeout=15000)
-    page.wait_for_timeout(700)
-    ast = page.locator("[data-settings-bento]").get_attribute("data-state")
-    atiles = page.locator("[data-settings-bento] [data-tile]").count()
-    ids = page.locator("[data-settings-bento] [data-tile]").evaluate_all("els => els.map(e => e.getAttribute('data-id'))")
-    print("ADMIN HOME", ast, "tiles", atiles, "ids", ids, flush=True)
-    check("4 admin settings at home", ast == "home")
-    check("4 admin has access+service+update", set(ids) >= {"access","service","update"})
-    shot(page, "desktop-04-settings-home")
+    # --- 4 admin access & service standalone pages ---
+    page.goto(BASE + "/#/admin/access")
+    page.wait_for_selector("[data-access-page]", timeout=15000)
+    page.wait_for_timeout(500)
+    check("4 open-registration switch visible", page.get_by_text("开放注册").count() >= 1)
+    shot(page, "desktop-04-admin-access")
 
-    # --- 5 expand 注册与登录 ---
-    page.locator("[data-settings-bento] [data-id=access]").click()
-    page.wait_for_timeout(700)
-    check("5 access focused", page.locator("[data-settings-bento]").get_attribute("data-state") == "focus")
-    check("5 open-registration switch visible", page.get_by_text("开放注册").count() >= 1)
-    check("5 hash settings/access", "/settings/access" in page.url)
-    shot(page, "desktop-05-settings-access")
+    page.goto(BASE + "/#/admin/service")
+    page.wait_for_selector("[data-service-page]", timeout=15000)
+    page.wait_for_timeout(500)
+    check("5 service status visible", page.get_by_text("邮件通道").count() >= 1)
+    shot(page, "desktop-05-admin-service")
 
-    # --- 6 系统更新 tile / deep link ---
+    # --- 6 系统更新 standalone page ---
     page.goto(BASE + "/#/admin/update")
-    page.wait_for_selector("[data-settings-bento] [data-id=update][data-layer=full]", timeout=15000)
-    page.wait_for_timeout(800)
-    check("6 update route uses same bento", page.locator("[data-settings-bento]").count() == 1)
-    check("6 update tile expanded", page.locator("[data-settings-bento] [data-id=update][data-layer=full]").count() == 1)
-    check("6 version card visible", page.get_by_text("当前版本").count() >= 1 or page.get_by_text("更新设置").count() >= 1)
-    shot(page, "desktop-06-settings-update")
+    page.wait_for_selector("[data-update-page]", timeout=15000)
+    page.wait_for_timeout(600)
+    check("6 version card visible", page.get_by_text("当前版本").count() >= 1 or page.get_by_text("更新策略").count() >= 1)
+    shot(page, "desktop-06-admin-update")
 
-    # --- 7 mobile account ---
+    # --- 7 mobile account & admin access ---
     page.set_viewport_size({"width": 390, "height": 844})
     page.goto(BASE + "/#/account")
     page.wait_for_selector("[data-settings-bento]", timeout=15000)
@@ -116,10 +107,10 @@ with sync_playwright() as pw:
     page.wait_for_timeout(700)
     check("7 mobile account focus", page.locator("[data-settings-bento]").get_attribute("data-state") == "focus")
     shot(page, "mobile-07-account-profile")
-    page.goto(BASE + "/#/admin/settings")
-    page.wait_for_selector("[data-settings-bento]", timeout=15000)
+    page.goto(BASE + "/#/admin/access")
+    page.wait_for_selector("[data-access-page]", timeout=15000)
     page.wait_for_timeout(500)
-    shot(page, "mobile-07-settings-home")
+    shot(page, "mobile-07-admin-access")
 
     interesting = [e for e in errors if "favicon" not in e.lower()]
     print("CONSOLE", interesting, flush=True)

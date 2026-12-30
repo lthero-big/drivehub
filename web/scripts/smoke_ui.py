@@ -69,12 +69,11 @@ def run(pw, tag, vp, mobile):
     check(f"{tag} custom select works", "1 年" in sel.inner_text())
     check(f"{tag} no native select", page.locator("select").count() == 0)
     # admin
-    for r, name in [("dashboard", "dash"), ("users", "users"), ("audit", "audit"), ("mounts", "mounts"), ("acl", "acl"), ("settings", "settings"), ("settings/service", "settings-service")]:
+    for r, name in [("dashboard", "dash"), ("users", "users"), ("audit", "audit"), ("mounts", "mounts"), ("acl", "acl"), ("access", "access"), ("service", "service"), ("update", "update")]:
         page.goto(BASE + "/#/admin/" + r); page.wait_for_timeout(700)
         shot(page, tag, f"08-admin-{name}")
-    page.goto(BASE + "/#/admin/settings"); page.wait_for_timeout(300)
-    page.get_by_role("tab", name="服务状态").click(); page.wait_for_timeout(300)
-    check(f"{tag} admin settings tabs", page.url.endswith("/settings/service"))
+    page.goto(BASE + "/#/admin/settings/service"); page.wait_for_timeout(300)
+    check(f"{tag} legacy settings/service redirects", page.url.endswith("/admin/service"))
     page.goto(BASE + "/#/tasks"); page.wait_for_timeout(500)
     page.goto(BASE + "/#/search?q=a"); page.wait_for_timeout(800)
     shot(page, tag, "09-search")

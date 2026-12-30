@@ -1,15 +1,17 @@
 import { useEffect, useState } from "react";
+import {
+  canAccessAdminRoute,
+  legacyAdminRedirect,
+  legacyRouteRedirect,
+  parseHash,
+  type Route,
+} from "./routeRules";
+
+export { canAccessAdminRoute, legacyAdminRedirect, legacyRouteRedirect, parseHash, type Route };
 
 /** Hash routes: #/files/<path>, #/search?q=, #/admin/<tab>, #/account, #/tasks … */
-export type Route = { name: string; rest: string; q: URLSearchParams };
-
 export function parse(): Route {
-  const h = location.hash.replace(/^#\/?/, "");
-  const qi = h.indexOf("?");
-  const pathPart = qi >= 0 ? h.slice(0, qi) : h;
-  const q = new URLSearchParams(qi >= 0 ? h.slice(qi + 1) : "");
-  const [name, ...rest] = pathPart.split("/");
-  return { name: name || "files", rest: decodeURIComponent(rest.join("/")), q };
+  return parseHash(location.hash);
 }
 
 export function useRoute(): Route {
@@ -24,6 +26,11 @@ export function useRoute(): Route {
 
 export const go = (h: string) => {
   location.hash = h;
+};
+
+/** Replaces the current history entry so redirects never trap the browser Back button. */
+export const replaceRoute = (h: string) => {
+  location.replace(h);
 };
 
 export const filesHref = (path: string) =>

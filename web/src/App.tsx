@@ -2,7 +2,7 @@ import { lazy, Suspense, useCallback, useEffect, useMemo, useState } from "react
 import { call, client, CLIENT_HEADERS, ok, tokens, type AuthStatus, type VersionInfo } from "./lib/api";
 import { Ctx } from "./lib/app";
 import { linkNotice, oauthReturn } from "./lib/oauth";
-import { go, useRoute } from "./lib/router";
+import { canAccessAdminRoute, go, legacyRouteRedirect, replaceRoute, useRoute } from "./lib/router";
 import { useSkin, useTheme } from "./lib/theme";
 import { Button, Overlays } from "./ui/ui";
 import { AppSkeleton, PageSkeleton, routeSkeleton, SkFileRows } from "./ui/r6";
@@ -31,7 +31,9 @@ const GalleriesPage = lazy(() => import("./pages/Galleries").then((m) => ({ defa
 const GalleryPublicPage = lazy(() => import("./pages/GalleryPublic").then((m) => ({ default: m.GalleryPublicPage })));
 const SharePublicPage = lazy(() => import("./pages/SharePublic").then((m) => ({ default: m.SharePublicPage })));
 const PickupBox = lazy(() => import("./pages/SharePublic").then((m) => ({ default: m.PickupBox })));
-const SettingsPage = lazy(() => import("./pages/admin/Settings").then((m) => ({ default: m.SettingsPage })));
+const AccessPage = lazy(() => import("./pages/admin/Access").then((m) => ({ default: m.AccessPage })));
+const ServicePage = lazy(() => import("./pages/admin/Service").then((m) => ({ default: m.ServicePage })));
+const UpdatePage = lazy(() => import("./pages/admin/Update").then((m) => ({ default: m.UpdatePage })));
 const AiCenterPage = lazy(() => import("./pages/admin/AiCenter").then((m) => ({ default: m.AiCenterPage })));
 
 type Compat = { status: string; min_version?: string; reason?: string };
@@ -76,6 +78,11 @@ function DriveHubApp() {
   const [oauthErr, setOauthErr] = useState<string | null>(null);
   const [oauthBusy, setOauthBusy] = useState(!!oauthReturn);
   const live = useVersion();
+  const legacyRedirect = !location.pathname.startsWith("/s/") ? legacyRouteRedirect(route) : null;
+
+  useEffect(() => {
+    if (legacyRedirect) replaceRoute(legacyRedirect);
+  }, [legacyRedirect]);
 
   const reload = useCallback(() => {
     setGuest(sessionStorage.getItem("dh_guest") === "1");
@@ -191,13 +198,24 @@ function DriveHubApp() {
         return me ? <StatsPage /> : null;
       case "account":
         return me ? <AccountPage tab={route.rest} /> : null;
-      case "admin":
-        if (!admin && !(me?.caps?.length)) return <p className="py-10 text-center text-sm text-muted">仅管理员可用</p>;
+      case "admin": {
+        if (legacyRedirect) return null;
+        if (!canAccessAdminRoute(route.rest, admin, me?.caps ?? [])) {
+          const sub = route.rest.replace(/\/+$/, "").split("/")[0];
+          const adminOnly = !sub || sub === "dashboard" || sub === "update" || !(me?.caps?.length);
+          return (
+            <p className="py-10 text-center text-sm text-muted" data-admin-denied="">
+              {adminOnly ? "仅管理员可用" : "无权访问此页面"}
+            </p>
+          );
+        }
+        const sub = route.rest.replace(/\/+$/, "").split("/")[0];
         return (
           <div className="mx-auto max-w-6xl py-4">
-            {route.rest === "mounts" ? <MountsPage /> : route.rest === "users" ? <UsersPage /> : route.rest === "groups" ? <GroupsPage /> : route.rest === "roles" ? <RolesPage /> : route.rest === "acl" ? <AclPage initialPath={route.q.get("path") ?? "/"} /> : route.rest === "audit" ? <AuditPage /> : route.rest === "ai" || route.rest.startsWith("ai/") ? <AiCenterPage tab={route.rest.split("/")[1]} /> : route.rest === "settings/ai" ? <AiCenterPage tab="models" /> : route.rest.split("/")[0] === "settings" ? <SettingsPage tab={route.rest.split("/")[1]} /> : route.rest === "update" ? <SettingsPage tab="update" /> : <DashboardPage />}
+            {sub === "mounts" ? <MountsPage /> : sub === "users" ? <UsersPage /> : sub === "groups" ? <GroupsPage /> : sub === "roles" ? <RolesPage /> : sub === "acl" ? <AclPage initialPath={route.q.get("path") ?? "/"} /> : sub === "audit" ? <AuditPage /> : sub === "ai" ? <AiCenterPage tab={route.rest.split("/")[1]} /> : sub === "access" ? <AccessPage /> : sub === "service" ? <ServicePage /> : sub === "update" ? <UpdatePage /> : <DashboardPage />}
           </div>
         );
+      }
       default:
         return <FilesArea path={"/" + route.rest} openParam={route.q.get("open")} />;
     }
@@ -210,7 +228,7 @@ function DriveHubApp() {
         <UpdateBanner />
         <div className="min-h-0 flex-1">
           <Layout route={route} theme={theme} setTheme={setTheme} serverVersion={live.current ?? ver?.server_version} updateAvailable={live.updateAvailable}>
-            <Suspense fallback={<PageSkeleton kind={routeSkeleton(route.name, route.rest)} />}><div key={route.name === "admin" ? `admin/${route.rest === "update" || (route.rest.split("/")[0] === "settings" && route.rest !== "settings/ai") ? "settings" : route.rest === "settings/ai" ? "ai" : route.rest.split("/")[0]}` : route.name} className="page-in h-full">{page}</div></Suspense>
+            <Suspense fallback={<PageSkeleton kind={routeSkeleton(route.name, route.rest)} />}><div key={route.name === "admin" ? `admin/${route.rest.replace(/\/+$/, "").split("/")[0] || "dashboard"}` : route.name} className="page-in h-full">{page}</div></Suspense>
           </Layout>
         </div>
       </div>
