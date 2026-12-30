@@ -173,8 +173,7 @@ async fn list_recursive_concurrent(
     if mount.cfg.kind == "s3" {
         return Ok(mount.driver.list_recursive(base_rel).await?);
     }
-    let is_p115 = crate::mount_guard::is_p115_kind(&mount.cfg.kind);
-    let scan_concurrency: usize = if is_p115 { 1 } else { 8 };
+    const SCAN_CONCURRENCY: usize = 8;
     const MAX_DEPTH: usize = 64;
 
     let root_entries = mount.driver.list(base_rel).await?;
@@ -195,25 +194,15 @@ async fn list_recursive_concurrent(
         depth += 1;
         let batch = std::mem::take(&mut frontier);
         let driver = mount.driver.clone();
-        let runtime = mount.runtime.clone();
         let results: Vec<(String, drivehub_storage::Result<Vec<Entry>>)> = stream::iter(batch)
             .map(|dir| {
                 let driver = driver.clone();
-                let runtime = runtime.clone();
                 async move {
-                    if is_p115 {
-                        if let Ok(wait) = runtime.cover_pacing_wait().await {
-                            if !wait.is_zero() {
-                                tokio::time::sleep(wait).await;
-                            }
-                        }
-                        let _ = runtime.try_commit_cover_start().await;
-                    }
                     let res = driver.list(&dir).await;
                     (dir, res)
                 }
             })
-            .buffer_unordered(scan_concurrency)
+            .buffer_unordered(SCAN_CONCURRENCY)
             .collect()
             .await;
 

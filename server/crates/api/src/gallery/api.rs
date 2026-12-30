@@ -1237,21 +1237,22 @@ pub async fn public_play(
     }
 
     let visitor_key = p.ip.clone();
-    let guard = match st.gallery.playback.try_acquire(g.id, visitor_key.clone()) {
-        Ok(guard) => guard,
-        Err(e) => return e.into_response(),
-    };
+    let mut guard =
+        match st
+            .gallery
+            .playback
+            .try_acquire(g.id, visitor_key, media.real_path.clone())
+        {
+            Ok(guard) => guard,
+            Err(e) => return e.into_response(),
+        };
 
     let stream = match media.mount.driver.read(&media.driver_rel, br).await {
         Ok(s) => s,
         Err(e) => return ApiError::from(e).into_response(),
     };
 
-    if st
-        .gallery
-        .playback
-        .should_record_play(&visitor_key, g.id, &media.real_path)
-    {
+    if st.gallery.playback.record_or_renew_play(&mut guard) {
         st.audit_ev(
             AuditEvent::new(
                 &p,

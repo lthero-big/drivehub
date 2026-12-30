@@ -1881,3 +1881,287 @@ async fn p115_gallery_list_never_auto_reads_raw_videos() {
         "115 gallery must never auto-batch-read raw videos"
     );
 }
+
+#[tokio::test]
+async fn p115_recursive_scan_with_default_cover_interval_is_fast() {
+    let env = Env::new().await;
+    let mock_115 = Router::new()
+        .route(
+            "/app/1.0/web/1.0/check/sso",
+            get(|| async { Json(json!({"state": 0, "data": {"user_id": 12345}})) }),
+        )
+        .route(
+            "/files",
+            get(
+                |axum::extract::Query(q): axum::extract::Query<HashMap<String, String>>| async move {
+                    let cid = q.get("cid").map(String::as_str).unwrap_or("0");
+                    if cid == "0" {
+                        return Json(json!({
+                            "state": true,
+                            "cid": "0",
+                            "count": 1,
+                            "offset": 0,
+                            "data": [{"cid": "100", "pid": "0", "n": "Album", "t": "1700000000"}]
+                        }));
+                    }
+                    if cid == "100" {
+                        let dirs: Vec<Value> = (1..=12)
+                            .map(|i| {
+                                json!({
+                                    "cid": format!("{}", 200 + i),
+                                    "pid": "100",
+                                    "n": format!("sub_{i:02}"),
+                                    "t": "1700000000"
+                                })
+                            })
+                            .collect();
+                        return Json(json!({
+                            "state": true,
+                            "cid": "100",
+                            "count": dirs.len(),
+                            "offset": 0,
+                            "data": dirs
+                        }));
+                    }
+                    let cid_num: u32 = cid.parse().unwrap_or(0);
+                    if (201..=212).contains(&cid_num) {
+                        let sub = cid_num - 200;
+                        let imgs = vec![
+                            json!({
+                                "fid": format!("f{sub}1"),
+                                "cid": cid,
+                                "n": format!("img_{sub:02}_1.jpg"),
+                                "s": 102400,
+                                "pc": format!("pc_{sub}_1"),
+                                "te": "1700000000"
+                            }),
+                            json!({
+                                "fid": format!("f{sub}2"),
+                                "cid": cid,
+                                "n": format!("img_{sub:02}_2.jpg"),
+                                "s": 102400,
+                                "pc": format!("pc_{sub}_2"),
+                                "te": "1700000000"
+                            }),
+                        ];
+                        return Json(json!({
+                            "state": true,
+                            "cid": cid,
+                            "count": 2,
+                            "offset": 0,
+                            "data": imgs
+                        }));
+                    }
+                    Json(json!({"state": true, "cid": cid, "count": 0, "offset": 0, "data": []}))
+                },
+            ),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, mock_115).await.unwrap() });
+
+    // Intentionally omit `cover_interval_ms` so 115 uses the default 1500ms video cover pacing.
+    let m = env
+        .call(
+            "POST",
+            "/api/mounts",
+            Some(&env.admin_tok),
+            Some(json!({
+                "name": "p115fast",
+                "kind": "p115",
+                "options": {
+                    "cookie": "UID=12345_A1_1700000000; CID=abc; SEID=def",
+                    "webapi_endpoint": base,
+                    "proapi_endpoint": base,
+                    "passport_endpoint": base
+                }
+            })),
+        )
+        .await;
+    assert_eq!(m.status, StatusCode::OK, "{}", m.text());
+
+    let g = env
+        .call(
+            "POST",
+            "/api/galleries",
+            Some(&env.admin_tok),
+            Some(json!({
+                "slug": "p115-imgs",
+                "title": "115 Images",
+                "root_path": "/p115fast/Album",
+                "recursive": true,
+                "include_videos": false,
+                "include_audio": false
+            })),
+        )
+        .await;
+    assert_eq!(g.status, StatusCode::OK, "{}", g.text());
+    let gid = g.json()["id"].as_i64().unwrap();
+    // Invalidate manifest cache so GET /api/g/p115-imgs performs a real cold recursive scan.
+    env.st.gallery.invalidate_gallery_manifest(gid);
+
+    let t0 = Instant::now();
+    let list = env.call("GET", "/api/g/p115-imgs", None, None).await;
+    let elapsed = t0.elapsed();
+    assert_eq!(list.status, StatusCode::OK, "{}", list.text());
+    assert_eq!(list.json()["items"].as_array().unwrap().len(), 24);
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "115 recursive scan must not sleep 1.5s per subdir (elapsed={elapsed:?})"
+    );
+}
+
+#[tokio::test]
+async fn play_dedup_sliding_window_long_stream_idle_reset_and_original_stats_unchanged() {
+    let env = Env::new().await;
+    env.mkdir("/local/Dedup").await;
+    env.upload("/local/Dedup/pic.png", make_png(120, 90, [100, 150, 200]))
+        .await;
+    env.upload("/local/Dedup/movie.mp4", make_mp4(2)).await;
+
+    let created = env
+        .call(
+            "POST",
+            "/api/galleries",
+            Some(&env.admin_tok),
+            Some(json!({
+                "slug": "dedup-gal",
+                "title": "Dedup Gallery",
+                "root_path": "/local/Dedup",
+                "include_videos": true,
+                "allow_download": true
+            })),
+        )
+        .await;
+    assert_eq!(created.status, StatusCode::OK, "{}", created.text());
+
+    // Configure a 2s sliding dedup window for fast deterministic testing.
+    env.st.gallery.playback.set_config(PlayLimitConfig {
+        max_global: 16,
+        max_per_gallery: 8,
+        max_per_visitor: 2,
+        retry_after_secs: 5,
+        dedup_secs: 2,
+    });
+
+    let count_plays = || {
+        let st = env.st.clone();
+        async move {
+            st.audit_log.flush().await;
+            sqlx::query_scalar::<_, i64>(
+                "SELECT COUNT(*) FROM audit_log WHERE channel = 'gallery' AND action = 'gallery_play' AND path = '/local/Dedup/movie.mp4'",
+            )
+            .fetch_one(&st.db)
+            .await
+            .unwrap()
+        }
+    };
+
+    // 1. Continuous Range requests spanning 2.8s (> 2s window), spaced 700ms apart -> still ONLY 1 play!
+    for i in 0..5u64 {
+        let start = i * 256;
+        let end = start + 255;
+        let r = env
+            .raw(
+                Request::get("/api/g/dedup-gal/play/movie.mp4")
+                    .header("x-forwarded-for", "198.51.100.55")
+                    .header(header::RANGE, format!("bytes={start}-{end}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await;
+        assert_eq!(r.status, StatusCode::PARTIAL_CONTENT);
+        if i < 4 {
+            tokio::time::sleep(Duration::from_millis(700)).await;
+        }
+    }
+    assert_eq!(
+        count_plays().await,
+        1,
+        "continuous Range requests renewing sliding window must count as 1 play"
+    );
+
+    // 2. Single long-lived stream held open for 2.3s (> 2s window), then dropped and immediately seeked -> STILL 1 play!
+    let long_stream = env
+        .app
+        .clone()
+        .oneshot(
+            Request::get("/api/g/dedup-gal/play/movie.mp4")
+                .header("x-forwarded-for", "198.51.100.55")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(long_stream.status(), StatusCode::OK);
+    tokio::time::sleep(Duration::from_millis(2300)).await;
+    // Drop the long stream (renews last-activity timestamp on stream close).
+    drop(long_stream);
+    let immediate_seek = env
+        .raw(
+            Request::get("/api/g/dedup-gal/play/movie.mp4")
+                .header("x-forwarded-for", "198.51.100.55")
+                .header(header::RANGE, "bytes=1024-1279")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(immediate_seek.status, StatusCode::PARTIAL_CONTENT);
+    assert_eq!(
+        count_plays().await,
+        1,
+        "seeking right after a long-lived playback stream ends must not double-count"
+    );
+
+    // 3. Stop completely for > 2s window, then play again -> counts as play #2!
+    tokio::time::sleep(Duration::from_millis(2300)).await;
+    let fresh_play = env
+        .raw(
+            Request::get("/api/g/dedup-gal/play/movie.mp4")
+                .header("x-forwarded-for", "198.51.100.55")
+                .header(header::RANGE, "bytes=0-255")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(fresh_play.status, StatusCode::PARTIAL_CONTENT);
+    assert_eq!(
+        count_plays().await,
+        2,
+        "playing again after idling past the dedup window must count as a new play"
+    );
+
+    // 4. Verify `gallery_original` is NOT included in `/api/stats/access?scope=files` (only `gallery_play` is).
+    let orig = env
+        .raw(
+            Request::get("/api/g/dedup-gal/original/pic.png")
+                .header("x-forwarded-for", "198.51.100.55")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(orig.status, StatusCode::OK);
+    env.st.audit_log.flush().await;
+    let stats = env
+        .call(
+            "GET",
+            "/api/stats/access?scope=files",
+            Some(&env.admin_tok),
+            None,
+        )
+        .await
+        .json();
+    assert_eq!(stats["summary"]["downloads"], 0);
+    assert_eq!(stats["summary"]["previews"], 2);
+    let by_action = stats["summary"]["by_action"].as_array().unwrap();
+    assert!(
+        !by_action.iter().any(|a| a["action"] == "gallery_original"),
+        "gallery_original must not alter /api/stats/access counts: {stats}"
+    );
+    assert!(
+        by_action
+            .iter()
+            .any(|a| a["action"] == "gallery_play" && a["count"] == 2),
+        "gallery_play must be counted in /api/stats/access: {stats}"
+    );
+}

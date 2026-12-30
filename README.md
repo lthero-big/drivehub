@@ -206,7 +206,7 @@ DRIVEHUB_BIND=0.0.0.0:8470 DRIVEHUB_WEB_DIR=web/dist cargo run --bin drivehub
 | `DRIVEHUB_GALLERY_PLAY_MAX_PER_GALLERY` | `8` | 单个公开相册最大同时播放流数（范围 `1–512`） |
 | `DRIVEHUB_GALLERY_PLAY_MAX_PER_VISITOR` | `2` | 单个访客 IP 最大同时播放流数（范围 `1–64`，允许浏览器拖动进度时短时双连接） |
 | `DRIVEHUB_GALLERY_PLAY_RETRY_AFTER_SECS` | `5` | 公开相册播放触发并发上限时响应头 `Retry-After` 建议重试秒数（范围 `1–300`） |
-| `DRIVEHUB_GALLERY_PLAY_DEDUP_SECS` | `300` | 同一访客同一媒体多次 `Range` 请求合并计为一次播放审计与统计的去重窗口（秒，`0` 关闭去重） |
+| `DRIVEHUB_GALLERY_PLAY_DEDUP_SECS` | `300` | 同一访客同一媒体自最后一次播放/拖动活动起的滑动去重窗口（秒，`0` 关闭去重；窗口内续期不重复计次） |
 | `DRIVEHUB_GALLERY_PROBE_CONCURRENCY` | `2` | 公开相册后台媒体元信息（时长/宽高）探测并发上限（范围 `1–8`） |
 | `DRIVEHUB_GALLERY_PROBE_TIMEOUT_SECS` | `10` | 公开相册单个媒体后台探测超时秒数（范围 `2–60`） |
 | `DRIVEHUB_GALLERY_PROBE_MAX_READ_BYTES` | `4194304`（4 MiB） | 远端网盘单次后台媒体探测最大读取字节上限（115 挂载不自动批量探测） |
