@@ -33,6 +33,17 @@ import {
   type PublicPhotoItem,
 } from "../lib/gallery";
 import {
+  formatDuration,
+  galleryPlayback,
+  getMediaKind,
+  isImageItem,
+  isVideoItem,
+  resolveInitialItemIndex,
+  shouldPlayerOwnArrowKeys,
+} from "../lib/galleryMedia";
+import { GalleryMediaVisual } from "./GalleryMediaTile";
+import { GalleryPublicPlayer } from "./GalleryPublicPlayer";
+import {
   createCorridorEngine,
   getGlobalCorridorWebGLHealth,
   PY,
@@ -141,9 +152,14 @@ export function CorridorGallery({
   themeMode,
   guestToken,
   editMode,
+  initialRel,
+  hasMediaFilterBar,
+  lightboxOpen,
   focusRequest,
+  onConsumeFocusRequest,
   clearMonthSeq,
   activeResultSession,
+  onActiveRelChange,
   onSelectResultPhoto,
   onLoadMoreResults,
   onOpenSearch,
@@ -153,14 +169,20 @@ export function CorridorGallery({
   onPhotoUpdated,
   onFindSimilar,
   onSearchTag,
+  onAuthRequired,
 }: {
   gallery: PublicGalleryDetail;
   themeMode: GalleryThemeMode;
   guestToken: string | null;
   editMode: boolean;
+  initialRel?: string | null;
+  hasMediaFilterBar?: boolean;
+  lightboxOpen?: boolean;
   focusRequest?: { rel: string; seq: number } | null;
+  onConsumeFocusRequest?: (seq: number) => void;
   clearMonthSeq?: number;
   activeResultSession?: ActiveResultSession | null;
+  onActiveRelChange?: (rel: string | null) => void;
   onSelectResultPhoto?: (rel: string) => void;
   onLoadMoreResults?: () => void;
   onOpenSearch?: () => void;
@@ -170,6 +192,7 @@ export function CorridorGallery({
   onPhotoUpdated: (updated: PublicPhotoItem, setAsCover?: boolean) => void;
   onFindSimilar?: (item: PublicPhotoItem) => void;
   onSearchTag?: (tag: string) => void;
+  onAuthRequired?: () => void;
 }) {
   const reducedMotion = useReducedMotion();
   const reducedRef = useRef(reducedMotion);
@@ -242,9 +265,11 @@ export function CorridorGallery({
   const [focusedPhotoIdx, setFocusedPhotoIdx] = useState<number | null>(null);
   const focusedSlotRef = useRef<CorridorSlot | null>(null);
 
-  // Live strolling cursor index (0..activeItems.length-1), updated only on frame-step changes
-  const [cursorPhotoIdx, setCursorPhotoIdx] = useState(0);
-  const cursorIdxRef = useRef(0);
+  // Live strolling cursor index (0..activeItems.length-1), initialized from initialRel so mount never clobbers anchorRel
+  const initialStructureKeyRef = useRef(activeStructureKey);
+  const initialCursorIdx = resolveInitialItemIndex(activeItems, initialRel);
+  const [cursorPhotoIdx, setCursorPhotoIdx] = useState(initialCursorIdx);
+  const cursorIdxRef = useRef(initialCursorIdx);
 
   // Detail narrative overlay state
   const [detailPhotoIdx, setDetailPhotoIdx] = useState<number | null>(null);
@@ -514,6 +539,7 @@ export function CorridorGallery({
   );
 
   const closeDetailToCorridor = useCallback(() => {
+    galleryPlayback.stopAll();
     cleanupFlyer();
     const lastIdx = detailPhotoIdx;
     setDetailPhotoIdx(null);
@@ -539,9 +565,17 @@ export function CorridorGallery({
     setDetailContentReady(false);
     setMonthMenuOpen(false);
     setEntered(false);
-    cursorIdxRef.current = 0;
-    setCursorPhotoIdx(0);
     hidePill();
+
+    const shouldRestoreInitial = Boolean(
+      initialRel && activeStructureKey === initialStructureKeyRef.current,
+    );
+    const initialIdx = shouldRestoreInitial
+      ? activeItemsRef.current.findIndex((it) => it.rel === initialRel)
+      : -1;
+    const startIdx = initialIdx >= 0 ? initialIdx : 0;
+    cursorIdxRef.current = startIdx;
+    setCursorPhotoIdx(startIdx);
 
     const engine = createCorridorEngine({
       container: vp,
@@ -563,16 +597,27 @@ export function CorridorGallery({
       setFallbackDismissed(false);
     }
 
-    // Entry camera pose + 1400ms exponential ease-out push-in (1 - 2^(-10t))
-    camRef.current = {
-      th: WALK_D + (reducedRef.current ? 0 : 0.16),
-      r: WALK_POSE.r - (reducedRef.current ? 0 : 0.35),
-      yaw: WALK_POSE.yaw,
-      y: WALK_POSE.y,
-      pitch: WALK_POSE.pitch,
-    };
-    targetThRef.current = WALK_D;
-    startGlide({ th: WALK_D, ...WALK_POSE }, 1400, "intro");
+    // Entry camera pose + 1400ms exponential ease-out push-in (1 - 2^(-10t)),
+    // or jump directly to `initialRel` when preserving position across view switches.
+    if (initialIdx > 0) {
+      const walk = engine.computeWalkTargetForPhoto(initialIdx, WALK_D);
+      camRef.current = { ...WALK_POSE, th: walk.targetTh };
+      targetThRef.current = walk.targetTh;
+      engine.syncToCamera(walk.targetTh);
+      cursorIdxRef.current = initialIdx;
+      setCursorPhotoIdx(initialIdx);
+      glideRef.current = null;
+    } else {
+      camRef.current = {
+        th: WALK_D + (reducedRef.current ? 0 : 0.16),
+        r: WALK_POSE.r - (reducedRef.current ? 0 : 0.35),
+        yaw: WALK_POSE.yaw,
+        y: WALK_POSE.y,
+        pitch: WALK_POSE.pitch,
+      };
+      targetThRef.current = WALK_D;
+      startGlide({ th: WALK_D, ...WALK_POSE }, 1400, "intro");
+    }
 
     const enterRaf = requestAnimationFrame(() => setEntered(true));
 
@@ -649,6 +694,7 @@ export function CorridorGallery({
     rafId = requestAnimationFrame(tick);
 
     return () => {
+      galleryPlayback.stopAll();
       cancelAnimationFrame(enterRaf);
       cancelAnimationFrame(rafId);
       ro.disconnect();
@@ -656,7 +702,7 @@ export function CorridorGallery({
       engine.dispose();
       if (engineRef.current === engine) engineRef.current = null;
     };
-  }, [activeStructureKey, forceFallback2D, cleanupFlyer, hidePill, startGlide]);
+  }, [activeStructureKey, forceFallback2D, cleanupFlyer, hidePill, startGlide]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // Live theme sync without losing WebGL context or camera state
   useEffect(() => {
@@ -696,9 +742,10 @@ export function CorridorGallery({
 
   useEffect(() => {
     if (!focusRequest || focusRequest.seq <= lastFocusSeqRef.current) return;
+    lastFocusSeqRef.current = focusRequest.seq;
+    onConsumeFocusRequest?.(focusRequest.seq);
     const existsInGallery = gallery.items.some((it) => it.rel === focusRequest.rel);
     if (!existsInGallery) return;
-    lastFocusSeqRef.current = focusRequest.seq;
 
     const idxInActive = activeItems.findIndex((it) => it.rel === focusRequest.rel);
     if (idxInActive >= 0) {
@@ -708,7 +755,7 @@ export function CorridorGallery({
       pendingFocusRelRef.current = focusRequest.rel;
       setSelectedMonth("");
     }
-  }, [focusRequest, gallery.items, activeItems, jumpToActivePhoto]);
+  }, [focusRequest, onConsumeFocusRequest, gallery.items, activeItems, jumpToActivePhoto]);
 
   useEffect(() => {
     const pending = pendingFocusRelRef.current;
@@ -856,20 +903,25 @@ export function CorridorGallery({
 
       if (detailPhotoIdx !== null) {
         if (e.key === "Escape") {
+          if (document.fullscreenElement) return;
           e.preventDefault();
           closeDetailToCorridor();
         } else if (e.key === "ArrowLeft") {
+          if (shouldPlayerOwnArrowKeys(e.target)) return;
           e.preventDefault();
           const n = activeItemsRef.current.length;
           if (n > 1) {
+            galleryPlayback.stopAll();
             const next = (detailPhotoIdx - 1 + n) % n;
             engineRef.current?.upgradePhotoToLarge(next);
             setDetailPhotoIdx(next);
           }
         } else if (e.key === "ArrowRight") {
+          if (shouldPlayerOwnArrowKeys(e.target)) return;
           e.preventDefault();
           const n = activeItemsRef.current.length;
           if (n > 1) {
+            galleryPlayback.stopAll();
             const next = (detailPhotoIdx + 1) % n;
             engineRef.current?.upgradePhotoToLarge(next);
             setDetailPhotoIdx(next);
@@ -908,26 +960,35 @@ export function CorridorGallery({
 
   const focusedPhoto = focusedPhotoIdx !== null ? activeItems[focusedPhotoIdx] ?? null : null;
   const detailPhoto = detailPhotoIdx !== null ? activeItems[detailPhotoIdx] ?? null : null;
+  const detailIsImage = isImageItem(detailPhoto);
+  const detailIsVideo = isVideoItem(detailPhoto);
   const detailSmSrc = detailPhoto ? resolveUrl(detailPhoto.thumb_sm_url) : "";
   const detailLgSrc = detailPhoto ? resolveUrl(detailPhoto.thumb_lg_url || detailPhoto.thumb_sm_url) : "";
-  const detailOrigSrc = detailPhoto?.original_url ? resolveUrl(detailPhoto.original_url) : null;
-  const detailExif = detailPhoto && gallery.show_exif ? formatExifTokens(detailPhoto.exif) : [];
+  const detailOrigSrc = gallery.allow_download && detailPhoto?.original_url ? resolveUrl(detailPhoto.original_url) : null;
+  const detailExif = detailPhoto && detailIsImage && gallery.show_exif ? formatExifTokens(detailPhoto.exif) : [];
   const detailDate = detailPhoto ? formatTakenDate(detailPhoto.taken_at ?? detailPhoto.modified_unix) : "";
+  const detailDuration = detailPhoto && !detailIsImage ? formatDuration(detailPhoto.duration_secs) : "";
 
-  // Preload high-res thumbnail as soon as a 3D frame is focused so opening detail is zero-flash
+  // Report current anchor rel upstream so switching views preserves current position
+  const activeAnchorRel = detailPhoto?.rel ?? focusedPhoto?.rel ?? activeItems[Math.min(cursorPhotoIdx, Math.max(0, activeItems.length - 1))]?.rel ?? null;
   useEffect(() => {
-    if (!focusedPhoto) return;
+    onActiveRelChange?.(activeAnchorRel);
+  }, [activeAnchorRel, onActiveRelChange]);
+
+  // Preload high-res thumbnail as soon as a 3D frame is focused so opening detail is zero-flash (images only)
+  useEffect(() => {
+    if (!focusedPhoto || !isImageItem(focusedPhoto)) return;
     const lg = resolveUrl(focusedPhoto.thumb_lg_url);
     if (lg) void preloadGalleryImage(lg);
   }, [focusedPhoto, resolveUrl]);
 
-  // Preload adjacent high-res frames when browsing detail overlay
+  // Preload adjacent high-res image frames when browsing detail overlay
   useEffect(() => {
     if (detailPhotoIdx === null || activeItems.length <= 1) return;
     const prev = activeItems[(detailPhotoIdx - 1 + activeItems.length) % activeItems.length];
     const next = activeItems[(detailPhotoIdx + 1) % activeItems.length];
-    if (prev) void preloadGalleryImage(resolveUrl(prev.thumb_lg_url));
-    if (next) void preloadGalleryImage(resolveUrl(next.thumb_lg_url));
+    if (prev && isImageItem(prev)) void preloadGalleryImage(resolveUrl(prev.thumb_lg_url));
+    if (next && isImageItem(next)) void preloadGalleryImage(resolveUrl(next.thumb_lg_url));
   }, [detailPhotoIdx, activeItems, resolveUrl]);
 
   const safeCursorIdx = Math.min(cursorPhotoIdx, Math.max(0, activeItems.length - 1));
@@ -978,7 +1039,7 @@ export function CorridorGallery({
         <div
           role="status"
           data-corridor-fallback-banner
-          className="fixed inset-x-3 top-[68px] z-35 mx-auto flex max-w-xl flex-wrap items-center justify-between gap-2.5 rounded-2xl border px-4 py-2.5 text-xs shadow-lg"
+          className={`fixed inset-x-3 z-35 mx-auto flex max-w-xl flex-wrap items-center justify-between gap-2.5 rounded-2xl border px-4 py-2.5 text-xs shadow-lg ${hasMediaFilterBar ? "top-[110px]" : "top-[68px]"}`}
           style={{
             background: "var(--gal-glass-strong)",
             borderColor: "var(--gal-border-strong)",
@@ -1330,32 +1391,84 @@ export function CorridorGallery({
           aria-modal="true"
           aria-label={`作品详情：${photoDisplayTitle(detailPhoto)}`}
           data-corridor-detail
+          data-corridor-detail-kind={getMediaKind(detailPhoto)}
           data-details-on={detailContentReady ? "true" : "false"}
           className="dh-cor-detail"
         >
-          <div className="mx-auto grid max-w-5xl grid-cols-1 gap-6 px-4 pt-20 pb-12 sm:px-8 md:grid-cols-[minmax(280px,46%)_1fr] md:gap-10 md:pt-24">
-            {/* Left: Framed Archival Print */}
-            <div className="flex flex-col items-center md:sticky md:top-24 md:self-start">
-              <div className="dh-cor-detail-frame w-full max-w-[440px]">
+          <div className={`mx-auto grid max-w-5xl grid-cols-1 gap-6 px-4 pb-12 sm:px-8 md:grid-cols-[minmax(280px,50%)_1fr] md:gap-10 ${hasMediaFilterBar ? "pt-28 md:pt-32" : "pt-20 md:pt-24"}`}>
+            {/* Left: Framed Archival Print (image) OR Shared Video/Audio Player */}
+            <div className="flex flex-col items-center md:sticky md:top-28 md:self-start">
+              {detailIsImage ? (
+                <div className="dh-cor-detail-frame w-full max-w-[440px]">
+                  <div
+                    ref={detailImgBoxRef}
+                    className="dh-cor-detail-img-wrap"
+                    style={{
+                      aspectRatio:
+                        detailPhoto.width && detailPhoto.height
+                          ? `${Math.max(0.62, Math.min(1.68, detailPhoto.width / detailPhoto.height))}`
+                          : "4 / 3",
+                    }}
+                  >
+                    <ProgressivePhotoImg
+                      src={detailLgSrc}
+                      placeholderSrc={detailSmSrc}
+                      alt={photoDisplayTitle(detailPhoto)}
+                      className="size-full object-cover transition-opacity duration-150"
+                      style={{ opacity: flyingActive ? 0 : 1 }}
+                    />
+                  </div>
+                </div>
+              ) : detailIsVideo ? (
                 <div
                   ref={detailImgBoxRef}
-                  className="dh-cor-detail-img-wrap"
+                  className="w-full max-w-[560px] overflow-hidden rounded-2xl shadow-xl"
                   style={{
                     aspectRatio:
-                      detailPhoto.width && detailPhoto.height
-                        ? `${Math.max(0.62, Math.min(1.68, detailPhoto.width / detailPhoto.height))}`
-                        : "4 / 3",
+                      detailPhoto.width && detailPhoto.height && detailPhoto.width > 0 && detailPhoto.height > 0
+                        ? `${Math.max(0.56, Math.min(2.2, detailPhoto.width / detailPhoto.height))}`
+                        : "16 / 9",
                   }}
                 >
-                  <ProgressivePhotoImg
-                    src={detailLgSrc}
-                    placeholderSrc={detailSmSrc}
-                    alt={photoDisplayTitle(detailPhoto)}
-                    className="size-full object-cover transition-opacity duration-150"
-                    style={{ opacity: flyingActive ? 0 : 1 }}
-                  />
+                  {!lightboxOpen ? (
+                    <GalleryPublicPlayer
+                      item={detailPhoto}
+                      guestToken={guestToken}
+                      needsAdminAuth={needsAdminAuth}
+                      allowDownload={gallery.allow_download}
+                      autoPlay
+                      onAuthRequired={onAuthRequired}
+                    />
+                  ) : (
+                    <GalleryMediaVisual
+                      item={detailPhoto}
+                      guestToken={guestToken}
+                      needsAdminAuth={needsAdminAuth}
+                      preferLarge
+                    />
+                  )}
                 </div>
-              </div>
+              ) : (
+                <div ref={detailImgBoxRef} className="w-full max-w-[440px]">
+                  {!lightboxOpen ? (
+                    <GalleryPublicPlayer
+                      item={detailPhoto}
+                      guestToken={guestToken}
+                      needsAdminAuth={needsAdminAuth}
+                      allowDownload={gallery.allow_download}
+                      autoPlay
+                      onAuthRequired={onAuthRequired}
+                    />
+                  ) : (
+                    <GalleryMediaVisual
+                      item={detailPhoto}
+                      guestToken={guestToken}
+                      needsAdminAuth={needsAdminAuth}
+                      preferLarge
+                    />
+                  )}
+                </div>
+              )}
 
               {/* Below-frame navigation & return row */}
               <div className="dh-cor-detail-fade mt-4 flex w-full max-w-[440px] items-center justify-between gap-2 text-xs">
@@ -1377,6 +1490,7 @@ export function CorridorGallery({
                     aria-label="上一幅"
                     disabled={activeItems.length <= 1}
                     onClick={() => {
+                      galleryPlayback.stopAll();
                       const next = (detailPhotoIdx - 1 + activeItems.length) % activeItems.length;
                       engineRef.current?.upgradePhotoToLarge(next);
                       setDetailPhotoIdx(next);
@@ -1399,6 +1513,7 @@ export function CorridorGallery({
                     aria-label="下一幅"
                     disabled={activeItems.length <= 1}
                     onClick={() => {
+                      galleryPlayback.stopAll();
                       const next = (detailPhotoIdx + 1) % activeItems.length;
                       engineRef.current?.upgradePhotoToLarge(next);
                       setDetailPhotoIdx(next);
@@ -1417,6 +1532,7 @@ export function CorridorGallery({
               {/* Kicker metadata */}
               <div className="flex flex-wrap items-center gap-2 text-xs" style={{ color: "var(--cor-ink-60)" }}>
                 {detailDate && <span className="dh-gal-mono">{detailDate}</span>}
+                {detailDuration && <span className="dh-gal-mono">· {detailDuration}</span>}
                 {detailPhoto.location_label && (
                   <span className="inline-flex items-center gap-1">
                     {detailDate && "·"}
@@ -1524,7 +1640,7 @@ export function CorridorGallery({
 
               {/* Action Buttons */}
               <div className="flex flex-wrap items-center gap-2 pt-1">
-                {onFindSimilar && (
+                {detailIsImage && onFindSimilar && (
                   <button
                     type="button"
                     data-corridor-similar-btn
@@ -1540,24 +1656,27 @@ export function CorridorGallery({
                   </button>
                 )}
 
-                <button
-                  type="button"
-                  onClick={() => onOpenLightbox(detailPhoto.rel)}
-                  className="inline-flex h-9 items-center gap-1.5 rounded-full border px-4 text-xs font-medium transition hover:opacity-80"
-                  style={{ borderColor: "var(--cor-ink-25)", color: "var(--cor-ink)" }}
-                >
-                  <Maximize2 className="size-3.5" /> 全屏大图
-                </button>
+                {(detailIsImage || detailIsVideo) && (
+                  <button
+                    type="button"
+                    onClick={() => onOpenLightbox(detailPhoto.rel)}
+                    className="inline-flex h-9 items-center gap-1.5 rounded-full border px-4 text-xs font-medium transition hover:opacity-80"
+                    style={{ borderColor: "var(--cor-ink-25)", color: "var(--cor-ink)" }}
+                  >
+                    <Maximize2 className="size-3.5" /> {detailIsVideo ? "大图播放" : "全屏大图"}
+                  </button>
+                )}
 
-                {(gallery.allow_download || gallery.can_edit) && detailOrigSrc && (
+                {gallery.allow_download && detailOrigSrc && (
                   <a
                     href={detailOrigSrc}
                     download={detailPhoto.name}
                     data-corridor-download
+                    data-download-original
                     className="inline-flex h-9 items-center gap-1.5 rounded-full px-4 text-xs font-medium transition hover:opacity-90"
                     style={{ background: "var(--cor-ink)", color: "var(--cor-wall)" }}
                   >
-                    <Download className="size-3.5" /> 下载原图
+                    <Download className="size-3.5" /> {detailIsImage ? "下载原图" : "下载原文件"}
                   </a>
                 )}
 

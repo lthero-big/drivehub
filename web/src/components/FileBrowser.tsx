@@ -1501,7 +1501,7 @@ export function FileBrowser({
         {many.length === 1 && !i.mount_kind && <MenuItem icon={<ExternalLink />} onClick={run(() => openInNewTab(i))}>在新标签页打开</MenuItem>}
         <MenuItem icon={many.length > 1 || i.is_dir ? <FileArchive /> : <Download />} onClick={run(() => download(many))}>{many.length > 1 || i.is_dir ? "打包下载" : "下载"}</MenuItem>
         {canShareHere && <MenuItem icon={<Share2 />} onClick={run(() => setSharing(many))}>分享{many.length > 1 ? ` ${many.length} 项` : ""}…</MenuItem>}
-        {me && many.length === 1 && i.is_dir && <MenuItem icon={<Images />} onClick={run(() => setPublishGalleryPath(i.path))}>发布为公开相册…</MenuItem>}
+        {me && many.length === 1 && i.is_dir && <MenuItem icon={<Images />} onClick={run(() => setPublishGalleryPath(i.path))}>发布为公开展厅…</MenuItem>}
         <MenuSep />
         {!isRoot && many.length === 1 && <MenuItem icon={<Pencil />} kbd="F2" onClick={run(() => rename(i))}>重命名</MenuItem>}
         {!isRoot && <MenuItem icon={<FolderInput />} onClick={run(() => (setSel(new Set(many.map((x) => x.path))), setPicker("move")))}>移动到…</MenuItem>}
@@ -1667,7 +1667,7 @@ export function FileBrowser({
               </MenuItem>
               {me && (
                 <MenuItem icon={<Images />} onClick={() => (close(), setPublishGalleryPath(path))}>
-                  发布此文件夹为公开相册
+                  发布此文件夹为公开展厅
                 </MenuItem>
               )}
             </>
@@ -1720,7 +1720,7 @@ export function FileBrowser({
               <FolderPlus className="size-4" />
             </IconButton>
             {me && (
-              <IconButton size="sm" label="发布此文件夹为公开相册" onClick={() => setPublishGalleryPath(path)} data-publish-current-gallery>
+              <IconButton size="sm" label="发布此文件夹为公开展厅" onClick={() => setPublishGalleryPath(path)} data-publish-current-gallery>
                 <Images className="size-4" />
               </IconButton>
             )}
@@ -2177,7 +2177,7 @@ export function FileBrowser({
           {selected.length === 1 && <DockBtn icon={<Eye />} label="打开" onClick={() => open(selected[0])} />}
           <DockBtn icon={selected.length === 1 && !selected[0].is_dir ? <Download /> : <FileArchive />} label={selected.length === 1 && !selected[0].is_dir ? "下载" : "打包下载"} onClick={() => download(selected)} />
           {canShareHere && <DockBtn icon={<Share2 />} label="分享" onClick={() => setSharing(selected)} />}
-          {me && selected.length === 1 && selected[0].is_dir && <DockBtn className="max-sm:hidden" icon={<Images />} label="发布相册" onClick={() => setPublishGalleryPath(selected[0].path)} />}
+          {me && selected.length === 1 && selected[0].is_dir && <DockBtn className="max-sm:hidden" icon={<Images />} label="发布展厅" onClick={() => setPublishGalleryPath(selected[0].path)} />}
           {!isRoot && selected.length === 1 && <DockBtn icon={<Pencil />} label="重命名" onClick={() => rename(selected[0])} />}
           {!isRoot && <DockBtn icon={<FolderInput />} label="移动到…" onClick={() => setPicker("move")} />}
           {!isRoot && <DockBtn className="max-sm:hidden" icon={<Copy />} label="复制到…" onClick={() => setPicker("copy")} />}

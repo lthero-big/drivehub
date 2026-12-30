@@ -22,6 +22,17 @@ import {
   type GalleryThemeMode,
   type PublicPhotoItem,
 } from "../lib/gallery";
+import {
+  drawAudioCardToCanvas,
+  drawMediaBadgeOnCanvas,
+  drawVideoFallbackToCanvas,
+  formatDuration,
+  getMediaKind,
+  isAudioItem,
+  isVideoItem,
+  markAudioNoCover,
+  shouldAttemptAudioCover,
+} from "../lib/galleryMedia";
 
 // ---- Architectural Constants (exact web-ms-print-gallery proportions) ----
 export const R_OUT = 18.0;
@@ -265,7 +276,15 @@ function computeFrameMetrics(photo: PublicPhotoItem): {
   frameH: number;
   focusDist: number;
 } {
-  const rawAspect = photo.width && photo.height && photo.height > 0 ? photo.width / photo.height : 4 / 3;
+  const kind = getMediaKind(photo);
+  const rawAspect =
+    photo.width && photo.height && photo.height > 0
+      ? photo.width / photo.height
+      : kind === "video"
+        ? 16 / 9
+        : kind === "audio"
+          ? 1
+          : 4 / 3;
   const aspect = Math.max(0.62, Math.min(1.68, rawAspect));
 
   let photoW: number;
@@ -866,6 +885,14 @@ function makePlaqueCanvas(photo: PublicPhotoItem, palette: ThemePalette): HTMLCa
 
   const title = photoDisplayTitle(photo);
   const subParts: string[] = [];
+  const kind = getMediaKind(photo);
+  if (kind === "video") {
+    const dur = formatDuration(photo.duration_secs);
+    subParts.push(dur ? `视频 · ${dur}` : "视频");
+  } else if (kind === "audio") {
+    const dur = formatDuration(photo.duration_secs);
+    subParts.push(dur ? `音频 · ${dur}` : "音频");
+  }
   if (photo.location_label) subParts.push(photo.location_label);
   const dateStr = formatTakenDate(photo.taken_at ?? photo.modified_unix);
   if (dateStr) subParts.push(dateStr);
@@ -1494,6 +1521,40 @@ function createWebGLEngine(opts: CorridorEngineOptions): CorridorEngine {
     return tex;
   }
 
+  function uploadSynthTexture(idx: number, photo: PublicPhotoItem, tier: "sm" | "lg") {
+    const dim = tier === "lg" ? 1024 : 512;
+    uploadCanvas.width = dim;
+    uploadCanvas.height = dim;
+    uploadCtx.clearRect(0, 0, dim, dim);
+    if (isAudioItem(photo)) {
+      drawAudioCardToCanvas(uploadCtx, dim, dim, {
+        filename: photo.name,
+        title: photoDisplayTitle(photo),
+        durationSecs: photo.duration_secs,
+      });
+    } else {
+      drawVideoFallbackToCanvas(uploadCtx, dim, dim, {
+        title: photoDisplayTitle(photo),
+        durationSecs: photo.duration_secs,
+      });
+    }
+    const existing = photoTexLru.get(idx);
+    if (existing) {
+      replaceTexCanvas(existing.tex, uploadCanvas, true);
+      existing.tier = tier;
+      touchPhotoLru(idx, existing);
+    } else {
+      const tex = createTexFromSource(uploadCanvas, { mipmap: true });
+      photoTexLru.set(idx, {
+        tex,
+        loadedAt: performance.now(),
+        tier,
+        placeholder: softPlaceholderRgb(photo, theme),
+      });
+      evictPhotoLruIfNeeded();
+    }
+  }
+
   function loadPhotoTexture(idx: number, tier: "sm" | "lg") {
     const photo = photoList[idx];
     if (!photo || disposed || gl!.isContextLost()) return;
@@ -1517,9 +1578,20 @@ function createWebGLEngine(opts: CorridorEngineOptions): CorridorEngine {
       }
     }
 
+    // Audio without embedded cover: synthesize deterministic high-contrast color card directly (zero 404 fetch).
+    if (isAudioItem(photo) && !shouldAttemptAudioCover(photo)) {
+      uploadSynthTexture(idx, photo, tier);
+      return;
+    }
+
     const rawUrl = tier === "lg" ? photo.thumb_lg_url || photo.thumb_sm_url : photo.thumb_sm_url;
     const url = resolveUrl(rawUrl);
-    if (!url) return;
+    if (!url) {
+      if (isAudioItem(photo) || isVideoItem(photo)) {
+        uploadSynthTexture(idx, photo, tier);
+      }
+      return;
+    }
 
     const img = new Image();
     img.crossOrigin = "anonymous";
@@ -1542,6 +1614,11 @@ function createWebGLEngine(opts: CorridorEngineOptions): CorridorEngine {
       uploadCanvas.height = dim;
       uploadCtx.clearRect(0, 0, dim, dim);
       uploadCtx.drawImage(img, 0, 0, dim, dim);
+      if (isVideoItem(photo)) {
+        drawMediaBadgeOnCanvas(uploadCtx, dim, dim, "video", photo.duration_secs);
+      } else if (isAudioItem(photo)) {
+        drawMediaBadgeOnCanvas(uploadCtx, dim, dim, "audio", photo.duration_secs);
+      }
 
       const existing = photoTexLru.get(idx);
       if (existing) {
@@ -1569,6 +1646,15 @@ function createWebGLEngine(opts: CorridorEngineOptions): CorridorEngine {
       const curReq = inFlightLoads.get(idx);
       if (curReq?.img === img) inFlightLoads.delete(idx);
       if (disposed) return;
+      if (isAudioItem(photo)) {
+        markAudioNoCover(photo.thumb_sm_url);
+        uploadSynthTexture(idx, photo, tier);
+        return;
+      }
+      if (isVideoItem(photo)) {
+        uploadSynthTexture(idx, photo, tier);
+        return;
+      }
       if (tier === "sm") failedSmLoads.add(idx);
     };
 
@@ -2009,6 +2095,7 @@ function createFallback2DEngine(opts: CorridorEngineOptions): CorridorEngine {
   function loadImg(idx: number, tier: "sm" | "lg") {
     const p = photoList[idx];
     if (!p || disposed) return;
+    if (isAudioItem(p) && !shouldAttemptAudioCover(p)) return;
     const cached = imgLru.get(idx);
     if (tier === "sm" && (cached || inFlight.has(idx))) return;
     if (tier === "lg" && (cached?.tier === "lg" || inFlight.get(idx)?.tier === "lg")) return;
@@ -2028,6 +2115,7 @@ function createFallback2DEngine(opts: CorridorEngineOptions): CorridorEngine {
     };
     img.onerror = () => {
       if (inFlight.get(idx)?.img === img) inFlight.delete(idx);
+      if (isAudioItem(p)) markAudioNoCover(p.thumb_sm_url);
     };
     img.src = url;
   }
@@ -2138,6 +2226,35 @@ function createFallback2DEngine(opts: CorridorEngineOptions): CorridorEngine {
       const entry = imgLru.get(it.sl.photoIndex);
       if (entry?.img) {
         g.drawImage(entry.img, sx - pw / 2, sy - ph / 2, pw, ph);
+        if (isVideoItem(it.sl.photo) || isAudioItem(it.sl.photo)) {
+          g.save();
+          g.translate(sx - pw / 2, sy - ph / 2);
+          drawMediaBadgeOnCanvas(
+            g,
+            pw,
+            ph,
+            isVideoItem(it.sl.photo) ? "video" : "audio",
+            it.sl.photo.duration_secs,
+          );
+          g.restore();
+        }
+      } else if (isAudioItem(it.sl.photo)) {
+        g.save();
+        g.translate(sx - pw / 2, sy - ph / 2);
+        drawAudioCardToCanvas(g, pw, ph, {
+          filename: it.sl.photo.name,
+          title: photoDisplayTitle(it.sl.photo),
+          durationSecs: it.sl.photo.duration_secs,
+        });
+        g.restore();
+      } else if (isVideoItem(it.sl.photo)) {
+        g.save();
+        g.translate(sx - pw / 2, sy - ph / 2);
+        drawVideoFallbackToCanvas(g, pw, ph, {
+          title: photoDisplayTitle(it.sl.photo),
+          durationSecs: it.sl.photo.duration_secs,
+        });
+        g.restore();
       } else {
         const phRgb = softPlaceholderRgb(it.sl.photo, theme);
         g.fillStyle = `rgb(${Math.round(phRgb[0] * 255)},${Math.round(phRgb[1] * 255)},${Math.round(phRgb[2] * 255)})`;

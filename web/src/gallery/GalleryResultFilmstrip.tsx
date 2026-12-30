@@ -6,6 +6,8 @@ import {
   withGalleryImgAuth,
   type PublicPhotoItem,
 } from "../lib/gallery";
+import { isImageItem } from "../lib/galleryMedia";
+import { GalleryMediaVisual } from "./GalleryMediaTile";
 import { preloadGalleryImage } from "./ProgressivePhotoImg";
 
 export interface GalleryResultEntry {
@@ -25,6 +27,9 @@ export interface ActiveResultSession {
   loading: boolean;
   error: string | null;
   items: GalleryResultEntry[];
+  unfilteredCount?: number;
+  otherTypeCount?: number;
+  emptyDueToMediaFilter?: boolean;
   canLoadMore?: boolean;
   loadingMore?: boolean;
 }
@@ -123,6 +128,7 @@ export function GalleryResultFilmstrip({
   const handleCardHover = (idx: number, item: PublicPhotoItem, pointerType: string) => {
     if (pointerType === "touch") return;
     setHoveredIdx(idx);
+    if (!isImageItem(item)) return;
     const lgUrl = withGalleryImgAuth(item.thumb_lg_url, {
       guestToken,
       needsAdminAuth: needsAdminAuth || item.hidden,
@@ -266,7 +272,16 @@ export function GalleryResultFilmstrip({
                     className={`dh-filmstrip-thumb${thumpRel === entry.item.rel ? " dh-filmstrip-thump" : ""}`}
                     style={styleVars}
                   >
-                    <img src={thumb} alt={title} loading="lazy" decoding="async" />
+                    {isImageItem(entry.item) ? (
+                      <img src={thumb} alt={title} loading="lazy" decoding="async" />
+                    ) : (
+                      <GalleryMediaVisual
+                        item={entry.item}
+                        guestToken={guestToken}
+                        needsAdminAuth={needsAdminAuth}
+                        compact
+                      />
+                    )}
                     <span className="dh-filmstrip-badge">
                       {isSource ? "原图" : entry.score > 0 ? formatMatchScore(entry.score) : `#${idx + 1}`}
                     </span>
@@ -336,10 +351,13 @@ export function GalleryResultFilmstrip({
             )}
 
             <span
+              data-filmstrip-count
               className="dh-gal-mono shrink-0 rounded-full px-2 py-0.5 text-[10.5px] font-medium"
               style={{ background: "var(--gal-accent-soft)", color: "var(--gal-accent)" }}
             >
-              {session.loading ? "检索中…" : `${session.items.length} 张`}
+              {session.loading
+                ? "检索中…"
+                : `${session.items.length} ${session.items.some((e) => !isImageItem(e.item)) ? "项" : "张"}`}
             </span>
 
             {modeLabel && (

@@ -176,7 +176,7 @@ impl GalleryPlaybackLimiter {
             return Err(ApiError::rate_limited(
                 "gallery_play_limit_gallery",
                 format!(
-                    "当前相册同时播放人数已达上限，请 {} 秒后重试",
+                    "当前展厅同时播放人数已达上限，请 {} 秒后重试",
                     cfg.retry_after_secs
                 ),
                 cfg.retry_after_secs,

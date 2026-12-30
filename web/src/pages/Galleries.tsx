@@ -350,8 +350,8 @@ export function GalleriesPage() {
   };
 
   const removeGallery = async (g: AdminGallery) => {
-    const ok = await confirmDlg(`删除公开相册「${g.title}」？`, {
-      label: "仅删除展厅配置，源目录照片及手写图像说明会被安全保留。",
+    const ok = await confirmDlg(`删除公开展厅「${g.title}」？`, {
+      label: "仅删除展厅配置，源目录文件及手写说明会被安全保留。",
       confirm: "删除展厅",
       danger: true,
     });
@@ -370,8 +370,8 @@ export function GalleriesPage() {
   return (
     <div className="mx-auto max-w-6xl space-y-4 py-4" data-galleries-page>
       <PageHeader
-        title="公开相册"
-        desc={rows ? `${rows.length} 个展厅 · 免登录匿名画廊入口 /g/` : undefined}
+        title="公开展厅"
+        desc={rows ? `${rows.length} 个展厅 · 免登录匿名展厅入口 /g/` : undefined}
         actions={
           <>
             <Button
@@ -383,7 +383,7 @@ export function GalleriesPage() {
               <ExternalLink className="size-4" /> 打开展厅总览 /g/
             </Button>
             <Button size="sm" variant="primary" onClick={() => setCreating(true)} data-new-gallery-btn>
-              <Plus className="size-4" /> 新建公开相册
+              <Plus className="size-4" /> 新建公开展厅
             </Button>
             <IconButton size="sm" label="刷新" onClick={() => void load()}>
               <RefreshCw className="size-4" />
@@ -392,11 +392,11 @@ export function GalleriesPage() {
         }
       />
 
-      {rows === null && <SkTable cols={[1, 3, 2, 1, 1, 2, 2]} rows={5} label="正在加载公开相册" />}
+      {rows === null && <SkTable cols={[1, 3, 2, 1, 1, 2, 2]} rows={5} label="正在加载公开展厅" />}
 
       {rows && rows.length === 0 && (
-        <Empty icon={<Images className="size-10" />} title="还没有发布公开相册">
-          点击右上角「新建公开相册」，或在文件浏览器中右键任意照片文件夹选择「发布为公开相册」。
+        <Empty icon={<Images className="size-10" />} title="还没有发布公开展厅">
+          点击右上角「新建公开展厅」，或在文件浏览器中右键任意目录选择「发布为公开展厅」。
         </Empty>
       )}
 
@@ -497,6 +497,8 @@ export function GalleriesPage() {
                         </span>
                       </StatusPill>
                       <StatusPill tone="neutral" dot={false}>{viewLabel}</StatusPill>
+                      {g.include_videos && <StatusPill tone="accent" dot={false}>含视频</StatusPill>}
+                      {g.include_audio && <StatusPill tone="accent" dot={false}>含音频</StatusPill>}
                       {!g.enabled && <StatusPill tone="danger">已停用</StatusPill>}
                     </div>
 

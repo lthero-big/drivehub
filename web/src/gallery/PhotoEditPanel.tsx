@@ -6,6 +6,7 @@ import {
   type AiCaptionStyle,
   type PublicPhotoItem,
 } from "../lib/gallery";
+import { isImageItem } from "../lib/galleryMedia";
 import { errMsg } from "../lib/util";
 import { toast } from "../ui/ui";
 
@@ -107,6 +108,7 @@ export function PhotoEditPanel({
   };
 
   const hasAiDraft = Boolean(item.ai_title?.trim() || item.ai_caption?.trim());
+  const isImage = isImageItem(item);
 
   return (
     <div
@@ -123,7 +125,7 @@ export function PhotoEditPanel({
       <div className="flex items-center justify-between gap-2">
         <span className="inline-flex items-center gap-1.5 text-[11.5px] font-medium" style={{ color: "var(--gal-accent)" }}>
           <Sparkles className="size-3.5" />
-          原地编辑照片说明
+          {isImage ? "原地编辑照片说明" : "原地编辑作品说明"}
         </span>
         {onClose && (
           <button
@@ -137,15 +139,16 @@ export function PhotoEditPanel({
         )}
       </div>
 
-      {/* Admin AI Captioning Bar */}
-      <div
-        data-photo-ai-bar
-        className="space-y-2 rounded-lg border p-2.5"
-        style={{
-          background: "var(--gal-surface)",
-          borderColor: "var(--gal-border)",
-        }}
-      >
+      {/* Admin AI Captioning Bar (images only; video & audio never call AI) */}
+      {isImage && (
+        <div
+          data-photo-ai-bar
+          className="space-y-2 rounded-lg border p-2.5"
+          style={{
+            background: "var(--gal-surface)",
+            borderColor: "var(--gal-border)",
+          }}
+        >
         <div className="flex flex-wrap items-center justify-between gap-1.5">
           <div className="flex flex-wrap items-center gap-1" role="group" aria-label="AI 解读风格">
             {AI_STYLE_OPTIONS.map((opt) => {
@@ -259,7 +262,8 @@ export function PhotoEditPanel({
             )}
           </div>
         )}
-      </div>
+        </div>
+      )}
 
       <div className={compact ? "space-y-2" : "grid grid-cols-1 gap-2 sm:grid-cols-2"}>
         <label className="block space-y-1">
@@ -367,7 +371,7 @@ export function PhotoEditPanel({
           }}
         >
           {hidden ? <Eye className="size-3.5" /> : <EyeOff className="size-3.5" />}
-          {hidden ? "取消隐藏" : "隐藏该图"}
+          {hidden ? "取消隐藏" : isImage ? "隐藏该图" : "隐藏该项"}
         </button>
 
         <button

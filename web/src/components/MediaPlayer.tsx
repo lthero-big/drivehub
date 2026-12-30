@@ -17,11 +17,13 @@ import {
 import {
   AlertCircle,
   Captions,
+  Download,
   Gauge,
   ListOrdered,
   Loader2,
   Maximize,
   Minimize,
+  Music,
   Pause,
   PictureInPicture2,
   Play,
@@ -38,6 +40,15 @@ import {
 import { MorphPlay, reducedMotion } from "../ui/motion";
 import { fileUrl, rawFetch, type FsItem } from "../lib/api";
 import {
+  formatDuration,
+  galleryPlayback,
+  getAudioColorCardStyle,
+  isAudioNoCoverCached,
+  markAudioNoCover,
+  probeGalleryPlayError,
+  type GalleryPlayProbeResult,
+} from "../lib/galleryMedia";
+import {
   createMediaLoadingController,
   createPlaybackPositionTracker,
   isErrorPhase,
@@ -48,6 +59,33 @@ import {
 import { mediaPool, releaseMediaElement } from "../lib/mediaPool";
 import { cx, ext, fmtSize, kindOf } from "../lib/util";
 import { ExternalPlayers } from "./PlayerIcons";
+
+export interface PublicGalleryVideoOpts {
+  srcUrl: string;
+  posterUrl?: string;
+  displayTitle?: string;
+  playable: boolean;
+  allowDownload?: boolean;
+  downloadUrl?: string | null;
+  autoPlay?: boolean;
+  onPlayingChange?: (playing: boolean) => void;
+  onAuthRequired?: () => void;
+}
+
+export interface PublicGalleryAudioOpts {
+  srcUrl: string;
+  coverUrl?: string | null;
+  hasCover?: boolean | null;
+  displayTitle?: string;
+  durationHint?: number | null;
+  playable: boolean;
+  allowDownload?: boolean;
+  downloadUrl?: string | null;
+  autoPlay?: boolean;
+  compact?: boolean;
+  onPlayingChange?: (playing: boolean) => void;
+  onAuthRequired?: () => void;
+}
 
 export const clock = (s: number) => {
   if (!isFinite(s) || s < 0) s = 0;
@@ -68,12 +106,17 @@ function usePos(
     hasError: () => boolean;
     noteRestore: (t: number) => void;
   },
+  enabled = true,
 ) {
   const [resumed, setResumed] = useState<number | null>(null);
   const restoredPathRef = useRef<string | null>(null);
   const safePosRef = useRef(safePos);
   safePosRef.current = safePos;
   useEffect(() => {
+    if (!enabled) {
+      setResumed(null);
+      return;
+    }
     const m = el.current;
     if (!m) return;
     let hideTimer: ReturnType<typeof setTimeout> | null = null;
@@ -109,7 +152,7 @@ function usePos(
       m.removeEventListener("loadedmetadata", meta);
       m.removeEventListener("pause", save);
     };
-  }, [path, el, skipRestoreRef]);
+  }, [path, el, skipRestoreRef, enabled]);
   return resumed;
 }
 
@@ -120,6 +163,10 @@ function useMediaLoading(
     rate: number;
     vol: number;
     muted: boolean;
+    resolveSrc?: () => string;
+    probeOnError?: boolean;
+    disabled?: boolean;
+    onAuthRequired?: () => void;
     onErrorPause?: () => void;
   },
 ) {
@@ -132,6 +179,8 @@ function useMediaLoading(
   const tracker = trackerRef.current;
 
   const state = useSyncExternalStore(ctrl.subscribe, ctrl.getState);
+  const [probeResult, setProbeResult] = useState<GalleryPlayProbeResult | null>(null);
+  const probeAbortRef = useRef<AbortController | null>(null);
   const prevTimeRef = useRef(0);
   const pendingRetryRef = useRef<{ time: number; shouldPlay: boolean } | null>(null);
   const skipPosRestoreRef = useRef(false);
@@ -142,16 +191,35 @@ function useMediaLoading(
   optsRef.current = opts;
 
   useEffect(() => {
+    if (opts.disabled) {
+      ctrl.onPlaying();
+    }
+  }, [opts.disabled, ctrl]);
+
+  useEffect(() => {
     if (mountedPathRef.current !== path) {
       mountedPathRef.current = path;
+      probeAbortRef.current?.abort();
+      probeAbortRef.current = null;
+      setProbeResult(null);
       tracker.reset();
       prevTimeRef.current = 0;
       pendingRetryRef.current = null;
       skipPosRestoreRef.current = false;
       suppressErrorRef.current = false;
       ctrl.reset();
+      if (optsRef.current.disabled) {
+        ctrl.onPlaying();
+      }
     }
   }, [path, ctrl, tracker]);
+
+  useEffect(() => {
+    return () => {
+      probeAbortRef.current?.abort();
+      probeAbortRef.current = null;
+    };
+  }, []);
 
   useEffect(() => {
     const onOffline = () => ctrl.onOffline();
@@ -292,6 +360,19 @@ function useMediaLoading(
         message: m.error?.message,
         online: typeof navigator === "undefined" ? true : navigator.onLine,
       });
+      if (optsRef.current.probeOnError) {
+        probeAbortRef.current?.abort();
+        const ac = new AbortController();
+        probeAbortRef.current = ac;
+        const targetUrl = optsRef.current.resolveSrc ? optsRef.current.resolveSrc() : m.currentSrc || m.getAttribute("src") || "";
+        void probeGalleryPlayError(targetUrl, ac.signal).then((res) => {
+          if (ac.signal.aborted) return;
+          setProbeResult(res);
+          if (res.kind === "auth_required") {
+            optsRef.current.onAuthRequired?.();
+          }
+        });
+      }
     },
     [ctrl],
   );
@@ -320,13 +401,16 @@ function useMediaLoading(
   const retry = useCallback(() => {
     const m = elRef.current;
     if (!m) return;
+    probeAbortRef.current?.abort();
+    probeAbortRef.current = null;
+    setProbeResult(null);
     // Always resume from the last verified normal playback time, never an anomalous jump-to-end value.
     const resumeAt = tracker.getSafeTime();
     pendingRetryRef.current = { time: resumeAt, shouldPlay: true };
     skipPosRestoreRef.current = resumeAt > 0.25;
     ctrl.onRetry({ resuming: resumeAt > 0.25 });
 
-    const freshUrl = fileUrl(path);
+    const freshUrl = optsRef.current.resolveSrc ? optsRef.current.resolveSrc() : fileUrl(path);
     suppressErrorRef.current = true;
     try {
       m.pause();
@@ -339,6 +423,10 @@ function useMediaLoading(
     }
   }, [path, elRef, ctrl, tracker]);
 
+  const clearProbeResult = useCallback(() => {
+    setProbeResult((cur) => (cur ? null : cur));
+  }, []);
+
   const safePos = useMemo(
     () => ({
       getSafeTime: () => tracker.getSafeTime(),
@@ -350,6 +438,8 @@ function useMediaLoading(
 
   return {
     state,
+    probeResult,
+    clearProbeResult,
     ctrl,
     retry,
     noteSeekTarget,
@@ -390,34 +480,116 @@ function Pop({ children, right }: { children: ReactNode; right?: number }) {
   );
 }
 
-function VideoStatusOverlay({ load, onRetry }: { load: MediaLoadState; onRetry: () => void }) {
+function VideoStatusOverlay({
+  load,
+  onRetry,
+  probeResult,
+  isPublicGallery,
+  allowDownload,
+  downloadUrl,
+  downloadName,
+}: {
+  load: MediaLoadState;
+  onRetry: () => void;
+  probeResult?: GalleryPlayProbeResult | null;
+  isPublicGallery?: boolean;
+  allowDownload?: boolean;
+  downloadUrl?: string | null;
+  downloadName?: string;
+}) {
   if (!load.visible) return null;
 
-  if (load.phase === "unsupported") {
+  if (probeResult && (probeResult.kind === "rate_limited" || probeResult.kind === "unavailable" || probeResult.kind === "auth_required")) {
+    return (
+      <div
+        role="alert"
+        data-testid="media-error"
+        data-error-kind={probeResult.kind}
+        onClick={(e) => e.stopPropagation()}
+        className={cx(
+          "absolute inset-0 z-[2] grid place-items-center bg-black/82 text-center text-sm",
+          isPublicGallery ? "px-14 py-6 sm:px-8" : "p-6",
+        )}
+      >
+        <div className="flex max-w-sm flex-col items-center gap-3">
+          <AlertCircle className="size-7 text-white/90" aria-hidden />
+          <div className="space-y-1">
+            <p className="font-medium text-white">
+              {probeResult.kind === "rate_limited"
+                ? "当前播放人数已满"
+                : probeResult.kind === "auth_required"
+                  ? "需要重新验证密码"
+                  : "暂时无法播放"}
+            </p>
+            <p className="text-xs text-white/80">{probeResult.message}</p>
+          </div>
+          <button
+            type="button"
+            data-testid="media-retry"
+            onClick={onRetry}
+            className="btn-key inline-flex items-center gap-1.5 rounded-lg bg-accent px-4 py-1.5 text-xs font-medium text-accent-fg hover:brightness-110"
+          >
+            <RefreshCw className="size-3.5" />
+            重试
+          </button>
+        </div>
+      </div>
+    );
+  }
+
+  if (load.phase === "unsupported" || probeResult?.kind === "unsupported") {
     return (
       <div
         role="alert"
         data-testid="media-error"
         data-error-kind="unsupported"
         onClick={(e) => e.stopPropagation()}
-        className="absolute inset-0 z-[2] grid place-items-center bg-black/80 p-6 text-center text-sm"
+        className={cx(
+          "absolute inset-0 z-[2] grid place-items-center bg-black/80 text-center text-sm",
+          isPublicGallery ? "px-14 py-6 sm:px-8" : "p-6",
+        )}
       >
         <div className="flex max-w-md flex-col items-center gap-3">
           <AlertCircle className="size-7 text-white/85" aria-hidden />
-          <p>
-            浏览器无法播放此视频（编码不受支持或网络错误）。
-            <br />
-            请使用下方的外部播放器，或下载后观看。
-          </p>
-          <button
-            type="button"
-            data-testid="media-retry"
-            onClick={onRetry}
-            className="btn-key inline-flex items-center gap-1.5 rounded-lg border border-white/25 bg-white/12 px-3.5 py-1.5 text-xs font-medium text-white hover:bg-white/20"
-          >
-            <RefreshCw className="size-3.5" />
-            重试
-          </button>
+          {isPublicGallery ? (
+            <p className="text-white/90">
+              当前浏览器无法播放此视频（格式或编码不受支持）。
+              {allowDownload && downloadUrl ? (
+                <>
+                  <br />
+                  你可以下载原文件后使用本地播放器观看。
+                </>
+              ) : null}
+            </p>
+          ) : (
+            <p>
+              浏览器无法播放此视频（编码不受支持或网络错误）。
+              <br />
+              请使用下方的外部播放器，或下载后观看。
+            </p>
+          )}
+          <div className="flex flex-wrap items-center justify-center gap-2">
+            {isPublicGallery && allowDownload && downloadUrl && (
+              <a
+                href={downloadUrl}
+                download={downloadName}
+                data-download-original
+                className="btn-key inline-flex items-center gap-1.5 rounded-lg bg-white px-3.5 py-1.5 text-xs font-medium text-black hover:opacity-90"
+              >
+                <Download className="size-3.5" />
+                下载原文件
+              </a>
+            )}
+            <button
+              type="button"
+              data-testid="media-retry"
+              onClick={onRetry}
+              className="btn-key inline-flex items-center gap-1.5 rounded-lg border border-white/25 bg-white/12 px-3.5 py-1.5 text-xs font-medium text-white hover:bg-white/20"
+            >
+              <RefreshCw className="size-3.5" />
+              重试
+            </button>
+          </div>
         </div>
       </div>
     );
@@ -430,7 +602,10 @@ function VideoStatusOverlay({ load, onRetry }: { load: MediaLoadState; onRetry: 
         data-testid="media-error"
         data-error-kind="network"
         onClick={(e) => e.stopPropagation()}
-        className="absolute inset-0 z-[2] grid place-items-center bg-black/80 p-6 text-center text-sm"
+        className={cx(
+          "absolute inset-0 z-[2] grid place-items-center bg-black/80 text-center text-sm",
+          isPublicGallery ? "px-14 py-6 sm:px-8" : "p-6",
+        )}
       >
         <div className="flex max-w-sm flex-col items-center gap-3">
           <AlertCircle className="size-7 text-white/90" aria-hidden />
@@ -502,13 +677,17 @@ export function VideoPlayer({
   siblings,
   active = true,
   slotId,
+  publicGallery,
 }: {
   item: FsItem;
   siblings: FsItem[];
   active?: boolean;
   slotId?: string;
+  publicGallery?: PublicGalleryVideoOpts;
 }) {
-  const url = useMemo(() => fileUrl(item.path), [item.path]);
+  const isPublicGallery = Boolean(publicGallery);
+  const publicUnplayable = Boolean(publicGallery && !publicGallery.playable);
+  const url = useMemo(() => publicGallery?.srcUrl ?? fileUrl(item.path), [publicGallery?.srcUrl, item.path]);
   const wrap = useRef<HTMLDivElement>(null);
   const v = useRef<HTMLVideoElement>(null);
   const pv = useRef<HTMLVideoElement | null>(null);
@@ -533,6 +712,13 @@ export function VideoPlayer({
   activeRef.current = active;
   const pathRef = useRef(item.path);
   pathRef.current = item.path;
+  const urlRef = useRef(url);
+  urlRef.current = url;
+  const onPlayingChangeRef = useRef(publicGallery?.onPlayingChange);
+  onPlayingChangeRef.current = publicGallery?.onPlayingChange;
+  const onAuthRequiredRef = useRef(publicGallery?.onAuthRequired);
+  onAuthRequiredRef.current = publicGallery?.onAuthRequired;
+  const publicIdRef = useRef(`gal-vid-${Math.random().toString(36).slice(2, 10)}`);
   const exitingPipRef = useRef(false);
   const pausedByPoolRef = useRef(false);
   const pausedAtRef = useRef(0);
@@ -541,20 +727,44 @@ export function VideoPlayer({
   const autoPlayDoneRef = useRef(false);
   useEffect(() => {
     autoPlayDoneRef.current = false;
-  }, [item.path]);
+  }, [item.path, url]);
 
   const hls = ext(item.name) === "m3u8";
 
-  const loading = useMediaLoading(item.path, v, {
+  const loading = useMediaLoading(url, v, {
     rate,
     vol,
     muted,
+    resolveSrc: () => urlRef.current,
+    probeOnError: isPublicGallery,
+    disabled: publicUnplayable,
+    onAuthRequired: () => onAuthRequiredRef.current?.(),
     onErrorPause: () => {
       setPlaying(false);
+      onPlayingChangeRef.current?.(false);
       if (slotId) mediaPool.notifyPause(pathRef.current);
     },
   });
-  const resumed = usePos(item.path, v, loading.skipPosRestoreRef, loading.safePos);
+  const resumed = usePos(item.path, v, loading.skipPosRestoreRef, loading.safePos, !isPublicGallery);
+
+  // Public gallery mutual-exclusion & strict disconnect on close/switch/leave.
+  useEffect(() => {
+    if (!isPublicGallery || publicUnplayable) return;
+    const pid = publicIdRef.current;
+    galleryPlayback.activate(pid, {
+      stop() {
+        loading.suppressErrorRef.current = true;
+        exitingPipRef.current = true;
+        pausedByPoolRef.current = true;
+        releaseMediaElement(v.current);
+        setPlaying(false);
+        onPlayingChangeRef.current?.(false);
+      },
+    });
+    return () => {
+      galleryPlayback.stop(pid);
+    };
+  }, [isPublicGallery, publicUnplayable, url, loading.suppressErrorRef]);
 
   // Register handle with persistent media pool for mutual exclusion, PiP, and clean release.
   useEffect(() => {
@@ -667,9 +877,10 @@ export function VideoPlayer({
 
   // Sibling subtitles with same stem (keyed by path list so unrelated re-renders do not refetch).
   const subCandList = useMemo(() => {
+    if (isPublicGallery) return [];
     const stem = item.name.replace(/\.[^.]+$/, "").toLowerCase();
     return siblings.filter((s) => !s.is_dir && ["srt", "vtt"].includes(ext(s.name)) && s.name.toLowerCase().startsWith(stem));
-  }, [item.name, siblings]);
+  }, [isPublicGallery, item.name, siblings]);
   const subCandKey = useMemo(() => subCandList.map((s) => s.path).join("\n"), [subCandList]);
 
   useEffect(() => {
@@ -785,13 +996,27 @@ export function VideoPlayer({
 
   // Keyboard shortcuts are ONLY bound while this player is the active visible tab.
   useEffect(() => {
-    if (!active) return;
+    if (!active || publicUnplayable) return;
     const onKey = (e: KeyboardEvent) => {
       if (!wrap.current || wrap.current.offsetParent === null) return;
-      if ((e.target as HTMLElement)?.closest("input,textarea,select,[role=dialog]") || e.metaKey || e.ctrlKey || e.altKey) return;
+      const target = e.target as HTMLElement | null;
+      if (e.metaKey || e.ctrlKey || e.altKey) return;
+      if (isPublicGallery) {
+        if (target?.closest('input:not([type="range"]),textarea,select,[contenteditable="true"]')) return;
+        const lb = document.querySelector("[data-gallery-lightbox]");
+        if (lb && !lb.contains(wrap.current)) return;
+      } else {
+        if (target?.closest("input,textarea,select,[role=dialog]")) return;
+      }
       const m = v.current;
       if (!m) return;
       const k = e.key;
+      const isPlayingNow = !m.paused && !m.ended;
+      const focusInsidePlayer = Boolean(target && wrap.current.contains(target));
+      if (isPublicGallery && (k === "ArrowLeft" || k === "ArrowRight" || k === "ArrowUp" || k === "ArrowDown")) {
+        // When paused (and not adjusting a slider inside the player), yield arrow keys to gallery prev/next switching.
+        if (!isPlayingNow && !focusInsidePlayer) return;
+      }
       let used = true;
       if (k === " " || k === "k") toggle();
       else if (k === "ArrowRight") (seek(m.currentTime + 5), doFlash(<span className="text-base font-semibold">+5s</span>));
@@ -803,17 +1028,21 @@ export function VideoPlayer({
       else if (k === "m") setMuted((x) => !x);
       else if (k === "f") toggleFs();
       else if (k === "p") void pip();
-      else if (k === "c") setSubSel((s) => (subs.length ? (s + 2 > subs.length ? -1 : s + 1) : -1));
+      else if (k === "c" && !isPublicGallery) setSubSel((s) => (subs.length ? (s + 2 > subs.length ? -1 : s + 1) : -1));
       else if (k === ">" || k === ".") setRateTo(RATES[Math.min(RATES.length - 1, RATES.indexOf(rate) + 1)] ?? 1);
       else if (k === "<" || k === ",") setRateTo(RATES[Math.max(0, RATES.indexOf(rate) - 1)] ?? 1);
       else if (/^[0-9]$/.test(k)) seek((m.duration * Number(k)) / 10);
       else if (k === "Home") seek(0);
       else used = false;
-      if (used) (e.preventDefault(), wake());
+      if (used) {
+        e.preventDefault();
+        if (isPublicGallery) e.stopPropagation();
+        wake();
+      }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [active, toggle, seek, toggleFs, pip, wake, rate, subs.length]);
+  }, [active, isPublicGallery, publicUnplayable, toggle, seek, toggleFs, pip, wake, rate, subs.length]);
 
   // seek bar
   const pctOf = (e: { clientX: number }, el: HTMLElement) => {
@@ -829,7 +1058,8 @@ export function VideoPlayer({
     const p = pctOf(e, e.currentTarget);
     setHover({ x: p, t: p * dur });
     if (drag) seek(p * dur);
-    if (hls || !dur) return;
+    // Skip secondary preview <video> in public gallery mode to preserve single-stream budget.
+    if (hls || !dur || isPublicGallery) return;
     if (!pv.current) {
       const pvv = document.createElement("video");
       pvv.muted = true;
@@ -867,8 +1097,63 @@ export function VideoPlayer({
   const VolIcon = muted || vol === 0 ? VolumeX : vol < 0.5 ? Volume1 : Volume2;
   const pct = dur ? (cur / dur) * 100 : 0;
 
+  if (publicUnplayable && publicGallery) {
+    const fileExt = ext(item.name).toUpperCase();
+    return (
+      <div
+        className="relative flex h-full min-h-[240px] w-full flex-col overflow-hidden rounded-xl bg-[#121110] text-white"
+        data-testid="video-player"
+        data-gallery-media-player="video"
+        data-gallery-media-playing="false"
+        data-media-path={item.path}
+      >
+        {publicGallery.posterUrl && (
+          <img
+            src={publicGallery.posterUrl}
+            alt={publicGallery.displayTitle || item.name}
+            className="absolute inset-0 size-full object-cover opacity-35"
+          />
+        )}
+        <div
+          role="alert"
+          data-testid="media-error"
+          data-error-kind="unsupported"
+          className="relative z-[1] flex flex-1 flex-col items-center justify-center gap-3 bg-black/55 px-14 py-6 text-center text-sm sm:px-8"
+        >
+          <AlertCircle className="size-8 text-white/90" aria-hidden />
+          <div className="max-w-sm space-y-1">
+            <p className="font-medium text-white">当前浏览器不支持在线播放此视频格式</p>
+            <p className="text-xs text-white/75">
+              {fileExt ? `${fileExt} 格式` : "该文件格式"}无法在网页中直接解码播放。
+              {publicGallery.allowDownload && publicGallery.downloadUrl
+                ? "你可以下载原文件后使用本地播放器观看。"
+                : "当前展厅未开启下载权限。"}
+            </p>
+          </div>
+          {publicGallery.allowDownload && publicGallery.downloadUrl && (
+            <a
+              href={publicGallery.downloadUrl}
+              download={item.name}
+              data-download-original
+              className="btn-key inline-flex items-center gap-1.5 rounded-full bg-white px-4 py-1.5 text-xs font-medium text-black hover:opacity-90"
+            >
+              <Download className="size-3.5" />
+              下载原文件
+            </a>
+          )}
+        </div>
+      </div>
+    );
+  }
+
   return (
-    <div className="flex h-full min-h-0 flex-col gap-3" data-testid="video-player" data-media-path={item.path}>
+    <div
+      className="flex h-full min-h-0 w-full flex-col gap-3"
+      data-testid="video-player"
+      data-gallery-media-player={isPublicGallery ? "video" : undefined}
+      data-gallery-media-playing={isPublicGallery ? (playing ? "true" : "false") : undefined}
+      data-media-path={item.path}
+    >
       <div
         ref={wrap}
         tabIndex={active ? 0 : -1}
@@ -877,21 +1162,27 @@ export function VideoPlayer({
         className={cx("mp min-h-0 flex-1 outline-none", idle && playing && !loading.state.visible && "idle", fs && "!rounded-none")}
       >
         <video
-          key={item.path}
+          key={url}
           ref={v}
           src={url}
-          autoPlay
+          poster={publicGallery?.posterUrl || undefined}
+          autoPlay={publicGallery ? publicGallery.autoPlay ?? true : true}
           playsInline
           crossOrigin="anonymous"
           onClick={onSurface}
           onDoubleClick={() => (clearTimeout(clickT.current), toggleFs())}
           onLoadStart={() => loading.ctrl.onLoadStart()}
           onLoadedMetadata={(e) => loading.handleLoadedMetadata(e.currentTarget)}
-          onLoadedData={(e) => loading.ctrl.onLoadedData({ seeking: e.currentTarget.seeking })}
+          onLoadedData={(e) => {
+            loading.clearProbeResult();
+            loading.ctrl.onLoadedData({ seeking: e.currentTarget.seeking });
+          }}
           onCanPlay={(e) => {
             const m = e.currentTarget;
+            loading.clearProbeResult();
             loading.ctrl.onCanPlay({ seeking: m.seeking });
-            if (!autoPlayDoneRef.current && activeRef.current && m.paused && !pausedByPoolRef.current) {
+            const wantAutoPlay = publicGallery ? publicGallery.autoPlay ?? true : true;
+            if (wantAutoPlay && !autoPlayDoneRef.current && activeRef.current && m.paused && !pausedByPoolRef.current) {
               autoPlayDoneRef.current = true;
               void m.play().catch(() => {});
             }
@@ -899,14 +1190,29 @@ export function VideoPlayer({
           onCanPlayThrough={(e) => loading.ctrl.onCanPlay({ seeking: e.currentTarget.seeking })}
           onPlaying={() => {
             autoPlayDoneRef.current = true;
+            loading.clearProbeResult();
             loading.ctrl.onPlaying();
             setPlaying(true);
+            onPlayingChangeRef.current?.(true);
             pausedByPoolRef.current = false;
+            if (isPublicGallery) {
+              galleryPlayback.activate(publicIdRef.current, {
+                stop() {
+                  loading.suppressErrorRef.current = true;
+                  exitingPipRef.current = true;
+                  pausedByPoolRef.current = true;
+                  releaseMediaElement(v.current);
+                  setPlaying(false);
+                  onPlayingChangeRef.current?.(false);
+                },
+              });
+            }
             if (slotId) mediaPool.notifyPlay(pathRef.current);
             wake();
           }}
           onPlay={() => {
             setPlaying(true);
+            onPlayingChangeRef.current?.(true);
             pausedByPoolRef.current = false;
             if (slotId) mediaPool.notifyPlay(pathRef.current);
             wake();
@@ -915,17 +1221,19 @@ export function VideoPlayer({
             const m = e.currentTarget;
             pausedAtRef.current = performance.now();
             // If Chromium auto-paused right after user closed the PiP window while hidden, keep background audio playing.
-            if (!activeRef.current && !pausedByPoolRef.current && !m.ended && performance.now() - userClosedPipAtRef.current < 150) {
+            if (!isPublicGallery && !activeRef.current && !pausedByPoolRef.current && !m.ended && performance.now() - userClosedPipAtRef.current < 150) {
               void m.play().catch(() => {});
               return;
             }
             setPlaying(false);
+            onPlayingChangeRef.current?.(false);
             setIdle(false);
             loading.ctrl.onPause({ seeking: m.seeking });
             if (slotId) mediaPool.notifyPause(pathRef.current);
           }}
           onEnded={(e) => {
             setPlaying(false);
+            onPlayingChangeRef.current?.(false);
             setIdle(false);
             if (slotId) mediaPool.notifyPause(pathRef.current);
             loading.handlePrematureEnd(e.currentTarget);
@@ -946,7 +1254,15 @@ export function VideoPlayer({
             <track key={s.url} kind="subtitles" label={s.label} src={s.url} />
           ))}
         </video>
-        <VideoStatusOverlay load={loading.state} onRetry={loading.retry} />
+        <VideoStatusOverlay
+          load={loading.state}
+          onRetry={loading.retry}
+          probeResult={loading.probeResult}
+          isPublicGallery={isPublicGallery}
+          allowDownload={publicGallery?.allowDownload}
+          downloadUrl={publicGallery?.downloadUrl}
+          downloadName={item.name}
+        />
         {flash && (
           <div className="mp-big" key={flash.k}>
             <div className="mp-flash">{flash.icon}</div>
@@ -960,9 +1276,11 @@ export function VideoPlayer({
             </button>
           </div>
         )}
-        <div className="mp-top">
-          <p className="truncate font-medium">{item.name}</p>
-        </div>
+        {!isPublicGallery && (
+          <div className="mp-top">
+            <p className="truncate font-medium">{item.name}</p>
+          </div>
+        )}
         <div className="mp-bar z-[3]" onClick={(e) => e.stopPropagation()}>
           <div
             className={cx("mp-seek", drag && "drag")}
@@ -984,7 +1302,7 @@ export function VideoPlayer({
             <div className="knob" style={{ left: `${pct}%` }} />
             {hover && (
               <div className="pointer-events-none absolute bottom-5 flex -translate-x-1/2 flex-col items-center gap-1" style={{ left: `${hover.x * 100}%` }}>
-                {!hls && <canvas ref={pc} width={160} height={90} className="rounded-md border border-white/20 bg-black" />}
+                {!hls && !isPublicGallery && <canvas ref={pc} width={160} height={90} className="rounded-md border border-white/20 bg-black" />}
                 <span className="rounded bg-black/80 px-1.5 py-0.5 text-[11px] tabular-nums">{clock(hover.t)}</span>
               </div>
             )}
@@ -1038,44 +1356,46 @@ export function VideoPlayer({
                 </Pop>
               )}
             </div>
-            <div className="relative">
-              <button className="mp-btn" aria-label="字幕" aria-pressed={subSel >= 0} onClick={() => setMenu(menu === "sub" ? null : "sub")}>
-                <Captions className="size-5" />
-              </button>
-              {menu === "sub" && (
-                <Pop>
-                  <button role="menuitemradio" aria-checked={subSel < 0} onClick={() => (setSubSel(-1), setMenu(null))}>
-                    关闭字幕{subSel < 0 && "✓"}
-                  </button>
-                  {subs.map((s, i) => (
-                    <button key={s.url} role="menuitemradio" aria-checked={subSel === i} onClick={() => (setSubSel(i), setMenu(null))}>
-                      {s.label}
-                      {subSel === i && "✓"}
+            {!isPublicGallery && (
+              <div className="relative">
+                <button className="mp-btn" aria-label="字幕" aria-pressed={subSel >= 0} onClick={() => setMenu(menu === "sub" ? null : "sub")}>
+                  <Captions className="size-5" />
+                </button>
+                {menu === "sub" && (
+                  <Pop>
+                    <button role="menuitemradio" aria-checked={subSel < 0} onClick={() => (setSubSel(-1), setMenu(null))}>
+                      关闭字幕{subSel < 0 && "✓"}
                     </button>
-                  ))}
-                  <label className="flex w-full cursor-pointer items-center rounded-lg px-2.5 py-1.5 text-white/80 hover:bg-white/10">
-                    加载本地字幕…
-                    <input
-                      type="file"
-                      accept=".srt,.vtt"
-                      hidden
-                      onChange={async (e) => {
-                        const f = e.target.files?.[0];
-                        if (!f) return;
-                        const t = await f.text();
-                        const u = URL.createObjectURL(new Blob([f.name.endsWith(".vtt") ? t : srtToVtt(t)], { type: "text/vtt" }));
-                        localSubUrlsRef.current.push(u);
-                        setSubs((l) => {
-                          setSubSel(l.length);
-                          return [...l, { label: f.name, url: u }];
-                        });
-                        setMenu(null);
-                      }}
-                    />
-                  </label>
-                </Pop>
-              )}
-            </div>
+                    {subs.map((s, i) => (
+                      <button key={s.url} role="menuitemradio" aria-checked={subSel === i} onClick={() => (setSubSel(i), setMenu(null))}>
+                        {s.label}
+                        {subSel === i && "✓"}
+                      </button>
+                    ))}
+                    <label className="flex w-full cursor-pointer items-center rounded-lg px-2.5 py-1.5 text-white/80 hover:bg-white/10">
+                      加载本地字幕…
+                      <input
+                        type="file"
+                        accept=".srt,.vtt"
+                        hidden
+                        onChange={async (e) => {
+                          const f = e.target.files?.[0];
+                          if (!f) return;
+                          const t = await f.text();
+                          const u = URL.createObjectURL(new Blob([f.name.endsWith(".vtt") ? t : srtToVtt(t)], { type: "text/vtt" }));
+                          localSubUrlsRef.current.push(u);
+                          setSubs((l) => {
+                            setSubSel(l.length);
+                            return [...l, { label: f.name, url: u }];
+                          });
+                          setMenu(null);
+                        }}
+                      />
+                    </label>
+                  </Pop>
+                )}
+              </div>
+            )}
             {"pictureInPictureEnabled" in document &&
               document.pictureInPictureEnabled &&
               typeof HTMLVideoElement !== "undefined" &&
@@ -1090,10 +1410,12 @@ export function VideoPlayer({
           </div>
         </div>
       </div>
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <ExternalPlayers url={url} />
-        <p className="hidden text-xs text-faint lg:block">空格 播放 · ←/→ 5s · J/L 10s · ↑/↓ 音量 · F 全屏 · P 画中画 · C 字幕 · &lt;/&gt; 倍速 · 0-9 跳转</p>
-      </div>
+      {!isPublicGallery && (
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <ExternalPlayers url={url} />
+          <p className="hidden text-xs text-faint lg:block">空格 播放 · ←/→ 5s · J/L 10s · ↑/↓ 音量 · F 全屏 · P 画中画 · C 字幕 · &lt;/&gt; 倍速 · 0-9 跳转</p>
+        </div>
+      )}
     </div>
   );
 }
@@ -1237,27 +1559,36 @@ function Wave({
   );
 }
 
-function AudioStatusStrip({ load, onRetry }: { load: MediaLoadState; onRetry: () => void }) {
+function AudioStatusStrip({
+  load,
+  onRetry,
+  probeResult,
+  isPublicGallery,
+  allowDownload,
+  downloadUrl,
+  downloadName,
+}: {
+  load: MediaLoadState;
+  onRetry: () => void;
+  probeResult?: GalleryPlayProbeResult | null;
+  isPublicGallery?: boolean;
+  allowDownload?: boolean;
+  downloadUrl?: string | null;
+  downloadName?: string;
+}) {
   if (!load.visible) return null;
 
-  if (load.phase === "network_error" || load.phase === "unsupported") {
-    const isNet = load.phase === "network_error";
+  if (probeResult && (probeResult.kind === "rate_limited" || probeResult.kind === "unavailable" || probeResult.kind === "auth_required")) {
     return (
       <div
         role="alert"
         data-testid="media-error"
-        data-error-kind={isNet ? "network" : "unsupported"}
-        className="flex items-center justify-between gap-2 rounded-xl border border-danger/30 bg-danger-soft px-3 py-2 text-xs text-fg"
+        data-error-kind={probeResult.kind}
+        className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-danger/30 bg-danger-soft px-3 py-2 text-xs text-fg"
       >
         <div className="flex min-w-0 items-center gap-2">
           <AlertCircle className="size-4 shrink-0 text-danger" aria-hidden />
-          <span className="truncate">
-            {isNet
-              ? load.offline
-                ? "网络已断开，请检查连接后重试"
-                : "网络连接中断，加载失败"
-              : "浏览器无法播放此音频（编码不受支持）"}
-          </span>
+          <span className="leading-snug">{probeResult.message}</span>
         </div>
         <button
           type="button"
@@ -1268,6 +1599,51 @@ function AudioStatusStrip({ load, onRetry }: { load: MediaLoadState; onRetry: ()
           <RefreshCw className="size-3" />
           重试
         </button>
+      </div>
+    );
+  }
+
+  if (load.phase === "network_error" || load.phase === "unsupported" || probeResult?.kind === "unsupported") {
+    const isNet = load.phase === "network_error" && probeResult?.kind !== "unsupported";
+    return (
+      <div
+        role="alert"
+        data-testid="media-error"
+        data-error-kind={isNet ? "network" : "unsupported"}
+        className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-danger/30 bg-danger-soft px-3 py-2 text-xs text-fg"
+      >
+        <div className="flex min-w-0 items-center gap-2">
+          <AlertCircle className="size-4 shrink-0 text-danger" aria-hidden />
+          <span className="leading-snug">
+            {isNet
+              ? load.offline
+                ? "网络已断开，请检查连接后重试"
+                : "网络连接中断，加载失败"
+              : "当前浏览器无法播放此音频（格式或编码不受支持）"}
+          </span>
+        </div>
+        <div className="flex shrink-0 items-center gap-1.5">
+          {!isNet && isPublicGallery && allowDownload && downloadUrl && (
+            <a
+              href={downloadUrl}
+              download={downloadName}
+              data-download-original
+              className="btn-key inline-flex shrink-0 items-center gap-1 rounded-lg border border-line-2 bg-surface-1 px-2.5 py-1 text-xs font-medium text-fg hover:bg-hover"
+            >
+              <Download className="size-3" />
+              下载原文件
+            </a>
+          )}
+          <button
+            type="button"
+            data-testid="media-retry"
+            onClick={onRetry}
+            className="btn-key inline-flex shrink-0 items-center gap-1 rounded-lg bg-accent px-2.5 py-1 text-xs font-medium text-accent-fg hover:brightness-110"
+          >
+            <RefreshCw className="size-3" />
+            重试
+          </button>
+        </div>
       </div>
     );
   }
@@ -1328,16 +1704,24 @@ export function AudioPlayer({
   onPick,
   active = true,
   slotId,
+  publicGallery,
 }: {
   item: FsItem;
   siblings: FsItem[];
   onPick: (i: FsItem) => void;
   active?: boolean;
   slotId?: string;
+  publicGallery?: PublicGalleryAudioOpts;
 }) {
-  const url = useMemo(() => fileUrl(item.path), [item.path]);
+  const isPublicGallery = Boolean(publicGallery);
+  const publicUnplayable = Boolean(publicGallery && !publicGallery.playable);
+  const url = useMemo(() => publicGallery?.srcUrl ?? fileUrl(item.path), [publicGallery?.srcUrl, item.path]);
   const a = useRef<HTMLAudioElement>(null);
-  const list = useMemo(() => siblings.filter((s) => !s.is_dir && kindOf(s.name) === "audio"), [siblings]);
+  const rootRef = useRef<HTMLDivElement>(null);
+  const list = useMemo(
+    () => (isPublicGallery ? [] : siblings.filter((s) => !s.is_dir && kindOf(s.name) === "audio")),
+    [isPublicGallery, siblings],
+  );
   const idx = Math.max(0, list.findIndex((s) => s.path === item.path));
   const [playing, setPlaying] = useState(false);
   const [cur, setCur] = useState(0);
@@ -1349,28 +1733,78 @@ export function AudioPlayer({
   const [mode, setMode] = useState<Mode>(() => (localStorage.getItem("dh_amode") as Mode) || "list");
   const [meta, setMeta] = useState<Meta>({});
   const [peaks, setPeaks] = useState<number[] | null>(null);
+  const [publicCoverFailed, setPublicCoverFailed] = useState(() =>
+    Boolean(
+      publicGallery &&
+        (publicGallery.hasCover === false ||
+          !publicGallery.coverUrl ||
+          isAudioNoCoverCached(publicGallery.coverUrl)),
+    ),
+  );
+  useEffect(() => {
+    setPublicCoverFailed(
+      Boolean(
+        publicGallery &&
+          (publicGallery.hasCover === false ||
+            !publicGallery.coverUrl ||
+            isAudioNoCoverCached(publicGallery.coverUrl)),
+      ),
+    );
+  }, [publicGallery?.coverUrl, publicGallery?.hasCover, item.path]);
+
   const pathRef = useRef(item.path);
   pathRef.current = item.path;
+  const urlRef = useRef(url);
+  urlRef.current = url;
   const activeRef = useRef(active);
   activeRef.current = active;
+  const onPlayingChangeRef = useRef(publicGallery?.onPlayingChange);
+  onPlayingChangeRef.current = publicGallery?.onPlayingChange;
+  const onAuthRequiredRef = useRef(publicGallery?.onAuthRequired);
+  onAuthRequiredRef.current = publicGallery?.onAuthRequired;
+  const publicIdRef = useRef(`gal-aud-${Math.random().toString(36).slice(2, 10)}`);
   const autoPlayDoneRef = useRef(false);
   const autoAdvancePendingRef = useRef(false);
   const pausedByPoolRef = useRef(false);
   useEffect(() => {
     autoPlayDoneRef.current = false;
-  }, [item.path]);
+  }, [item.path, url]);
   const coverUrlRef = useRef<string | null>(null);
 
-  const loading = useMediaLoading(item.path, a, {
+  const loading = useMediaLoading(url, a, {
     rate,
     vol,
     muted,
+    resolveSrc: () => urlRef.current,
+    probeOnError: isPublicGallery,
+    disabled: publicUnplayable,
+    onAuthRequired: () => onAuthRequiredRef.current?.(),
     onErrorPause: () => {
       setPlaying(false);
+      onPlayingChangeRef.current?.(false);
       if (slotId) mediaPool.notifyPause(pathRef.current);
     },
   });
-  const resumed = usePos(item.path, a, loading.skipPosRestoreRef, loading.safePos);
+  const resumed = usePos(item.path, a, loading.skipPosRestoreRef, loading.safePos, !isPublicGallery);
+
+  // Public gallery mutual-exclusion & strict disconnect on close/switch/leave.
+  useEffect(() => {
+    if (!isPublicGallery || publicUnplayable) return;
+    const pid = publicIdRef.current;
+    galleryPlayback.activate(pid, {
+      stop() {
+        loading.suppressErrorRef.current = true;
+        pausedByPoolRef.current = true;
+        autoAdvancePendingRef.current = false;
+        releaseMediaElement(a.current);
+        setPlaying(false);
+        onPlayingChangeRef.current?.(false);
+      },
+    });
+    return () => {
+      galleryPlayback.stop(pid);
+    };
+  }, [isPublicGallery, publicUnplayable, url, loading.suppressErrorRef]);
 
   // Register handle with persistent media pool for mutual exclusion and clean release.
   useEffect(() => {
@@ -1433,6 +1867,12 @@ export function AudioPlayer({
   const [metaFor, setMetaFor] = useState(item.path);
   const hue = hueOf(metaFor.slice(metaFor.lastIndexOf("/") + 1));
   useEffect(() => {
+    if (isPublicGallery) {
+      setMeta({});
+      setPeaks(null);
+      setMetaFor(item.path);
+      return;
+    }
     let live = true;
     const done = (m: Meta) => {
       if (!live) {
@@ -1459,7 +1899,7 @@ export function AudioPlayer({
       peaksLive = false;
       clearTimeout(t);
     };
-  }, [item.path, item.size]);
+  }, [isPublicGallery, item.path, item.size]);
 
   useEffect(
     () => () => {
@@ -1531,26 +1971,39 @@ export function AudioPlayer({
 
   // Keyboard shortcuts are ONLY bound while this player is the active visible tab.
   useEffect(() => {
-    if (!active) return;
+    if (!active || publicUnplayable) return;
     const onKey = (e: KeyboardEvent) => {
       const el = a.current;
-      if (!el || !el.isConnected || el.closest("[hidden],.hidden") || (e.target as HTMLElement)?.closest("input,textarea,select,[role=dialog]") || e.metaKey || e.ctrlKey || e.altKey)
-        return;
+      if (!el || !el.isConnected || el.closest("[hidden],.hidden") || e.metaKey || e.ctrlKey || e.altKey) return;
+      const target = e.target as HTMLElement | null;
+      if (isPublicGallery) {
+        if (target?.closest('input:not([type="range"]),textarea,select,[contenteditable="true"]')) return;
+        const lb = document.querySelector("[data-gallery-lightbox]");
+        if (lb && !lb.contains(el)) return;
+      } else {
+        if (target?.closest("input,textarea,select,[role=dialog]")) return;
+      }
       const k = e.key;
+      const isPlayingNow = !el.paused && !el.ended;
+      const focusInsidePlayer = Boolean(target && rootRef.current?.contains(target));
+      if (isPublicGallery && (k === "ArrowLeft" || k === "ArrowRight" || k === "ArrowUp" || k === "ArrowDown")) {
+        if (!isPlayingNow && !focusInsidePlayer) return;
+      }
       if (k === " ") toggle();
       else if (k === "ArrowRight") seek(el.currentTime + 5);
       else if (k === "ArrowLeft") seek(el.currentTime - 5);
       else if (k === "ArrowUp") setVol((x) => Math.min(1, +(x + 0.05).toFixed(2)));
       else if (k === "ArrowDown") setVol((x) => Math.max(0, +(x - 0.05).toFixed(2)));
-      else if (k === "n") step(1);
-      else if (k === "p") step(-1);
+      else if (k === "n" && !isPublicGallery) step(1);
+      else if (k === "p" && !isPublicGallery) step(-1);
       else if (k === "m") setMuted((x) => !x);
       else return;
       e.preventDefault();
+      if (isPublicGallery) e.stopPropagation();
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [active, toggle, seek, step]);
+  }, [active, isPublicGallery, publicUnplayable, toggle, seek, step]);
 
   const VolIcon = muted || vol === 0 ? VolumeX : vol < 0.5 ? Volume1 : Volume2;
   const ready = metaFor === item.path;
@@ -1568,8 +2021,290 @@ export function AudioPlayer({
     return () => clearTimeout(t);
   }, [title, sub]); // eslint-disable-line react-hooks/exhaustive-deps
 
+  if (isPublicGallery && publicGallery) {
+    const colorCard = getAudioColorCardStyle(item.name);
+    const publicTitle = publicGallery.displayTitle?.trim() || item.name.replace(/\.[^.]+$/, "");
+    const effectiveDur = dur > 0 ? dur : publicGallery.durationHint ?? 0;
+    const showPublicCover = Boolean(publicGallery.coverUrl && !publicCoverFailed);
+    const fileExt = ext(item.name).toUpperCase();
+
+    return (
+      <div
+        ref={rootRef}
+        className={cx("mx-auto flex w-full max-w-md flex-col gap-3", publicGallery.compact ? "max-w-full" : "")}
+        data-testid="audio-player"
+        data-gallery-media-player="audio"
+        data-gallery-media-playing={playing ? "true" : "false"}
+        data-media-path={item.path}
+        onClick={(e) => e.stopPropagation()}
+        onPointerDown={(e) => e.stopPropagation()}
+      >
+        <section
+          className={cx(
+            "relative flex flex-col gap-3.5 rounded-2xl border p-4 shadow-card sm:p-5",
+            publicGallery.compact && "gap-2.5 p-3.5",
+          )}
+          style={{
+            background: "var(--gal-surface, var(--surface-1))",
+            borderColor: "var(--gal-border-strong, var(--line))",
+            color: "var(--gal-ink, var(--fg))",
+          }}
+          data-testid="music-player"
+        >
+          {/* Cover artwork or deterministic high-contrast color card + song title */}
+          <div className="flex items-center gap-3.5">
+            <div
+              className="relative size-20 shrink-0 overflow-hidden rounded-xl border sm:size-24"
+              style={{
+                background: `linear-gradient(145deg, ${colorCard.bg}, ${colorCard.bgEnd})`,
+                borderColor: "var(--gal-border, var(--line))",
+                color: colorCard.ink,
+              }}
+              data-audio-card-palette={colorCard.id}
+            >
+              <div className="flex size-full flex-col items-center justify-center p-2 text-center">
+                <Music className="size-6 opacity-90" aria-hidden />
+                {effectiveDur > 0 && (
+                  <span className="mt-1 font-mono text-[10px] opacity-85 tabular-nums">
+                    {formatDuration(effectiveDur)}
+                  </span>
+                )}
+              </div>
+              {showPublicCover && publicGallery.coverUrl && (
+                <img
+                  src={publicGallery.coverUrl}
+                  alt={publicTitle}
+                  data-testid="audio-cover"
+                  onError={() => {
+                    markAudioNoCover(publicGallery.coverUrl!);
+                    setPublicCoverFailed(true);
+                  }}
+                  className="absolute inset-0 size-full object-cover"
+                />
+              )}
+            </div>
+            <div className="min-w-0 flex-1">
+              <p className="truncate text-base font-semibold leading-snug" data-testid="audio-title" title={publicTitle}>
+                {publicTitle}
+              </p>
+              <p className="mt-1 truncate text-xs opacity-70">
+                {[fileExt || "音频", effectiveDur > 0 ? formatDuration(effectiveDur) : null, fmtSize(item.size)]
+                  .filter(Boolean)
+                  .join(" · ")}
+              </p>
+            </div>
+          </div>
+
+          {publicUnplayable ? (
+            <div
+              role="alert"
+              data-testid="media-error"
+              data-error-kind="unsupported"
+              className="flex flex-col gap-2.5 rounded-xl border border-danger/30 bg-danger-soft p-3 text-xs"
+            >
+              <div className="flex items-start gap-2">
+                <AlertCircle className="mt-0.5 size-4 shrink-0 text-danger" aria-hidden />
+                <div className="space-y-0.5">
+                  <p className="font-medium">当前浏览器不支持在线播放此音频格式</p>
+                  <p className="opacity-80">
+                    {fileExt ? `${fileExt} 格式` : "该文件格式"}无法在网页中直接解码播放。
+                    {publicGallery.allowDownload && publicGallery.downloadUrl
+                      ? "你可以下载原文件后使用本地播放器收听。"
+                      : "当前展厅未开启下载权限。"}
+                  </p>
+                </div>
+              </div>
+              {publicGallery.allowDownload && publicGallery.downloadUrl && (
+                <div>
+                  <a
+                    href={publicGallery.downloadUrl}
+                    download={item.name}
+                    data-download-original
+                    className="btn-key inline-flex items-center gap-1.5 rounded-full px-3.5 py-1.5 text-xs font-medium"
+                    style={{
+                      background: "var(--gal-btn-dark-bg, var(--brand))",
+                      color: "var(--gal-btn-dark-fg, #fff)",
+                    }}
+                  >
+                    <Download className="size-3.5" />
+                    下载原文件
+                  </a>
+                </div>
+              )}
+            </div>
+          ) : (
+            <>
+              <DotViz playing={playing && active} />
+              <AudioStatusStrip
+                load={loading.state}
+                onRetry={loading.retry}
+                probeResult={loading.probeResult}
+                isPublicGallery
+                allowDownload={publicGallery.allowDownload}
+                downloadUrl={publicGallery.downloadUrl}
+                downloadName={item.name}
+              />
+              <Wave
+                peaks={null}
+                seed={item.name}
+                progress={effectiveDur ? cur / effectiveDur : 0}
+                onSeek={(p) => seek(p * (dur || effectiveDur))}
+                active={active}
+              />
+              <div className="-mt-2 flex justify-between font-mono text-xs opacity-70 tabular-nums">
+                <span>{clock(cur)}</span>
+                <span>{clock(effectiveDur)}</span>
+              </div>
+              <div className="flex items-center justify-center gap-2">
+                <button
+                  type="button"
+                  aria-label="后退 10 秒"
+                  onClick={() => seek(cur - 10)}
+                  className="grid size-9 place-items-center rounded-full hover:bg-black/10 dark:hover:bg-white/10"
+                >
+                  <SkipBack className="size-4" />
+                </button>
+                <button
+                  type="button"
+                  aria-label={playing ? "暂停" : "播放"}
+                  onClick={toggle}
+                  className="grid size-12 place-items-center rounded-full shadow-pop transition active:scale-95 hover:brightness-110"
+                  style={{
+                    background: "var(--gal-accent, var(--brand))",
+                    color: "#ffffff",
+                  }}
+                >
+                  <MorphPlay playing={playing} className="size-5" />
+                </button>
+                <button
+                  type="button"
+                  aria-label="前进 10 秒"
+                  onClick={() => seek(cur + 10)}
+                  className="grid size-9 place-items-center rounded-full hover:bg-black/10 dark:hover:bg-white/10"
+                >
+                  <SkipForward className="size-4" />
+                </button>
+                <div className="relative">
+                  <button
+                    type="button"
+                    aria-label="倍速"
+                    onClick={() => setRateMenu(!rateMenu)}
+                    className="grid h-9 min-w-9 place-items-center rounded-full px-2 text-xs font-semibold opacity-75 hover:opacity-100"
+                  >
+                    {rate}×
+                  </button>
+                  {rateMenu && (
+                    <div className="pop-surface absolute bottom-11 left-1/2 z-20 -translate-x-1/2 rounded-xl p-1 text-[13px]">
+                      {RATES.map((r) => (
+                        <button
+                          type="button"
+                          key={r}
+                          onClick={() => (setRate(r), setRateMenu(false))}
+                          className={cx("block w-full rounded-lg px-4 py-1.5 text-left hover:bg-hover", r === rate && "text-brand")}
+                        >
+                          {r}×
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              </div>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  aria-label={muted ? "取消静音" : "静音"}
+                  onClick={() => setMuted(!muted)}
+                  className="grid size-8 place-items-center rounded-full opacity-75 hover:opacity-100"
+                >
+                  <VolIcon className="size-[18px]" />
+                </button>
+                <input
+                  type="range"
+                  min={0}
+                  max={1}
+                  step={0.01}
+                  value={muted ? 0 : vol}
+                  aria-label="音量"
+                  onChange={(e) => (setMuted(false), setVol(Number(e.target.value)))}
+                  className="h-1 flex-1 accent-[var(--gal-accent,var(--brand))]"
+                />
+              </div>
+              <audio
+                key={url}
+                ref={a}
+                src={url}
+                autoPlay={publicGallery.autoPlay ?? true}
+                crossOrigin="anonymous"
+                onLoadStart={() => loading.ctrl.onLoadStart()}
+                onLoadedMetadata={(e) => loading.handleLoadedMetadata(e.currentTarget)}
+                onLoadedData={(e) => {
+                  loading.clearProbeResult();
+                  loading.ctrl.onLoadedData({ seeking: e.currentTarget.seeking });
+                }}
+                onCanPlay={(e) => {
+                  const m = e.currentTarget;
+                  loading.clearProbeResult();
+                  loading.ctrl.onCanPlay({ seeking: m.seeking });
+                  const wantAutoPlay = publicGallery.autoPlay ?? true;
+                  if (wantAutoPlay && !autoPlayDoneRef.current && activeRef.current && m.paused && !pausedByPoolRef.current) {
+                    autoPlayDoneRef.current = true;
+                    void m.play().catch(() => {});
+                  }
+                }}
+                onCanPlayThrough={(e) => loading.ctrl.onCanPlay({ seeking: e.currentTarget.seeking })}
+                onPlaying={() => {
+                  autoPlayDoneRef.current = true;
+                  pausedByPoolRef.current = false;
+                  loading.clearProbeResult();
+                  loading.ctrl.onPlaying();
+                  setPlaying(true);
+                  onPlayingChangeRef.current?.(true);
+                  galleryPlayback.activate(publicIdRef.current, {
+                    stop() {
+                      loading.suppressErrorRef.current = true;
+                      pausedByPoolRef.current = true;
+                      releaseMediaElement(a.current);
+                      setPlaying(false);
+                      onPlayingChangeRef.current?.(false);
+                    },
+                  });
+                }}
+                onPlay={() => {
+                  pausedByPoolRef.current = false;
+                  setPlaying(true);
+                  onPlayingChangeRef.current?.(true);
+                }}
+                onPause={(e) => {
+                  setPlaying(false);
+                  onPlayingChangeRef.current?.(false);
+                  loading.ctrl.onPause({ seeking: e.currentTarget.seeking });
+                }}
+                onWaiting={() => loading.ctrl.onWaiting()}
+                onStalled={(e) => loading.ctrl.onStalled({ paused: e.currentTarget.paused, readyState: e.currentTarget.readyState })}
+                onSeeking={(e) => loading.handleSeeking(e.currentTarget)}
+                onSeeked={(e) => loading.ctrl.onSeeked({ paused: e.currentTarget.paused, readyState: e.currentTarget.readyState })}
+                onTimeUpdate={(e) => {
+                  setCur(e.currentTarget.currentTime);
+                  loading.handleTimeUpdate(e.currentTarget);
+                }}
+                onDurationChange={(e) => setDur(e.currentTarget.duration)}
+                onEnded={(e) => {
+                  setPlaying(false);
+                  onPlayingChangeRef.current?.(false);
+                  loading.handlePrematureEnd(e.currentTarget);
+                }}
+                onError={(e) => loading.handleError(e.currentTarget)}
+              />
+            </>
+          )}
+        </section>
+      </div>
+    );
+  }
+
   return (
     <div
+      ref={rootRef}
       className="ap-root mx-auto flex h-full min-h-0 w-full max-w-4xl flex-col gap-4 lg:flex-row"
       data-testid="audio-player"
       data-media-path={item.path}

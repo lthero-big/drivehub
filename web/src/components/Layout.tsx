@@ -536,7 +536,7 @@ export function Layout({
         )}
         {me && (
           <NavLink mini={mini} href="#/galleries" icon={<Images />} active={at("galleries")}>
-            公开相册
+            公开展厅
           </NavLink>
         )}
         {me && (
@@ -857,7 +857,7 @@ export function Layout({
   const TITLES: Record<string, string> = {
     stats: "访问统计",
     shares: "我的分享",
-    galleries: "公开相册",
+    galleries: "公开展厅",
     files: "文件",
     search: "搜索",
     tasks: "任务中心",

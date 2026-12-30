@@ -55,6 +55,20 @@ import {
   type PublicGalleryDetail,
   type PublicPhotoItem,
 } from "../lib/gallery";
+import {
+  formatDuration,
+  galleryPlayback,
+  getAudioColorCardStyle,
+  getMediaKind,
+  isAudioItem,
+  isImageItem,
+  isVideoItem,
+  markAudioNoCover,
+  shouldAttemptAudioCover,
+  shouldPlayerOwnArrowKeys,
+} from "../lib/galleryMedia";
+import { GalleryMediaVisual } from "./GalleryMediaTile";
+import { GalleryPublicPlayer } from "./GalleryPublicPlayer";
 import { PhotoEditPanel } from "./PhotoEditPanel";
 import {
   getWatermarkFrameMetrics,
@@ -126,17 +140,26 @@ function computeAdaptiveExpandedSpec(params: {
   frameStyle: WatermarkFrameStyle;
 }): AdaptiveExpandedSpec {
   const { photo, aspectOverride, vw, vh, safeTop, safeBottom, tiltDeg, editOpen, frameStyle } = params;
+  const mediaKind = getMediaKind(photo);
+  const isImage = mediaKind === "image";
+  const effectiveFrameStyle: WatermarkFrameStyle = isImage ? frameStyle : "none";
   const rawAspect =
-    aspectOverride && aspectOverride > 0
-      ? aspectOverride
-      : photo.width && photo.height && photo.width > 0 && photo.height > 0
-        ? photo.width / photo.height
-        : 1.33;
+    mediaKind === "audio"
+      ? 1.15
+      : mediaKind === "video"
+        ? photo.width && photo.height && photo.width > 0 && photo.height > 0
+          ? photo.width / photo.height
+          : 16 / 9
+        : aspectOverride && aspectOverride > 0
+          ? aspectOverride
+          : photo.width && photo.height && photo.width > 0 && photo.height > 0
+            ? photo.width / photo.height
+            : 1.33;
   const aspect = clamp(rawAspect, 0.42, 2.6);
 
   const isPortrait = aspect < 0.85;
   const isLandscape = aspect > 1.2;
-  const hasContent = Boolean(photo.caption?.trim()) || Boolean(photo.ai_tags && photo.ai_tags.length > 0);
+  const hasContent = Boolean(photo.caption?.trim()) || Boolean(isImage && photo.ai_tags && photo.ai_tags.length > 0);
 
   let layout: "split" | "stacked" | "pure";
   if (editOpen) {
@@ -158,9 +181,30 @@ function computeAdaptiveExpandedSpec(params: {
       : 0;
   const narrativeH = layout === "stacked" ? 86 : 0;
 
+  if (mediaKind === "audio") {
+    const audioW = Math.min(440, Math.max(320, availW - sideW - 12));
+    const audioH = Math.min(420, Math.max(320, availH - EXPANDED_BAR_H - narrativeH - 12));
+    const cardW = (layout === "split" ? audioW + sideW : audioW) + 2;
+    const cardH = EXPANDED_BAR_H + audioH + narrativeH + 2;
+    return {
+      layout,
+      cardW,
+      cardH,
+      frameW: audioW,
+      frameH: audioH,
+      imgW: audioW,
+      imgH: audioH,
+      sideW,
+      narrativeH,
+      compactFrame: false,
+      compactBar: cardW < 510,
+      aspect: audioW / audioH,
+    };
+  }
+
   // Determine compact frame styling for narrow portraits so EXIF footer never widens the 9:16 stage
   const prelimCompact = isPortrait && aspect < 0.78;
-  let metrics = getWatermarkFrameMetrics(frameStyle, prelimCompact);
+  let metrics = getWatermarkFrameMetrics(effectiveFrameStyle, prelimCompact);
 
   let targetMaxH: number;
   let maxPhotoColW: number;
@@ -205,7 +249,7 @@ function computeAdaptiveExpandedSpec(params: {
   // Refine compact watermark mode based on actual rendered image width
   const compactFrame = prelimCompact || imgW < 410;
   if (compactFrame !== prelimCompact) {
-    metrics = getWatermarkFrameMetrics(frameStyle, compactFrame);
+    metrics = getWatermarkFrameMetrics(effectiveFrameStyle, compactFrame);
     availImgH = Math.max(200, targetMaxH - EXPANDED_BAR_H - narrativeH - metrics.padTop - metrics.barH);
     availImgW = Math.max(200, maxPhotoColW - metrics.padSide * 2);
     if (availImgW / availImgH > aspect) {
@@ -524,12 +568,17 @@ export function SpatialWall({
   gallery,
   guestToken,
   editMode,
+  initialRel,
+  hasMediaFilterBar,
+  lightboxOpen,
   isSearchFiltered,
   focusRequest,
+  onConsumeFocusRequest,
   clearMonthSeq,
   activeResultSession,
   resultSessionSeq,
   wallFilterOnlyHits,
+  onActiveRelChange,
   onToggleWallFilterOnlyHits,
   onLoadMoreResults,
   onOpenSearch,
@@ -539,16 +588,22 @@ export function SpatialWall({
   onPhotoUpdated,
   onFindSimilar,
   onSearchTag,
+  onAuthRequired,
 }: {
   gallery: PublicGalleryDetail;
   guestToken: string | null;
   editMode: boolean;
+  initialRel?: string | null;
+  hasMediaFilterBar?: boolean;
+  lightboxOpen?: boolean;
   isSearchFiltered?: boolean;
   focusRequest?: { rel: string; seq: number } | null;
+  onConsumeFocusRequest?: (seq: number) => void;
   clearMonthSeq?: number;
   activeResultSession?: ActiveResultSession | null;
   resultSessionSeq?: number;
   wallFilterOnlyHits?: boolean;
+  onActiveRelChange?: (rel: string | null) => void;
   onToggleWallFilterOnlyHits?: () => void;
   onLoadMoreResults?: () => void;
   onOpenSearch?: () => void;
@@ -558,6 +613,7 @@ export function SpatialWall({
   onPhotoUpdated: (updated: PublicPhotoItem, setAsCover?: boolean) => void;
   onFindSimilar?: (item: PublicPhotoItem) => void;
   onSearchTag?: (tag: string) => void;
+  onAuthRequired?: () => void;
 }) {
   const isMobile = useIsMobile(MOBILE_BP);
   const reducedMotion = useReducedMotion();
@@ -583,7 +639,9 @@ export function SpatialWall({
   const [inlineEditRel, setInlineEditRel] = useState<string | null>(null);
   const [focusBadge, setFocusBadge] = useState<FocusBadgeState | null>(null);
   const [watermarkStyle, , cycleWatermarkStyle] = useWatermarkStyle();
-  const [seamTab, setSeamTab] = useState<"controls" | "results">("controls");
+  const [seamTab, setSeamTab] = useState<"controls" | "results">(() =>
+    activeResultSession ? "results" : "controls",
+  );
   const measuredAspectRef = useRef<Map<string, number>>(new Map());
   const seamShowsResults = Boolean(activeResultSession) && seamTab === "results";
 
@@ -699,12 +757,24 @@ export function SpatialWall({
     return `${gallery.slug}|${grouping}|${selectedMonth}|${narrowFlag}|${activeEntries.map((e) => e.id).join("\u001f")}`;
   }, [gallery.slug, grouping, selectedMonth, isNarrowFiltered, activeEntries]);
 
-  // Clear mobile expanded item if it vanished
+  // Clear mobile expanded item if it vanished & report active rel upstream for view-switch preservation
   useEffect(() => {
     if (mobileExpandedRel && !photoByRel.has(mobileExpandedRel)) {
+      galleryPlayback.stopAll();
       setMobileExpandedRel(null);
     }
   }, [photoByRel, mobileExpandedRel]);
+
+  useEffect(() => {
+    const rel = expandedPortal?.rel ?? mobileExpandedRel ?? null;
+    if (rel) onActiveRelChange?.(rel);
+  }, [expandedPortal?.rel, mobileExpandedRel, onActiveRelChange]);
+
+  useEffect(() => {
+    return () => {
+      galleryPlayback.stopAll();
+    };
+  }, []);
 
   // ---- DOM Refs for Imperative 60fps Folia Engine ----
   const rootRef = useRef<HTMLDivElement>(null);
@@ -730,6 +800,7 @@ export function SpatialWall({
     guestToken,
     needsAdminAuth,
     editMode,
+    initialRel,
     inlineEditRel,
     watermarkStyle,
     grouping,
@@ -749,6 +820,7 @@ export function SpatialWall({
     guestToken,
     needsAdminAuth,
     editMode,
+    initialRel,
     inlineEditRel,
     watermarkStyle,
     grouping,
@@ -893,6 +965,7 @@ export function SpatialWall({
     goHome: () => void;
     expandCard: (key: string) => void;
     collapseExpanded: () => void;
+    panToPhotoByRel: (rel: string) => boolean;
     focusPhotoByRel: (rel: string, opts?: { keepSeamVisible?: boolean }) => boolean;
     handleSeamFocusClick: () => void;
     rebuildLayout: (resetCam: boolean, opts?: { animate?: boolean }) => void;
@@ -978,7 +1051,9 @@ export function SpatialWall({
         const tr = topBar.getBoundingClientRect();
         if (tr.height > 0) top = Math.max(top, Math.round(tr.bottom - vr.top + 14));
       }
-      const filterBar = document.querySelector<HTMLElement>("[data-gallery-search-bar], [data-similar-deck-bar]");
+      const filterBar = document.querySelector<HTMLElement>(
+        "[data-gallery-media-filter-bar], [data-gallery-search-bar], [data-similar-deck-bar]",
+      );
       if (filterBar) {
         const fr = filterBar.getBoundingClientRect();
         if (fr.height > 0) top = Math.max(top, Math.round(fr.bottom - vr.top + 12));
@@ -1068,10 +1143,13 @@ export function SpatialWall({
       const { guestToken: gt, needsAdminAuth: na } = latestRef.current;
       if (entry.kind === "month") {
         const album = entry.album;
-        const coverSrc = withGalleryImgAuth(album.coverItem.thumb_sm_url, {
-          guestToken: gt,
-          needsAdminAuth: na || album.coverItem.hidden,
-        });
+        const canCover = shouldAttemptAudioCover(album.coverItem);
+        const coverSrc = canCover
+          ? withGalleryImgAuth(album.coverItem.thumb_sm_url, {
+              guestToken: gt,
+              needsAdminAuth: na || album.coverItem.hidden,
+            })
+          : "";
         const displayTitle = album.year ? `${album.year} · ${album.monthNum}` : album.label;
         const stage = el.querySelector<HTMLElement>(".fw-stage");
         if (stage) {
@@ -1100,35 +1178,125 @@ export function SpatialWall({
       }
 
       const photo = entry.photo;
+      const kind = getMediaKind(photo);
       const title = photoDisplayTitle(photo);
       const dateStr = formatTakenDate(photo.taken_at ?? photo.modified_unix);
+      const durStr = kind !== "image" ? formatDuration(photo.duration_secs) : "";
       const smSrc = withGalleryImgAuth(photo.thumb_sm_url, {
         guestToken: gt,
         needsAdminAuth: na || photo.hidden,
       });
       const domColor = photo.dominant_color ?? "var(--fw-card)";
+      el.dataset.mediaKind = kind;
       el.style.background = domColor;
       el.setAttribute("aria-label", title);
 
       const stage = el.querySelector<HTMLElement>(".fw-stage");
       if (stage) {
         stage.style.background = photo.dominant_color ?? "var(--fw-bg-alt)";
-        let posterImg = stage.querySelector<HTMLImageElement>("img.fw-poster");
-        if (!posterImg) {
-          posterImg = document.createElement("img");
-          posterImg.className = "fw-poster";
-          posterImg.draggable = false;
-          posterImg.decoding = "async";
-          stage.insertBefore(posterImg, stage.firstChild);
-        }
-        applyPosterPriority(posterImg, inViewport);
-        posterImg.alt = title;
-        if (posterImg.getAttribute("src") !== smSrc) {
-          posterImg.classList.remove("fw-poster-loaded");
-          posterImg.setAttribute("src", smSrc);
-          wirePosterLoad(posterImg);
+        // Remove stale overlays from recycled DOM nodes
+        stage.querySelector(".fw-audio-card")?.remove();
+        stage.querySelector(".fw-video-fallback")?.remove();
+        stage.querySelector(".fw-media-badge")?.remove();
+
+        if (kind === "audio") {
+          const style = getAudioColorCardStyle(photo.name);
+          stage.style.background = `linear-gradient(145deg, ${style.bg}, ${style.bgEnd})`;
+          const audioCard = document.createElement("div");
+          audioCard.className = "fw-audio-card";
+          audioCard.dataset.audioCardPalette = style.id;
+          audioCard.style.color = style.ink;
+          audioCard.innerHTML =
+            `<span class="fw-audio-pill" style="background:${escHtml(style.badgeBg)};color:${escHtml(style.ink)}">` +
+            `♪${durStr ? ` ${escHtml(durStr)}` : " 音频"}</span>` +
+            `<strong class="fw-audio-title">${escHtml(title)}</strong>`;
+          stage.insertBefore(audioCard, stage.firstChild);
+
+          const tryCover = shouldAttemptAudioCover(photo);
+          let posterImg = stage.querySelector<HTMLImageElement>("img.fw-poster");
+          if (tryCover && smSrc) {
+            if (!posterImg) {
+              posterImg = document.createElement("img");
+              posterImg.className = "fw-poster";
+              posterImg.draggable = false;
+              posterImg.decoding = "async";
+              stage.appendChild(posterImg);
+            }
+            posterImg.style.display = "";
+            applyPosterPriority(posterImg, inViewport);
+            posterImg.alt = title;
+            const badge = document.createElement("div");
+            badge.className = "fw-media-badge";
+            badge.dataset.audioBadge = "";
+            badge.innerHTML = `<span>♪</span>${durStr ? `<span>${escHtml(durStr)}</span>` : ""}`;
+            stage.appendChild(badge);
+
+            const onAudioCoverErr = () => {
+              markAudioNoCover(photo.thumb_sm_url);
+              if (posterImg) posterImg.style.display = "none";
+              badge.remove();
+            };
+            if (posterImg.getAttribute("src") !== smSrc) {
+              posterImg.classList.remove("fw-poster-loaded");
+              posterImg.setAttribute("src", smSrc);
+            }
+            posterImg.onload = () => posterImg?.classList.add("fw-poster-loaded");
+            posterImg.onerror = onAudioCoverErr;
+            if (posterImg.complete && posterImg.naturalWidth > 0) {
+              posterImg.classList.add("fw-poster-loaded");
+            }
+          } else if (posterImg) {
+            posterImg.remove();
+          }
         } else {
-          wirePosterLoad(posterImg);
+          let posterImg = stage.querySelector<HTMLImageElement>("img.fw-poster");
+          if (!posterImg) {
+            posterImg = document.createElement("img");
+            posterImg.className = "fw-poster";
+            posterImg.draggable = false;
+            posterImg.decoding = "async";
+            stage.insertBefore(posterImg, stage.firstChild);
+          }
+          posterImg.style.display = "";
+          applyPosterPriority(posterImg, inViewport);
+          posterImg.alt = title;
+
+          if (kind === "video") {
+            stage.style.background = "#181715";
+            const fallback = document.createElement("div");
+            fallback.className = "fw-video-fallback";
+            fallback.innerHTML = `<span class="fw-video-fallback-icon" aria-hidden="true">▶</span><span class="fw-video-fallback-title">${escHtml(title)}</span>`;
+            stage.insertBefore(fallback, posterImg);
+
+            const onVideoCoverErr = () => {
+              if (posterImg) posterImg.style.display = "none";
+            };
+            if (posterImg.getAttribute("src") !== smSrc) {
+              posterImg.classList.remove("fw-poster-loaded");
+              posterImg.setAttribute("src", smSrc);
+            }
+            posterImg.onload = () => posterImg?.classList.add("fw-poster-loaded");
+            posterImg.onerror = onVideoCoverErr;
+            if (posterImg.complete && posterImg.naturalWidth > 0) {
+              posterImg.classList.add("fw-poster-loaded");
+            }
+
+            const badge = document.createElement("div");
+            badge.className = "fw-media-badge";
+            badge.dataset.videoBadge = "";
+            badge.innerHTML =
+              `<svg viewBox="0 0 24 24" class="fw-media-badge-ico" fill="currentColor" aria-hidden="true"><polygon points="6,4 20,12 6,20"/></svg>` +
+              (durStr ? `<span>${escHtml(durStr)}</span>` : "");
+            stage.appendChild(badge);
+          } else {
+            if (posterImg.getAttribute("src") !== smSrc) {
+              posterImg.classList.remove("fw-poster-loaded");
+              posterImg.setAttribute("src", smSrc);
+              wirePosterLoad(posterImg);
+            } else {
+              wirePosterLoad(posterImg);
+            }
+          }
         }
 
         let badges = stage.querySelector<HTMLElement>(".fw-card-badges");
@@ -1152,7 +1320,11 @@ export function SpatialWall({
         cap.innerHTML =
           `<i class="fw-cap-dot" style="--fw-dot:${escHtml(dotColor)}" aria-hidden="true"></i>` +
           `<span class="fw-cap-title">${escHtml(title)}</span>` +
-          (dateStr ? `<span class="fw-cap-date">${escHtml(dateStr.slice(5))}</span>` : "");
+          (durStr
+            ? `<span class="fw-cap-date">${escHtml(durStr)}</span>`
+            : dateStr
+              ? `<span class="fw-cap-date">${escHtml(dateStr.slice(5))}</span>`
+              : "");
       }
     };
 
@@ -2003,6 +2175,7 @@ export function SpatialWall({
       if (!eng.mounted || eng.expandedKey === key) return;
       const rec = eng.mountedCards.get(key);
       if (!rec || rec.entry.kind !== "photo" || !rec.portalHost) return;
+      galleryPlayback.stopAll();
       clearWindowSelection();
       eng.expandedKey = key;
       eng.expandedRel = rec.entry.photo.rel;
@@ -2018,6 +2191,7 @@ export function SpatialWall({
 
     const collapseExpanded = () => {
       if (!eng.expandedKey) return;
+      galleryPlayback.stopAll();
       eng.expandedKey = null;
       eng.expandedRel = null;
       eng.expandedSpec = null;
@@ -2416,6 +2590,100 @@ export function SpatialWall({
       }
     };
 
+    /**
+     * Passively moves the camera to bring `rel` into view without expanding any card,
+     * opening any drawer, or requesting any media stream. Used when restoring position on view switch.
+     */
+    const panToPhotoByRel = (rel: string): boolean => {
+      if (!eng.mounted || !eng.layout) return false;
+      const idx = eng.layout.items.findIndex((e) => e.kind === "photo" && e.photo.rel === rel);
+      if (idx < 0) return false;
+
+      // Keep the resting camera intact for item 0 so wall -> deck -> wall lands identically to initial load.
+      if (idx === 0) {
+        const firstDomEl = vpEl.querySelector<HTMLElement>(`[data-wall-card="${CSS.escape(rel)}"]`);
+        if (firstDomEl && firstDomEl.dataset.key && eng.mountedCards.has(firstDomEl.dataset.key)) {
+          return true;
+        }
+      }
+
+      const centerOnMountedKey = (key: string): boolean => {
+        const rec = eng.mountedCards.get(key);
+        if (!rec || !eng.layout) return false;
+        let nextX = rec.tx + rec.tw * 0.5;
+        let nextY = rec.ty + rec.th * 0.5;
+        if (eng.layout.bounds) {
+          const cl = clampCamera({ x: nextX, y: nextY }, eng.layout.bounds, eng.vw, eng.vh, getClampOpts());
+          nextX = cl.x;
+          nextY = cl.y;
+        }
+        eng.cam.x = nextX;
+        eng.cam.y = nextY;
+        eng.cam.vx = 0;
+        eng.cam.vy = 0;
+        eng.camGoal = null;
+        syncViewport(true);
+        return true;
+      };
+
+      const existingEl = vpEl.querySelector<HTMLElement>(`[data-wall-card="${CSS.escape(rel)}"]`);
+      if (existingEl && existingEl.dataset.key && eng.mountedCards.has(existingEl.dataset.key)) {
+        return centerOnMountedKey(existingEl.dataset.key);
+      }
+
+      if (eng.layout.mode === "continuous") {
+        const targetBlockIdx = Math.floor(idx / CARDS_PER_BLOCK);
+        let foundBx = 0;
+        let foundBy = 0;
+        const maxRing = Math.ceil(Math.sqrt(targetBlockIdx + 1)) + 1;
+        outer: for (let by = -maxRing; by <= maxRing; by++) {
+          for (let bx = -maxRing; bx <= maxRing; bx++) {
+            if (spiralIndex(bx, by) === targetBlockIdx) {
+              foundBx = bx;
+              foundBy = by;
+              break outer;
+            }
+          }
+        }
+        eng.cam.x = foundBx * eng.layout.blockPxW + BLOCK_W * eng.layout.cellPx * 0.5;
+        eng.cam.y = foundBy * eng.layout.blockPxH + BLOCK_H * eng.layout.cellPx * 0.5;
+        eng.cam.vx = 0;
+        eng.cam.vy = 0;
+        eng.camGoal = null;
+        syncViewport(true);
+        const key = `c:${foundBx},${foundBy}:${idx % CARDS_PER_BLOCK}`;
+        if (eng.mountedCards.has(key)) {
+          return centerOnMountedKey(key);
+        }
+      } else if (eng.layout.mode === "grouped") {
+        const targetItem = eng.layout.items[idx];
+        const chKey = targetItem.kind === "photo" ? targetItem.photo.chapter || "未分类" : "";
+        const dist = eng.layout.districts.find((d) => d.key === chKey);
+        if (dist) {
+          eng.cam.x = dist.centerX;
+          eng.cam.y = dist.centerY;
+          eng.cam.vx = 0;
+          eng.cam.vy = 0;
+          eng.camGoal = null;
+          syncViewport(true);
+        }
+      } else {
+        const blkIdx = Math.floor(idx / CARDS_PER_BLOCK);
+        eng.cam.x = blkIdx * eng.layout.blockPxW + BLOCK_W * eng.layout.cellPx * 0.5;
+        eng.cam.y = BLOCK_H * eng.layout.cellPx * 0.5;
+        eng.cam.vx = 0;
+        eng.cam.vy = 0;
+        eng.camGoal = null;
+        syncViewport(true);
+      }
+
+      const afterEl = vpEl.querySelector<HTMLElement>(`[data-wall-card="${CSS.escape(rel)}"]`);
+      if (afterEl && afterEl.dataset.key && eng.mountedCards.has(afterEl.dataset.key)) {
+        return centerOnMountedKey(afterEl.dataset.key);
+      }
+      return false;
+    };
+
     const focusPhotoByRel = (rel: string, opts?: { keepSeamVisible?: boolean }): boolean => {
       if (!eng.mounted || !eng.layout) return false;
       const keepSeamVisible = Boolean(opts?.keepSeamVisible);
@@ -2560,6 +2828,7 @@ export function SpatialWall({
       goHome,
       expandCard,
       collapseExpanded,
+      panToPhotoByRel,
       focusPhotoByRel,
       handleSeamFocusClick,
       rebuildLayout,
@@ -2576,7 +2845,7 @@ export function SpatialWall({
       if (!eng.mounted) return;
       if (e.button !== 0 && e.button !== 1) return;
       const t = e.target as HTMLElement | null;
-      if (t?.closest(".fw-dock, .fw-empty, .fw-bar, .fw-seam, .fw-seam-tab, .fw-tilt-pill")) return;
+      if (t?.closest(".fw-dock, .fw-empty, .fw-bar, .fw-seam, .fw-seam-tab, .fw-tilt-pill, [data-gallery-media-player]")) return;
       if (e.button === 0 && t?.closest(".dh-wall-selectable, button, a, input, textarea, select")) return;
       if (!isEditableTarget(t)) clearWindowSelection();
       if (e.button === 1) e.preventDefault();
@@ -2706,7 +2975,7 @@ export function SpatialWall({
       if (!eng.mounted) return;
       if (performance.now() < eng.suppressClickUntil) return;
       const t = e.target as HTMLElement | null;
-      if (t?.closest(".fw-dock, .fw-seam, .fw-seam-tab, .fw-tilt-pill, .fw-empty")) return;
+      if (t?.closest(".fw-dock, .fw-seam, .fw-seam-tab, .fw-tilt-pill, .fw-empty, [data-gallery-media-player]")) return;
       if (t?.closest(".fw-bar, .fw-exp-narrative, a, button, input, textarea, select")) return;
 
       const cardEl = t?.closest<HTMLElement>(".fw-card");
@@ -2773,6 +3042,7 @@ export function SpatialWall({
       if (t?.closest('input, textarea, select, [contenteditable=""], [contenteditable="true"]')) return;
 
       if (e.key === "Escape") {
+        if (document.fullscreenElement) return;
         if (eng.expandedKey) {
           e.preventDefault();
           collapseExpanded();
@@ -2780,11 +3050,13 @@ export function SpatialWall({
         return;
       }
       if (e.key === "0") {
+        if (shouldPlayerOwnArrowKeys(e.target) || t?.closest("[data-gallery-media-player]")) return;
         e.preventDefault();
         goHome();
         return;
       }
       if (e.key === "ArrowLeft" || e.key === "ArrowRight" || e.key === "ArrowUp" || e.key === "ArrowDown") {
+        if (shouldPlayerOwnArrowKeys(e.target)) return;
         e.preventDefault();
         const dir =
           e.key === "ArrowLeft" ? "left" : e.key === "ArrowRight" ? "right" : e.key === "ArrowUp" ? "up" : "down";
@@ -2862,7 +3134,7 @@ export function SpatialWall({
         if (!eng.mounted || eng.drag) return;
         const { gallery: curGal, guestToken: gt, needsAdminAuth: na } = latestRef.current;
         const photo = curGal.items.find((it) => it.rel === rel);
-        if (!photo) return;
+        if (!photo || !isImageItem(photo)) return;
         const lgUrl = withGalleryImgAuth(photo.thumb_lg_url, {
           guestToken: gt,
           needsAdminAuth: na || photo.hidden,
@@ -2918,10 +3190,18 @@ export function SpatialWall({
 
     // Initial build
     eng.lastStructuralSig = "";
+    eng.seamOpenW = eng.seamUserCollapsed ? 0 : getDesiredSeamW();
     rebuildLayout(true, { animate: false });
+    const mountInitialRel = latestRef.current.initialRel;
+    if (mountInitialRel) {
+      panToPhotoByRel(mountInitialRel);
+    }
     requestAnimationFrame(() => {
       if (eng.mounted) {
         onResize();
+        if (mountInitialRel && !eng.expandedKey) {
+          panToPhotoByRel(mountInitialRel);
+        }
         syncAllThumbs(true);
       }
     });
@@ -3031,13 +3311,39 @@ export function SpatialWall({
     [photoByRel, selectedMonth, grouping, isMobile, handleSelectMonth],
   );
 
-  // External focusRequest (e.g. clicking a hit inside GalleryResultFilmstrip)
+  // Mobile passive position restore on view switch: scroll to initialRel without opening drawer or media
+  const lastMobileInitialRelRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (!isMobile || !initialRel) return;
+    if (lastMobileInitialRelRef.current === initialRel) return;
+    const idx = filteredPhotos.findIndex((p) => p.rel === initialRel);
+    if (idx < 0) return;
+    lastMobileInitialRelRef.current = initialRel;
+    const raf = requestAnimationFrame(() => {
+      if (idx === 0) {
+        window.scrollTo({ top: 0, behavior: "instant" as ScrollBehavior });
+        return;
+      }
+      const el = rootRef.current?.querySelector<HTMLElement>(
+        `[data-wall-card="${CSS.escape(initialRel)}"]`,
+      );
+      el?.scrollIntoView({ block: "center", behavior: "instant" as ScrollBehavior });
+    });
+    return () => cancelAnimationFrame(raf);
+  }, [isMobile, initialRel, filteredPhotos]);
+
+  // External one-shot openRequest (ONLY from Search / Find-Similar clicks; never from view switching)
   const lastFocusSeqRef = useRef(0);
   const pendingFocusRelRef = useRef<string | null>(null);
   useEffect(() => {
     if (!focusRequest || focusRequest.seq <= lastFocusSeqRef.current) return;
-    if (!photoByRel.has(focusRequest.rel)) return;
+    if (!photoByRel.has(focusRequest.rel)) {
+      lastFocusSeqRef.current = focusRequest.seq;
+      onConsumeFocusRequest?.(focusRequest.seq);
+      return;
+    }
     lastFocusSeqRef.current = focusRequest.seq;
+    onConsumeFocusRequest?.(focusRequest.seq);
 
     // If current month filter or monthly cover mode hides target photo, clear/switch first
     const targetPhoto = photoByRel.get(focusRequest.rel)!;
@@ -3061,7 +3367,7 @@ export function SpatialWall({
     } else {
       engineApiRef.current?.focusPhotoByRel(focusRequest.rel, { keepSeamVisible: seamShowsResults });
     }
-  }, [focusRequest, photoByRel, selectedMonth, grouping, isMobile, handleSelectMonth, seamShowsResults]);
+  }, [focusRequest, onConsumeFocusRequest, photoByRel, selectedMonth, grouping, isMobile, handleSelectMonth, seamShowsResults]);
 
   // Fulfill deferred focusRequest after month filter/mode state settles and layout rebuilds
   useEffect(() => {
@@ -3097,7 +3403,7 @@ export function SpatialWall({
         : [];
 
     return (
-      <div ref={rootRef} data-spatial-wall="mobile" className="fw-root fw-mobile">
+      <div ref={rootRef} data-spatial-wall="mobile" className={`fw-root fw-mobile${hasMediaFilterBar ? " fw-has-media-filter" : ""}`}>
         <div className="fw-mobile-wrap">
           {/* Compact Layout Switcher + Scrollable Month Filter Capsules */}
           <div className="fw-mobile-bar" role="region" aria-label="拼接墙排布与月份筛选">
@@ -3236,24 +3542,20 @@ export function SpatialWall({
             ) : (
               filteredPhotos.map((item, idx) => {
                 const wide = item.featured || (idx > 0 && idx % 7 === 0);
-                const smSrc = withGalleryImgAuth(item.thumb_sm_url, {
-                  guestToken,
-                  needsAdminAuth: needsAdminAuth || item.hidden,
-                });
                 return (
                   <button
                     key={item.rel}
                     type="button"
                     data-wall-card={item.rel}
+                    data-media-kind={getMediaKind(item)}
                     onClick={() => setMobileExpandedRel(item.rel)}
                     className={`fw-mcard${wide ? " fw-mcard-wide" : ""}`}
                   >
                     <div className="fw-mmedia" style={{ background: item.dominant_color ?? "var(--fw-bg-alt)" }}>
-                      <img
-                        src={smSrc}
-                        alt={photoDisplayTitle(item)}
-                        loading="lazy"
-                        decoding="async"
+                      <GalleryMediaVisual
+                        item={item}
+                        guestToken={guestToken}
+                        needsAdminAuth={needsAdminAuth}
                         className="fw-mposter"
                       />
                       {(item.featured || item.hidden) && (
@@ -3290,7 +3592,11 @@ export function SpatialWall({
             aria-label={photoDisplayTitle(activeMobileItem)}
             data-wall-mobile-drawer
             className="fixed inset-0 z-[70] flex flex-col justify-end bg-black/55 backdrop-blur-xs"
-            onClick={() => (setMobileExpandedRel(null), setInlineEditRel(null))}
+            onClick={() => {
+              galleryPlayback.stopAll();
+              setMobileExpandedRel(null);
+              setInlineEditRel(null);
+            }}
           >
             <div
               className="max-h-[86dvh] overflow-y-auto rounded-t-3xl border-t p-4 pb-8"
@@ -3304,45 +3610,100 @@ export function SpatialWall({
                 className="mx-auto mb-3 h-1 w-10 rounded-full"
                 style={{ background: "var(--gal-border-strong)" }}
               />
-              <div className="relative mb-3.5 flex justify-center overflow-hidden rounded-2xl bg-black/5 p-1">
-                <PhotoWatermarkFrame
-                  item={activeMobileItem}
-                  src={withGalleryImgAuth(activeMobileItem.thumb_lg_url, {
-                    guestToken,
-                    needsAdminAuth: needsAdminAuth || activeMobileItem.hidden,
-                  })}
-                  placeholderSrc={withGalleryImgAuth(activeMobileItem.thumb_sm_url, {
-                    guestToken,
-                    needsAdminAuth: needsAdminAuth || activeMobileItem.hidden,
-                  })}
-                  alt={photoDisplayTitle(activeMobileItem)}
-                  styleMode={watermarkStyle}
-                  showExif={gallery.show_exif}
-                  galleryTitle={gallery.title}
-                  compact
-                  imgClassName="max-h-[40dvh] w-full object-contain"
-                  className="w-full overflow-hidden rounded-xl"
-                />
-                <button
-                  type="button"
-                  data-wall-frame-toggle
-                  data-frame-style={watermarkStyle}
-                  aria-label={`切换相框风格（当前：${WATERMARK_STYLE_LABELS[watermarkStyle]}）`}
-                  onClick={cycleWatermarkStyle}
-                  className="absolute top-3 left-3 inline-flex h-7 items-center gap-1 rounded-full bg-black/60 px-2.5 text-[11px] font-medium text-white"
-                >
-                  <Frame className="size-3" />
-                  <span>{WATERMARK_STYLE_SHORT[watermarkStyle]}</span>
-                </button>
-                <button
-                  type="button"
-                  aria-label="关闭抽屉"
-                  onClick={() => (setMobileExpandedRel(null), setInlineEditRel(null))}
-                  className="absolute top-3 right-3 inline-flex size-7 items-center justify-center rounded-full bg-black/60 text-white"
-                >
-                  <X className="size-4" />
-                </button>
-              </div>
+              {isImageItem(activeMobileItem) ? (
+                <div className="relative mb-3.5 flex justify-center overflow-hidden rounded-2xl bg-black/5 p-1">
+                  <PhotoWatermarkFrame
+                    item={activeMobileItem}
+                    src={withGalleryImgAuth(activeMobileItem.thumb_lg_url, {
+                      guestToken,
+                      needsAdminAuth: needsAdminAuth || activeMobileItem.hidden,
+                    })}
+                    placeholderSrc={withGalleryImgAuth(activeMobileItem.thumb_sm_url, {
+                      guestToken,
+                      needsAdminAuth: needsAdminAuth || activeMobileItem.hidden,
+                    })}
+                    alt={photoDisplayTitle(activeMobileItem)}
+                    styleMode={watermarkStyle}
+                    showExif={gallery.show_exif}
+                    galleryTitle={gallery.title}
+                    compact
+                    imgClassName="max-h-[40dvh] w-full object-contain"
+                    className="w-full overflow-hidden rounded-xl"
+                  />
+                  <button
+                    type="button"
+                    data-wall-frame-toggle
+                    data-frame-style={watermarkStyle}
+                    aria-label={`切换相框风格（当前：${WATERMARK_STYLE_LABELS[watermarkStyle]}）`}
+                    onClick={cycleWatermarkStyle}
+                    className="absolute top-3 left-3 inline-flex h-7 items-center gap-1 rounded-full bg-black/60 px-2.5 text-[11px] font-medium text-white"
+                  >
+                    <Frame className="size-3" />
+                    <span>{WATERMARK_STYLE_SHORT[watermarkStyle]}</span>
+                  </button>
+                  <button
+                    type="button"
+                    aria-label="关闭抽屉"
+                    onClick={() => {
+                      galleryPlayback.stopAll();
+                      setMobileExpandedRel(null);
+                      setInlineEditRel(null);
+                    }}
+                    className="absolute top-3 right-3 inline-flex size-7 items-center justify-center rounded-full bg-black/60 text-white"
+                  >
+                    <X className="size-4" />
+                  </button>
+                </div>
+              ) : (
+                <div className="relative mb-3.5">
+                  <div className="mb-2 flex justify-end">
+                    <button
+                      type="button"
+                      aria-label="关闭抽屉"
+                      onClick={() => {
+                        galleryPlayback.stopAll();
+                        setMobileExpandedRel(null);
+                        setInlineEditRel(null);
+                      }}
+                      className="inline-flex size-7 items-center justify-center rounded-full bg-black/60 text-white"
+                    >
+                      <X className="size-4" />
+                    </button>
+                  </div>
+                  <div
+                    className={isVideoItem(activeMobileItem) ? "w-full overflow-hidden rounded-xl" : "w-full"}
+                    style={
+                      isVideoItem(activeMobileItem)
+                        ? {
+                            aspectRatio:
+                              activeMobileItem.width && activeMobileItem.height
+                                ? `${Math.max(0.56, Math.min(2.2, activeMobileItem.width / activeMobileItem.height))}`
+                                : "16 / 9",
+                          }
+                        : undefined
+                    }
+                  >
+                    {!lightboxOpen ? (
+                      <GalleryPublicPlayer
+                        item={activeMobileItem}
+                        guestToken={guestToken}
+                        needsAdminAuth={needsAdminAuth}
+                        allowDownload={gallery.allow_download}
+                        autoPlay
+                        compact
+                        onAuthRequired={onAuthRequired}
+                      />
+                    ) : (
+                      <GalleryMediaVisual
+                        item={activeMobileItem}
+                        guestToken={guestToken}
+                        needsAdminAuth={needsAdminAuth}
+                        preferLarge
+                      />
+                    )}
+                  </div>
+                </div>
+              )}
 
               <MobileNarrativeBody
                 gallery={gallery}
@@ -3356,7 +3717,9 @@ export function SpatialWall({
                 }
                 onOpenInDeck={() => onOpenInDeck(activeMobileItem.rel)}
                 onOpenLightbox={() => onOpenLightbox(activeMobileItem.rel)}
-                onFindSimilar={onFindSimilar ? () => onFindSimilar(activeMobileItem) : undefined}
+                onFindSimilar={
+                  isImageItem(activeMobileItem) && onFindSimilar ? () => onFindSimilar(activeMobileItem) : undefined
+                }
                 onSearchTag={onSearchTag}
                 onPhotoUpdated={onPhotoUpdated}
               />
@@ -3580,7 +3943,16 @@ export function SpatialWall({
                               className="fw-seam-res-thumb"
                               style={{ background: entry.item.dominant_color ?? "var(--fw-bg-alt)" }}
                             >
-                              <img src={thumb} alt={itemTitle} loading="lazy" decoding="async" />
+                              {isImageItem(entry.item) ? (
+                                <img src={thumb} alt={itemTitle} loading="lazy" decoding="async" />
+                              ) : (
+                                <GalleryMediaVisual
+                                  item={entry.item}
+                                  guestToken={guestToken}
+                                  needsAdminAuth={needsAdminAuth}
+                                  compact
+                                />
+                              )}
                               <span className="fw-seam-res-rank">{String(idx + 1).padStart(2, "0")}</span>
                             </div>
                             <div className="fw-seam-res-meta">
@@ -3960,6 +4332,7 @@ export function SpatialWall({
               setInlineEditRel((cur) => (cur === expandedItem.rel ? null : expandedItem.rel))
             }
             onMeasuredAspect={(rel, ratio) => {
+              if (!isImageItem(expandedItem)) return;
               const prev = measuredAspectRef.current.get(rel);
               if (!prev || Math.abs(prev - ratio) > 0.03) {
                 measuredAspectRef.current.set(rel, ratio);
@@ -3970,10 +4343,14 @@ export function SpatialWall({
             }}
             onOpenInDeck={() => onOpenInDeck(expandedItem.rel)}
             onOpenLightbox={() => onOpenLightbox(expandedItem.rel)}
-            onFindSimilar={onFindSimilar ? () => onFindSimilar(expandedItem) : undefined}
+            onFindSimilar={
+              isImageItem(expandedItem) && onFindSimilar ? () => onFindSimilar(expandedItem) : undefined
+            }
             onSearchTag={onSearchTag}
             onPhotoUpdated={onPhotoUpdated}
             onCollapse={() => engineApiRef.current?.collapseExpanded()}
+            lightboxOpen={lightboxOpen}
+            onAuthRequired={onAuthRequired}
           />,
           expandedPortal.hostEl,
         )}
@@ -4000,6 +4377,8 @@ function ExpandedFoliaCard({
   onSearchTag,
   onPhotoUpdated,
   onCollapse,
+  lightboxOpen,
+  onAuthRequired,
 }: {
   gallery: PublicGalleryDetail;
   item: PublicPhotoItem;
@@ -4017,18 +4396,25 @@ function ExpandedFoliaCard({
   onSearchTag?: (tag: string) => void;
   onPhotoUpdated: (updated: PublicPhotoItem, setAsCover?: boolean) => void;
   onCollapse: () => void;
+  lightboxOpen?: boolean;
+  onAuthRequired?: () => void;
 }) {
+  const isImage = isImageItem(item);
+  const isVideo = isVideoItem(item);
   const title = photoDisplayTitle(item);
   const dateStr = formatTakenDate(item.taken_at ?? item.modified_unix);
-  const exifTokens = gallery.show_exif ? formatExifTokens(item.exif) : [];
+  const durStr = !isImage ? formatDuration(item.duration_secs) : "";
+  const exifTokens = isImage && gallery.show_exif ? formatExifTokens(item.exif) : [];
   const smSrc = withGalleryImgAuth(item.thumb_sm_url, { guestToken, needsAdminAuth });
   const lgSrc = withGalleryImgAuth(item.thumb_lg_url, { guestToken, needsAdminAuth });
   const origSrc =
-    (gallery.allow_download || gallery.can_edit) && item.original_url
+    gallery.allow_download && item.original_url
       ? withGalleryImgAuth(item.original_url, { guestToken, needsAdminAuth })
       : null;
 
-  const layout = spec?.layout ?? (editOpen ? "split" : item.caption || item.ai_tags?.length ? "stacked" : "pure");
+  const layout =
+    spec?.layout ??
+    (editOpen ? "split" : item.caption || (isImage && item.ai_tags?.length) ? "stacked" : "pure");
   const showNarrative = layout !== "pure";
   const compactBar = Boolean(spec?.compactBar);
   const compactFrame = Boolean(spec?.compactFrame);
@@ -4046,6 +4432,7 @@ function ExpandedFoliaCard({
           <strong className="fw-btitle" title={title}>
             {title}
           </strong>
+          {durStr && <span className="fw-bdate">{durStr}</span>}
           {dateStr && <span className="fw-bdate">{dateStr}</span>}
           {item.location_label && (
             <span className="fw-bloc" title={item.location_label}>
@@ -4055,21 +4442,23 @@ function ExpandedFoliaCard({
         </div>
 
         <div className="fw-bar-acts">
-          <button
-            type="button"
-            data-wall-frame-toggle
-            data-frame-style={watermarkStyle}
-            data-active={watermarkStyle !== "none" ? "true" : "false"}
-            title={`切换相机相框风格（当前：${WATERMARK_STYLE_LABELS[watermarkStyle]}）`}
-            aria-label={`相框风格：${WATERMARK_STYLE_LABELS[watermarkStyle]}`}
-            onClick={onCycleWatermarkStyle}
-            className="fw-act"
-          >
-            <Frame className="size-3.5" />
-            <span className="fw-act-label">{WATERMARK_STYLE_SHORT[watermarkStyle]}</span>
-          </button>
+          {isImage && (
+            <button
+              type="button"
+              data-wall-frame-toggle
+              data-frame-style={watermarkStyle}
+              data-active={watermarkStyle !== "none" ? "true" : "false"}
+              title={`切换相机相框风格（当前：${WATERMARK_STYLE_LABELS[watermarkStyle]}）`}
+              aria-label={`相框风格：${WATERMARK_STYLE_LABELS[watermarkStyle]}`}
+              onClick={onCycleWatermarkStyle}
+              className="fw-act"
+            >
+              <Frame className="size-3.5" />
+              <span className="fw-act-label">{WATERMARK_STYLE_SHORT[watermarkStyle]}</span>
+            </button>
+          )}
 
-          {onFindSimilar && (
+          {isImage && onFindSimilar && (
             <button
               type="button"
               data-wall-similar-btn
@@ -4095,24 +4484,26 @@ function ExpandedFoliaCard({
             <span className="fw-act-label">叠卡</span>
           </button>
 
-          <button
-            type="button"
-            data-wall-lightbox-btn
-            title="全屏灯箱查看大图"
-            aria-label="全屏灯箱"
-            onClick={onOpenLightbox}
-            className="fw-act fw-act-icon"
-          >
-            <Maximize2 className="size-3.5" />
-          </button>
+          {(isImage || isVideo) && (
+            <button
+              type="button"
+              data-wall-lightbox-btn
+              title={isVideo ? "在大图位置播放视频" : "全屏灯箱查看大图"}
+              aria-label={isVideo ? "大图播放" : "全屏灯箱"}
+              onClick={onOpenLightbox}
+              className="fw-act fw-act-icon"
+            >
+              <Maximize2 className="size-3.5" />
+            </button>
+          )}
 
           {origSrc && (
             <a
               href={origSrc}
               download={item.name}
               data-download-original
-              title="下载原图"
-              aria-label="下载原图"
+              title={isImage ? "下载原图" : "下载原文件"}
+              aria-label={isImage ? "下载原图" : "下载原文件"}
               className="fw-act fw-act-icon"
             >
               <Download className="size-3.5" />
@@ -4161,30 +4552,73 @@ function ExpandedFoliaCard({
                 : undefined
           }
         >
-          <PhotoWatermarkFrame
-            item={item}
-            src={lgSrc}
-            placeholderSrc={smSrc}
-            alt={title}
-            styleMode={watermarkStyle}
-            showExif={gallery.show_exif}
-            galleryTitle={gallery.title}
-            compact={compactFrame}
-            imgWidth={spec?.imgW}
-            imgHeight={spec?.imgH}
-            featuredBadge
-            imgClassName="fw-exp-frame-click"
-            onImageClick={(e) => {
-              e.stopPropagation();
-              onOpenLightbox();
-            }}
-            onImageLoad={(e) => {
-              const img = e.currentTarget;
-              if (img.naturalWidth > 0 && img.naturalHeight > 0) {
-                onMeasuredAspect(item.rel, img.naturalWidth / img.naturalHeight);
-              }
-            }}
-          />
+          {isImage ? (
+            <PhotoWatermarkFrame
+              item={item}
+              src={lgSrc}
+              placeholderSrc={smSrc}
+              alt={title}
+              styleMode={watermarkStyle}
+              showExif={gallery.show_exif}
+              galleryTitle={gallery.title}
+              compact={compactFrame}
+              imgWidth={spec?.imgW}
+              imgHeight={spec?.imgH}
+              featuredBadge
+              imgClassName="fw-exp-frame-click"
+              onImageClick={(e) => {
+                e.stopPropagation();
+                onOpenLightbox();
+              }}
+              onImageLoad={(e) => {
+                const img = e.currentTarget;
+                if (img.naturalWidth > 0 && img.naturalHeight > 0) {
+                  onMeasuredAspect(item.rel, img.naturalWidth / img.naturalHeight);
+                }
+              }}
+            />
+          ) : isVideo ? (
+            <div className="size-full overflow-hidden rounded-xl">
+              {!lightboxOpen ? (
+                <GalleryPublicPlayer
+                  item={item}
+                  guestToken={guestToken}
+                  needsAdminAuth={needsAdminAuth}
+                  allowDownload={gallery.allow_download}
+                  autoPlay
+                  onAuthRequired={onAuthRequired}
+                />
+              ) : (
+                <GalleryMediaVisual
+                  item={item}
+                  guestToken={guestToken}
+                  needsAdminAuth={needsAdminAuth}
+                  preferLarge
+                />
+              )}
+            </div>
+          ) : (
+            <div className="flex size-full items-center justify-center overflow-y-auto p-3">
+              {!lightboxOpen ? (
+                <GalleryPublicPlayer
+                  item={item}
+                  guestToken={guestToken}
+                  needsAdminAuth={needsAdminAuth}
+                  allowDownload={gallery.allow_download}
+                  autoPlay
+                  compact
+                  onAuthRequired={onAuthRequired}
+                />
+              ) : (
+                <GalleryMediaVisual
+                  item={item}
+                  guestToken={guestToken}
+                  needsAdminAuth={needsAdminAuth}
+                  preferLarge
+                />
+              )}
+            </div>
+          )}
         </div>
 
         {showNarrative && (
@@ -4316,24 +4750,20 @@ function MobileChapterSection({
       </div>
       {photos.map((item, i) => {
         const wide = item.featured || (i === 0 && photos.length >= 3);
-        const smSrc = withGalleryImgAuth(item.thumb_sm_url, {
-          guestToken,
-          needsAdminAuth: needsAdminAuth || item.hidden,
-        });
         return (
           <button
             key={item.rel}
             type="button"
             data-wall-card={item.rel}
+            data-media-kind={getMediaKind(item)}
             onClick={() => onSelect(item.rel)}
             className={`fw-mcard${wide ? " fw-mcard-wide" : ""}`}
           >
             <div className="fw-mmedia" style={{ background: item.dominant_color ?? "var(--fw-bg-alt)" }}>
-              <img
-                src={smSrc}
-                alt={photoDisplayTitle(item)}
-                loading="lazy"
-                decoding="async"
+              <GalleryMediaVisual
+                item={item}
+                guestToken={guestToken}
+                needsAdminAuth={needsAdminAuth}
                 className="fw-mposter"
               />
             </div>
@@ -4379,11 +4809,14 @@ function MobileNarrativeBody({
   onSearchTag?: (tag: string) => void;
   onPhotoUpdated: (updated: PublicPhotoItem, setAsCover?: boolean) => void;
 }) {
+  const isImage = isImageItem(item);
+  const isVideo = isVideoItem(item);
   const title = photoDisplayTitle(item);
   const dateStr = formatTakenDate(item.taken_at ?? item.modified_unix);
-  const exifTokens = gallery.show_exif ? formatExifTokens(item.exif) : [];
+  const durStr = !isImage ? formatDuration(item.duration_secs) : "";
+  const exifTokens = isImage && gallery.show_exif ? formatExifTokens(item.exif) : [];
   const origSrc =
-    (gallery.allow_download || gallery.can_edit) && item.original_url
+    gallery.allow_download && item.original_url
       ? withGalleryImgAuth(item.original_url, { guestToken, needsAdminAuth })
       : null;
 
@@ -4392,6 +4825,7 @@ function MobileNarrativeBody({
       <div>
         <div className="flex flex-wrap items-center gap-1.5 text-[11.5px]" style={{ color: "var(--gal-ink-3)" }}>
           {dateStr && <span className="dh-gal-mono">{dateStr}</span>}
+          {durStr && <span className="dh-gal-mono">· {durStr}</span>}
           {item.location_label && (
             <span className="inline-flex items-center gap-0.5">
               <MapPin className="size-3" />
@@ -4490,15 +4924,17 @@ function MobileNarrativeBody({
           </button>
         )}
 
-        <button
-          type="button"
-          onClick={onOpenLightbox}
-          className="inline-flex h-8 items-center gap-1 rounded-full border px-2.5 text-xs font-medium transition"
-          style={{ borderColor: "var(--gal-border-strong)", color: "var(--gal-ink-2)" }}
-        >
-          <ZoomIn className="size-3.5" />
-          大图
-        </button>
+        {(isImage || isVideo) && (
+          <button
+            type="button"
+            onClick={onOpenLightbox}
+            className="inline-flex h-8 items-center gap-1 rounded-full border px-2.5 text-xs font-medium transition"
+            style={{ borderColor: "var(--gal-border-strong)", color: "var(--gal-ink-2)" }}
+          >
+            <ZoomIn className="size-3.5" />
+            {isVideo ? "大图播放" : "大图"}
+          </button>
+        )}
 
         {origSrc && (
           <a
@@ -4509,7 +4945,7 @@ function MobileNarrativeBody({
             style={{ borderColor: "var(--gal-border-strong)", color: "var(--gal-ink-2)" }}
           >
             <Download className="size-3.5" />
-            原图
+            {isImage ? "原图" : "下载"}
           </a>
         )}
 
