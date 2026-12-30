@@ -839,10 +839,14 @@ export function usePopoverPos(
       const M = 8;
       const vw = window.innerWidth, vh = window.innerHeight;
       const r = "el" in anchor ? anchor.el.getBoundingClientRect() : { left: anchor.x, right: anchor.x, top: anchor.y, bottom: anchor.y, width: 0, height: 0 };
+      const prevMaxHeight = el.style.maxHeight;
+      const prevScrollTop = el.scrollTop;
       el.style.maxHeight = "";
       const w = Math.max(el.offsetWidth, matchWidth ? r.width : 0);
       const borderY = el.offsetHeight - el.clientHeight;
       const h = Math.max(el.offsetHeight, el.scrollHeight + borderY);
+      el.style.maxHeight = prevMaxHeight;
+      el.scrollTop = prevScrollTop;
       if (side === "right" || side === "left") {
         const rightRoom = vw - r.right - gap - M;
         const leftRoom = r.left - gap - M;
@@ -887,12 +891,16 @@ export function usePopoverPos(
     const ro = new ResizeObserver(place);
     if (pop.current) ro.observe(pop.current);
     if ("el" in anchor) ro.observe(anchor.el);
+    const onScroll = (e: Event) => {
+      if (e.target === pop.current) return;
+      place();
+    };
     window.addEventListener("resize", place);
-    window.addEventListener("scroll", place, true);
+    window.addEventListener("scroll", onScroll, true);
     return () => {
       ro.disconnect();
       window.removeEventListener("resize", place);
-      window.removeEventListener("scroll", place, true);
+      window.removeEventListener("scroll", onScroll, true);
     };
   }, [open, anchor, side, align, gap, matchWidth, pop]);
   return st;
@@ -1060,7 +1068,7 @@ export function MenuItem({
           ? "text-danger hover:bg-danger/10 focus-visible:bg-danger/10"
           : active
             ? "bg-accent-soft font-medium text-accent shadow-[inset_0_0_0_1px_color-mix(in_oklab,var(--accent)_18%,transparent)] hover:bg-accent-soft focus-visible:bg-accent-soft focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-accent/45"
-            : "text-fg-2 hover:bg-hover hover:text-fg focus-visible:bg-hover focus-visible:text-fg",
+            : "hover:bg-hover focus-visible:bg-hover",
       )}
     >
       <span className={cx("shrink-0 [&>svg]:size-4", danger ? "text-danger" : active ? "text-accent" : "text-muted")}>{icon}</span>

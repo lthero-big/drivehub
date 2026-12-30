@@ -168,4 +168,14 @@ describe("collapsed sidebar implementation guards (RHEA-924)", () => {
       assert.ok(!src.includes("cubic-bezier(0.34, 1.56"), `${rel} must not contain overshoot easing`);
     }
   });
+
+  test("usePopoverPos preserves maxHeight & scrollTop during measurement and MenuItem keeps default text color", () => {
+    const uiSrc = readFileSync(new URL("../src/ui/ui.tsx", import.meta.url), "utf8");
+    assert.ok(uiSrc.includes("const prevMaxHeight = el.style.maxHeight;"), "usePopoverPos must save maxHeight before measuring");
+    assert.ok(uiSrc.includes("const prevScrollTop = el.scrollTop;"), "usePopoverPos must save scrollTop before measuring");
+    assert.ok(uiSrc.includes("el.style.maxHeight = prevMaxHeight;"), "usePopoverPos must restore maxHeight after measuring");
+    assert.ok(uiSrc.includes("el.scrollTop = prevScrollTop;"), "usePopoverPos must restore scrollTop after measuring");
+    const menuItemBlock = uiSrc.slice(uiSrc.indexOf("export function MenuItem("), uiSrc.indexOf("export function Progress("));
+    assert.ok(!menuItemBlock.includes("text-fg-2"), "default MenuItem must inherit body text color, not override with text-fg-2");
+  });
 });
