@@ -226,11 +226,11 @@ function FileView({
           aria-controls={open ? menuId : undefined}
           title={tab.name}
           data-file-switcher=""
-          className="flex min-w-0 max-w-full items-center gap-1 rounded-md px-1.5 py-1 text-sm font-semibold text-fg transition-colors hover:bg-hover"
+          className="flex min-w-0 max-w-full items-center gap-1 rounded-md px-1 py-1 text-sm font-semibold text-fg transition-colors hover:bg-hover"
         >
           <FileIcon name={tab.name} isDir={false} className="size-4 shrink-0" />
           <span className="min-w-0 truncate">{tab.name}</span>
-          <ChevronDown className="size-3.5 shrink-0 text-faint" />
+          <ChevronDown className="size-3 shrink-0 text-faint" />
         </button>
       )}
     >

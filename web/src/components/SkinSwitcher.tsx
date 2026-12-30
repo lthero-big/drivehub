@@ -30,7 +30,7 @@ function SkinSwatches({ skin, dark }: { skin: SkinMeta; dark: boolean }) {
  * Compact top-bar skin picker popover (Paper / Bento / Swiss).
  * Portaled to body so it is never clipped; instant switch + localStorage persistence.
  */
-export function SkinMenu() {
+export function SkinMenu({ compactTablet = false }: { compactTablet?: boolean } = {}) {
   const [skin, setSkin] = useSkin();
   const dark = useResolvedDark();
   const [open, setOpen] = useState(false);
@@ -91,7 +91,7 @@ export function SkinMenu() {
         )}
       >
         <SkinSwatches skin={current} dark={dark} />
-        <span className="hidden sm:inline">{current.shortLabel}</span>
+        <span className={cx("hidden", compactTablet ? "xl:inline" : "sm:inline")}>{current.shortLabel}</span>
       </button>
 
       {open &&

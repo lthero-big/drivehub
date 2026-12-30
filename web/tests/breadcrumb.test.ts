@@ -2,12 +2,16 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { describe, test } from "node:test";
 import {
+  allocateBreadcrumbWidths,
   buildBreadcrumbSegments,
   chooseBreadcrumbMaxVisible,
   DEFAULT_ELLIPSIS_WIDTH,
+  DEFAULT_FILE_CHROME_WIDTH,
+  DEFAULT_LINK_CHROME_WIDTH,
   DEFAULT_SEPARATOR_WIDTH,
   encodeFilesHref,
   estimateSegmentWidth,
+  estimateTextWidth,
   foldBreadcrumbSegments,
   getMobileBreadcrumbInfo,
 } from "../src/lib/breadcrumb.ts";
@@ -250,6 +254,63 @@ describe("mobile breadcrumb, zero-overlap layout guards, and toolbar tiers (RHEA
     assert.ok(!src.includes("min-w-10"), "FileBreadcrumb links must not set min-w-10 that overflows narrow flex parents");
     assert.ok(!src.includes("min-w-12"), "FileBreadcrumb links must not set min-w-12 that overflows narrow flex parents");
     assert.ok(src.includes("min-w-0"), "FileBreadcrumb must use min-w-0 for safe truncation");
+  });
+
+  test("priority width allocation keeps short mount + short folder 100% intact with long filename (RHEA-932 R2)", () => {
+    for (const [folderName, fileName] of [
+      ["花絮", "[MMD][4K60FPS] Croove - 极乐净土 完整版.mkv"],
+      ["Croove", "脱口秀大会.第五季.第03期.1080p.mkv"],
+    ]) {
+      const mountW = estimateTextWidth("115") + DEFAULT_LINK_CHROME_WIDTH;
+      const folderW = estimateTextWidth(folderName) + DEFAULT_LINK_CHROME_WIDTH;
+      const fileW = Math.min(240, estimateTextWidth(fileName) + DEFAULT_FILE_CHROME_WIDTH);
+      const rootW = estimateTextWidth("全部") + DEFAULT_LINK_CHROME_WIDTH;
+
+      // Tight 1024px expanded / 768px nav budget (~320px after meta)
+      const items = [
+        { id: "/", role: "root" as const, naturalWidth: rootW, chromeWidth: DEFAULT_LINK_CHROME_WIDTH },
+        { id: "/115", role: "mount" as const, naturalWidth: mountW, chromeWidth: DEFAULT_LINK_CHROME_WIDTH },
+        { id: "__ellipsis__", role: "ellipsis" as const, naturalWidth: DEFAULT_ELLIPSIS_WIDTH, chromeWidth: DEFAULT_ELLIPSIS_WIDTH },
+        { id: `/115/Videos/MMD/${folderName}`, role: "currentFolder" as const, naturalWidth: folderW, chromeWidth: DEFAULT_LINK_CHROME_WIDTH },
+        { id: "__file__", role: "file" as const, naturalWidth: fileW, chromeWidth: DEFAULT_FILE_CHROME_WIDTH },
+      ];
+      const alloc = allocateBreadcrumbWidths({ availWidth: 320, items });
+      const byId = new Map(alloc.map((a) => [a.id, a]));
+
+      assert.equal(byId.get("/115")?.truncated, false, `Mount 115 must stay 100% intact for ${folderName}`);
+      assert.equal(byId.get(`/115/Videos/MMD/${folderName}`)?.truncated, false, `Short folder ${folderName} must stay 100% intact`);
+      const fileTextVisible = (byId.get("__file__")?.allocatedWidth ?? 0) - DEFAULT_FILE_CHROME_WIDTH;
+      assert.ok(fileTextVisible >= 36, `Long filename must retain >= 36px visible text, got ${fileTextVisible}px`);
+      const totalUsed = alloc.reduce((s, a) => s + a.allocatedWidth, 0) + DEFAULT_SEPARATOR_WIDTH * (alloc.length - 1);
+      assert.ok(totalUsed <= 320, `Total allocated width ${totalUsed} must fit inside 320px`);
+    }
+  });
+
+  test("priority width allocation preserves >= 36px visible text for both long folder and long filename (RHEA-932 R2)", () => {
+    const longFolder = "当前超长目标文件夹_Croove_FinalEdition_2026";
+    const longFile = "2026_超长中英文混排文件名_ProjectAlpha_FinalEdition_v2.mkv";
+    const mountW = estimateTextWidth("115") + DEFAULT_LINK_CHROME_WIDTH;
+    const folderW = estimateSegmentWidth(longFolder);
+    const fileW = Math.min(240, estimateTextWidth(longFile) + DEFAULT_FILE_CHROME_WIDTH);
+    const rootW = estimateTextWidth("全部") + DEFAULT_LINK_CHROME_WIDTH;
+
+    const items = [
+      { id: "/", role: "root" as const, naturalWidth: rootW, chromeWidth: DEFAULT_LINK_CHROME_WIDTH },
+      { id: "/115", role: "mount" as const, naturalWidth: mountW, chromeWidth: DEFAULT_LINK_CHROME_WIDTH },
+      { id: "__ellipsis__", role: "ellipsis" as const, naturalWidth: DEFAULT_ELLIPSIS_WIDTH, chromeWidth: DEFAULT_ELLIPSIS_WIDTH },
+      { id: `/115/a/b/${longFolder}`, role: "currentFolder" as const, naturalWidth: folderW, chromeWidth: DEFAULT_LINK_CHROME_WIDTH },
+      { id: "__file__", role: "file" as const, naturalWidth: fileW, chromeWidth: DEFAULT_FILE_CHROME_WIDTH },
+    ];
+    const alloc = allocateBreadcrumbWidths({ availWidth: 320, items });
+    const byId = new Map(alloc.map((a) => [a.id, a]));
+
+    assert.equal(byId.get("/115")?.truncated, false, "Short mount 115 must stay 100% intact");
+    const folderTextVisible = (byId.get(`/115/a/b/${longFolder}`)?.allocatedWidth ?? 0) - DEFAULT_LINK_CHROME_WIDTH;
+    const fileTextVisible = (byId.get("__file__")?.allocatedWidth ?? 0) - DEFAULT_FILE_CHROME_WIDTH;
+    assert.ok(folderTextVisible >= 36, `Long folder must retain >= 36px visible text, got ${folderTextVisible}px`);
+    assert.ok(fileTextVisible >= 36, `Long filename must retain >= 36px visible text, got ${fileTextVisible}px`);
+    const totalUsed = alloc.reduce((s, a) => s + a.allocatedWidth, 0) + DEFAULT_SEPARATOR_WIDTH * (alloc.length - 1);
+    assert.ok(totalUsed <= 320, `Total allocated width ${totalUsed} must fit inside 320px`);
   });
 
   test("keeps a single breadcrumb implementation (getCrumbSegments removed from dragLogic.ts) and clean motion rules", () => {

@@ -879,8 +879,10 @@ export function Layout({
           <header
             data-scrolled={scrolled ? "true" : undefined}
             className={cx(
-              "dh-topbar dh-glass-bar sticky top-0 z-30 flex h-14 shrink-0 items-center lg:px-5",
-              route.name === "files" ? "gap-1 px-2 sm:gap-2 sm:px-3" : "gap-2 px-3",
+              "dh-topbar dh-glass-bar sticky top-0 z-30 flex h-14 shrink-0 items-center",
+              route.name === "files"
+                ? "gap-1 px-2 sm:gap-1.5 sm:px-3 xl:gap-2 xl:px-5"
+                : "gap-2 px-3 lg:px-5",
             )}
           >
             <IconButton label="打开菜单" className="lg:hidden" onClick={() => setDrawer(true)}>
@@ -893,7 +895,7 @@ export function Layout({
               <div
                 ref={setTopbarSlotEl}
                 data-files-topbar-slot=""
-                className="flex min-w-0 flex-1 items-center gap-2 overflow-hidden"
+                className="flex min-w-0 flex-1 items-center gap-1.5 overflow-hidden"
               />
             ) : (
               <h2 className="min-w-0 flex-1 truncate text-base font-semibold tracking-tight">{crumb}</h2>
@@ -901,7 +903,7 @@ export function Layout({
             <IconButton label="搜索（⌘K）" onClick={openPalette}>
               <Search className="size-[18px]" />
             </IconButton>
-            <SkinMenu />
+            <SkinMenu compactTablet={route.name === "files"} />
             <ThemeSwitch theme={theme} setTheme={setTheme} compactMobile={route.name === "files"} />
           </header>
           <main

@@ -1,5 +1,5 @@
-// Pure breadcrumb segmentation, URL generation, and width-only middle-segment
-// folding shared by folder view and open-file view (RHEA-932).
+// Pure breadcrumb segmentation, URL generation, width-only middle-segment folding,
+// and priority width allocation shared by folder view and open-file view (RHEA-932).
 // Zero DOM/React/relative-module dependencies so Node native test runner & Vite both work directly.
 
 function normalizePath(path: string): string {
@@ -16,9 +16,12 @@ function parentDirOf(path: string): string {
   return idx <= 0 ? "/" : p.slice(0, idx);
 }
 
-export const DEFAULT_SEPARATOR_WIDTH = 18;
-export const DEFAULT_ELLIPSIS_WIDTH = 32;
+export const DEFAULT_SEPARATOR_WIDTH = 12;
+export const DEFAULT_ELLIPSIS_WIDTH = 22;
+export const DEFAULT_LINK_CHROME_WIDTH = 10; // px-1 (8px) + subpixel safety
+export const DEFAULT_FILE_CHROME_WIDTH = 46; // px-1 (8px) + icon (16px) + chevron (12px) + gaps (8px) + safety
 export const DEFAULT_MAX_SEGMENT_WIDTH = 224;
+export const MIN_VISIBLE_TEXT_PX = 48; // safely >= 36px requirement across Chromium/Firefox font metrics
 
 export type BreadcrumbSegment = {
   label: string;
@@ -115,14 +118,10 @@ export function foldBreadcrumbSegments(
 }
 
 /**
- * Heuristic text width (px) for CJK + Latin strings when canvas measurement is unavailable
- * (e.g. unit tests). Capped to `maxSegmentWidth` to match CSS truncation bounds.
+ * Heuristic pure text width (px) for CJK + Latin strings when canvas measurement is unavailable.
  */
-export function estimateSegmentWidth(
-  label: string,
-  maxSegmentWidth = DEFAULT_MAX_SEGMENT_WIDTH,
-): number {
-  let px = 20; // horizontal padding + subpixel safety margin
+export function estimateTextWidth(label: string): number {
+  let px = 0;
   for (const ch of label) {
     const cp = ch.codePointAt(0) ?? 0;
     const isWide =
@@ -132,7 +131,17 @@ export function estimateSegmentWidth(
       (cp >= 0xff00 && cp <= 0xff60);
     px += isWide ? 14.5 : 8.5;
   }
-  return Math.min(maxSegmentWidth, Math.ceil(px));
+  return Math.ceil(px);
+}
+
+/**
+ * Heuristic segment box width (px) including horizontal padding, capped to `maxSegmentWidth`.
+ */
+export function estimateSegmentWidth(
+  label: string,
+  maxSegmentWidth = DEFAULT_MAX_SEGMENT_WIDTH,
+): number {
+  return Math.min(maxSegmentWidth, estimateTextWidth(label) + DEFAULT_LINK_CHROME_WIDTH);
 }
 
 export type ChooseMaxVisibleInput = {
@@ -174,6 +183,123 @@ export function chooseBreadcrumbMaxVisible(input: ChooseMaxVisibleInput): number
   }
 
   return 3;
+}
+
+export type BreadcrumbSlotRole = "root" | "mount" | "ellipsis" | "folder" | "currentFolder" | "file";
+
+export type BreadcrumbSlotInput = {
+  id: string;
+  role: BreadcrumbSlotRole;
+  /** Natural full width (px) including padding/icon chrome. */
+  naturalWidth: number;
+  /** Non-text fixed chrome inside this slot (px), e.g. link padding or file icon + chevron. */
+  chromeWidth: number;
+};
+
+export type BreadcrumbSlotAllocation = {
+  id: string;
+  allocatedWidth: number;
+  truncated: boolean;
+};
+
+/**
+ * Allocates non-overlapping pixel widths to visible breadcrumb flex items when horizontal room is tight.
+ * Trimming priority (ensures short mount/folder names stay 100% visible, and long names each keep >= 36px text):
+ * 1. Trim `file` FIRST down to `chromeWidth + minFileTextPx` (52px text).
+ * 2. Trim intermediate `folder` then `currentFolder` down to `chromeWidth + minFolderTextPx` (48px text).
+ * 3. Trim `mount` down to `chromeWidth + minMountTextPx` (48px text).
+ * 4. Extreme fallback: trim `file`, `folder`, `currentFolder`, `mount` down toward `chromeWidth + 16px`
+ *    so items never overflow `<nav>` or overlap adjacent chevrons.
+ */
+export function allocateBreadcrumbWidths(input: {
+  availWidth: number;
+  items: readonly BreadcrumbSlotInput[];
+  separatorWidth?: number;
+  minFileTextPx?: number;
+  minFolderTextPx?: number;
+  minMountTextPx?: number;
+}): BreadcrumbSlotAllocation[] {
+  const sepW = input.separatorWidth ?? DEFAULT_SEPARATOR_WIDTH;
+  const minFileText = input.minFileTextPx ?? 52;
+  const minFolderText = input.minFolderTextPx ?? MIN_VISIBLE_TEXT_PX;
+  const minMountText = input.minMountTextPx ?? MIN_VISIBLE_TEXT_PX;
+
+  const widths = input.items.map((it) => Math.max(0, it.naturalWidth));
+  if (input.availWidth <= 0 || input.items.length === 0) {
+    return input.items.map((it, i) => ({
+      id: it.id,
+      allocatedWidth: widths[i],
+      truncated: false,
+    }));
+  }
+
+  const sepTotal = sepW * Math.max(0, input.items.length - 1);
+  let excess = widths.reduce((sum, w) => sum + w, 0) + sepTotal - input.availWidth;
+
+  const trimIndices = (indices: number[], floorFor: (it: BreadcrumbSlotInput) => number) => {
+    if (excess <= 0 || indices.length === 0) return;
+    // Trim widest slack items first so shorter siblings keep their full label intact.
+    const candidates = indices
+      .map((idx) => {
+        const it = input.items[idx];
+        const floor = Math.min(widths[idx], floorFor(it));
+        return { idx, floor, slack: Math.max(0, widths[idx] - floor) };
+      })
+      .filter((c) => c.slack > 0);
+    if (candidates.length === 0) return;
+
+    const totalSlack = candidates.reduce((s, c) => s + c.slack, 0);
+    if (totalSlack <= excess) {
+      for (const c of candidates) {
+        widths[c.idx] = c.floor;
+      }
+      excess -= totalSlack;
+      return;
+    }
+
+    // Water-filling: shave from the largest widths down so siblings end up balanced and readable.
+    let remaining = excess;
+    const active = candidates.map((c) => ({ ...c, cur: widths[c.idx] }));
+    for (let guard = 0; guard < 16 && remaining > 0.01; guard++) {
+      const movable = active.filter((c) => c.cur - c.floor > 0.01);
+      if (movable.length === 0) break;
+      const share = remaining / movable.length;
+      let taken = 0;
+      for (const c of movable) {
+        const cut = Math.min(share, c.cur - c.floor);
+        c.cur -= cut;
+        taken += cut;
+      }
+      remaining -= taken;
+      if (taken < 0.01) break;
+    }
+    for (const c of active) {
+      widths[c.idx] = c.cur;
+    }
+    excess = Math.max(0, remaining);
+  };
+
+  const byRole = (role: BreadcrumbSlotRole) =>
+    input.items.map((it, idx) => (it.role === role ? idx : -1)).filter((i) => i >= 0);
+
+  // Priority 1: trim file first
+  trimIndices(byRole("file"), (it) => it.chromeWidth + minFileText);
+  // Priority 2: trim intermediate folders, then current folder (protecting short names <= minFolderText)
+  trimIndices(byRole("folder"), (it) => it.chromeWidth + minFolderText);
+  trimIndices(byRole("currentFolder"), (it) => it.chromeWidth + minFolderText);
+  // Priority 3: trim mount only if still needed (short mount like "115" has 0 slack and stays untouched!)
+  trimIndices(byRole("mount"), (it) => it.chromeWidth + minMountText);
+  // Priority 4: extreme fallback if viewport is extraordinarily tight
+  trimIndices(
+    [...byRole("file"), ...byRole("folder"), ...byRole("currentFolder"), ...byRole("mount")],
+    (it) => it.chromeWidth + 16,
+  );
+
+  return input.items.map((it, i) => ({
+    id: it.id,
+    allocatedWidth: Math.floor(widths[i]),
+    truncated: widths[i] < it.naturalWidth - 0.5,
+  }));
 }
 
 export type MobileParentInfo = {
