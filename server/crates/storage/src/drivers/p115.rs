@@ -375,17 +375,36 @@ fn parse_retry_after_header(resp: &reqwest::Response) -> Option<u64> {
         .map(|s| s.clamp(1, 3600))
 }
 
+fn body_head_lower(body: &str) -> String {
+    body.trim_start()
+        .chars()
+        .take(512)
+        .collect::<String>()
+        .to_ascii_lowercase()
+}
+
+fn looks_like_explicit_block_head(head: &str) -> bool {
+    head.contains("405 not allowed")
+        || head.contains("acw_sc__v2")
+        || head.contains("访问过于频繁")
+        || head.contains("请求过于频繁")
+        || head.contains("操作过于频繁")
+        || head.contains("安全验证")
+}
+
+/// Explicit WAF / rate-limit keywords in a non-JSON response body.
+fn looks_like_explicit_block_body(body: &str) -> bool {
+    looks_like_explicit_block_head(&body_head_lower(body))
+}
+
+/// HTML or WAF block signature check — only for bodies already known not to be valid JSON
+/// (or non-2xx error responses).
 fn looks_like_html_or_block(content_type: &str, body: &str) -> bool {
     let ct = content_type.to_ascii_lowercase();
     if ct.contains("text/html") || ct.contains("application/xhtml") {
         return true;
     }
-    let head: String = body
-        .trim_start()
-        .chars()
-        .take(512)
-        .collect::<String>()
-        .to_ascii_lowercase();
+    let head = body_head_lower(body);
     if head.starts_with("<!doctype")
         || head.starts_with("<html")
         || head.starts_with("<head")
@@ -395,12 +414,26 @@ fn looks_like_html_or_block(content_type: &str, body: &str) -> bool {
     {
         return true;
     }
-    head.contains("405 not allowed")
-        || head.contains("acw_sc__v2")
-        || head.contains("访问过于频繁")
-        || head.contains("请求过于频繁")
-        || head.contains("操作过于频繁")
-        || head.contains("安全验证")
+    looks_like_explicit_block_head(&head)
+}
+
+fn parse_json_object_str(text: &str) -> Option<Value> {
+    let trimmed = text.trim_start_matches('\u{feff}').trim();
+    serde_json::from_str::<Value>(trimmed)
+        .ok()
+        .filter(Value::is_object)
+}
+
+fn parse_json_object_slice(bytes: &[u8]) -> Option<Value> {
+    let bytes = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes);
+    serde_json::from_slice::<Value>(bytes)
+        .ok()
+        .filter(Value::is_object)
+}
+
+enum JsonRespErr {
+    AuthExpired(String),
+    Storage(StorageError),
 }
 
 fn sval(v: &Value, k: &str) -> String {
@@ -875,10 +908,11 @@ impl P115Driver {
             }
         }
         let msg = format!(
-            "{} {} {}",
+            "{} {} {} {}",
             sval(v, "error"),
             sval(v, "msg"),
-            sval(v, "message")
+            sval(v, "message"),
+            sval(v, "statusmsg")
         );
         let lower = msg.to_ascii_lowercase();
         msg.contains("频繁")
@@ -887,7 +921,10 @@ impl P115Driver {
             || lower.contains("rate limit")
     }
 
-    async fn check_and_read_text(&self, resp: reqwest::Response, ctx: &str) -> Result<String> {
+    async fn read_json_response_raw(
+        resp: reqwest::Response,
+        ctx: &str,
+    ) -> std::result::Result<(Value, Option<u64>), JsonRespErr> {
         let status = resp.status();
         let ct = resp
             .headers()
@@ -897,33 +934,54 @@ impl P115Driver {
             .to_string();
         let retry_after = parse_retry_after_header(&resp);
         if status == reqwest::StatusCode::UNAUTHORIZED {
-            return Err(self.invalidate_auth("401").await);
+            return Err(JsonRespErr::AuthExpired("401".into()));
+        }
+        if status == reqwest::StatusCode::METHOD_NOT_ALLOWED
+            || status == reqwest::StatusCode::TOO_MANY_REQUESTS
+        {
+            return Err(JsonRespErr::Storage(rate_limited(retry_after)));
         }
         let text = resp
             .text()
             .await
-            .map_err(|e| sanitize_transport_err(ctx, &e))?;
-        if status == reqwest::StatusCode::METHOD_NOT_ALLOWED
-            || status == reqwest::StatusCode::TOO_MANY_REQUESTS
-            || looks_like_html_or_block(&ct, &text)
-        {
-            return Err(rate_limited(retry_after));
+            .map_err(|e| JsonRespErr::Storage(sanitize_transport_err(ctx, &e)))?;
+        if let Some(v) = parse_json_object_str(&text) {
+            if status.is_success() {
+                return Ok((v, retry_after));
+            }
+            if Self::detect_rate_limited_json(&v) {
+                return Err(JsonRespErr::Storage(rate_limited(retry_after)));
+            }
+            if let Some(code) = Self::detect_auth_expired(&v) {
+                return Err(JsonRespErr::AuthExpired(code));
+            }
+            return Err(JsonRespErr::Storage(be(format!(
+                "{ctx} 请求失败（HTTP {}）",
+                status.as_u16()
+            ))));
+        }
+        if looks_like_html_or_block(&ct, &text) {
+            return Err(JsonRespErr::Storage(rate_limited(retry_after)));
         }
         if !status.is_success() {
-            return Err(be(format!("{ctx} 请求失败（HTTP {}）", status.as_u16())));
+            return Err(JsonRespErr::Storage(be(format!(
+                "{ctx} 请求失败（HTTP {}）",
+                status.as_u16()
+            ))));
         }
-        Ok(text)
+        Err(JsonRespErr::Storage(be(format!("{ctx} 响应格式异常"))))
     }
 
-    async fn parse_json_response(&self, resp: reqwest::Response, ctx: &str) -> Result<Value> {
-        let text = self.check_and_read_text(resp, ctx).await?;
-        serde_json::from_str::<Value>(&text).map_err(|_| {
-            if looks_like_html_or_block("", &text) {
-                rate_limited(None)
-            } else {
-                be(format!("{ctx} 响应格式异常"))
-            }
-        })
+    async fn parse_json_response(
+        &self,
+        resp: reqwest::Response,
+        ctx: &str,
+    ) -> Result<(Value, Option<u64>)> {
+        match Self::read_json_response_raw(resp, ctx).await {
+            Ok(ok) => Ok(ok),
+            Err(JsonRespErr::AuthExpired(code)) => Err(self.invalidate_auth(&code).await),
+            Err(JsonRespErr::Storage(err)) => Err(err),
+        }
     }
 
     async fn invalidate_auth(&self, code: &str) -> StorageError {
@@ -1014,33 +1072,15 @@ impl P115Driver {
             .send()
             .await
             .map_err(|e| sanitize_transport_err("登录校验", &e))?;
-        if resp.status() == reqwest::StatusCode::UNAUTHORIZED {
-            return Err(StorageError::Config(
-                "115: 登录已失效（Cookie 过期，错误码 401），请重新扫码登录".into(),
-            ));
-        }
-        let status = resp.status();
-        let ct = resp
-            .headers()
-            .get(reqwest::header::CONTENT_TYPE)
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("")
-            .to_string();
-        let retry_after = parse_retry_after_header(&resp);
-        let text = resp
-            .text()
-            .await
-            .map_err(|e| sanitize_transport_err("登录校验", &e))?;
-        if status == reqwest::StatusCode::METHOD_NOT_ALLOWED
-            || status == reqwest::StatusCode::TOO_MANY_REQUESTS
-            || looks_like_html_or_block(&ct, &text)
-        {
-            return Err(rate_limited(retry_after));
-        }
-        if !status.is_success() {
-            return Err(be(format!("登录校验请求失败（HTTP {}）", status.as_u16())));
-        }
-        let v: Value = serde_json::from_str(&text).map_err(|_| be("登录校验响应格式异常"))?;
+        let (v, retry_after) = match Self::read_json_response_raw(resp, "登录校验").await {
+            Ok(ok) => ok,
+            Err(JsonRespErr::AuthExpired(code)) => {
+                return Err(StorageError::Config(format!(
+                    "115: 登录已失效（Cookie 过期，错误码 {code}），请重新扫码登录"
+                )));
+            }
+            Err(JsonRespErr::Storage(err)) => return Err(err),
+        };
         if v.get("state").and_then(|x| x.as_i64()).unwrap_or(1) != 0 {
             if Self::detect_rate_limited_json(&v) {
                 return Err(rate_limited(retry_after));
@@ -1059,12 +1099,12 @@ impl P115Driver {
         Ok(())
     }
 
-    async fn check_response(&self, v: &Value) -> Result<()> {
+    async fn check_response(&self, v: &Value, retry_after: Option<u64>) -> Result<()> {
         if v.get("state").and_then(|x| x.as_bool()).unwrap_or(false) {
             return Ok(());
         }
         if Self::detect_rate_limited_json(v) {
-            return Err(rate_limited(None));
+            return Err(rate_limited(retry_after));
         }
         if let Some(code) = Self::detect_auth_expired(v) {
             return Err(self.invalidate_auth(&code).await);
@@ -1089,8 +1129,8 @@ impl P115Driver {
             .send()
             .await
             .map_err(|e| sanitize_transport_err("文件操作", &e))?;
-        let v = self.parse_json_response(resp, "文件操作").await?;
-        self.check_response(&v).await?;
+        let (v, retry_after) = self.parse_json_response(resp, "文件操作").await?;
+        self.check_response(&v, retry_after).await?;
         mark_upstream_api_success();
         Ok(v)
     }
@@ -1109,35 +1149,14 @@ impl P115Driver {
             .send()
             .await
             .map_err(|e| sanitize_transport_err("上传初始化", &e))?;
-        let status = resp.status();
-        let ct = resp
-            .headers()
-            .get(reqwest::header::CONTENT_TYPE)
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("")
-            .to_string();
-        let retry_after = parse_retry_after_header(&resp);
-        if status == reqwest::StatusCode::UNAUTHORIZED {
-            drop(g);
-            return Err(self.invalidate_auth("401").await);
-        }
-        let text = resp
-            .text()
-            .await
-            .map_err(|e| sanitize_transport_err("上传初始化", &e))?;
-        if status == reqwest::StatusCode::METHOD_NOT_ALLOWED
-            || status == reqwest::StatusCode::TOO_MANY_REQUESTS
-            || looks_like_html_or_block(&ct, &text)
-        {
-            return Err(rate_limited(retry_after));
-        }
-        if !status.is_success() {
-            return Err(be(format!(
-                "上传初始化请求失败（HTTP {}）",
-                status.as_u16()
-            )));
-        }
-        let v: Value = serde_json::from_str(&text).map_err(|_| be("上传初始化响应格式异常"))?;
+        let (v, retry_after) = match Self::read_json_response_raw(resp, "上传初始化").await {
+            Ok(ok) => ok,
+            Err(JsonRespErr::AuthExpired(code)) => {
+                drop(g);
+                return Err(self.invalidate_auth(&code).await);
+            }
+            Err(JsonRespErr::Storage(err)) => return Err(err),
+        };
         if Self::detect_rate_limited_json(&v) {
             return Err(rate_limited(retry_after));
         }
@@ -1220,25 +1239,45 @@ impl P115Driver {
             if st == reqwest::StatusCode::UNAUTHORIZED {
                 return Err(self.invalidate_auth("401").await);
             }
+            if st == reqwest::StatusCode::METHOD_NOT_ALLOWED
+                || st == reqwest::StatusCode::TOO_MANY_REQUESTS
+            {
+                return Err(rate_limited(retry_after));
+            }
             let raw = resp
                 .bytes()
                 .await
                 .map_err(|e| sanitize_transport_err("上传初始化", &e))?;
             let preview = String::from_utf8_lossy(&raw[..raw.len().min(512)]);
-            if st == reqwest::StatusCode::METHOD_NOT_ALLOWED
-                || st == reqwest::StatusCode::TOO_MANY_REQUESTS
-                || looks_like_html_or_block(&ct, &preview)
-            {
-                return Err(rate_limited(retry_after));
-            }
             if !st.is_success() {
+                if let Some(v) = parse_json_object_slice(&raw) {
+                    if Self::detect_rate_limited_json(&v) {
+                        return Err(rate_limited(retry_after));
+                    }
+                    if let Some(code) = Self::detect_auth_expired(&v) {
+                        return Err(self.invalidate_auth(&code).await);
+                    }
+                }
+                if looks_like_html_or_block(&ct, &preview) {
+                    return Err(rate_limited(retry_after));
+                }
                 return Err(be(format!("initupload HTTP {}", st.as_u16())));
             }
-            let plain = ec
+            let v = match ec
                 .decrypt(&raw)
-                .ok_or_else(|| be("initupload: bad ec115 reply"))?;
-            let v: Value =
-                serde_json::from_slice(&plain).map_err(|_| be("initupload: 响应格式异常"))?;
+                .and_then(|plain| parse_json_object_slice(&plain))
+            {
+                Some(v) => v,
+                None => {
+                    if let Some(v) = parse_json_object_slice(&raw) {
+                        v
+                    } else if looks_like_html_or_block(&ct, &preview) {
+                        return Err(rate_limited(retry_after));
+                    } else {
+                        return Err(be("initupload: bad ec115 reply"));
+                    }
+                }
+            };
             if Self::detect_rate_limited_json(&v) {
                 return Err(rate_limited(retry_after));
             }
@@ -1399,9 +1438,9 @@ impl P115Driver {
             .send()
             .await
             .map_err(|e| sanitize_transport_err("获取上传令牌", &e))?;
-        let tok = self.parse_json_response(tok_resp, "获取上传令牌").await?;
+        let (tok, retry_after) = self.parse_json_response(tok_resp, "获取上传令牌").await?;
         if Self::detect_rate_limited_json(&tok) {
-            return Err(rate_limited(None));
+            return Err(rate_limited(retry_after));
         }
         if let Some(code) = Self::detect_auth_expired(&tok) {
             return Err(self.invalidate_auth(&code).await);
@@ -1610,8 +1649,8 @@ impl P115Driver {
                 .send()
                 .await
                 .map_err(|e| sanitize_transport_err("列目录", &e))?;
-            let v = self.parse_json_response(resp, "列目录").await?;
-            self.check_response(&v).await?;
+            let (v, retry_after) = self.parse_json_response(resp, "列目录").await?;
+            self.check_response(&v, retry_after).await?;
             mark_upstream_api_success();
             // 115 answers the root listing for unknown cids; upstream treats a cid mismatch as empty/missing.
             if sval(&v, "cid") != cid {
@@ -1758,8 +1797,8 @@ impl P115Driver {
             .send()
             .await
             .map_err(|e| sanitize_transport_err("获取下载链接", &e))?;
-        let v = self.parse_json_response(resp, "获取下载链接").await?;
-        self.check_response(&v).await?;
+        let (v, retry_after) = self.parse_json_response(resp, "获取下载链接").await?;
+        self.check_response(&v, retry_after).await?;
         mark_upstream_api_success();
         let enc = sval(&v, "data");
         let plain = m115::decode(&self.rsa, &enc, &key).ok_or_else(|| be("m115 decode failed"))?;
@@ -1874,20 +1913,20 @@ impl StorageDriver for P115Driver {
             }
             if !st.is_success() {
                 let body = resp.text().await.unwrap_or_default();
-                if looks_like_html_or_block(&ct, &body) {
-                    return Err(rate_limited(retry_after));
-                }
-                // Evict cached downurl on expired CDN link (403/410) and retry once.
                 if attempt == 0
                     && (st == reqwest::StatusCode::FORBIDDEN || st == reqwest::StatusCode::GONE)
                 {
+                    if looks_like_explicit_block_body(&body) {
+                        return Err(rate_limited(retry_after));
+                    }
+                    // Evict cached downurl on expired CDN link (403/410) and retry once.
                     self.downurl_cache.lock().await.remove(&f.pick_code);
                     continue;
                 }
+                if looks_like_html_or_block(&ct, &body) {
+                    return Err(rate_limited(retry_after));
+                }
                 return Err(be(format!("文件读取失败（HTTP {}）", st.as_u16())));
-            }
-            if ct.to_ascii_lowercase().contains("text/html") {
-                return Err(rate_limited(retry_after));
             }
             return Ok(resp
                 .bytes_stream()
@@ -2059,8 +2098,8 @@ impl StorageDriver for P115Driver {
             .send()
             .await
             .map_err(|e| sanitize_transport_err("空间查询", &e))?;
-        let v = self.parse_json_response(resp, "空间查询").await?;
-        self.check_response(&v).await?;
+        let (v, retry_after) = self.parse_json_response(resp, "空间查询").await?;
+        self.check_response(&v, retry_after).await?;
         mark_upstream_api_success();
         let info = v
             .pointer("/data/space_info")
