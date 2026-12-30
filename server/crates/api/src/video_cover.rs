@@ -42,6 +42,7 @@ use url::Url;
 use utoipa::IntoParams;
 
 pub const VIDEO_COVER_CACHE_VERSION: &str = "v1:video-cover";
+pub const AUDIO_COVER_CACHE_VERSION: &str = "v1:audio-cover";
 pub const DEFAULT_COVER_MAX_EDGE: u32 = 480;
 pub const DEFAULT_GLOBAL_CONCURRENCY: usize = 4;
 pub const DEFAULT_CACHE_MAX_BYTES: u64 = 512 * 1024 * 1024; // 512 MiB
@@ -63,6 +64,12 @@ const UPSTREAM_COVER_ERR_MSG: &str = "获取视频封面时读取上游文件失
 /// arbitrary files or URLs outside the user's authorized path.
 const FFMPEG_FORMAT_WHITELIST: &str =
     "mov,mp4,m4a,3gp,3g2,mj2,matroska,webm,avi,mpegts,flv,asf,ogg,mpeg";
+const AUDIO_FORMAT_WHITELIST: &str =
+    "mp3,mov,mp4,m4a,3gp,3g2,mj2,flac,ogg,wav,aac,matroska,webm,asf,aiff";
+const PROBE_FORMAT_WHITELIST: &str =
+    "mov,mp4,m4a,3gp,3g2,mj2,matroska,webm,avi,mpegts,flv,asf,ogg,mpeg,mp3,flac,wav,aac,aiff";
+const MAX_FFPROBE_STDOUT_BYTES: usize = 512 * 1024;
+const DEFAULT_AUDIO_COVER_MAX_READ_BYTES: u64 = 8 * 1024 * 1024;
 
 #[derive(Debug, Deserialize, IntoParams)]
 pub struct CoverQuery {
@@ -101,17 +108,65 @@ pub fn is_supported_video(name: &str) -> bool {
     )
 }
 
-fn safe_video_ext(name: &str) -> String {
+/// Returns true if the filename has a supported audio extension.
+pub fn is_supported_audio(name: &str) -> bool {
+    let Some((stem, ext)) = name.rsplit_once('.') else {
+        return false;
+    };
+    if stem.is_empty() {
+        return false;
+    }
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "mp3"
+            | "m4a"
+            | "aac"
+            | "wav"
+            | "ogg"
+            | "oga"
+            | "opus"
+            | "flac"
+            | "weba"
+            | "mka"
+            | "aiff"
+            | "aif"
+            | "wma"
+    )
+}
+
+fn safe_media_ext(name: &str, fallback: &str) -> String {
     let ext = name
         .rsplit('.')
         .next()
-        .unwrap_or("mp4")
+        .unwrap_or(fallback)
         .to_ascii_lowercase();
     if !ext.is_empty() && ext.len() <= 8 && ext.bytes().all(|b| b.is_ascii_alphanumeric()) {
         ext
     } else {
-        "mp4".into()
+        fallback.into()
     }
+}
+
+fn safe_video_ext(name: &str) -> String {
+    safe_media_ext(name, "mp4")
+}
+
+/// Extracted technical metadata from `ffprobe` for background gallery caching.
+#[derive(Debug, Clone, Default)]
+pub struct ProbedMediaMeta {
+    pub duration_secs: Option<f64>,
+    pub width: Option<i64>,
+    pub height: Option<i64>,
+    pub has_cover: Option<bool>,
+}
+
+/// Categorized failure from `probe_media_meta` so callers can back off without dense retries.
+#[derive(Debug, Clone)]
+pub enum MediaProbeError {
+    FfprobeUnavailable,
+    RateLimited,
+    Transient(String),
+    Permanent(String),
 }
 
 fn env_u64(key: &str) -> Option<u64> {
@@ -371,6 +426,36 @@ impl VideoCoverEngine {
         sha256_hex(&format!(
             "{VIDEO_COVER_CACHE_VERSION}:{mount}|{rel}|{size}|{m}|{max_edge}"
         ))
+    }
+
+    pub fn audio_cover_cache_hash(
+        mount: &str,
+        rel: &str,
+        size: u64,
+        modified_unix: Option<i64>,
+        max_edge: u32,
+    ) -> String {
+        let m = modified_unix.unwrap_or(0);
+        sha256_hex(&format!(
+            "{AUDIO_COVER_CACHE_VERSION}:{mount}|{rel}|{size}|{m}|{max_edge}"
+        ))
+    }
+
+    pub fn ffprobe_bin(&self) -> String {
+        if let Ok(v) = std::env::var("DRIVEHUB_FFPROBE_BIN") {
+            let trimmed = v.trim();
+            if !trimmed.is_empty() {
+                return trimmed.to_string();
+            }
+        }
+        let ffmpeg_path = Path::new(&self.cfg.ffmpeg_bin);
+        if let Some(parent) = ffmpeg_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            let candidate = parent.join("ffprobe");
+            if candidate.exists() {
+                return candidate.to_string_lossy().to_string();
+            }
+        }
+        "ffprobe".into()
     }
 
     pub fn cache_path(&self, hash: &str) -> PathBuf {
@@ -885,6 +970,423 @@ impl VideoCoverEngine {
                         StatusCode::BAD_GATEWAY,
                         Some("upstream_error"),
                         UPSTREAM_COVER_ERR_MSG,
+                    ));
+                }
+                Err(err)
+            }
+        }
+    }
+
+    /// Extracts or fetches a cached WebP embedded cover image for an audio file,
+    /// reusing the same cache, single-flight, per-mount pacing, read-byte budget, and timeout limits.
+    /// Returns `404` with `error_code = "audio_no_cover"` when the audio file has no embedded cover.
+    pub async fn get_or_create_audio_cover(
+        self: &Arc<Self>,
+        mount: Arc<Mount>,
+        driver_rel: &str,
+        entry: &Entry,
+        max_edge: u32,
+    ) -> ApiResult<(Vec<u8>, String, &'static str)> {
+        let hash = Self::audio_cover_cache_hash(
+            &mount.cfg.name,
+            driver_rel,
+            entry.size,
+            entry.modified_unix,
+            max_edge,
+        );
+        let etag = Self::etag_for(&hash);
+
+        if let Some(bytes) = self.read_cached(&hash).await {
+            return Ok((bytes, etag, "cache"));
+        }
+        if let Some(neg) = self.get_negative(&hash) {
+            return Err(neg.into_api());
+        }
+        if mount.runtime.is_in_cooldown() {
+            let cd = mount.runtime.snapshot();
+            return Err(ApiError::rate_limited(
+                cd.code.unwrap_or_else(|| "p115_rate_limited".into()),
+                cd.message
+                    .unwrap_or_else(|| "115 访问过于频繁，请稍后再试".into()),
+                cd.retry_after_secs.unwrap_or(60),
+            ));
+        }
+
+        let mut waiter = {
+            let mut map = self.in_flight.lock().unwrap();
+            if let Some(existing) = map.get(&hash) {
+                WaiterDropGuard {
+                    rx: Some(existing.rx.clone()),
+                    notify: existing.waiter_dropped.clone(),
+                }
+            } else {
+                let job_id = self.next_job_id.fetch_add(1, Ordering::Relaxed);
+                let (tx, rx) = watch::channel(None);
+                let waiter_dropped = Arc::new(Notify::new());
+                map.insert(
+                    hash.clone(),
+                    InFlightEntry {
+                        id: job_id,
+                        rx: rx.clone(),
+                        waiter_dropped: waiter_dropped.clone(),
+                    },
+                );
+                let guard = InFlightGuard {
+                    map: self.in_flight.clone(),
+                    key: hash.clone(),
+                    id: job_id,
+                };
+                let engine = Arc::clone(self);
+                let mount_bg = Arc::clone(&mount);
+                let rel_bg = driver_rel.to_string();
+                let entry_bg = entry.clone();
+                let hash_bg = hash.clone();
+                let notify_bg = waiter_dropped.clone();
+                tokio::spawn(async move {
+                    let _guard = guard;
+                    match engine
+                        .generate_audio_cover_single(
+                            &mount_bg, &rel_bg, &entry_bg, max_edge, &hash_bg, job_id, &tx,
+                            &notify_bg,
+                        )
+                        .await
+                    {
+                        Some(Ok(ok)) => {
+                            let _ = tx.send(Some(Ok(ok)));
+                        }
+                        Some(Err(err)) => {
+                            if err.cacheable {
+                                engine.put_negative(hash_bg, err.clone());
+                            }
+                            let _ = tx.send(Some(Err(err)));
+                        }
+                        None => {}
+                    }
+                });
+                WaiterDropGuard {
+                    rx: Some(rx),
+                    notify: waiter_dropped,
+                }
+            }
+        };
+
+        let rx = waiter.rx.as_mut().unwrap();
+        loop {
+            if let Some(res) = rx.borrow().clone() {
+                return match res {
+                    Ok(ok) => Ok((ok.bytes, etag, ok.source)),
+                    Err(err) => Err(err.into_api()),
+                };
+            }
+            if rx.changed().await.is_err() {
+                if let Some(bytes) = self.read_cached(&hash).await {
+                    return Ok((bytes, etag, "cache"));
+                }
+                return Err(ApiError(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "音频封面提取已取消，请稍后重试".into(),
+                ));
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn generate_audio_cover_single(
+        &self,
+        mount: &Mount,
+        driver_rel: &str,
+        entry: &Entry,
+        max_edge: u32,
+        hash: &str,
+        job_id: u64,
+        tx: &watch::Sender<Option<InFlightVal>>,
+        waiter_dropped: &Notify,
+    ) -> Option<Result<CoverResult, CoverErr>> {
+        if let Some(bytes) = self.read_cached(hash).await {
+            return Some(Ok(CoverResult {
+                bytes,
+                source: "cache",
+            }));
+        }
+        if self.abandon_if_no_waiters(hash, job_id, tx) {
+            return None;
+        }
+        let _mount_permit = match self
+            .wait_cancellable(
+                hash,
+                job_id,
+                tx,
+                waiter_dropped,
+                mount.runtime.acquire_cover_permit(),
+            )
+            .await?
+        {
+            Ok(p) => p,
+            Err(e) => return Some(Err(CoverErr::from_api(e.into(), false))),
+        };
+        if self.abandon_if_no_waiters(hash, job_id, tx) {
+            return None;
+        }
+        let _global_permit = loop {
+            let wait = match mount.runtime.cover_pacing_wait().await {
+                Ok(w) => w,
+                Err(e) => return Some(Err(CoverErr::from_api(e.into(), false))),
+            };
+            if !wait.is_zero() {
+                self.wait_cancellable(hash, job_id, tx, waiter_dropped, tokio::time::sleep(wait))
+                    .await?;
+                if self.abandon_if_no_waiters(hash, job_id, tx) {
+                    return None;
+                }
+                continue;
+            }
+            let global_permit = match self
+                .wait_cancellable(
+                    hash,
+                    job_id,
+                    tx,
+                    waiter_dropped,
+                    self.global_semaphore.acquire(),
+                )
+                .await?
+            {
+                Ok(p) => p,
+                Err(_) => {
+                    return Some(Err(CoverErr::transient(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        None,
+                        "cover semaphore closed",
+                    )));
+                }
+            };
+            if self.abandon_if_no_waiters(hash, job_id, tx) {
+                return None;
+            }
+            match mount.runtime.try_commit_cover_start().await {
+                Ok(None) => break global_permit,
+                Ok(Some(more_wait)) => {
+                    drop(global_permit);
+                    self.wait_cancellable(
+                        hash,
+                        job_id,
+                        tx,
+                        waiter_dropped,
+                        tokio::time::sleep(more_wait),
+                    )
+                    .await?;
+                }
+                Err(e) => return Some(Err(CoverErr::from_api(e.into(), false))),
+            }
+        };
+
+        let jpeg = match self
+            .extract_audio_cover_ffmpeg(mount, driver_rel, entry, max_edge)
+            .await
+        {
+            Ok(b) => b,
+            Err(e) => return Some(Err(e)),
+        };
+        let webp = match tokio::task::spawn_blocking(move || encode_image_to_webp(&jpeg, max_edge))
+            .await
+        {
+            Ok(Ok(b)) => b,
+            Ok(Err(_)) => {
+                return Some(Err(CoverErr::unavailable(
+                    "audio_no_cover",
+                    "该音频文件没有内嵌封面",
+                )));
+            }
+            Err(_) => {
+                return Some(Err(CoverErr::transient(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    None,
+                    "cover encoder panicked",
+                )));
+            }
+        };
+        if let Err(e) = self.write_cache(hash, &webp).await {
+            tracing::warn!(mount = %mount.cfg.name, error = %e, "failed to write audio cover cache");
+        }
+        Some(Ok(CoverResult {
+            bytes: webp,
+            source: "audio-embedded",
+        }))
+    }
+
+    async fn extract_audio_cover_ffmpeg(
+        &self,
+        mount: &Mount,
+        driver_rel: &str,
+        entry: &Entry,
+        max_edge: u32,
+    ) -> Result<Vec<u8>, CoverErr> {
+        if let Some(local_path) = resolve_local_fs_path(mount, driver_rel) {
+            return run_ffmpeg_audio_cover(
+                &self.cfg.ffmpeg_bin,
+                &local_path.to_string_lossy(),
+                false,
+                max_edge,
+                self.cfg.ffmpeg_timeout,
+            )
+            .await;
+        }
+
+        let ext = safe_media_ext(&entry.name, "mp3");
+        let max_read = self
+            .cfg
+            .max_read_bytes
+            .min(DEFAULT_AUDIO_COVER_MAX_READ_BYTES);
+        let bridge = VideoRangeBridge::start(
+            mount.driver.clone(),
+            driver_rel.to_string(),
+            entry.size,
+            max_read,
+            24,
+            &ext,
+        )
+        .await
+        .map_err(|_| {
+            CoverErr::transient(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                None,
+                "音频封面服务初始化失败，请稍后重试",
+            )
+        })?;
+
+        let input_url = bridge.url.clone();
+        let res = run_ffmpeg_audio_cover(
+            &self.cfg.ffmpeg_bin,
+            &input_url,
+            true,
+            max_edge,
+            self.cfg.ffmpeg_timeout,
+        )
+        .await;
+        let bridge_err = bridge.take_driver_error();
+        let exceeded = bridge.budget_exceeded();
+        bridge.shutdown();
+
+        if let Some(StorageError::RateLimited {
+            code,
+            message,
+            retry_after_secs,
+        }) = bridge_err
+        {
+            return Err(CoverErr::from_api(
+                ApiError::rate_limited(code, message, retry_after_secs),
+                false,
+            ));
+        }
+
+        match res {
+            Ok(bytes) => Ok(bytes),
+            Err(err) => {
+                if exceeded {
+                    return Err(CoverErr::unavailable(
+                        "audio_no_cover",
+                        "该音频文件没有内嵌封面",
+                    ));
+                }
+                if let Some(StorageError::Backend(msg)) = bridge_err {
+                    tracing::debug!(mount = %mount.cfg.name, error = %msg, "upstream audio read failed during cover extraction");
+                    return Err(CoverErr::transient(
+                        StatusCode::BAD_GATEWAY,
+                        Some("upstream_error"),
+                        "获取音频封面时读取上游文件失败，请稍后重试",
+                    ));
+                }
+                Err(err)
+            }
+        }
+    }
+
+    /// Probes duration, dimensions (for video), and embedded cover presence (for audio)
+    /// using `ffprobe` with bounded read budget, timeout, and per-mount pacing.
+    pub async fn probe_media_meta(
+        &self,
+        mount: &Mount,
+        driver_rel: &str,
+        entry: &Entry,
+        is_video: bool,
+        timeout: Duration,
+        max_read_bytes: u64,
+    ) -> Result<ProbedMediaMeta, MediaProbeError> {
+        if mount.runtime.is_in_cooldown() {
+            return Err(MediaProbeError::RateLimited);
+        }
+        let ffprobe = self.ffprobe_bin();
+        if let Some(local_path) = resolve_local_fs_path(mount, driver_rel) {
+            return run_ffprobe(
+                &ffprobe,
+                &local_path.to_string_lossy(),
+                false,
+                is_video,
+                timeout,
+            )
+            .await;
+        }
+
+        // Respect per-mount cover permit and pacing before touching remote storage.
+        let _mount_permit = mount
+            .runtime
+            .acquire_cover_permit()
+            .await
+            .map_err(|e| match e {
+                StorageError::RateLimited { .. } => MediaProbeError::RateLimited,
+                other => MediaProbeError::Transient(other.to_string()),
+            })?;
+        loop {
+            let wait = mount
+                .runtime
+                .cover_pacing_wait()
+                .await
+                .map_err(|e| match e {
+                    StorageError::RateLimited { .. } => MediaProbeError::RateLimited,
+                    other => MediaProbeError::Transient(other.to_string()),
+                })?;
+            if !wait.is_zero() {
+                tokio::time::sleep(wait).await;
+                continue;
+            }
+            match mount.runtime.try_commit_cover_start().await {
+                Ok(None) => break,
+                Ok(Some(more)) => tokio::time::sleep(more).await,
+                Err(StorageError::RateLimited { .. }) => return Err(MediaProbeError::RateLimited),
+                Err(other) => return Err(MediaProbeError::Transient(other.to_string())),
+            }
+        }
+
+        let ext = safe_media_ext(&entry.name, if is_video { "mp4" } else { "mp3" });
+        let bridge = VideoRangeBridge::start(
+            mount.driver.clone(),
+            driver_rel.to_string(),
+            entry.size,
+            max_read_bytes.max(256 * 1024),
+            16,
+            &ext,
+        )
+        .await
+        .map_err(|e| MediaProbeError::Transient(e.to_string()))?;
+
+        let input_url = bridge.url.clone();
+        let res = run_ffprobe(&ffprobe, &input_url, true, is_video, timeout).await;
+        let bridge_err = bridge.take_driver_error();
+        let exceeded = bridge.budget_exceeded();
+        bridge.shutdown();
+
+        if matches!(bridge_err, Some(StorageError::RateLimited { .. })) {
+            return Err(MediaProbeError::RateLimited);
+        }
+        match res {
+            Ok(meta) => Ok(meta),
+            Err(MediaProbeError::FfprobeUnavailable) => Err(MediaProbeError::FfprobeUnavailable),
+            Err(err) => {
+                if let Some(StorageError::Backend(msg)) = bridge_err {
+                    return Err(MediaProbeError::Transient(msg));
+                }
+                if exceeded {
+                    return Err(MediaProbeError::Permanent(
+                        "probe read budget exceeded".into(),
                     ));
                 }
                 Err(err)
@@ -1924,6 +2426,342 @@ async fn run_ffmpeg_once(
             ))
         }
     }
+}
+
+async fn run_ffmpeg_audio_cover(
+    ffmpeg_bin: &str,
+    input: &str,
+    is_http: bool,
+    max_edge: u32,
+    timeout: Duration,
+) -> Result<Vec<u8>, CoverErr> {
+    let mut args: Vec<String> = vec![
+        "-hide_banner".into(),
+        "-loglevel".into(),
+        "error".into(),
+        "-nostdin".into(),
+        "-protocol_whitelist".into(),
+        if is_http {
+            "http,tcp,pipe".into()
+        } else {
+            "file,pipe".into()
+        },
+        "-format_whitelist".into(),
+        AUDIO_FORMAT_WHITELIST.into(),
+        "-probesize".into(),
+        "4M".into(),
+        "-analyzeduration".into(),
+        "4000000".into(),
+    ];
+    if is_http {
+        let rw_us = timeout.as_micros().clamp(2_000_000, 30_000_000);
+        args.push("-rw_timeout".into());
+        args.push(rw_us.to_string());
+    }
+    let vf = format!(
+        "scale='min({max_edge},iw)':'min({max_edge},ih)':force_original_aspect_ratio=decrease"
+    );
+    args.extend([
+        "-i".into(),
+        input.into(),
+        "-an".into(),
+        "-sn".into(),
+        "-dn".into(),
+        "-map".into(),
+        "0:v:0".into(),
+        "-threads".into(),
+        "2".into(),
+        "-frames:v".into(),
+        "1".into(),
+        "-vf".into(),
+        vf,
+        "-f".into(),
+        "image2pipe".into(),
+        "-vcodec".into(),
+        "mjpeg".into(),
+        "-q:v".into(),
+        "4".into(),
+        "pipe:1".into(),
+    ]);
+
+    let mut cmd = Command::new(ffmpeg_bin);
+    cmd.args(&args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    #[cfg(unix)]
+    cmd.process_group(0);
+
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err(CoverErr::unavailable(
+                "ffmpeg_unavailable",
+                "ffmpeg is not installed",
+            ));
+        }
+        Err(e) => {
+            return Err(CoverErr::transient(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                None,
+                format!("failed to spawn ffmpeg: {e}"),
+            ));
+        }
+    };
+
+    let mut group_guard = ChildGroupGuard::new(&child);
+    let mut stdout = child.stdout.take().ok_or_else(|| {
+        CoverErr::transient(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            None,
+            "ffmpeg stdout missing",
+        )
+    })?;
+    let mut stderr = child.stderr.take().ok_or_else(|| {
+        CoverErr::transient(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            None,
+            "ffmpeg stderr missing",
+        )
+    })?;
+
+    let read_and_wait = async {
+        let read_out = async {
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 16 * 1024];
+            loop {
+                let n = stdout.read(&mut chunk).await?;
+                if n == 0 {
+                    break;
+                }
+                if buf.len().saturating_add(n) > MAX_FFMPEG_STDOUT_BYTES {
+                    return Err(std::io::Error::other("ffmpeg output exceeded limit"));
+                }
+                buf.extend_from_slice(&chunk[..n]);
+            }
+            Ok::<Vec<u8>, std::io::Error>(buf)
+        };
+        let read_err = async {
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 4 * 1024];
+            loop {
+                let n = stderr.read(&mut chunk).await?;
+                if n == 0 {
+                    break;
+                }
+                if buf.len() < MAX_FFMPEG_STDERR_BYTES {
+                    let take = n.min(MAX_FFMPEG_STDERR_BYTES - buf.len());
+                    buf.extend_from_slice(&chunk[..take]);
+                }
+            }
+            Ok::<Vec<u8>, std::io::Error>(buf)
+        };
+        let (out_bytes, _err_bytes) = tokio::try_join!(read_out, read_err)?;
+        let status = child.wait().await?;
+        Ok::<(std::process::ExitStatus, Vec<u8>), std::io::Error>((status, out_bytes))
+    };
+
+    match tokio::time::timeout(timeout, read_and_wait).await {
+        Ok(Ok((status, bytes))) if status.success() && !bytes.is_empty() => {
+            group_guard.disarm();
+            Ok(bytes)
+        }
+        Ok(Ok(_)) => {
+            group_guard.disarm();
+            Err(CoverErr::unavailable(
+                "audio_no_cover",
+                "该音频文件没有内嵌封面",
+            ))
+        }
+        Ok(Err(_)) => {
+            group_guard.terminate_now();
+            let _ = child.start_kill();
+            let _ = child.wait().await;
+            Err(CoverErr::unavailable(
+                "audio_no_cover",
+                "该音频文件没有内嵌封面",
+            ))
+        }
+        Err(_) => {
+            group_guard.terminate_now();
+            let _ = child.start_kill();
+            let _ = child.wait().await;
+            Err(CoverErr::unavailable(
+                "cover_timeout",
+                "audio cover extraction timed out",
+            ))
+        }
+    }
+}
+
+async fn run_ffprobe(
+    ffprobe_bin: &str,
+    input: &str,
+    is_http: bool,
+    is_video: bool,
+    timeout: Duration,
+) -> Result<ProbedMediaMeta, MediaProbeError> {
+    let mut args: Vec<String> = vec![
+        "-v".into(),
+        "quiet".into(),
+        "-print_format".into(),
+        "json".into(),
+        "-show_format".into(),
+        "-show_streams".into(),
+        "-protocol_whitelist".into(),
+        if is_http {
+            "http,tcp,pipe".into()
+        } else {
+            "file,pipe".into()
+        },
+        "-format_whitelist".into(),
+        PROBE_FORMAT_WHITELIST.into(),
+        "-probesize".into(),
+        "2M".into(),
+        "-analyzeduration".into(),
+        "2000000".into(),
+    ];
+    if is_http {
+        let rw_us = timeout.as_micros().clamp(2_000_000, 30_000_000);
+        args.push("-rw_timeout".into());
+        args.push(rw_us.to_string());
+    }
+    args.push(input.into());
+
+    let mut cmd = Command::new(ffprobe_bin);
+    cmd.args(&args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    #[cfg(unix)]
+    cmd.process_group(0);
+
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err(MediaProbeError::FfprobeUnavailable);
+        }
+        Err(e) => {
+            return Err(MediaProbeError::Transient(format!(
+                "failed to spawn ffprobe: {e}"
+            )));
+        }
+    };
+
+    let mut group_guard = ChildGroupGuard::new(&child);
+    let mut stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| MediaProbeError::Transient("ffprobe stdout missing".into()))?;
+
+    let read_and_wait = async {
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 8 * 1024];
+        loop {
+            let n = stdout.read(&mut chunk).await?;
+            if n == 0 {
+                break;
+            }
+            if buf.len().saturating_add(n) > MAX_FFPROBE_STDOUT_BYTES {
+                return Err(std::io::Error::other("ffprobe output exceeded limit"));
+            }
+            buf.extend_from_slice(&chunk[..n]);
+        }
+        let status = child.wait().await?;
+        Ok::<(std::process::ExitStatus, Vec<u8>), std::io::Error>((status, buf))
+    };
+
+    match tokio::time::timeout(timeout, read_and_wait).await {
+        Ok(Ok((status, bytes))) => {
+            group_guard.disarm();
+            if !status.success() || bytes.is_empty() {
+                return Err(MediaProbeError::Permanent("ffprobe failed".into()));
+            }
+            parse_ffprobe_json(&bytes, is_video)
+        }
+        Ok(Err(e)) => {
+            group_guard.terminate_now();
+            let _ = child.start_kill();
+            let _ = child.wait().await;
+            Err(MediaProbeError::Transient(e.to_string()))
+        }
+        Err(_) => {
+            group_guard.terminate_now();
+            let _ = child.start_kill();
+            let _ = child.wait().await;
+            Err(MediaProbeError::Transient("ffprobe timed out".into()))
+        }
+    }
+}
+
+fn parse_ffprobe_json(raw: &[u8], is_video: bool) -> Result<ProbedMediaMeta, MediaProbeError> {
+    let v: serde_json::Value = serde_json::from_slice(raw)
+        .map_err(|e| MediaProbeError::Permanent(format!("invalid ffprobe json: {e}")))?;
+
+    let parse_dur = |val: Option<&serde_json::Value>| -> Option<f64> {
+        let s = val?.as_str()?;
+        let d: f64 = s.parse().ok()?;
+        (d.is_finite() && d > 0.0).then_some((d * 100.0).round() / 100.0)
+    };
+
+    let mut duration_secs = parse_dur(v.get("format").and_then(|f| f.get("duration")));
+    let mut width = None;
+    let mut height = None;
+    let mut has_attached_pic = false;
+
+    if let Some(streams) = v.get("streams").and_then(|s| s.as_array()) {
+        for s in streams {
+            if duration_secs.is_none() {
+                duration_secs = parse_dur(s.get("duration"));
+            }
+            let codec_type = s.get("codec_type").and_then(|c| c.as_str()).unwrap_or("");
+            let attached_pic = s
+                .get("disposition")
+                .and_then(|d| d.get("attached_pic"))
+                .and_then(|a| a.as_i64())
+                .unwrap_or(0)
+                != 0;
+            if codec_type == "video" && attached_pic {
+                has_attached_pic = true;
+            }
+            if is_video && codec_type == "video" && !attached_pic && width.is_none() {
+                let mut w = s.get("width").and_then(|x| x.as_i64()).filter(|&n| n > 0);
+                let mut h = s.get("height").and_then(|x| x.as_i64()).filter(|&n| n > 0);
+                let rot_tag = s
+                    .get("tags")
+                    .and_then(|t| t.get("rotate"))
+                    .and_then(|r| r.as_str())
+                    .and_then(|r| r.parse::<i64>().ok());
+                let rot_side = s
+                    .get("side_data_list")
+                    .and_then(|a| a.as_array())
+                    .and_then(|arr| {
+                        arr.iter()
+                            .find_map(|item| item.get("rotation").and_then(|r| r.as_i64()))
+                    });
+                let rot = rot_tag.or(rot_side).unwrap_or(0).abs() % 360;
+                if rot == 90 || rot == 270 {
+                    std::mem::swap(&mut w, &mut h);
+                }
+                width = w;
+                height = h;
+            }
+        }
+    }
+
+    let has_cover = if is_video {
+        None
+    } else {
+        Some(has_attached_pic)
+    };
+    Ok(ProbedMediaMeta {
+        duration_secs,
+        width,
+        height,
+        has_cover,
+    })
 }
 
 // ---------------------------------------------------------------------------

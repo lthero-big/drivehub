@@ -200,7 +200,17 @@ DRIVEHUB_BIND=0.0.0.0:8470 DRIVEHUB_WEB_DIR=web/dist cargo run --bin drivehub
 | `DRIVEHUB_PREVIEW_CONCURRENCY` | `2` | 服务端同时运行的 LibreOffice 转换进程数上限 |
 | `DRIVEHUB_PREVIEW_MAX_QUEUE` | `8` | 超出并发上限后允许排队等待的转换请求数（超出返回 `429 preview_busy`） |
 | `DRIVEHUB_PREVIEW_CACHE_MAX_BYTES` | `536870912`（512 MiB） | `<data_dir>/preview_cache/` PDF 转换缓存总容量上限（超出按最近访问时间自动淘汰） |
-| `DRIVEHUB_FFMPEG_BIN` | `ffmpeg` | 视频封面截帧使用的 `ffmpeg` 可执行路径（未安装时其余功能正常，视频显示默认图标） |
+| `DRIVEHUB_FFMPEG_BIN` | `ffmpeg` | 视频封面截帧与音频内嵌封面提取使用的 `ffmpeg` 可执行路径（未安装时其余功能正常，视频显示默认图标） |
+| `DRIVEHUB_FFPROBE_BIN` | 与 `ffmpeg` 同目录或 `ffprobe` | 公开相册后台探测视频/音频时长与分辨率使用的 `ffprobe` 路径（未安装时跳过时长探测，不影响列表与播放） |
+| `DRIVEHUB_GALLERY_PLAY_MAX_GLOBAL` | `16` | 公开相册访客在线播放全站最大并发流数（范围 `1–1024`，超限返回 `429` 与 `Retry-After`） |
+| `DRIVEHUB_GALLERY_PLAY_MAX_PER_GALLERY` | `8` | 单个公开相册最大同时播放流数（范围 `1–512`） |
+| `DRIVEHUB_GALLERY_PLAY_MAX_PER_VISITOR` | `2` | 单个访客 IP 最大同时播放流数（范围 `1–64`，允许浏览器拖动进度时短时双连接） |
+| `DRIVEHUB_GALLERY_PLAY_RETRY_AFTER_SECS` | `5` | 公开相册播放触发并发上限时响应头 `Retry-After` 建议重试秒数（范围 `1–300`） |
+| `DRIVEHUB_GALLERY_PLAY_DEDUP_SECS` | `300` | 同一访客同一媒体自最后一次播放/拖动活动起的滑动去重窗口（秒，`0` 关闭去重；窗口内续期不重复计次） |
+| `DRIVEHUB_GALLERY_PROBE_CONCURRENCY` | `2` | 公开相册后台媒体元信息（时长/宽高）探测并发上限（范围 `1–8`） |
+| `DRIVEHUB_GALLERY_PROBE_TIMEOUT_SECS` | `10` | 公开相册单个媒体后台探测超时秒数（范围 `2–60`） |
+| `DRIVEHUB_GALLERY_PROBE_MAX_READ_BYTES` | `4194304`（4 MiB） | 远端网盘单次后台媒体探测最大读取字节上限（115 挂载不自动批量探测） |
+| `DRIVEHUB_GALLERY_PROBE_BACKOFF_SECS` | `60` | 后台媒体探测遇到临时上游故障时的初始退避秒数（指数退避至 `1800` 秒，避免密集重试） |
 | `DRIVEHUB_VIDEO_COVER_CONCURRENCY` | `4` | 服务端视频封面全局最大并发数（范围 `1–16`） |
 | `DRIVEHUB_VIDEO_COVER_P115_CONCURRENCY` | `1` | 115 挂载视频封面独立并发上限（避免并发击穿触发风控） |
 | `DRIVEHUB_VIDEO_COVER_P115_INTERVAL_MS` | `1500` | 115 挂载视频封面请求最小间隔（毫秒） |

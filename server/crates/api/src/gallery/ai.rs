@@ -2510,7 +2510,10 @@ impl AiEngine {
 
             let visible_entries: Vec<(String, Entry)> = entries
                 .iter()
-                .filter(|(rel, _)| {
+                .filter(|(rel, entry)| {
+                    if !super::media::is_supported_image(&entry.name) {
+                        return false;
+                    }
                     let real = format!("{root_trim}/{rel}");
                     !meta_map.get(&real).is_some_and(|(hidden, _)| *hidden)
                 })
@@ -2700,7 +2703,10 @@ impl AiEngine {
 
             let visible_entries: Vec<(String, Entry)> = entries
                 .iter()
-                .filter(|(rel, _)| {
+                .filter(|(rel, entry)| {
+                    if !super::media::is_supported_image(&entry.name) {
+                        return false;
+                    }
                     let real = format!("{root_trim}/{rel}");
                     meta_map.get(&real).is_none_or(|m| m.hidden == 0)
                 })
@@ -2865,9 +2871,13 @@ pub fn rank_search_hits(
     for item in items {
         let real = format!("{root_trim}/{}", item.rel);
         let kw = keyword_score(&item, query);
-        let sem = query_vec
-            .and_then(|qv| embeddings.get(&real).map(|iv| dot_product(qv, iv)))
-            .map(|s| s.clamp(0.0, 1.0));
+        let sem = if item.media_kind == "image" {
+            query_vec
+                .and_then(|qv| embeddings.get(&real).map(|iv| dot_product(qv, iv)))
+                .map(|s| s.clamp(0.0, 1.0))
+        } else {
+            None
+        };
 
         let ranked = match mode_used {
             "semantic" => sem

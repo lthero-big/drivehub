@@ -1551,6 +1551,27 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/g/{slug}/play/{rel}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Streams a video or audio file inline with HTTP `Range` support for visitor playback.
+         *     Available even when `allow_download = 0`; enforces gallery access checks, enabled media
+         *     toggles, concurrent playback limits (global/gallery/visitor), and deduplicated play auditing.
+         */
+        get: operations["gallery_public_play"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/g/{slug}/search": {
         parameters: {
             query?: never;
@@ -2481,6 +2502,8 @@ export interface components {
             has_password: boolean;
             /** Format: int64 */
             id: number;
+            include_audio: boolean;
+            include_videos: boolean;
             /** Format: int64 */
             owner_id: number;
             photo_count: number;
@@ -3056,6 +3079,10 @@ export interface components {
             default_view?: string | null;
             description?: string;
             enabled?: boolean | null;
+            /** @description Include audio files in this gallery (default `false`). */
+            include_audio?: boolean | null;
+            /** @description Include video files in this gallery (default `false`). */
+            include_videos?: boolean | null;
             /** @description Required when `visibility == "password"`. */
             password?: string | null;
             recursive?: boolean | null;
@@ -3543,6 +3570,8 @@ export interface components {
             default_view?: string | null;
             description?: string | null;
             enabled?: boolean | null;
+            include_audio?: boolean | null;
+            include_videos?: boolean | null;
             /** @description New password (invalidates previously issued guest tokens). */
             password?: string | null;
             recursive?: boolean | null;
@@ -3642,6 +3671,8 @@ export interface components {
              * @description Gallery numeric id, only included when `can_edit` is true (for inline admin edits).
              */
             id?: number | null;
+            include_audio: boolean;
+            include_videos: boolean;
             items: components["schemas"]["PublicPhotoItem"][];
             photo_count: number;
             search_capabilities: components["schemas"]["SearchCapabilities"];
@@ -3661,6 +3692,8 @@ export interface components {
             cover_url?: string | null;
             default_view: string;
             description: string;
+            include_audio: boolean;
+            include_videos: boolean;
             photo_count: number;
             slug: string;
             subtitle: string;
@@ -3680,17 +3713,25 @@ export interface components {
             caption_source: string;
             chapter: string;
             dominant_color?: string | null;
+            /** Format: double */
+            duration_secs?: number | null;
             exif?: null | components["schemas"]["PublicExif"];
             featured: boolean;
+            has_cover?: boolean | null;
             has_embedding: boolean;
             /** Format: int64 */
             height?: number | null;
             hidden: boolean;
             location_label?: string | null;
+            /** @description `image` | `video` | `audio` */
+            media_kind: string;
+            mime_type: string;
             /** Format: int64 */
             modified_unix?: number | null;
             name: string;
             original_url?: string | null;
+            play_url?: string | null;
+            playable: boolean;
             rel: string;
             /** Format: int64 */
             size: number;
@@ -6881,6 +6922,76 @@ export interface operations {
                 };
             };
             404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
+    gallery_public_play: {
+        parameters: {
+            query?: {
+                /** @description Guest access token (for `password` visibility galleries, usable in `<video>` / `<audio>` src URLs). */
+                t?: string | null;
+            };
+            header?: never;
+            path: {
+                slug: string;
+                rel: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description inline media stream */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description partial inline media stream */
+            206: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UnlockNeeded"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description Range Not Satisfiable */
+            416: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            429: {
                 headers: {
                     [name: string]: unknown;
                 };

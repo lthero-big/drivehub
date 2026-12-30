@@ -99,7 +99,15 @@ sudo install -m755 drivehub /opt/drivehub/drivehub && sudo cp -r web /opt/driveh
 DRIVEHUB_BIND=0.0.0.0:8470 DRIVEHUB_DATA_DIR=/var/lib/drivehub DRIVEHUB_WEB_DIR=/opt/drivehub/web /opt/drivehub/drivehub
 ```
 
-运行时依赖：`rclone`（rclone 挂载桥）、`ffmpeg`（视频缩略图/转码），与 base 镜像一致。
+运行时依赖：`rclone`（rclone 挂载桥）、`ffmpeg` / `ffprobe`（视频封面、音频内嵌封面提取与公开相册后台时长探测），与 base 镜像一致。
+
+### 公开相册音视频播放与并发限流参数
+
+公开相册的「包含视频」「包含音频」开关默认关闭；开启后访客可通过 `GET /api/g/{slug}/play/{rel}` 在线播放（支持 `Range`，默认禁止下载），服务端按全站 / 单相册 / 单访客三级限制同时播放连接数并在连接断开后立即释放，同时后台低频探测并缓存时长与分辨率（115 挂载不自动批量读取原视频）。完整环境变量与默认值见 [README 核心环境变量](../README.md#核心环境变量)：
+
+- 播放并发：`DRIVEHUB_GALLERY_PLAY_MAX_GLOBAL`（默认 `16`）、`DRIVEHUB_GALLERY_PLAY_MAX_PER_GALLERY`（默认 `8`）、`DRIVEHUB_GALLERY_PLAY_MAX_PER_VISITOR`（默认 `2`）、`DRIVEHUB_GALLERY_PLAY_RETRY_AFTER_SECS`（默认 `5`）
+- 播放去重：`DRIVEHUB_GALLERY_PLAY_DEDUP_SECS`（默认 `300` 秒，自最后一次播放/拖动活动与流结束时滑动续期，单次播放仅计 1 次审计/统计）
+- 后台探测：`DRIVEHUB_FFPROBE_BIN`、`DRIVEHUB_GALLERY_PROBE_CONCURRENCY`（默认 `2`）、`DRIVEHUB_GALLERY_PROBE_TIMEOUT_SECS`（默认 `10`）、`DRIVEHUB_GALLERY_PROBE_MAX_READ_BYTES`（默认 `4 MiB`）、`DRIVEHUB_GALLERY_PROBE_BACKOFF_SECS`（默认 `60`）
 
 ### 可选依赖：Office 文档预览（LibreOffice）
 

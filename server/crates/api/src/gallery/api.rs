@@ -3,7 +3,7 @@
 use crate::audit::AuditEvent;
 use crate::auth::{hash_password, now, verify_password, Principal, CH_AI, CH_GALLERY};
 use crate::error::{ApiError, ApiResult, ErrorBody};
-use crate::fs_api::{counts_as_download, serve_entry};
+use crate::fs_api::{counts_as_download, parse_range, serve_entry};
 use crate::gallery::ai::{
     self, build_photo_embed_text, load_gallery_embedding_paths, load_gallery_embedding_sigs,
     load_gallery_embeddings, parse_ai_tags, source_sig, ResolvedAiConfig, ALLOWED_VISION_STYLES,
@@ -12,7 +12,11 @@ use crate::gallery::ai_usage::{
     compute_budget_status, count_gallery_stale_embeddings, count_stale_embeddings,
     estimate_batch_cost, query_usage_logs, query_usage_report,
 };
-use crate::gallery::media::{format_year_month, is_supported_image, thumb_version_tag, ThumbSize};
+use crate::gallery::media::{
+    classify_media, format_year_month, gallery_media_mime, is_browser_playable, is_supported_image,
+    media_probe_sig, thumb_version_tag, MediaKind, ThumbSize,
+};
+use crate::gallery::playback::{GuardedPlayStream, MediaProbeJob};
 use crate::gallery::types::*;
 use crate::gallery::{
     can_manage_gallery, encode_rel_url, issue_guest_token, normalize_real_path,
@@ -20,15 +24,16 @@ use crate::gallery::{
     ALLOWED_SORT_ORDERS, ALLOWED_THEMES, ALLOWED_VIEWS, ALLOWED_VISIBILITIES, GALLERY_TOKEN_HEADER,
     GALLERY_TOKEN_TTL,
 };
+use crate::video_cover::{VideoCoverEngine, DEFAULT_COVER_MAX_EDGE};
 use crate::AppState;
 use axum::{
     extract::{Path, Query, State},
-    http::{header, HeaderMap, HeaderValue, StatusCode},
+    http::{header, HeaderMap, HeaderName, HeaderValue, Method, StatusCode},
     response::{IntoResponse, Response},
     Extension, Json,
 };
 use drivehub_core::acl::{self, EDIT, READ};
-use drivehub_storage::Entry;
+use drivehub_storage::{ByteRange, Entry};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
@@ -57,6 +62,12 @@ pub struct ThumbQuery {
 #[derive(Debug, Deserialize, IntoParams, Default)]
 pub struct OriginalQuery {
     /// Guest access token (for `password` visibility galleries).
+    pub t: Option<String>,
+}
+
+#[derive(Debug, Deserialize, IntoParams, Default)]
+pub struct PlayQuery {
+    /// Guest access token (for `password` visibility galleries, usable in `<video>` / `<audio>` src URLs).
     pub t: Option<String>,
 }
 
@@ -196,10 +207,11 @@ fn validate_enum<'a>(val: &'a str, allowed: &[&str], field: &str) -> ApiResult<&
 fn build_photo_urls(
     slug: &str,
     rel: &str,
+    kind: MediaKind,
     version_tag: Option<&str>,
     allow_download: bool,
     guest_token: Option<&str>,
-) -> (String, String, Option<String>) {
+) -> (String, String, Option<String>, Option<String>) {
     let enc = encode_rel_url(rel);
     let v_amp = version_tag.map(|v| format!("&v={v}")).unwrap_or_default();
     let t_amp = guest_token
@@ -210,8 +222,12 @@ fn build_photo_urls(
         .unwrap_or_default();
     let sm = format!("/api/g/{slug}/thumb/{enc}?size=sm{v_amp}{t_amp}");
     let lg = format!("/api/g/{slug}/thumb/{enc}?size=lg{v_amp}{t_amp}");
+    let play = match kind {
+        MediaKind::Image => None,
+        MediaKind::Video | MediaKind::Audio => Some(format!("/api/g/{slug}/play/{enc}{t_q}")),
+    };
     let orig = allow_download.then(|| format!("/api/g/{slug}/original/{enc}{t_q}"));
-    (sm, lg, orig)
+    (sm, lg, play, orig)
 }
 
 fn build_public_item(
@@ -222,6 +238,7 @@ fn build_public_item(
     has_embedding: bool,
     guest_token: Option<&str>,
 ) -> PublicPhotoItem {
+    let kind = classify_media(&entry.name).unwrap_or(MediaKind::Image);
     let taken_at = meta.and_then(|m| m.taken_at);
     let modified_unix = entry
         .modified_unix
@@ -241,13 +258,18 @@ fn build_public_item(
     let user_caption = meta
         .and_then(|m| m.user_caption.clone())
         .filter(|s| !s.is_empty());
-    let ai_title = meta
-        .and_then(|m| m.ai_title.clone())
-        .filter(|s| !s.is_empty());
-    let ai_caption = meta
-        .and_then(|m| m.ai_caption.clone())
-        .filter(|s| !s.is_empty());
-    let ai_tags = parse_ai_tags(meta.and_then(|m| m.ai_tags.as_deref()));
+    let (ai_title, ai_caption, ai_tags, item_has_embedding) = if kind == MediaKind::Image {
+        (
+            meta.and_then(|m| m.ai_title.clone())
+                .filter(|s| !s.is_empty()),
+            meta.and_then(|m| m.ai_caption.clone())
+                .filter(|s| !s.is_empty()),
+            parse_ai_tags(meta.and_then(|m| m.ai_tags.as_deref())),
+            has_embedding,
+        )
+    } else {
+        (None, None, Vec::new(), false)
+    };
 
     let title = user_title.clone().or_else(|| ai_title.clone());
     let caption = user_caption.clone().or_else(|| ai_caption.clone());
@@ -259,7 +281,7 @@ fn build_public_item(
         "none".to_string()
     };
 
-    let exif = if g.show_exif != 0 {
+    let exif = if kind == MediaKind::Image && g.show_exif != 0 {
         meta.and_then(|m| {
             let (gps_lat, gps_lon) = if g.strip_gps != 0 {
                 (None, None)
@@ -292,21 +314,39 @@ fn build_public_item(
     };
 
     let version_tag = thumb_version_tag(entry.size, modified_unix);
-    let (thumb_sm_url, thumb_lg_url, original_url) = build_photo_urls(
+    let (thumb_sm_url, thumb_lg_url, play_url, original_url) = build_photo_urls(
         &g.slug,
         rel,
+        kind,
         version_tag.as_deref(),
         g.allow_download != 0,
         guest_token,
     );
+    let playable = match kind {
+        MediaKind::Image => false,
+        MediaKind::Video | MediaKind::Audio => is_browser_playable(&entry.name),
+    };
+    let duration_secs = match kind {
+        MediaKind::Image => None,
+        MediaKind::Video | MediaKind::Audio => meta.and_then(|m| m.duration_secs),
+    };
+    let has_cover = match kind {
+        MediaKind::Image => Some(true),
+        MediaKind::Video | MediaKind::Audio => meta.and_then(|m| m.has_cover).map(|v| v != 0),
+    };
 
     PublicPhotoItem {
         rel: rel.to_string(),
         chapter,
         name: entry.name.clone(),
+        media_kind: kind.as_str().to_string(),
+        mime_type: gallery_media_mime(&entry.name, kind).to_string(),
         size: entry.size,
         width: meta.and_then(|m| m.width),
         height: meta.and_then(|m| m.height),
+        duration_secs,
+        playable,
+        has_cover,
         dominant_color: meta.and_then(|m| m.dominant_color.clone()),
         taken_at,
         modified_unix,
@@ -318,7 +358,7 @@ fn build_public_item(
         ai_title,
         ai_caption,
         ai_tags,
-        has_embedding,
+        has_embedding: item_has_embedding,
         location_label: meta
             .and_then(|m| m.location_label.clone())
             .filter(|s| !s.is_empty()),
@@ -327,6 +367,7 @@ fn build_public_item(
         exif,
         thumb_sm_url,
         thumb_lg_url,
+        play_url,
         original_url,
     }
 }
@@ -367,8 +408,31 @@ fn pick_cover_url(
         .cover_path
         .as_deref()
         .and_then(|cp| items.iter().find(|it| it.rel == cp && !it.hidden))
-        .or_else(|| items.iter().find(|it| !it.hidden && it.featured))
-        .or_else(|| items.iter().find(|it| !it.hidden));
+        .or_else(|| {
+            items
+                .iter()
+                .find(|it| !it.hidden && it.featured && it.media_kind == "image")
+        })
+        .or_else(|| {
+            items
+                .iter()
+                .find(|it| !it.hidden && it.featured && it.has_cover != Some(false))
+        })
+        .or_else(|| {
+            items
+                .iter()
+                .find(|it| !it.hidden && it.media_kind == "image")
+        })
+        .or_else(|| {
+            items
+                .iter()
+                .find(|it| !it.hidden && it.media_kind == "video")
+        })
+        .or_else(|| {
+            items
+                .iter()
+                .find(|it| !it.hidden && it.has_cover != Some(false))
+        });
     chosen.map(|it| it.thumb_sm_url.clone())
 }
 
@@ -378,18 +442,53 @@ async fn collect_items_for_gallery(
     include_hidden: bool,
     embed_paths: Option<&HashSet<String>>,
     guest_token: Option<&str>,
+    schedule_probe: bool,
 ) -> ApiResult<Vec<PublicPhotoItem>> {
     let entries = scan_gallery_entries(st, g).await?;
     let meta_map = load_meta_map(st, &g.root_path).await?;
     let root_trim = g.root_path.trim_end_matches('/');
     let mut items = Vec::with_capacity(entries.len());
+    let mut probe_jobs = Vec::new();
+    let mount_info = if schedule_probe && (g.include_videos != 0 || g.include_audio != 0) {
+        st.vfs
+            .resolve_in(g.root_path.trim_start_matches('/'), false)
+            .ok()
+    } else {
+        None
+    };
+
     for (rel, entry) in entries.iter() {
         let real = format!("{root_trim}/{rel}");
         let meta = meta_map.get(&real);
         if !include_hidden && meta.is_some_and(|m| m.hidden != 0) {
             continue;
         }
-        let has_embedding = embed_paths.is_some_and(|set| set.contains(&real));
+        let kind = classify_media(&entry.name).unwrap_or(MediaKind::Image);
+        if let Some((mount, base_rel)) = &mount_info {
+            if matches!(kind, MediaKind::Video | MediaKind::Audio) {
+                let expected_sig = media_probe_sig(entry.size, entry.modified_unix);
+                let already_probed = meta
+                    .and_then(|m| m.media_probe_sig.as_deref())
+                    .is_some_and(|s| s == expected_sig);
+                if !already_probed {
+                    let driver_rel = if base_rel.is_empty() {
+                        rel.clone()
+                    } else {
+                        format!("{base_rel}/{rel}")
+                    };
+                    probe_jobs.push(MediaProbeJob {
+                        real_path: real.clone(),
+                        mount_name: mount.cfg.name.clone(),
+                        driver_rel,
+                        entry: entry.clone(),
+                        is_video: kind == MediaKind::Video,
+                        sig: expected_sig,
+                    });
+                }
+            }
+        }
+        let has_embedding =
+            kind == MediaKind::Image && embed_paths.is_some_and(|set| set.contains(&real));
         items.push(build_public_item(
             g,
             rel,
@@ -399,12 +498,17 @@ async fn collect_items_for_gallery(
             guest_token,
         ));
     }
+    if let Some((mount, _)) = &mount_info {
+        if !probe_jobs.is_empty() {
+            st.gallery.prober.enqueue_many(st, mount, probe_jobs);
+        }
+    }
     sort_items(&mut items, &g.sort_order);
     Ok(items)
 }
 
 async fn to_admin_gallery(st: &AppState, g: &GalleryRow) -> AdminGallery {
-    let items = collect_items_for_gallery(st, g, false, None, None)
+    let items = collect_items_for_gallery(st, g, false, None, None, false)
         .await
         .unwrap_or_default();
     let cover_url = pick_cover_url(g, &items, false);
@@ -421,6 +525,8 @@ async fn to_admin_gallery(st: &AppState, g: &GalleryRow) -> AdminGallery {
         visibility: g.visibility.clone(),
         has_password: g.password_hash.is_some(),
         allow_download: g.allow_download != 0,
+        include_videos: g.include_videos != 0,
+        include_audio: g.include_audio != 0,
         strip_gps: g.strip_gps != 0,
         show_exif: g.show_exif != 0,
         recursive: g.recursive != 0,
@@ -448,6 +554,7 @@ struct ResolvedPhoto {
     mount: std::sync::Arc<crate::vfs::Mount>,
     driver_rel: String,
     entry: Entry,
+    kind: MediaKind,
     is_hidden: bool,
 }
 
@@ -506,8 +613,9 @@ async fn resolve_public_access(
     }
 }
 
-/// Resolves a gallery-relative photo path into `ResolvedPhoto`.
-/// Enforces anti-traversal, `recursive`, supported image check, and `hidden` visibility.
+/// Resolves a gallery-relative media path into `ResolvedPhoto`.
+/// Enforces anti-traversal, `recursive`, enabled media toggles (`include_videos`/`include_audio`),
+/// and `hidden` visibility.
 async fn resolve_gallery_photo(
     st: &AppState,
     g: &GalleryRow,
@@ -516,12 +624,18 @@ async fn resolve_gallery_photo(
 ) -> ApiResult<ResolvedPhoto> {
     let clean_rel = validate_rel_path(rel)?;
     if g.recursive == 0 && clean_rel.contains('/') {
-        return Err(ApiError::not_found("photo not found"));
+        return Err(ApiError::not_found("media not found"));
     }
     let name = clean_rel.rsplit('/').next().unwrap_or(&clean_rel);
-    if !is_supported_image(name) {
-        return Err(ApiError::bad("unsupported image format"));
-    }
+    let kind = match classify_media(name) {
+        Some(MediaKind::Image) => MediaKind::Image,
+        Some(MediaKind::Video) if g.include_videos != 0 => MediaKind::Video,
+        Some(MediaKind::Audio) if g.include_audio != 0 => MediaKind::Audio,
+        Some(MediaKind::Video | MediaKind::Audio) => {
+            return Err(ApiError::not_found("media not found"));
+        }
+        None => return Err(ApiError::bad("unsupported media format")),
+    };
     let root_trim = g.root_path.trim_end_matches('/');
     let real = format!("{root_trim}/{clean_rel}");
     // Belt-and-suspenders: verify normalized path stays strictly inside g.root_path.
@@ -536,7 +650,7 @@ async fn resolve_gallery_photo(
         .await?;
     let is_hidden = hidden.unwrap_or(0) != 0;
     if is_hidden && !can_edit {
-        return Err(ApiError::not_found("photo not found"));
+        return Err(ApiError::not_found("media not found"));
     }
 
     let (mount, driver_rel) = st
@@ -544,13 +658,14 @@ async fn resolve_gallery_photo(
         .resolve_in(norm_real.trim_start_matches('/'), false)?;
     let entry = mount.driver.stat(&driver_rel).await?;
     if entry.is_dir {
-        return Err(ApiError::not_found("photo not found"));
+        return Err(ApiError::not_found("media not found"));
     }
     Ok(ResolvedPhoto {
         real_path: norm_real,
         mount,
         driver_rel,
         entry,
+        kind,
         is_hidden,
     })
 }
@@ -593,7 +708,7 @@ pub async fn public_list(State(st): State<AppState>) -> ApiResult<Json<Vec<Publi
 
     let mut out = Vec::with_capacity(rows.len());
     for g in rows {
-        let items = collect_items_for_gallery(&st, &g, false, None, None)
+        let items = collect_items_for_gallery(&st, &g, false, None, None, false)
             .await
             .unwrap_or_default();
         let cover_url = pick_cover_url(&g, &items, true);
@@ -605,6 +720,8 @@ pub async fn public_list(State(st): State<AppState>) -> ApiResult<Json<Vec<Publi
             default_view: g.default_view,
             theme: g.theme,
             visibility: g.visibility,
+            include_videos: g.include_videos != 0,
+            include_audio: g.include_audio != 0,
             photo_count: items.len(),
             cover_url,
             updated_at: g.updated_at,
@@ -663,6 +780,7 @@ pub async fn public_get(
         include_hidden,
         Some(&embed_paths),
         guest_tok.as_deref(),
+        true,
     )
     .await
     {
@@ -671,7 +789,7 @@ pub async fn public_get(
     };
     let embedded_count = items
         .iter()
-        .filter(|it| !it.hidden && it.has_embedding)
+        .filter(|it| !it.hidden && it.media_kind == "image" && it.has_embedding)
         .count();
     let search_capabilities = SearchCapabilities {
         keyword: true,
@@ -696,6 +814,8 @@ pub async fn public_get(
         theme: g.theme,
         visibility: g.visibility,
         allow_download: g.allow_download != 0,
+        include_videos: g.include_videos != 0,
+        include_audio: g.include_audio != 0,
         strip_gps: g.strip_gps != 0,
         show_exif: g.show_exif != 0,
         sort_order: g.sort_order,
@@ -826,13 +946,6 @@ pub async fn public_thumb(
         Err(e) => return e.into_response(),
     };
 
-    let hash = crate::gallery::GalleryEngine::cache_hash(
-        &photo.real_path,
-        photo.entry.size,
-        photo.entry.modified_unix,
-        variant,
-    );
-    let etag = crate::gallery::GalleryEngine::etag_for(&hash);
     let has_version = q.v.as_deref().map(str::trim).is_some_and(|s| !s.is_empty());
     let cache_control = if g.enabled != 0 && g.visibility == "public" && !photo.is_hidden {
         if has_version {
@@ -845,42 +958,332 @@ pub async fn public_thumb(
     };
     let vary = HeaderValue::from_static("Authorization, x-drivehub-gallery-token");
 
-    if etag_matches(&headers, &etag) && st.gallery.has_cached(&hash).await {
-        let resp = Response::builder()
-            .status(StatusCode::NOT_MODIFIED)
-            .header(header::ETAG, etag)
-            .header(header::CACHE_CONTROL, cache_control)
-            .header(header::VARY, vary)
-            .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff");
-        return resp
-            .body(axum::body::Body::empty())
-            .unwrap_or_else(|_| StatusCode::NOT_MODIFIED.into_response());
+    match photo.kind {
+        MediaKind::Image => {
+            let hash = crate::gallery::GalleryEngine::cache_hash(
+                &photo.real_path,
+                photo.entry.size,
+                photo.entry.modified_unix,
+                variant,
+            );
+            let etag = crate::gallery::GalleryEngine::etag_for(&hash);
+
+            if etag_matches(&headers, &etag) && st.gallery.has_cached(&hash).await {
+                let resp = Response::builder()
+                    .status(StatusCode::NOT_MODIFIED)
+                    .header(header::ETAG, etag)
+                    .header(header::CACHE_CONTROL, cache_control)
+                    .header(header::VARY, vary)
+                    .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff");
+                return resp
+                    .body(axum::body::Body::empty())
+                    .unwrap_or_else(|_| StatusCode::NOT_MODIFIED.into_response());
+            }
+
+            match st
+                .gallery
+                .get_or_create_thumb(
+                    &st,
+                    &photo.real_path,
+                    &photo.mount,
+                    &photo.driver_rel,
+                    &photo.entry,
+                    variant,
+                )
+                .await
+            {
+                Ok((bytes, etag)) => Response::builder()
+                    .status(StatusCode::OK)
+                    .header(header::CONTENT_TYPE, "image/webp")
+                    .header(header::CONTENT_LENGTH, bytes.len())
+                    .header(header::ETAG, etag)
+                    .header(header::CACHE_CONTROL, cache_control)
+                    .header(header::VARY, vary)
+                    .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
+                    .body(axum::body::Body::from(bytes))
+                    .unwrap(),
+                Err(e) => e.into_response(),
+            }
+        }
+        MediaKind::Video => {
+            let max_edge = match variant {
+                ThumbSize::Sm => DEFAULT_COVER_MAX_EDGE,
+                ThumbSize::Lg => 720,
+            };
+            let hash = VideoCoverEngine::cache_hash(
+                &photo.mount.cfg.name,
+                &photo.driver_rel,
+                photo.entry.size,
+                photo.entry.modified_unix,
+                max_edge,
+            );
+            let etag = VideoCoverEngine::etag_for(&hash);
+
+            if etag_matches(&headers, &etag) && st.video_covers.read_cached(&hash).await.is_some() {
+                return Response::builder()
+                    .status(StatusCode::NOT_MODIFIED)
+                    .header(header::ETAG, etag)
+                    .header(header::CACHE_CONTROL, cache_control)
+                    .header(header::VARY, vary)
+                    .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
+                    .body(axum::body::Body::empty())
+                    .unwrap_or_else(|_| StatusCode::NOT_MODIFIED.into_response());
+            }
+
+            match st
+                .video_covers
+                .get_or_create(photo.mount, &photo.driver_rel, &photo.entry, max_edge)
+                .await
+            {
+                Ok((bytes, etag, source)) => {
+                    let mut resp = Response::builder()
+                        .status(StatusCode::OK)
+                        .header(header::CONTENT_TYPE, "image/webp")
+                        .header(header::CONTENT_LENGTH, bytes.len())
+                        .header(header::ETAG, etag)
+                        .header(header::CACHE_CONTROL, cache_control)
+                        .header(header::VARY, vary)
+                        .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
+                        .body(axum::body::Body::from(bytes))
+                        .unwrap();
+                    resp.headers_mut().insert(
+                        HeaderName::from_static("x-drivehub-cover-source"),
+                        HeaderValue::from_static(source),
+                    );
+                    resp
+                }
+                Err(e) => e.into_response(),
+            }
+        }
+        MediaKind::Audio => {
+            let max_edge = match variant {
+                ThumbSize::Sm => DEFAULT_COVER_MAX_EDGE,
+                ThumbSize::Lg => 720,
+            };
+            let hash = VideoCoverEngine::audio_cover_cache_hash(
+                &photo.mount.cfg.name,
+                &photo.driver_rel,
+                photo.entry.size,
+                photo.entry.modified_unix,
+                max_edge,
+            );
+            let etag = VideoCoverEngine::etag_for(&hash);
+
+            if etag_matches(&headers, &etag) && st.video_covers.read_cached(&hash).await.is_some() {
+                return Response::builder()
+                    .status(StatusCode::NOT_MODIFIED)
+                    .header(header::ETAG, etag)
+                    .header(header::CACHE_CONTROL, cache_control)
+                    .header(header::VARY, vary)
+                    .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
+                    .body(axum::body::Body::empty())
+                    .unwrap_or_else(|_| StatusCode::NOT_MODIFIED.into_response());
+            }
+
+            match st
+                .video_covers
+                .get_or_create_audio_cover(photo.mount, &photo.driver_rel, &photo.entry, max_edge)
+                .await
+            {
+                Ok((bytes, etag, source)) => {
+                    let ts = now();
+                    let _ = sqlx::query(
+                        "INSERT INTO photo_meta (path, size, modified_unix, has_cover, updated_at)
+                         VALUES (?,?,?,1,?)
+                         ON CONFLICT(path) DO UPDATE SET has_cover = 1, updated_at = excluded.updated_at",
+                    )
+                    .bind(&photo.real_path)
+                    .bind(photo.entry.size as i64)
+                    .bind(photo.entry.modified_unix)
+                    .bind(ts)
+                    .execute(&st.db)
+                    .await;
+                    let mut resp = Response::builder()
+                        .status(StatusCode::OK)
+                        .header(header::CONTENT_TYPE, "image/webp")
+                        .header(header::CONTENT_LENGTH, bytes.len())
+                        .header(header::ETAG, etag)
+                        .header(header::CACHE_CONTROL, cache_control)
+                        .header(header::VARY, vary)
+                        .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
+                        .body(axum::body::Body::from(bytes))
+                        .unwrap();
+                    resp.headers_mut().insert(
+                        HeaderName::from_static("x-drivehub-cover-source"),
+                        HeaderValue::from_static(source),
+                    );
+                    resp
+                }
+                Err(e) => {
+                    if e.error_code.as_deref() == Some("audio_no_cover") {
+                        let ts = now();
+                        let _ = sqlx::query(
+                            "INSERT INTO photo_meta (path, size, modified_unix, has_cover, updated_at)
+                             VALUES (?,?,?,0,?)
+                             ON CONFLICT(path) DO UPDATE SET has_cover = 0, updated_at = excluded.updated_at",
+                        )
+                        .bind(&photo.real_path)
+                        .bind(photo.entry.size as i64)
+                        .bind(photo.entry.modified_unix)
+                        .bind(ts)
+                        .execute(&st.db)
+                        .await;
+                    }
+                    e.into_response()
+                }
+            }
+        }
+    }
+}
+
+/// Streams a video or audio file inline with HTTP `Range` support for visitor playback.
+/// Available even when `allow_download = 0`; enforces gallery access checks, enabled media
+/// toggles, concurrent playback limits (global/gallery/visitor), and deduplicated play auditing.
+#[utoipa::path(
+    operation_id = "gallery_public_play",
+    get,
+    path = "/api/g/{slug}/play/{rel}",
+    params(("slug" = String, Path), ("rel" = String, Path), PlayQuery),
+    responses(
+        (status = 200, description = "inline media stream"),
+        (status = 206, description = "partial inline media stream"),
+        (status = 400, body = ErrorBody),
+        (status = 401, body = UnlockNeeded),
+        (status = 404, body = ErrorBody),
+        (status = 416, description = "Range Not Satisfiable"),
+        (status = 429, body = ErrorBody)
+    )
+)]
+pub async fn public_play(
+    State(st): State<AppState>,
+    Extension(p): Extension<Principal>,
+    method: Method,
+    headers: HeaderMap,
+    Path((slug, rel)): Path<(String, String)>,
+    Query(q): Query<PlayQuery>,
+) -> Response {
+    let (g, can_edit) = match resolve_public_access(&st, &p, &slug, &headers, q.t.as_deref()).await
+    {
+        PublicAccess::Allowed {
+            gallery, can_edit, ..
+        } => (*gallery, can_edit),
+        PublicAccess::Denied(r) => return *r,
+    };
+    let media = match resolve_gallery_photo(&st, &g, &rel, can_edit).await {
+        Ok(v) => v,
+        Err(e) => return e.into_response(),
+    };
+    if !matches!(media.kind, MediaKind::Video | MediaKind::Audio) {
+        return ApiError::bad("only video and audio files can be played")
+            .with_code("media_type_mismatch")
+            .into_response();
     }
 
-    match st
-        .gallery
-        .get_or_create_thumb(
-            &st,
-            &photo.real_path,
-            &photo.mount,
-            &photo.driver_rel,
-            &photo.entry,
-            variant,
-        )
-        .await
-    {
-        Ok((bytes, etag)) => Response::builder()
-            .status(StatusCode::OK)
-            .header(header::CONTENT_TYPE, "image/webp")
-            .header(header::CONTENT_LENGTH, bytes.len())
-            .header(header::ETAG, etag)
+    let range_hdr = headers.get(header::RANGE).and_then(|v| v.to_str().ok());
+    let parsed = match range_hdr {
+        Some(r) => match parse_range(r, media.entry.size) {
+            Ok(v) => v,
+            Err(()) => {
+                return (
+                    StatusCode::RANGE_NOT_SATISFIABLE,
+                    [(
+                        header::CONTENT_RANGE,
+                        format!("bytes */{}", media.entry.size),
+                    )],
+                )
+                    .into_response();
+            }
+        },
+        None => None,
+    };
+    let (status, br, len) = match parsed {
+        Some((s, en)) => (
+            StatusCode::PARTIAL_CONTENT,
+            Some(ByteRange {
+                start: s,
+                end: Some(en + 1),
+            }),
+            en - s + 1,
+        ),
+        None => (StatusCode::OK, None, media.entry.size),
+    };
+
+    let mime = gallery_media_mime(&media.entry.name, media.kind);
+    let cache_control = if g.enabled != 0 && g.visibility == "public" && !media.is_hidden {
+        "private, max-age=60"
+    } else {
+        "private, no-store"
+    };
+    let vary = HeaderValue::from_static("Authorization, x-drivehub-gallery-token");
+
+    if method == Method::HEAD {
+        let mut resp = Response::builder()
+            .status(status)
+            .header(header::CONTENT_TYPE, mime)
+            .header(header::CONTENT_LENGTH, len)
+            .header(header::ACCEPT_RANGES, "bytes")
+            .header(header::CONTENT_DISPOSITION, "inline")
             .header(header::CACHE_CONTROL, cache_control)
             .header(header::VARY, vary)
             .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
-            .body(axum::body::Body::from(bytes))
-            .unwrap(),
-        Err(e) => e.into_response(),
+            .header("x-drivehub-transfer", "proxy");
+        if let Some((s, en)) = parsed {
+            resp = resp.header(
+                header::CONTENT_RANGE,
+                format!("bytes {s}-{en}/{}", media.entry.size),
+            );
+        }
+        return resp.body(axum::body::Body::empty()).unwrap();
     }
+
+    let visitor_key = p.ip.clone();
+    let mut guard =
+        match st
+            .gallery
+            .playback
+            .try_acquire(g.id, visitor_key, media.real_path.clone())
+        {
+            Ok(guard) => guard,
+            Err(e) => return e.into_response(),
+        };
+
+    let stream = match media.mount.driver.read(&media.driver_rel, br).await {
+        Ok(s) => s,
+        Err(e) => return ApiError::from(e).into_response(),
+    };
+
+    if st.gallery.playback.record_or_renew_play(&mut guard) {
+        st.audit_ev(
+            AuditEvent::new(
+                &p,
+                CH_GALLERY,
+                "gallery_play",
+                &media.real_path,
+                true,
+                &format!("slug={} kind={}", g.slug, media.kind.as_str()),
+            )
+            .bytes(media.entry.size as i64),
+        );
+    }
+
+    let guarded = GuardedPlayStream::new(stream, guard);
+    let mut resp = Response::builder()
+        .status(status)
+        .header(header::CONTENT_TYPE, mime)
+        .header(header::CONTENT_LENGTH, len)
+        .header(header::ACCEPT_RANGES, "bytes")
+        .header(header::CONTENT_DISPOSITION, "inline")
+        .header(header::CACHE_CONTROL, cache_control)
+        .header(header::VARY, vary)
+        .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
+        .header("x-drivehub-transfer", "proxy");
+    if let Some((s, en)) = parsed {
+        resp = resp.header(
+            header::CONTENT_RANGE,
+            format!("bytes {s}-{en}/{}", media.entry.size),
+        );
+    }
+    resp.body(axum::body::Body::from_stream(guarded)).unwrap()
 }
 
 /// Streams the original photo file (with `Range` support) when `allow_download = 1` or caller can edit.
@@ -1054,9 +1457,9 @@ pub async fn admin_create(
         "INSERT INTO galleries (
             slug, title, subtitle, description, root_path, cover_path,
             default_view, theme, visibility, password_hash,
-            allow_download, strip_gps, show_exif, recursive, sort_order,
+            allow_download, include_videos, include_audio, strip_gps, show_exif, recursive, sort_order,
             enabled, owner_id, created_at, updated_at
-        ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
     )
     .bind(&slug)
     .bind(title)
@@ -1069,6 +1472,8 @@ pub async fn admin_create(
     .bind(visibility)
     .bind(&password_hash)
     .bind(b.allow_download.unwrap_or(false) as i64)
+    .bind(b.include_videos.unwrap_or(false) as i64)
+    .bind(b.include_audio.unwrap_or(false) as i64)
     .bind(b.strip_gps.unwrap_or(true) as i64)
     .bind(b.show_exif.unwrap_or(true) as i64)
     .bind(b.recursive.unwrap_or(true) as i64)
@@ -1203,6 +1608,12 @@ pub async fn admin_patch(
     if let Some(v) = b.allow_download {
         g.allow_download = v as i64;
     }
+    if let Some(v) = b.include_videos {
+        g.include_videos = v as i64;
+    }
+    if let Some(v) = b.include_audio {
+        g.include_audio = v as i64;
+    }
     if let Some(v) = b.strip_gps {
         g.strip_gps = v as i64;
     }
@@ -1224,7 +1635,7 @@ pub async fn admin_patch(
         "UPDATE galleries SET
             slug=?, title=?, subtitle=?, description=?, root_path=?, cover_path=?,
             default_view=?, theme=?, visibility=?, password_hash=?,
-            allow_download=?, strip_gps=?, show_exif=?, recursive=?, sort_order=?,
+            allow_download=?, include_videos=?, include_audio=?, strip_gps=?, show_exif=?, recursive=?, sort_order=?,
             enabled=?, updated_at=?
          WHERE id=?",
     )
@@ -1239,6 +1650,8 @@ pub async fn admin_patch(
     .bind(&g.visibility)
     .bind(&g.password_hash)
     .bind(g.allow_download)
+    .bind(g.include_videos)
+    .bind(g.include_audio)
     .bind(g.strip_gps)
     .bind(g.show_exif)
     .bind(g.recursive)
@@ -1536,17 +1949,26 @@ pub async fn public_search(
             Err(e) => return ApiError::from(e).into_response(),
         };
     let embed_paths: HashSet<String> = embeddings.keys().cloned().collect();
-    // Strict isolation: NEVER include hidden=1 photos in public search.
-    let items =
-        match collect_items_for_gallery(&st, &g, false, Some(&embed_paths), guest_tok.as_deref())
-            .await
-        {
-            Ok(v) => v,
-            Err(e) => return e.into_response(),
-        };
+    // Strict isolation: NEVER include hidden=1 items in public search.
+    let items = match collect_items_for_gallery(
+        &st,
+        &g,
+        false,
+        Some(&embed_paths),
+        guest_tok.as_deref(),
+        false,
+    )
+    .await
+    {
+        Ok(v) => v,
+        Err(e) => return e.into_response(),
+    };
 
     let total_photos = items.len();
-    let embedded_count = items.iter().filter(|it| it.has_embedding).count();
+    let embedded_count = items
+        .iter()
+        .filter(|it| it.media_kind == "image" && it.has_embedding)
+        .count();
     let semantic_available = ai_cfg.embedding_configured() && embedded_count > 0;
 
     if query.is_empty() {
@@ -1644,9 +2066,15 @@ pub async fn public_similar(
         Ok(r) => r,
         Err(e) => return e.into_response(),
     };
-    // Strictly require target photo to exist inside this gallery and NOT be hidden.
-    if let Err(e) = resolve_gallery_photo(&st, &g, &clean_rel, false).await {
-        return e.into_response();
+    // Strictly require target photo to exist inside this gallery, be an image, and NOT be hidden.
+    let target = match resolve_gallery_photo(&st, &g, &clean_rel, false).await {
+        Ok(v) => v,
+        Err(e) => return e.into_response(),
+    };
+    if target.kind != MediaKind::Image {
+        return ApiError::bad("similar search is only supported for images")
+            .with_code("media_type_mismatch")
+            .into_response();
     }
 
     let ai_cfg = match ResolvedAiConfig::load(&st.db, &st.crypto).await {
@@ -1661,13 +2089,22 @@ pub async fn public_similar(
             Err(e) => return ApiError::from(e).into_response(),
         };
     let embed_paths: HashSet<String> = embeddings.keys().cloned().collect();
-    let items =
-        match collect_items_for_gallery(&st, &g, false, Some(&embed_paths), guest_tok.as_deref())
-            .await
-        {
-            Ok(v) => v,
-            Err(e) => return e.into_response(),
-        };
+    let items: Vec<PublicPhotoItem> = match collect_items_for_gallery(
+        &st,
+        &g,
+        false,
+        Some(&embed_paths),
+        guest_tok.as_deref(),
+        false,
+    )
+    .await
+    {
+        Ok(v) => v
+            .into_iter()
+            .filter(|it| it.media_kind == "image")
+            .collect(),
+        Err(e) => return e.into_response(),
+    };
 
     let (method, hits) = ai::rank_similar_hits(items, &g.root_path, &clean_rel, &embeddings, limit);
 
@@ -1921,6 +2358,10 @@ pub async fn admin_ai_logs_retry(
             let g = load_gallery_by_id(&st, gid).await?;
             let clean_rel = validate_rel_path(&rel)?;
             let photo = resolve_gallery_photo(&st, &g, &clean_rel, true).await?;
+            if photo.kind != MediaKind::Image {
+                return Err(ApiError::bad("AI tasks are only supported for images")
+                    .with_code("media_type_mismatch"));
+            }
             match task_type.as_str() {
                 "caption" => {
                     if !cfg.vision_configured() {
@@ -2098,7 +2539,10 @@ pub async fn admin_ai_estimate(
 
     let visible: Vec<(&String, &Entry)> = entries
         .iter()
-        .filter(|(rel, _)| {
+        .filter(|(rel, entry)| {
+            if !is_supported_image(&entry.name) {
+                return false;
+            }
             let real = format!("{root_trim}/{rel}");
             meta_map.get(&real).is_none_or(|m| m.hidden == 0)
         })
@@ -2198,6 +2642,10 @@ pub async fn admin_ai_caption(
 
     let clean_rel = validate_rel_path(&b.rel)?;
     let photo = resolve_gallery_photo(&st, &g, &clean_rel, true).await?;
+    if photo.kind != MediaKind::Image {
+        return Err(ApiError::bad("AI caption is only supported for images")
+            .with_code("media_type_mismatch"));
+    }
     let cfg = ResolvedAiConfig::load(&st.db, &st.crypto).await?;
 
     if let Some(style) = b.style.as_deref() {
@@ -2391,10 +2839,15 @@ pub async fn admin_ai_jobs(
     let stale_embedding_count =
         count_gallery_stale_embeddings(&st.db, &g.root_path, &cfg.embed_model, cfg.embed_dim)
             .await?;
-    let items = collect_items_for_gallery(&st, &g, false, Some(&embed_paths), None).await?;
-    let total_photos = items.len();
-    let captioned_count = items.iter().filter(|it| it.ai_caption.is_some()).count();
-    let embedded_count = items.iter().filter(|it| it.has_embedding).count();
+    let items = collect_items_for_gallery(&st, &g, false, Some(&embed_paths), None, false).await?;
+    let image_items: Vec<&PublicPhotoItem> =
+        items.iter().filter(|it| it.media_kind == "image").collect();
+    let total_photos = image_items.len();
+    let captioned_count = image_items
+        .iter()
+        .filter(|it| it.ai_caption.is_some())
+        .count();
+    let embedded_count = image_items.iter().filter(|it| it.has_embedding).count();
 
     Ok(Json(GalleryAiJobsResp {
         total_photos,

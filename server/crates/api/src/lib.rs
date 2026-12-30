@@ -408,6 +408,7 @@ impl AppState {
         gallery::api::public_get,
         gallery::api::public_unlock,
         gallery::api::public_thumb,
+        gallery::api::public_play,
         gallery::api::public_original,
         gallery::api::public_search,
         gallery::api::public_similar,
@@ -921,6 +922,7 @@ pub fn router(mut state: AppState, web_dir: Option<PathBuf>) -> Router {
         .route("/g/{slug}/search", get(gallery::api::public_search))
         .route("/g/{slug}/similar", get(gallery::api::public_similar))
         .route("/g/{slug}/thumb/{*rel}", get(gallery::api::public_thumb))
+        .route("/g/{slug}/play/{*rel}", get(gallery::api::public_play))
         .route(
             "/g/{slug}/original/{*rel}",
             get(gallery::api::public_original),
@@ -980,7 +982,51 @@ pub fn router(mut state: AppState, web_dir: Option<PathBuf>) -> Router {
     app.layer(middleware::from_fn(mark_range_no_compress))
         .layer(CompressionLayer::new().compress_when(ApiCompressionPredicate))
         .layer(middleware::map_response(server_version_header))
-        .layer(tower_http::trace::TraceLayer::new_for_http())
+        .layer(
+            tower_http::trace::TraceLayer::new_for_http().make_span_with(
+                |req: &axum::http::Request<_>| {
+                    let safe_uri = redact_sensitive_uri(req.uri());
+                    tracing::debug_span!(
+                        "request",
+                        method = %req.method(),
+                        uri = %safe_uri,
+                        version = ?req.version(),
+                    )
+                },
+            ),
+        )
+}
+
+/// Redacts sensitive query parameters (`t`, `token`, `access_token`, `password`, `pin`, `code`, `secret`, `key`)
+/// so visitor tokens passed via query string never leak into server tracing logs.
+pub fn redact_sensitive_uri(uri: &axum::http::Uri) -> String {
+    let path = uri.path();
+    let Some(query) = uri.query() else {
+        return path.to_string();
+    };
+    let redacted: Vec<String> = query
+        .split('&')
+        .filter(|part| !part.is_empty())
+        .map(|part| {
+            let (k, v) = part.split_once('=').unwrap_or((part, ""));
+            let lower = k.to_ascii_lowercase();
+            if matches!(
+                lower.as_str(),
+                "t" | "token" | "access_token" | "password" | "pin" | "code" | "secret" | "key"
+            ) {
+                format!("{k}=[REDACTED]")
+            } else if part.contains('=') {
+                format!("{k}={v}")
+            } else {
+                k.to_string()
+            }
+        })
+        .collect();
+    if redacted.is_empty() {
+        path.to_string()
+    } else {
+        format!("{path}?{}", redacted.join("&"))
+    }
 }
 
 #[derive(Clone, Copy, Debug)]

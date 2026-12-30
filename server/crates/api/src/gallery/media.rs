@@ -74,6 +74,24 @@ pub fn thumb_version_tag(size: u64, modified_unix: Option<i64>) -> Option<String
     Some(digest[..8].to_string())
 }
 
+/// Media classification for public galleries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MediaKind {
+    Image,
+    Video,
+    Audio,
+}
+
+impl MediaKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Image => "image",
+            Self::Video => "video",
+            Self::Audio => "audio",
+        }
+    }
+}
+
 /// Returns true if the filename has a supported static image extension.
 pub fn is_supported_image(name: &str) -> bool {
     let Some((stem, ext)) = name.rsplit_once('.') else {
@@ -86,6 +104,71 @@ pub fn is_supported_image(name: &str) -> bool {
         ext.to_ascii_lowercase().as_str(),
         "jpg" | "jpeg" | "png" | "webp" | "gif" | "bmp" | "tiff" | "tif"
     )
+}
+
+pub fn is_supported_video(name: &str) -> bool {
+    crate::video_cover::is_supported_video(name)
+}
+
+pub fn is_supported_audio(name: &str) -> bool {
+    crate::video_cover::is_supported_audio(name)
+}
+
+/// Classifies a filename into image, video, or audio (None if unsupported).
+pub fn classify_media(name: &str) -> Option<MediaKind> {
+    if is_supported_image(name) {
+        Some(MediaKind::Image)
+    } else if is_supported_video(name) {
+        Some(MediaKind::Video)
+    } else if is_supported_audio(name) {
+        Some(MediaKind::Audio)
+    } else {
+        None
+    }
+}
+
+/// Returns true if modern browsers can generally play the file natively in `<video>` / `<audio>`.
+pub fn is_browser_playable(name: &str) -> bool {
+    let Some((stem, ext)) = name.rsplit_once('.') else {
+        return false;
+    };
+    if stem.is_empty() {
+        return false;
+    }
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "mp4"
+            | "m4v"
+            | "webm"
+            | "mov"
+            | "ogv"
+            | "mp3"
+            | "m4a"
+            | "aac"
+            | "wav"
+            | "ogg"
+            | "oga"
+            | "opus"
+            | "flac"
+            | "weba"
+    )
+}
+
+/// Signature identifying a media file version for background probe caching.
+pub fn media_probe_sig(size: u64, modified_unix: Option<i64>) -> String {
+    format!("{size}|{}", modified_unix.unwrap_or(0))
+}
+
+/// Returns the appropriate media MIME type for a gallery item (resolving `.ts` as `video/mp2t`).
+pub fn gallery_media_mime(name: &str, kind: MediaKind) -> &'static str {
+    if kind == MediaKind::Video
+        && name
+            .rsplit_once('.')
+            .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("ts"))
+    {
+        return "video/mp2t";
+    }
+    crate::fs_api::mime_of(name)
 }
 
 #[derive(Debug, Clone, Default)]
@@ -107,11 +190,11 @@ pub struct ExtractedMeta {
 
 type InFlightResult = Result<Vec<u8>, (u16, String)>;
 type InFlightMap = HashMap<String, watch::Receiver<Option<InFlightResult>>>;
-pub type ManifestCacheKey = (i64, String, bool);
+pub type ManifestCacheKey = (i64, String, bool, bool, bool);
 type ManifestCacheMap = HashMap<ManifestCacheKey, (Instant, Arc<Vec<(String, Entry)>>)>;
 
 /// Runtime state for thumbnail caching, concurrency limiting, single-flight dedup,
-/// manifest caching, warmups, and AI jobs/caches.
+/// manifest caching, warmups, visitor playback limits, background media probing, and AI jobs/caches.
 pub struct GalleryEngine {
     pub thumbs_dir: PathBuf,
     semaphore: Arc<Semaphore>,
@@ -119,6 +202,8 @@ pub struct GalleryEngine {
     warmups: Arc<Mutex<HashMap<i64, WarmupStatus>>>,
     manifest_cache: Arc<Mutex<ManifestCacheMap>>,
     manifest_ttl: Duration,
+    pub playback: super::playback::GalleryPlaybackLimiter,
+    pub prober: super::playback::MediaProbeEngine,
     pub ai: super::ai::AiEngine,
 }
 
@@ -160,6 +245,8 @@ impl GalleryEngine {
             warmups: Arc::new(Mutex::new(HashMap::new())),
             manifest_cache: Arc::new(Mutex::new(HashMap::new())),
             manifest_ttl: Duration::from_secs(manifest_ttl_secs),
+            playback: super::playback::GalleryPlaybackLimiter::from_env(),
+            prober: super::playback::MediaProbeEngine::new(),
             ai: super::ai::AiEngine::new(),
         }
     }
@@ -195,7 +282,7 @@ impl GalleryEngine {
     /// Invalidates cached manifests for a specific gallery id.
     pub fn invalidate_gallery_manifest(&self, gallery_id: i64) {
         let mut cache = self.manifest_cache.lock().unwrap();
-        cache.retain(|(gid, _, _), _| *gid != gallery_id);
+        cache.retain(|(gid, _, _, _, _), _| *gid != gallery_id);
     }
 
     /// Invalidates cached manifests whose `root_path` overlaps with `real_path`
@@ -209,7 +296,7 @@ impl GalleryEngine {
         let target = format!("/{clean}");
         let target_prefix = format!("{target}/");
         let mut cache = self.manifest_cache.lock().unwrap();
-        cache.retain(|(_, root_path, _), _| {
+        cache.retain(|(_, root_path, _, _, _), _| {
             let root = root_path.trim_end_matches('/');
             let root_prefix = format!("{root}/");
             !(target == root
@@ -557,8 +644,12 @@ impl GalleryEngine {
             crate::mount_guard::with_op_kind(crate::mount_guard::OpKind::Background, async move {
                 st.gallery.invalidate_gallery_manifest(gid);
                 let scanned = super::scan_gallery_entries(&st, &g).await;
-                let entries = match scanned {
-                    Ok(v) => v.as_ref().clone(),
+                let entries: Vec<(String, Entry)> = match scanned {
+                    Ok(v) => v
+                        .iter()
+                        .filter(|(_, e)| is_supported_image(&e.name))
+                        .cloned()
+                        .collect(),
                     Err(e) => {
                         tracing::warn!(gallery_id = gid, error = %e.message, "gallery warmup scan failed");
                         let mut m = warmups.lock().unwrap();

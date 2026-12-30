@@ -8,6 +8,7 @@ pub mod ai_catalog;
 pub mod ai_usage;
 pub mod api;
 pub mod media;
+pub mod playback;
 pub mod types;
 
 pub use ai::AiEngine;
@@ -225,12 +226,29 @@ async fn list_recursive_concurrent(
     Ok(out)
 }
 
-/// Scans all supported image entries under `g.root_path`, returning cached `(gallery_rel, Entry)`.
+/// Returns true if `name` is allowed by the gallery's media toggles (`include_videos`, `include_audio`).
+pub fn is_media_enabled_for_gallery(g: &GalleryRow, name: &str) -> Option<media::MediaKind> {
+    let kind = media::classify_media(name)?;
+    match kind {
+        media::MediaKind::Image => Some(kind),
+        media::MediaKind::Video if g.include_videos != 0 => Some(kind),
+        media::MediaKind::Audio if g.include_audio != 0 => Some(kind),
+        _ => None,
+    }
+}
+
+/// Scans all enabled media entries under `g.root_path`, returning cached `(gallery_rel, Entry)`.
 pub async fn scan_gallery_entries(
     st: &AppState,
     g: &GalleryRow,
 ) -> ApiResult<Arc<Vec<(String, Entry)>>> {
-    let cache_key = (g.id, g.root_path.clone(), g.recursive != 0);
+    let cache_key = (
+        g.id,
+        g.root_path.clone(),
+        g.recursive != 0,
+        g.include_videos != 0,
+        g.include_audio != 0,
+    );
     if let Some(cached) = st.gallery.get_cached_manifest(&cache_key) {
         return Ok(cached);
     }
@@ -248,7 +266,7 @@ pub async fn scan_gallery_entries(
     };
     let mut out = Vec::new();
     for e in raw_entries {
-        if e.is_dir || !media::is_supported_image(&e.name) {
+        if e.is_dir || is_media_enabled_for_gallery(g, &e.name).is_none() {
             continue;
         }
         let rel = if prefix.is_empty() {
