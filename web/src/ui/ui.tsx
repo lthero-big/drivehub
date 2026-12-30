@@ -1,4 +1,4 @@
-import { Children, forwardRef, isValidElement, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ButtonHTMLAttributes, type CSSProperties, type InputHTMLAttributes, type ReactElement, type ReactNode } from "react";
+import { Children, createContext, forwardRef, isValidElement, useCallback, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ButtonHTMLAttributes, type CSSProperties, type InputHTMLAttributes, type ReactElement, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { Check, ChevronDown, ChevronLeft, ChevronRight, Loader2, X } from "lucide-react";
 import { cx } from "../lib/util";
@@ -67,7 +67,26 @@ export const Button = forwardRef<HTMLButtonElement, BtnProps>(function Button({ 
  *  - "xs" (h-7, 12px): dense chrome such as the code-viewer header
  *  Labels next to an sm control use 13px text so label and control share one baseline. */
 export type CtlSize = "xs" | "sm" | "md";
-export const CTL_H: Record<CtlSize, string> = { xs: "h-7 rounded-lg px-2 text-xs", sm: "h-8 rounded-xl px-2.5 text-[13px]", md: "h-10 rounded-xl px-3 text-sm" };
+export const CTL_H: Record<CtlSize, string> = { xs: "h-7 rounded-lg px-2 text-xs", sm: "h-8 rounded-md px-2.5 text-[13px]", md: "h-10 rounded-xl px-3 text-sm" };
+
+type FieldCtx = { labelId: string; registerNonLabelable: () => () => void };
+const FieldContext = createContext<FieldCtx | null>(null);
+
+function hasSelectChild(node: ReactNode): boolean {
+  let found = false;
+  Children.forEach(node, (child) => {
+    if (found || !isValidElement(child)) return;
+    if (child.type === Select) {
+      found = true;
+      return;
+    }
+    const props = child.props as { children?: ReactNode };
+    if (props.children !== undefined && hasSelectChild(props.children)) {
+      found = true;
+    }
+  });
+  return found;
+}
 
 export function IconButton({ label, className, children, size = "md", ...rest }: ButtonHTMLAttributes<HTMLButtonElement> & { label: string; size?: CtlSize }) {
   return (
@@ -81,9 +100,11 @@ export const Input = forwardRef<HTMLInputElement, InputHTMLAttributes<HTMLInputE
   return <input ref={ref} className={cx("field-input w-full border border-line bg-panel outline-none", CTL_H[ctl], " placeholder:text-faint hover:border-faint/60 focus:border-accent", className)} {...rest} />;
 });
 
-type SelectProps = { value: string | undefined; required?: boolean; onChange: (e: { target: { value: string } }) => void; children: ReactNode; className?: string; "aria-label"?: string; disabled?: boolean; size?: CtlSize };
+type SelectProps = { value: string | undefined; required?: boolean; onChange: (e: { target: { value: string } }) => void; children: ReactNode; className?: string; "aria-label"?: string; "aria-labelledby"?: string; disabled?: boolean; size?: CtlSize };
 /** Custom listbox. Keeps the native-select call shape: <Select value onChange={(e)=>e.target.value}><option value>…</option></Select>. */
 export function Select({ value, onChange, children, className, disabled, size = "md", ...rest }: SelectProps) {
+  const field = useContext(FieldContext);
+  useLayoutEffect(() => field?.registerNonLabelable(), [field]);
   const opts = useMemo(() => {
     const out: { value: string; label: ReactNode }[] = [];
     Children.forEach(children, (c) => {
@@ -105,8 +126,19 @@ export function Select({ value, onChange, children, className, disabled, size = 
   useEffect(() => {
     if (!open) return;
     const f = (e: MouseEvent) => !box.current?.contains(e.target as Node) && !list.current?.contains(e.target as Node) && setOpen(false);
+    const onEsc = (e: KeyboardEvent) => {
+      if (e.key !== "Escape") return;
+      e.preventDefault();
+      e.stopPropagation();
+      setOpen(false);
+      box.current?.querySelector("button")?.focus();
+    };
     document.addEventListener("mousedown", f);
-    return () => document.removeEventListener("mousedown", f);
+    window.addEventListener("keydown", onEsc, true);
+    return () => {
+      document.removeEventListener("mousedown", f);
+      window.removeEventListener("keydown", onEsc, true);
+    };
   }, [open]);
   const pick = (v: string) => {
     onChange({ target: { value: v } });
@@ -114,9 +146,16 @@ export function Select({ value, onChange, children, className, disabled, size = 
     box.current?.querySelector("button")?.focus();
   };
   const onKey = (e: React.KeyboardEvent) => {
-    if (e.key === "Escape") return setOpen(false);
+    if (e.key === "Escape") {
+      if (!open) return;
+      e.preventDefault();
+      e.stopPropagation();
+      setOpen(false);
+      return;
+    }
     if (e.key === "ArrowDown" || e.key === "ArrowUp") {
       e.preventDefault();
+      if (opts.length === 0) return;
       if (!open) {
         setHi(Math.max(0, opts.findIndex((o) => o.value === value)));
         return setOpen(true);
@@ -124,9 +163,11 @@ export function Select({ value, onChange, children, className, disabled, size = 
       setHi((h) => (h + (e.key === "ArrowDown" ? 1 : opts.length - 1)) % opts.length);
     } else if ((e.key === "Enter" || e.key === " ") && open) {
       e.preventDefault();
-      pick(opts[hi].value);
+      if (opts[hi]) pick(opts[hi].value);
     }
   };
+  const ariaLabel = rest["aria-label"];
+  const ariaLabelledBy = rest["aria-labelledby"] ?? (!ariaLabel ? field?.labelId : undefined);
   return (
     <div ref={box} className={cx("relative inline-block", className)} onKeyDown={onKey}>
       <button
@@ -135,7 +176,8 @@ export function Select({ value, onChange, children, className, disabled, size = 
         aria-haspopup="listbox"
         aria-expanded={open}
         aria-controls={id}
-        aria-label={rest["aria-label"]}
+        aria-label={ariaLabel}
+        aria-labelledby={ariaLabelledBy}
         disabled={disabled}
         onClick={() => (setHi(Math.max(0, opts.findIndex((o) => o.value === value))), setOpen((o) => !o))}
         data-size={size}
@@ -378,22 +420,76 @@ export function StatCard({ icon, label, value, hint, tone = "accent" }: { icon?:
 }
 
 export function Field({ label, hint, children }: { label: string; hint?: ReactNode; children: ReactNode }) {
-  return (
-    <label className="block space-y-1.5">
-      <span className="text-[13px] font-medium text-muted">{label}</span>
+  const labelId = useId();
+  const [nonLabelCount, setNonLabelCount] = useState(0);
+  const registerNonLabelable = useCallback(() => {
+    setNonLabelCount((c) => c + 1);
+    return () => setNonLabelCount((c) => Math.max(0, c - 1));
+  }, []);
+  const ctx = useMemo(() => ({ labelId, registerNonLabelable }), [labelId, registerNonLabelable]);
+  const nonLabel = hasSelectChild(children) || nonLabelCount > 0;
+  const content = (
+    <>
+      <span id={labelId} className="block text-[13px] font-medium text-muted">{label}</span>
       {children}
       {hint && <span className="block text-xs text-faint">{hint}</span>}
-    </label>
+    </>
+  );
+  return (
+    <FieldContext.Provider value={ctx}>
+      {nonLabel ? <div className="space-y-1.5">{content}</div> : <label className="block space-y-1.5">{content}</label>}
+    </FieldContext.Provider>
   );
 }
 
-export function Switch({ checked, onChange, label }: { checked: boolean; onChange: (v: boolean) => void; label: string }) {
-  return (
-    <button type="button" role="switch" aria-checked={checked} aria-label={label} onClick={() => onChange(!checked)} className="group inline-flex h-10 min-w-12 shrink-0 items-center justify-center rounded-xl">
+export function Switch({
+  checked,
+  onChange,
+  label,
+  hint,
+  hideLabel,
+  className,
+}: {
+  checked: boolean;
+  onChange: (v: boolean) => void;
+  label: string;
+  hint?: ReactNode;
+  hideLabel?: boolean;
+  className?: string;
+}) {
+  const id = useId();
+  const hintId = `${id}-hint`;
+  const button = (
+    <button
+      id={hideLabel ? undefined : id}
+      type="button"
+      role="switch"
+      aria-checked={checked}
+      aria-label={hideLabel ? label : undefined}
+      aria-describedby={!hideLabel && hint ? hintId : undefined}
+      onClick={() => onChange(!checked)}
+      className={cx("group inline-flex h-10 min-w-12 shrink-0 items-center justify-center rounded-xl", hideLabel && className)}
+    >
       <span className={cx("relative inline-flex h-6 w-11 items-center rounded-full transition-colors duration-200 group-focus-visible:ring-2 group-focus-visible:ring-accent/50 group-focus-visible:ring-offset-2 group-focus-visible:ring-offset-panel", checked ? "bg-accent" : "bg-line-3")}>
         <span className={cx("inline-block size-5 rounded-full bg-white shadow-sm transition-transform duration-200 ease-[var(--ease-enter)]", checked ? "translate-x-[22px]" : "translate-x-0.5")} />
       </span>
     </button>
+  );
+  if (hideLabel) return button;
+  return (
+    <div className={cx("inline-flex max-w-full items-start gap-2", className)}>
+      {button}
+      <div className="min-w-0 py-2">
+        <label htmlFor={id} className="block cursor-pointer text-[13px] leading-6 text-fg select-none">
+          {label}
+        </label>
+        {hint && (
+          <p id={hintId} className="mt-0.5 text-xs leading-relaxed text-faint">
+            {hint}
+          </p>
+        )}
+      </div>
+    </div>
   );
 }
 
@@ -449,7 +545,9 @@ export function Modal({ open, onClose, title, children, footer, wide, dataAttr }
   useEffect(() => {
     if (!open) return;
     const prev = document.activeElement as HTMLElement | null;
-    const f = (e: KeyboardEvent) => e.key === "Escape" && onCloseRef.current();
+    const f = (e: KeyboardEvent) => {
+      if (e.key === "Escape" && !e.defaultPrevented) onCloseRef.current();
+    };
     window.addEventListener("keydown", f);
     // Autofocus only when the dialog opens. Do not depend on onClose — callers often
     // pass an inline lambda, which would re-run this effect on every keystroke and

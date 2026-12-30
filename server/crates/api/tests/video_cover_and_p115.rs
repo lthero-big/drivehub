@@ -2456,6 +2456,7 @@ async fn p115_abandoned_queued_covers_do_not_call_upstream_or_delay_next_request
 
     let v1_entered = Arc::new(tokio::sync::Notify::new());
     let v1_release = Arc::new(tokio::sync::Notify::new());
+    let v10_started_at = Arc::new(std::sync::Mutex::new(None::<std::time::Instant>));
     let downurl_ids = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
     let cdn_ids = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
 
@@ -2466,6 +2467,7 @@ async fn p115_abandoned_queued_covers_do_not_call_upstream_or_delay_next_request
         v1_entered: Arc<tokio::sync::Notify>,
         v1_release: Arc<tokio::sync::Notify>,
         hold_v1: Arc<AtomicBool>,
+        v10_started_at: Arc<std::sync::Mutex<Option<std::time::Instant>>>,
         downurl_ids: Arc<std::sync::Mutex<Vec<String>>>,
         cdn_ids: Arc<std::sync::Mutex<Vec<String>>>,
     }
@@ -2477,6 +2479,7 @@ async fn p115_abandoned_queued_covers_do_not_call_upstream_or_delay_next_request
         v1_entered: v1_entered.clone(),
         v1_release: v1_release.clone(),
         hold_v1: Arc::new(AtomicBool::new(true)),
+        v10_started_at: v10_started_at.clone(),
         downurl_ids: downurl_ids.clone(),
         cdn_ids: cdn_ids.clone(),
     };
@@ -2518,6 +2521,9 @@ async fn p115_abandoned_queued_covers_do_not_call_upstream_or_delay_next_request
                     let req: Value = serde_json::from_slice(&body).unwrap();
                     let pc = req["pickcode"].as_str().unwrap().to_string();
                     let id = pc.trim_start_matches("pc_").to_string();
+                    if id == "v10" {
+                        *m.v10_started_at.lock().unwrap() = Some(std::time::Instant::now());
+                    }
                     m.downurl_ids.lock().unwrap().push(id.clone());
                     let info = json!({ id.clone(): {
                         "file_name": format!("{id}.mp4"),
@@ -2554,6 +2560,38 @@ async fn p115_abandoned_queued_covers_do_not_call_upstream_or_delay_next_request
     let app = router(st, None);
     let admin = init_admin(&app).await;
 
+    // Calibrate real cover extraction latency (including ffmpeg) on this environment so the
+    // pacing interval always leaves ample wait time after v10 finishes, independent of
+    // machine speed or slow ffmpeg.
+    let (scal_m, _, vcal_m) = req_json(
+        &app,
+        "POST",
+        "/api/mounts",
+        Some(&admin),
+        Some(json!({
+            "name": "cal",
+            "kind": "fs",
+            "options": { "root": tmp.path().to_string_lossy() }
+        })),
+    )
+    .await;
+    assert_eq!(scal_m, StatusCode::OK, "{vcal_m}");
+    let t_cal = std::time::Instant::now();
+    let (scal, _, _) = send_req(
+        &app,
+        Request::builder()
+            .uri("/api/fs/cover?path=/cal/v.mp4")
+            .header("authorization", format!("Bearer {admin}"))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(scal, StatusCode::OK);
+    let cover_dur = t_cal.elapsed();
+    let pacing_interval =
+        cover_dur.mul_f32(2.0).max(Duration::from_millis(200)) + Duration::from_millis(800);
+    let cover_interval_ms = pacing_interval.as_millis() as u64;
+
     let (sm, _, vm) = req_json(
         &app,
         "POST",
@@ -2569,7 +2607,7 @@ async fn p115_abandoned_queued_covers_do_not_call_upstream_or_delay_next_request
                 "passport_endpoint": base,
                 "m115_n": TEST_N,
                 "cover_concurrency": "1",
-                "cover_interval_ms": "500"
+                "cover_interval_ms": cover_interval_ms.to_string()
             }
         })),
     )
@@ -2625,7 +2663,7 @@ async fn p115_abandoned_queued_covers_do_not_call_upstream_or_delay_next_request
     assert_eq!(sv1, StatusCode::OK);
 
     // 4. Immediately request v10 (the tile the user actually stopped on).
-    //    If v2..v9 consumed the 500ms pacing interval, v10 would wait >= 4000ms.
+    //    If v2..v9 consumed pacing intervals, v10 would wait >= 8 * pacing_interval.
     let t0 = std::time::Instant::now();
     let (sv10, hv10, bv10) = send_req(
         &app,
@@ -2640,13 +2678,24 @@ async fn p115_abandoned_queued_covers_do_not_call_upstream_or_delay_next_request
     assert_eq!(sv10, StatusCode::OK);
     assert_eq!(hv10["content-type"], "image/webp");
     assert!(image::load_from_memory(&bv10).is_ok());
+    let v10_max = pacing_interval + cover_dur.mul_f32(2.0) + Duration::from_millis(1000);
     assert!(
-        elapsed_v10 < Duration::from_millis(2000),
-        "v10 must not wait behind abandoned v2..v9 pacing intervals, elapsed={elapsed_v10:?}"
+        elapsed_v10 < v10_max,
+        "v10 must not wait behind abandoned v2..v9 pacing intervals, elapsed={elapsed_v10:?}, max={v10_max:?}, interval={pacing_interval:?}, cover_dur={cover_dur:?}"
     );
 
-    // 5. Also verify abandoning DURING the 500ms pacing sleep (v11 enters sleep, disconnects at 80ms):
-    //    v11 must neither hit 115 nor reset the 500ms interval for v12.
+    // 5. Also verify abandoning DURING the pacing sleep (v11 enters sleep, disconnects at 80ms):
+    //    v11 must neither hit 115 nor reset the pacing interval for v12.
+    let v10_started = v10_started_at
+        .lock()
+        .unwrap()
+        .expect("v10 must have called downurl");
+    let v10_dur = v10_started.elapsed();
+    let remaining_before_v11 = pacing_interval.saturating_sub(v10_dur);
+    assert!(
+        remaining_before_v11 > Duration::from_millis(250),
+        "test setup invariant: v11 must enter pacing sleep with ample margin, remaining={remaining_before_v11:?}, interval={pacing_interval:?}, v10_dur={v10_dur:?}, cover_dur={cover_dur:?}"
+    );
     let a11 = app.clone();
     let tok11 = admin.clone();
     let t_v11 = tokio::spawn(async move {
@@ -2664,6 +2713,7 @@ async fn p115_abandoned_queued_covers_do_not_call_upstream_or_delay_next_request
     t_v11.abort();
     let _ = t_v11.await;
 
+    let remaining_before_v12 = pacing_interval.saturating_sub(v10_started.elapsed());
     let t1 = std::time::Instant::now();
     let (sv12, _, _) = send_req(
         &app,
@@ -2676,9 +2726,10 @@ async fn p115_abandoned_queued_covers_do_not_call_upstream_or_delay_next_request
     .await;
     let elapsed_v12 = t1.elapsed();
     assert_eq!(sv12, StatusCode::OK);
+    let v12_max = remaining_before_v12 + pacing_interval.mul_f32(0.6) + v10_dur;
     assert!(
-        elapsed_v12 < Duration::from_millis(1500),
-        "v12 must not be delayed by abandoned v11, elapsed={elapsed_v12:?}"
+        elapsed_v12 < v12_max,
+        "v12 must not be delayed by abandoned v11, elapsed={elapsed_v12:?}, max={v12_max:?}, remaining={remaining_before_v12:?}, interval={pacing_interval:?}, v10_dur={v10_dur:?}"
     );
 
     // Only v1, v10, v12 should ever have touched 115 downurl API or CDN!

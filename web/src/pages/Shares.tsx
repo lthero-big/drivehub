@@ -61,7 +61,7 @@ export function SharesPage() {
       <PageHeader title="我的分享" desc={rows ? `${rows.length} 个分享 · 删除后 5 秒内可撤销` : undefined} actions={<>
         <PickupBox compact />
         <Select size="sm" value={kind} onChange={(e) => setKind(e.target.value as "")} aria-label="分享类型"><option value="">全部类型</option><option value="share">普通分享</option><option value="room">快传房间</option></Select>
-        {canAll && <label className="flex items-center gap-1"><Switch checked={all} onChange={setAll} label="全部用户" /><span className="ctl-label">全部用户</span></label>}
+        {canAll && <label className="flex items-center gap-1"><Switch hideLabel checked={all} onChange={setAll} label="全部用户" /><span className="ctl-label">全部用户</span></label>}
         <Button size="sm" variant="ghost" onClick={() => go("#/stats")}><BarChart3 className="size-4" /> 访问统计</Button>
         <Button size="sm" variant="primary" onClick={() => setNewRoom(true)}><Inbox className="size-4" /> 新建快传房间</Button>
         <IconButton size="sm" label="刷新" onClick={load}><RefreshCw className="size-4" /></IconButton>
@@ -77,7 +77,7 @@ export function SharesPage() {
             <tbody className="divide-y divide-line">
               {ps.slice.map((s) => (
                 <tr key={s.id} className="hover:bg-hover" data-share-row={s.id}>
-                  <td className="px-2 py-0.5"><Switch checked={!s.revoked} onChange={(on) => act(() => call("PATCH", `/api/shares/${s.id}`, { revoked: !on }).then(() => toast.ok(on ? "分享已生效" : "分享已失效")))} label={s.revoked ? `启用分享 ${s.name}` : `停用分享 ${s.name}`} /></td>
+                  <td className="px-2 py-0.5"><Switch hideLabel checked={!s.revoked} onChange={(on) => act(() => call("PATCH", `/api/shares/${s.id}`, { revoked: !on }).then(() => toast.ok(on ? "分享已生效" : "分享已失效")))} label={s.revoked ? `启用分享 ${s.name}` : `停用分享 ${s.name}`} /></td>
                   <td className="max-w-60 px-3 py-1.5" title={s.items.join("\n")}>
                     <span className="flex min-w-0 items-center gap-2">
                       {s.kind === "room" || s.perm === "upload" ? (
@@ -190,26 +190,26 @@ function EditShare({ s, onClose, onSaved }: { s: Share; onClose: () => void; onS
   return (
     <Modal open onClose={onClose} title={`修改 · ${s.name}`} footer={<><Button variant="ghost" onClick={onClose}>取消</Button><LoadingButton variant="primary" onClick={save}>保存</LoadingButton></>}>
       <div className="space-y-3">
-        <Field label="重新设置有效天数" hint={s.expires_at ? `当前到期：${fmtTime(s.expires_at)}；0 = 永久` : "当前永久；留空不修改"}><Input type="number" min={0} value={days} onChange={(e) => setDays(e.target.value)} /></Field>
+        <Field label="重新设置有效天数" hint={s.expires_at ? `当前到期：${fmtTime(s.expires_at)}；0 = 永久` : "当前永久；留空不修改"}><Input ctl="sm" type="number" min={0} value={days} onChange={(e) => setDays(e.target.value)} /></Field>
         <div className="grid grid-cols-2 gap-2">
-          <Field label="最大访问"><Input type="number" min={0} placeholder="不限" value={visits} onChange={(e) => setVisits(e.target.value)} /></Field>
-          <Field label="最大下载"><Input type="number" min={0} placeholder="不限" value={downloads} onChange={(e) => setDownloads(e.target.value)} /></Field>
+          <Field label="最大访问"><Input ctl="sm" type="number" min={0} placeholder="不限" value={visits} onChange={(e) => setVisits(e.target.value)} /></Field>
+          <Field label="最大下载"><Input ctl="sm" type="number" min={0} placeholder="不限" value={downloads} onChange={(e) => setDownloads(e.target.value)} /></Field>
         </div>
-        <Field label="提取码（留空 = 无）"><Input value={pin} onChange={(e) => setPin(e.target.value)} /></Field>
+        <Field label="提取码（留空 = 无）"><Input ctl="sm" value={pin} onChange={(e) => setPin(e.target.value)} /></Field>
         {room ? (
           <>
-            <div className="flex gap-4"><Switch checked={allowUp} onChange={setAllowUp} label="允许上传" /><Switch checked={allowDl} onChange={setAllowDl} label="允许下载" /></div>
+            <div className="flex flex-wrap gap-x-4 gap-y-1"><Switch checked={allowUp} onChange={setAllowUp} label="允许上传" /><Switch checked={allowDl} onChange={setAllowDl} label="允许下载" /></div>
             <div className="grid grid-cols-2 gap-2">
-              <Field label="最多上传文件数"><Input type="number" min={0} placeholder="不限" value={maxUp} onChange={(e) => setMaxUp(e.target.value)} /></Field>
-              <Field label="总大小上限（MB）"><Input type="number" min={0} placeholder="不限" value={maxMb} onChange={(e) => setMaxMb(e.target.value)} /></Field>
+              <Field label="最多上传文件数"><Input ctl="sm" type="number" min={0} placeholder="不限" value={maxUp} onChange={(e) => setMaxUp(e.target.value)} /></Field>
+              <Field label="总大小上限（MB）"><Input ctl="sm" type="number" min={0} placeholder="不限" value={maxMb} onChange={(e) => setMaxMb(e.target.value)} /></Field>
             </div>
           </>
         ) : (
           <Field label="权限">
-            <Select value={perm} onChange={(e) => setPerm(e.target.value)}>{Object.entries(PERM_NAMES).filter(([k]) => k !== "upload" || isDir).map(([k, v]) => <option key={k} value={k}>{v}</option>)}</Select>
+            <Select size="sm" value={perm} onChange={(e) => setPerm(e.target.value)}>{Object.entries(PERM_NAMES).filter(([k]) => k !== "upload" || isDir).map(([k, v]) => <option key={k} value={k}>{v}</option>)}</Select>
           </Field>
         )}
-        <Switch checked={login} onChange={setLogin} label="需要登录" />
+        <Switch checked={login} onChange={setLogin} label="需要登录" hint="开启后，对方必须登录本站账号才能打开分享" />
       </div>
     </Modal>
   );
@@ -250,16 +250,16 @@ function NewRoom({ onClose, onCreated }: { onClose: () => void; onCreated: (s: S
     <Modal open onClose={onClose} title="新建快传房间" footer={<><Button variant="ghost" onClick={onClose}>取消</Button><LoadingButton variant="primary" onClick={create}>创建</LoadingButton></>}>
       <div className="space-y-3">
         <p className="text-xs text-muted">在所选目录下创建临时文件夹 <code>.droprooms/…</code>，通过 /r/&lt;code&gt; 链接让他人上传 / 下载；到期后房间及文件自动清理。</p>
-        <Field label="名称（可选）"><Input value={name} placeholder="快传房间" onChange={(e) => setName(e.target.value)} /></Field>
-        <Field label="存放位置" hint="例如 /local/inbox；需要该目录的上传 + 新建 + 分享权限"><Input value={parent} onChange={(e) => setParent(e.target.value)} /></Field>
+        <Field label="名称（可选）"><Input ctl="sm" value={name} placeholder="快传房间" onChange={(e) => setName(e.target.value)} /></Field>
+        <Field label="存放位置" hint="例如 /local/inbox；需要该目录的上传 + 新建 + 分享权限"><Input ctl="sm" value={parent} onChange={(e) => setParent(e.target.value)} /></Field>
         <div className="grid grid-cols-2 gap-2">
-          <Field label="有效期（小时）" hint="留空 = 永久"><Input type="number" min={0} value={hours} onChange={(e) => setHours(e.target.value)} /></Field>
-          <Field label="最大访问次数"><Input type="number" min={0} placeholder="不限" value={visits} onChange={(e) => setVisits(e.target.value)} /></Field>
-          <Field label="最多上传文件数"><Input type="number" min={0} placeholder="不限" value={maxUp} onChange={(e) => setMaxUp(e.target.value)} /></Field>
-          <Field label="总大小上限（MB）"><Input type="number" min={0} placeholder="不限" value={maxMb} onChange={(e) => setMaxMb(e.target.value)} /></Field>
+          <Field label="有效期（小时）" hint="留空 = 永久"><Input ctl="sm" type="number" min={0} value={hours} onChange={(e) => setHours(e.target.value)} /></Field>
+          <Field label="最大访问次数"><Input ctl="sm" type="number" min={0} placeholder="不限" value={visits} onChange={(e) => setVisits(e.target.value)} /></Field>
+          <Field label="最多上传文件数"><Input ctl="sm" type="number" min={0} placeholder="不限" value={maxUp} onChange={(e) => setMaxUp(e.target.value)} /></Field>
+          <Field label="总大小上限（MB）"><Input ctl="sm" type="number" min={0} placeholder="不限" value={maxMb} onChange={(e) => setMaxMb(e.target.value)} /></Field>
         </div>
-        <div className="flex flex-wrap gap-4"><Switch checked={allowUp} onChange={setAllowUp} label="允许上传" /><Switch checked={allowDl} onChange={setAllowDl} label="允许下载" /><Switch checked={usePin} onChange={setUsePin} label="需要提取码" /></div>
-        {usePin && <Field label="提取码" hint="留空则随机生成 4 位"><Input value={pin} onChange={(e) => setPin(e.target.value)} /></Field>}
+        <div className="flex flex-wrap gap-x-4 gap-y-1"><Switch checked={allowUp} onChange={setAllowUp} label="允许上传" /><Switch checked={allowDl} onChange={setAllowDl} label="允许下载" /><Switch checked={usePin} onChange={setUsePin} label="需要提取码" /></div>
+        {usePin && <Field label="提取码" hint="留空则随机生成 4 位"><Input ctl="sm" value={pin} onChange={(e) => setPin(e.target.value)} /></Field>}
       </div>
     </Modal>
   );

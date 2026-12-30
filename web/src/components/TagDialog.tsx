@@ -61,7 +61,7 @@ export function TagDialog({ items, current, onClose, onChanged }: { items: FsIte
             <span className="block text-[13px] font-medium">模糊封面</span>
             <span className="block text-[11px] text-muted">给图片 / 视频封面加模糊（标签名：模糊，也可使用 blur / nsfw / spoiler / 遮挡）</span>
           </span>
-          <Switch checked={blurOn} onChange={toggleBlur} label="模糊封面" />
+          <Switch hideLabel checked={blurOn} onChange={toggleBlur} label="模糊封面" />
         </label>
         <form className="space-y-2 border-t border-dashed border-line pt-3" onSubmit={(e) => (e.preventDefault(), create())}>
           <div className="flex gap-2">
