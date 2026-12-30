@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useState } from "react";
 import { AlertCircle, CheckCircle2, ChevronDown, ChevronUp, FolderInput, RotateCw, X } from "lucide-react";
 import { summarizeMoveFailures } from "../lib/dragLogic";
 import { moveQueue, useMoveQueue } from "../lib/moveQueue";
@@ -7,43 +7,10 @@ import { Button, IconButton, Progress } from "../ui/ui";
 
 const AUTO_DISMISS_MS = 4000;
 
-/** Floating background move queue panel (bottom-docked on mobile with reserved list clearance; top-anchored on desktop). */
+/** Floating background move queue panel rendered inside the unified top-center notice stack. */
 export function MoveQueue() {
   const { jobs, activeCount, doneCount, errorCount, totalCount } = useMoveQueue();
   const [expanded, setExpanded] = useState(false);
-  const panelRef = useRef<HTMLElement>(null);
-  const hasItems = totalCount > 0;
-
-  // Measure live panel height into root CSS variables so mobile FileBrowser/Dock reserve exact bottom clearance
-  useEffect(() => {
-    const root = document.documentElement;
-    if (!hasItems) {
-      root.style.setProperty("--dh-move-queue-h", "0px");
-      root.style.setProperty("--dh-move-queue-space", "0px");
-      return;
-    }
-    const el = panelRef.current;
-    if (!el) return;
-    const sync = () => {
-      const h = Math.ceil(el.getBoundingClientRect().height);
-      root.style.setProperty("--dh-move-queue-h", `${h}px`);
-      root.style.setProperty("--dh-move-queue-space", h > 0 ? `${h + 20}px` : "0px");
-    };
-    sync();
-    if (typeof ResizeObserver !== "undefined") {
-      const ro = new ResizeObserver(sync);
-      ro.observe(el);
-      return () => {
-        ro.disconnect();
-        root.style.setProperty("--dh-move-queue-h", "0px");
-        root.style.setProperty("--dh-move-queue-space", "0px");
-      };
-    }
-    return () => {
-      root.style.setProperty("--dh-move-queue-h", "0px");
-      root.style.setProperty("--dh-move-queue-space", "0px");
-    };
-  }, [hasItems]);
 
   // Auto-dismiss after completion when there are no active jobs and no failures
   useEffect(() => {
@@ -86,7 +53,6 @@ export function MoveQueue() {
 
   return (
     <section
-      ref={panelRef}
       aria-label="移动队列"
       data-testid="move-queue"
       data-state={activeCount > 0 ? "active" : errorCount > 0 ? "error" : "done"}
@@ -123,7 +89,7 @@ export function MoveQueue() {
             label={expanded ? "收起明细" : "展开明细"}
             onClick={() => setExpanded((v) => !v)}
           >
-            {expanded ? <ChevronDown className="size-4" /> : <ChevronUp className="size-4" />}
+            {expanded ? <ChevronUp className="size-4" /> : <ChevronDown className="size-4" />}
           </IconButton>
         )}
         {activeCount === 0 && (

@@ -43,6 +43,7 @@ import { call, client, ok, tokens, WEB_VERSION, type FsItem } from "../lib/api";
 import { useApp } from "../lib/app";
 import { useFavorites } from "../lib/favs";
 import { prefs, usePrefs } from "../lib/prefs";
+import { applyContentOverlayVars, clearContentOverlayVars, computeContentOverlayMetrics } from "../lib/overlayLayout";
 import { filesHref, go, type Route } from "../lib/router";
 import { tabs } from "../lib/tabs";
 import type { ThemePref } from "../lib/theme";
@@ -304,6 +305,8 @@ export function Layout({
   const [miniFade, setMiniFade] = useState({ top: false, bottom: false });
   const miniScrollRef = useRef<HTMLDivElement>(null);
   const miniScrollContentRef = useRef<HTMLDivElement>(null);
+  const mainRef = useRef<HTMLElement>(null);
+  const sidebarRef = useRef<HTMLElement>(null);
   const favs = useFavorites();
   const pf = usePrefs();
   useEffect(() => {
@@ -346,6 +349,36 @@ export function Layout({
       window.removeEventListener("resize", updateMiniFade);
     };
   }, [collapsed, mounts.length, favs.length, adminItems.length, updateMiniFade]);
+  useLayoutEffect(() => {
+    const root = document.documentElement;
+    const syncOverlay = () => {
+      const el = mainRef.current;
+      const vw = root.clientWidth || window.innerWidth;
+      const vh = window.innerHeight;
+      const rect = el ? el.getBoundingClientRect() : null;
+      const metrics = computeContentOverlayMetrics({
+        viewportWidth: vw,
+        viewportHeight: vh,
+        contentRect: rect ? { left: rect.left, top: rect.top, width: rect.width, right: rect.right } : null,
+      });
+      applyContentOverlayVars(root, metrics);
+    };
+    syncOverlay();
+    const ro = typeof ResizeObserver !== "undefined" ? new ResizeObserver(syncOverlay) : null;
+    if (ro && mainRef.current) ro.observe(mainRef.current);
+    const aside = sidebarRef.current;
+    const onAsideTransitionEnd = (e: TransitionEvent) => {
+      if (e.propertyName === "width") syncOverlay();
+    };
+    aside?.addEventListener("transitionend", onAsideTransitionEnd);
+    window.addEventListener("resize", syncOverlay);
+    return () => {
+      ro?.disconnect();
+      aside?.removeEventListener("transitionend", onAsideTransitionEnd);
+      window.removeEventListener("resize", syncOverlay);
+      clearContentOverlayVars(root);
+    };
+  }, [collapsed]);
   useEffect(() => {
     const k = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "b" && !(e.target as HTMLElement).closest("input,textarea")) {
@@ -756,6 +789,7 @@ export function Layout({
   return (
     <div className="flex h-full bg-bg">
       <aside
+        ref={sidebarRef}
         aria-label="侧栏"
         data-collapsed={collapsed ? "" : undefined}
         className={cx(
@@ -791,12 +825,13 @@ export function Layout({
             <ThemeSwitch theme={theme} setTheme={setTheme} />
           </header>
           <main
+            ref={mainRef}
             id="main"
             onScroll={(e) => {
               const next = e.currentTarget.scrollTop > 8;
               if (next !== scrolled) setScrolled(next);
             }}
-            className="scroll-thin min-h-0 flex-1 overflow-y-auto bg-surface-1 px-4 pt-5 pb-8 sm:px-8"
+            className={cx("scroll-thin min-h-0 flex-1 overflow-y-auto bg-surface-1 px-4 pb-8 sm:px-8", route.name !== "files" && "pt-5")}
           >
             {children}
           </main>

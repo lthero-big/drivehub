@@ -19,9 +19,18 @@ export const AUTO_SCROLL_MAX_DT_MS = 50;
 export const HOVER_ENTER_MS = 700;
 export const HOVER_PAGE_MS = 600;
 
-/** Constant offset (px) of the compact drag card relative to the pointer tip. */
+/** Constant offset (px) of the legacy compact drag card relative to the pointer tip. */
 export const GHOST_OFFSET_X = 14;
 export const GHOST_OFFSET_Y = 14;
+
+/** Maximum width (px) for a wide list row while following the pointer. */
+export const LIST_FOLLOWER_MAX_WIDTH = 560;
+
+/** Minimum viewport edge padding (px) for the drag-to-trash bin so its label never clips. */
+export const TRASH_BIN_GAP_PX = 56;
+export const TRASH_BIN_PAD_X = 76;
+export const TRASH_BIN_PAD_TOP = 52;
+export const TRASH_BIN_PAD_BOTTOM = 88;
 
 export function normalizePath(path: string): string {
   const trimmed = path.trim();
@@ -224,6 +233,98 @@ export function computeGhostPosition(
   return { x, y };
 }
 
+export type DragFollowerLayoutInput = {
+  elemRect: { left: number; top: number; width: number; height: number };
+  downX: number;
+  downY: number;
+  /** Optional width cap (e.g. for wide list rows). Omitted for grid/gallery cards. */
+  maxWidth?: number;
+  /** Minimum inner distance from the right edge when width is capped so pointer stays inside. */
+  edgePad?: number;
+};
+
+export type DragFollowerLayout = {
+  width: number;
+  height: number;
+  grabOffsetX: number;
+  grabOffsetY: number;
+};
+
+/**
+ * Computes the dimensions and constant grab offset for a full-element drag follower.
+ * Preserves the pointer's exact relative position inside the grabbed row/card; when a wide
+ * list row is capped to `maxWidth`, clamps `grabOffsetX` inside the capped box so the pointer
+ * always remains on the element.
+ */
+export function computeDragFollowerLayout(input: DragFollowerLayoutInput): DragFollowerLayout {
+  const origW = Math.max(0, input.elemRect.width);
+  const origH = Math.max(0, input.elemRect.height);
+  const width =
+    input.maxWidth != null && input.maxWidth > 0 ? Math.min(origW, input.maxWidth) : origW;
+  const height = origH;
+
+  const rawGrabX = Math.max(0, Math.min(origW, input.downX - input.elemRect.left));
+  const rawGrabY = Math.max(0, Math.min(origH, input.downY - input.elemRect.top));
+
+  let grabOffsetX = rawGrabX;
+  if (width < origW) {
+    const edgePad = Math.min(input.edgePad ?? 24, width / 2);
+    grabOffsetX = Math.max(0, Math.min(Math.max(0, width - edgePad), rawGrabX));
+  } else {
+    grabOffsetX = Math.max(0, Math.min(width, rawGrabX));
+  }
+
+  return {
+    width,
+    height,
+    grabOffsetX,
+    grabOffsetY: rawGrabY,
+  };
+}
+
+/**
+ * Pure translation for the full-element drag follower: constant offset from the pointer,
+ * zero rotation, zero inertia, zero edge-drift during pointer motion.
+ */
+export function computeDragFollowerPosition(
+  pointerX: number,
+  pointerY: number,
+  grabOffsetX: number,
+  grabOffsetY: number,
+): { x: number; y: number } {
+  return {
+    x: pointerX - grabOffsetX,
+    y: pointerY - grabOffsetY,
+  };
+}
+
+/**
+ * Computes the fixed viewport spot for the drag-to-trash bin next to the grabbed item,
+ * reserving horizontal & vertical margins so both the enlarged hot disc and the full
+ * "拖到这里删除" / "松手删除 N 项" label remain completely visible at all viewport widths.
+ */
+export function computeTrashBinSpot(
+  home: { right: number; top: number; height: number },
+  viewportWidth: number,
+  viewportHeight: number,
+  opts?: { gap?: number; padX?: number; padTop?: number; padBottom?: number },
+): { x: number; y: number } {
+  const gap = opts?.gap ?? TRASH_BIN_GAP_PX;
+  const padX = Math.min(opts?.padX ?? TRASH_BIN_PAD_X, viewportWidth / 2);
+  const padTop = Math.min(opts?.padTop ?? TRASH_BIN_PAD_TOP, viewportHeight / 2);
+  const padBottom = Math.min(opts?.padBottom ?? TRASH_BIN_PAD_BOTTOM, viewportHeight / 2);
+
+  const minX = padX;
+  const maxX = Math.max(minX, viewportWidth - padX);
+  const minY = padTop;
+  const maxY = Math.max(minY, viewportHeight - padBottom);
+
+  return {
+    x: Math.min(Math.max(home.right + gap, minX), maxX),
+    y: Math.min(Math.max(home.top + home.height / 2, minY), maxY),
+  };
+}
+
 /** Resolves a hover-page trigger ("prev", "next", or a 1-based page number) to the target page. */
 export function resolveNextPage(
   action: string,
@@ -363,6 +464,52 @@ export function computeRowClickSelection(input: RowClickInput): RowClickOutcome 
   }
 
   return { action: "select", sel: new Set([clickedPath]), anchor: clickedIdx };
+}
+
+export type GalleryTileClickInput = {
+  sel: ReadonlySet<string>;
+  anchor: number;
+  listPaths: readonly string[];
+  clickedPath: string;
+  clickedIdx: number;
+  shiftKey: boolean;
+  metaOrCtrlKey: boolean;
+};
+
+export type GalleryTileClickOutcome =
+  | { action: "expand" }
+  | { action: "select"; sel: Set<string>; anchor: number };
+
+/**
+ * Click decision for Bento gallery tiles:
+ * - Plain click ALWAYS expands the tile in place, even if items are already selected
+ *   (e.g. after a cancelled drag or right-click menu).
+ * - Only modifier clicks (Ctrl/Cmd toggle, Shift range) modify tile selection.
+ */
+export function computeGalleryTileClickSelection(
+  input: GalleryTileClickInput,
+): GalleryTileClickOutcome {
+  const { sel, anchor, listPaths, clickedPath, clickedIdx, shiftKey, metaOrCtrlKey } = input;
+  if (!shiftKey && !metaOrCtrlKey) {
+    return { action: "expand" };
+  }
+  const effectiveAnchor =
+    anchor >= 0
+      ? anchor
+      : sel.size === 1
+        ? listPaths.indexOf([...sel][0])
+        : -1;
+  const res = computeRowClickSelection({
+    sel,
+    anchor: effectiveAnchor,
+    listPaths,
+    clickedPath,
+    clickedIdx,
+    shiftKey,
+    metaOrCtrlKey,
+    isCoarsePointer: false,
+  });
+  return res.action === "select" ? res : { action: "expand" };
 }
 
 // ---- Optimistic background move queue (pure scheduler, zero DOM/React deps) ----

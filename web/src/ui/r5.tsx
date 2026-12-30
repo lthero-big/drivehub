@@ -303,6 +303,16 @@ export function useHoverReveal() {
     [frame],
   );
 
+  const hide = useCallback(() => {
+    clearDelay();
+    stopVideo();
+    cancelAnimationFrame(st.current.raf);
+    st.current.raf = 0;
+    st.current.q = 0;
+    st.current.to = 0;
+    setItem(null);
+  }, [clearDelay, stopVideo]);
+
   useEffect(
     () => () => {
       clearDelay();
@@ -376,7 +386,7 @@ export function useHoverReveal() {
       {blur && <span className="dh-cover-hint">已模糊</span>}
     </div>
   ) : null;
-  return { bind, node };
+  return { bind, node, hide };
 }
 
 /* ───────── useSpring: semi-implicit Euler (1/240 s), stiffness / damping / mass ───────── */

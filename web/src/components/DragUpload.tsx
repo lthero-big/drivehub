@@ -4,6 +4,7 @@ import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { AlertCircle, Check, RotateCw, Trash2, X } from "lucide-react";
 import { uploads, type UpJob } from "../lib/uploads";
+import { computeTrashBinSpot } from "../lib/dragLogic";
 import { cx, fmtSize, kindOf } from "../lib/util";
 import { FileIcon, FolderIcon } from "./FileIcon";
 
@@ -121,12 +122,14 @@ export function PhCard({ p }: { p: Ph }) {
 // vertically aligned with it) and stays frozen there for the whole drag. Hit test is the cursor
 // vs the bin centre (radius 30 × 1.15), not card overlap. Hot: disc 1.42× red #dc2626, lid −24°.
 // After a delete the red bin lingers ~0.8s in place.
-const BIN_R = 30, BIN_PAD = 46, BIN_GAP = 56;
+const BIN_R = 30;
 export const BIN_HIT_RADIUS = BIN_R * 1.2;
-export const binSpot = (home: DOMRect) => ({
-  x: Math.min(Math.max(home.right + BIN_GAP, BIN_PAD), window.innerWidth - BIN_PAD),
-  y: Math.min(Math.max(home.top + home.height / 2, BIN_PAD), window.innerHeight - BIN_PAD),
-});
+export const binSpot = (home: DOMRect) =>
+  computeTrashBinSpot(
+    home,
+    document.documentElement.clientWidth || window.innerWidth,
+    window.innerHeight,
+  );
 export const isOverBin = (x: number, y: number, spot: { x: number; y: number } | null) =>
   !!spot && Math.hypot(x - spot.x, y - spot.y) <= BIN_HIT_RADIUS;
 

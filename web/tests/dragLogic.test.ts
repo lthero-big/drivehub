@@ -7,21 +7,29 @@ import {
   AUTO_SCROLL_MIN_SPEED,
   canHoverEnterFolder,
   computeAutoScrollVelocity,
+  computeDragFollowerLayout,
+  computeDragFollowerPosition,
   computeEffectiveTop,
+  computeGalleryTileClickSelection,
   computeGhostPosition,
   computeRowClickSelection,
   computeScrollDelta,
+  computeTrashBinSpot,
   getCrumbSegments,
   GHOST_OFFSET_X,
   GHOST_OFFSET_Y,
   invalidDropMessage,
   isSameListQuery,
   isSameOrDescendant,
+  LIST_FOLLOWER_MAX_WIDTH,
   mountOf,
   normalizePath,
   parentDirOf,
   resolveNextPage,
   summarizeMoveFailures,
+  TRASH_BIN_PAD_BOTTOM,
+  TRASH_BIN_PAD_TOP,
+  TRASH_BIN_PAD_X,
   validateDropTarget,
   type ScrollBounds,
 } from "../src/lib/dragLogic.ts";
@@ -224,6 +232,82 @@ test("computeGhostPosition keeps constant pointer offset and clamps near viewpor
   assert.equal(clampedRight.y, 900 - 48 - 8);
 });
 
+test("computeDragFollowerLayout preserves exact grab offset for cards/rows and keeps pointer inside wide capped rows", () => {
+  // Grid card: exact dimensions and exact grab point
+  const gridLayout = computeDragFollowerLayout({
+    elemRect: { left: 320, top: 240, width: 210, height: 248 },
+    downX: 410,
+    downY: 315,
+  });
+  assert.deepEqual(gridLayout, {
+    width: 210,
+    height: 248,
+    grabOffsetX: 90,
+    grabOffsetY: 75,
+  });
+
+  // Wide list row grabbed on filename (within maxWidth): width capped, grab offset exact
+  const listLeft = computeDragFollowerLayout({
+    elemRect: { left: 290, top: 300, width: 1080, height: 52 },
+    downX: 440,
+    downY: 324,
+    maxWidth: LIST_FOLLOWER_MAX_WIDTH,
+  });
+  assert.equal(listLeft.width, LIST_FOLLOWER_MAX_WIDTH);
+  assert.equal(listLeft.height, 52);
+  assert.equal(listLeft.grabOffsetX, 150);
+  assert.equal(listLeft.grabOffsetY, 24);
+
+  // Wide list row grabbed near far right: width capped and pointer still lands inside follower
+  const listRight = computeDragFollowerLayout({
+    elemRect: { left: 290, top: 300, width: 1080, height: 52 },
+    downX: 1220,
+    downY: 324,
+    maxWidth: LIST_FOLLOWER_MAX_WIDTH,
+  });
+  assert.equal(listRight.width, LIST_FOLLOWER_MAX_WIDTH);
+  assert.ok(listRight.grabOffsetX >= 0 && listRight.grabOffsetX <= listRight.width);
+  assert.equal(listRight.grabOffsetX, LIST_FOLLOWER_MAX_WIDTH - 24);
+  assert.equal(listRight.grabOffsetY, 24);
+});
+
+test("computeDragFollowerPosition maintains exact zero-drift pointer offset across continuous motion", () => {
+  const layout = computeDragFollowerLayout({
+    elemRect: { left: 300, top: 200, width: 220, height: 260 },
+    downX: 385,
+    downY: 264,
+  });
+  const path = [
+    [392, 264],
+    [450, 290],
+    [612, 410],
+    [1380, 820],
+    [15, 25],
+    [720, 500],
+  ] as const;
+  for (const [px, py] of path) {
+    const pos = computeDragFollowerPosition(px, py, layout.grabOffsetX, layout.grabOffsetY);
+    assert.equal(px - pos.x, layout.grabOffsetX);
+    assert.equal(py - pos.y, layout.grabOffsetY);
+  }
+});
+
+test("computeTrashBinSpot keeps bin and right-side delete label inside viewport across window widths", () => {
+  for (const [vw, vh] of [
+    [1440, 900],
+    [1024, 768],
+    [768, 700],
+    [390, 844],
+  ] as const) {
+    // Full-width list row extending near right edge
+    const spot = computeTrashBinSpot({ right: vw - 24, top: vh - 40, height: 52 }, vw, vh);
+    assert.ok(spot.x <= vw - TRASH_BIN_PAD_X, `x=${spot.x} must leave right pad ${TRASH_BIN_PAD_X} at vw=${vw}`);
+    assert.ok(spot.x >= TRASH_BIN_PAD_X, `x=${spot.x} must leave left pad ${TRASH_BIN_PAD_X} at vw=${vw}`);
+    assert.ok(spot.y >= TRASH_BIN_PAD_TOP, `y=${spot.y} must leave top pad at vh=${vh}`);
+    assert.ok(spot.y <= vh - TRASH_BIN_PAD_BOTTOM, `y=${spot.y} must leave bottom pad at vh=${vh}`);
+  }
+});
+
 test("resolveNextPage handles prev, next, numbered pages, and bounds", () => {
   assert.equal(resolveNextPage("prev", 1, 3), null);
   assert.equal(resolveNextPage("prev", 2, 3), 1);
@@ -332,6 +416,62 @@ test("computeRowClickSelection supports desktop whole-card toggle when selecting
     isCoarsePointer: true,
   });
   assert.deepEqual(rTouch, { action: "open" });
+});
+
+test("computeGalleryTileClickSelection keeps plain click expanding even when items are selected, and only selects with modifier keys", () => {
+  const paths = ["/local/p1.png", "/local/p2.png", "/local/p3.png", "/local/p4.png"];
+
+  // Already selected (e.g. after cancelled drag or right-click menu): plain click still expands!
+  const plainWithSelection = computeGalleryTileClickSelection({
+    sel: new Set(["/local/p1.png"]),
+    anchor: -1,
+    listPaths: paths,
+    clickedPath: "/local/p2.png",
+    clickedIdx: 1,
+    shiftKey: false,
+    metaOrCtrlKey: false,
+  });
+  assert.deepEqual(plainWithSelection, { action: "expand" });
+
+  // Plain click with multiple items selected: still expands!
+  const plainWithMulti = computeGalleryTileClickSelection({
+    sel: new Set(["/local/p1.png", "/local/p3.png"]),
+    anchor: 2,
+    listPaths: paths,
+    clickedPath: "/local/p2.png",
+    clickedIdx: 1,
+    shiftKey: false,
+    metaOrCtrlKey: false,
+  });
+  assert.deepEqual(plainWithMulti, { action: "expand" });
+
+  // Ctrl/Cmd click toggles item in/out of selection
+  const ctrlAdd = computeGalleryTileClickSelection({
+    sel: new Set(["/local/p1.png"]),
+    anchor: 0,
+    listPaths: paths,
+    clickedPath: "/local/p3.png",
+    clickedIdx: 2,
+    shiftKey: false,
+    metaOrCtrlKey: true,
+  });
+  assert.equal(ctrlAdd.action, "select");
+  assert.deepEqual([...ctrlAdd.sel], ["/local/p1.png", "/local/p3.png"]);
+  assert.equal(ctrlAdd.anchor, 2);
+
+  // Shift click selects range even when anchor was unset (single item selected via drag/context menu)
+  const shiftFromSingle = computeGalleryTileClickSelection({
+    sel: new Set(["/local/p1.png"]),
+    anchor: -1,
+    listPaths: paths,
+    clickedPath: "/local/p3.png",
+    clickedIdx: 2,
+    shiftKey: true,
+    metaOrCtrlKey: false,
+  });
+  assert.equal(shiftFromSingle.action, "select");
+  assert.deepEqual([...shiftFromSingle.sel], ["/local/p1.png", "/local/p2.png", "/local/p3.png"]);
+  assert.equal(shiftFromSingle.anchor, 0);
 });
 
 test("isSameListQuery detects changes in path, page, perPage, sortBy, sortDesc, and view", () => {
