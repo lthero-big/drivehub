@@ -260,8 +260,7 @@ html[data-skin="swiss"] .otp-cell,
 html[data-skin="swiss"] .atags-sel,
 html[data-skin="swiss"] .atag,
 html[data-skin="swiss"] .hrv,
-html[data-skin="swiss"] .dh-set-ico,
-html[data-skin="swiss"] .dh-hero-mosaic {
+html[data-skin="swiss"] .dh-set-ico {
   border-radius: 0px;
 }
 html[data-skin="swiss"] {

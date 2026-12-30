@@ -43,6 +43,7 @@ import { call, client, ok, tokens, WEB_VERSION, type FsItem } from "../lib/api";
 import { useApp } from "../lib/app";
 import { useFavorites } from "../lib/favs";
 import { prefs, usePrefs } from "../lib/prefs";
+import { FilesShellContext } from "../lib/filesShell";
 import { applyContentOverlayVars, clearContentOverlayVars, computeContentOverlayMetrics } from "../lib/overlayLayout";
 import { filesHref, go, type Route } from "../lib/router";
 import { tabs } from "../lib/tabs";
@@ -113,37 +114,95 @@ function NavLink({
 }
 
 /** Light / dark / system segmented switch with a sliding thumb (lives in the top bar). */
-function ThemeSwitch({ theme, setTheme }: { theme: ThemePref; setTheme: (t: ThemePref) => void }) {
+function ThemeSwitch({
+  theme,
+  setTheme,
+  compactMobile = false,
+}: {
+  theme: ThemePref;
+  setTheme: (t: ThemePref) => void;
+  /** On files page mobile (< 640px), collapse the 3-segment switch into a single button + menu to give the filename/folder name room. */
+  compactMobile?: boolean;
+}) {
   const opts = [
     ["light", Sun, "浅色"],
     ["dark", Moon, "深色"],
     ["system", Monitor, "跟随系统"],
   ] as const;
   const i = opts.findIndex((o) => o[0] === theme);
+  const current = opts[i] ?? opts[0];
+  const CurrentIcon = current[1];
   return (
-    <div role="radiogroup" aria-label="主题" className="dh-glass-capsule-sm relative flex h-9 shrink-0 items-center rounded-xl p-0.5">
-      <span
-        aria-hidden
-        className="theme-seg-ind absolute top-0.5 left-0.5 size-[30px] rounded-lg border border-line-1 bg-surface-1 shadow-elev-1"
-        style={{ transform: `translateX(${i * 30}px)` }}
-      />
-      {opts.map(([v, I, l]) => (
-        <button
-          key={v}
-          role="radio"
-          aria-checked={theme === v}
-          aria-label={l}
-          title={l}
-          onClick={() => setTheme(v)}
-          className={cx(
-            "relative z-[1] flex size-[30px] items-center justify-center rounded-lg transition-colors",
-            theme === v ? "text-fg" : "text-fg-4 hover:text-fg",
+    <>
+      {compactMobile && (
+        <Menu
+          align="right"
+          label="主题"
+          className="relative shrink-0 sm:hidden"
+          trigger={(toggle, { open, menuId }) => (
+            <IconButton
+              label={`主题：${current[2]}`}
+              aria-haspopup="menu"
+              aria-expanded={open}
+              aria-controls={open ? menuId : undefined}
+              data-theme-menu-trigger=""
+              className="dh-glass-capsule-sm"
+              onClick={toggle}
+            >
+              <CurrentIcon className="size-4" />
+            </IconButton>
           )}
         >
-          <I className="size-4" />
-        </button>
-      ))}
-    </div>
+          {(close) => (
+            <div data-theme-menu="">
+              {opts.map(([v, Icon, label]) => (
+                <MenuItem
+                  key={v}
+                  icon={<Icon />}
+                  active={theme === v}
+                  onClick={() => {
+                    close();
+                    setTheme(v);
+                  }}
+                >
+                  {label}
+                </MenuItem>
+              ))}
+            </div>
+          )}
+        </Menu>
+      )}
+      <div
+        role="radiogroup"
+        aria-label="主题"
+        className={cx(
+          "dh-glass-capsule-sm relative h-9 shrink-0 items-center rounded-xl p-0.5",
+          compactMobile ? "hidden sm:flex" : "flex",
+        )}
+      >
+        <span
+          aria-hidden
+          className="theme-seg-ind absolute top-0.5 left-0.5 size-[30px] rounded-lg border border-line-1 bg-surface-1 shadow-elev-1"
+          style={{ transform: `translateX(${i * 30}px)` }}
+        />
+        {opts.map(([v, I, l]) => (
+          <button
+            key={v}
+            role="radio"
+            aria-checked={theme === v}
+            aria-label={l}
+            title={l}
+            onClick={() => setTheme(v)}
+            className={cx(
+              "relative z-[1] flex size-[30px] items-center justify-center rounded-lg transition-colors",
+              theme === v ? "text-fg" : "text-fg-4 hover:text-fg",
+            )}
+          >
+            <I className="size-4" />
+          </button>
+        ))}
+      </div>
+    </>
   );
 }
 
@@ -302,6 +361,8 @@ export function Layout({
   const [collapsed, setCollapsed] = useCollapsed();
   const [adminMenuOpen, setAdminMenuOpen] = useState(false);
   const [scrolled, setScrolled] = useState(false);
+  const [topbarSlotEl, setTopbarSlotEl] = useState<HTMLDivElement | null>(null);
+  const [subbarHeight, setSubbarHeight] = useState(0);
   const [miniFade, setMiniFade] = useState({ top: false, bottom: false });
   const miniScrollRef = useRef<HTMLDivElement>(null);
   const miniScrollContentRef = useRef<HTMLDivElement>(null);
@@ -349,6 +410,13 @@ export function Layout({
       window.removeEventListener("resize", updateMiniFade);
     };
   }, [collapsed, mounts.length, favs.length, adminItems.length, updateMiniFade]);
+  useEffect(() => {
+    if (route.name !== "files") setSubbarHeight(0);
+  }, [route.name]);
+  const filesShellValue = useMemo(
+    () => ({ topbarSlotEl, setSubbarHeight, scrolled }),
+    [topbarSlotEl, scrolled],
+  );
   useLayoutEffect(() => {
     const root = document.documentElement;
     const syncOverlay = () => {
@@ -360,6 +428,7 @@ export function Layout({
         viewportWidth: vw,
         viewportHeight: vh,
         contentRect: rect ? { left: rect.left, top: rect.top, width: rect.width, right: rect.right } : null,
+        stickySubbarHeight: route.name === "files" ? subbarHeight : 0,
       });
       applyContentOverlayVars(root, metrics);
     };
@@ -378,7 +447,7 @@ export function Layout({
       window.removeEventListener("resize", syncOverlay);
       clearContentOverlayVars(root);
     };
-  }, [collapsed]);
+  }, [collapsed, route.name, subbarHeight]);
   useEffect(() => {
     const k = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "b" && !(e.target as HTMLElement).closest("input,textarea")) {
@@ -809,7 +878,12 @@ export function Layout({
         <div className="dh-app-shell flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
           <header
             data-scrolled={scrolled ? "true" : undefined}
-            className="dh-topbar dh-glass-bar sticky top-0 z-30 flex h-14 shrink-0 items-center gap-2 px-3 lg:px-5"
+            className={cx(
+              "dh-topbar dh-glass-bar sticky top-0 z-30 flex h-14 shrink-0 items-center",
+              route.name === "files"
+                ? "gap-1 px-2 sm:gap-1.5 sm:px-3 xl:gap-2 xl:px-5"
+                : "gap-2 px-3 lg:px-5",
+            )}
           >
             <IconButton label="打开菜单" className="lg:hidden" onClick={() => setDrawer(true)}>
               <MenuIcon className="size-5" />
@@ -817,12 +891,20 @@ export function Layout({
             <IconButton label={collapsed ? "展开侧栏（Ctrl/⌘ B）" : "收起侧栏（Ctrl/⌘ B）"} aria-expanded={!collapsed} className="max-lg:hidden" onClick={() => setCollapsed(!collapsed)}>
               {collapsed ? <PanelLeftOpen className="size-[18px]" /> : <PanelLeftClose className="size-[18px]" />}
             </IconButton>
-            <h2 className="min-w-0 flex-1 truncate text-base font-semibold tracking-tight">{crumb}</h2>
+            {route.name === "files" ? (
+              <div
+                ref={setTopbarSlotEl}
+                data-files-topbar-slot=""
+                className="flex min-w-0 flex-1 items-center gap-1.5 overflow-hidden"
+              />
+            ) : (
+              <h2 className="min-w-0 flex-1 truncate text-base font-semibold tracking-tight">{crumb}</h2>
+            )}
             <IconButton label="搜索（⌘K）" onClick={openPalette}>
               <Search className="size-[18px]" />
             </IconButton>
-            <SkinMenu />
-            <ThemeSwitch theme={theme} setTheme={setTheme} />
+            <SkinMenu compactTablet={route.name === "files"} />
+            <ThemeSwitch theme={theme} setTheme={setTheme} compactMobile={route.name === "files"} />
           </header>
           <main
             ref={mainRef}
@@ -833,7 +915,9 @@ export function Layout({
             }}
             className={cx("scroll-thin min-h-0 flex-1 overflow-y-auto bg-surface-1 px-4 pb-8 sm:px-8", route.name !== "files" && "pt-5")}
           >
-            {children}
+            <FilesShellContext.Provider value={filesShellValue}>
+              {children}
+            </FilesShellContext.Provider>
           </main>
         </div>
       </div>

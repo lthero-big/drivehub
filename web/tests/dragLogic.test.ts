@@ -15,7 +15,6 @@ import {
   computeRowClickSelection,
   computeScrollDelta,
   computeTrashBinSpot,
-  getCrumbSegments,
   GHOST_OFFSET_X,
   GHOST_OFFSET_Y,
   invalidDropMessage,
@@ -113,18 +112,6 @@ test("canHoverEnterFolder prevents entering dragged folder, descendants, root, o
   assert.equal(canHoverEnterFolder(["/local/a"], "/local/ro", { readOnly: true }), false);
   assert.equal(canHoverEnterFolder(["/local/a"], "/local/b"), true);
   assert.equal(canHoverEnterFolder(["/local/a/file.txt"], "/local/a/sub"), true);
-});
-
-test("getCrumbSegments marks virtual root and builds cumulative paths", () => {
-  assert.deepEqual(getCrumbSegments("/"), [
-    { label: "全部", path: "/", isVirtualRoot: true, isCurrent: true },
-  ]);
-  assert.deepEqual(getCrumbSegments("/local/work/2026"), [
-    { label: "全部", path: "/", isVirtualRoot: true, isCurrent: false },
-    { label: "local", path: "/local", isVirtualRoot: false, isCurrent: false },
-    { label: "work", path: "/local/work", isVirtualRoot: false, isCurrent: false },
-    { label: "2026", path: "/local/work/2026", isVirtualRoot: false, isCurrent: true },
-  ]);
 });
 
 test("computeEffectiveTop deducts sticky tab strip and toolbar height", () => {

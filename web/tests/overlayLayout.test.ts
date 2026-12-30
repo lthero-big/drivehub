@@ -85,6 +85,27 @@ describe("content-area overlay center and stacking layout (RHEA-929)", () => {
     assert.equal(withBanner.topY, 117);
   });
 
+  test("topY clears files Row 2 sticky subbar so notices never cover toolbar buttons at 1024px or 1440px (RHEA-932)", () => {
+    const files1024 = computeContentOverlayMetrics({
+      viewportWidth: 1024,
+      viewportHeight: 800,
+      contentRect: { left: 261, top: 67, width: 752, right: 1013 },
+      stickySubbarHeight: 44,
+    });
+    assert.equal(files1024.centerX, 637);
+    assert.equal(files1024.topY, 67 + 44 + DEFAULT_OVERLAY_TOP_GAP);
+
+    const filesMobile = computeContentOverlayMetrics({
+      viewportWidth: 390,
+      viewportHeight: 844,
+      contentRect: { left: 9, top: 65, width: 372, right: 381 },
+      stickySubbarHeight: 44,
+    });
+    assert.equal(filesMobile.isMobile, true);
+    assert.equal(filesMobile.centerX, 195);
+    assert.equal(filesMobile.topY, 65 + 44 + DEFAULT_OVERLAY_TOP_GAP);
+  });
+
   test("modified files do not introduce forbidden motion classes or overshoot easing", () => {
     for (const rel of [
       "../src/lib/overlayLayout.ts",

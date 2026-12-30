@@ -151,21 +151,6 @@
 }
 .dh-bento-x:hover { background: rgb(0 0 0 / .62); }
 
-.dh-hero-mosaic {
-  display: grid;
-  grid-template-columns: 4.6rem 3.15rem;
-  grid-template-rows: 2.15rem 2.15rem;
-  width: 7.95rem;
-  height: 4.5rem;
-  gap: 3px;
-  border-radius: 12px;
-  overflow: hidden;
-  flex: 0 0 auto;
-}
-.dh-hero-mosaic > :first-child { grid-row: 1 / 3; }
-.dh-hero-mosaic .dh-cover,
-.dh-hero-mosaic img { width: 100%; height: 100%; object-fit: cover; }
-
 .dh-file-tile {
   transition: border-color var(--dur-fast) var(--ease-enter), box-shadow var(--dur-base) var(--ease-enter), background-color var(--dur-fast) var(--ease-enter);
 }

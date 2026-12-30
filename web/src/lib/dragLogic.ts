@@ -114,30 +114,6 @@ export function canHoverEnterFolder(
   return true;
 }
 
-export type CrumbSegment = {
-  label: string;
-  path: string;
-  isVirtualRoot: boolean;
-  isCurrent: boolean;
-};
-
-export function getCrumbSegments(path: string): CrumbSegment[] {
-  const norm = normalizePath(path);
-  const parts = norm === "/" ? [] : norm.slice(1).split("/");
-  const out: CrumbSegment[] = [
-    { label: "全部", path: "/", isVirtualRoot: true, isCurrent: parts.length === 0 },
-  ];
-  parts.forEach((part, idx) => {
-    out.push({
-      label: part,
-      path: "/" + parts.slice(0, idx + 1).join("/"),
-      isVirtualRoot: false,
-      isCurrent: idx === parts.length - 1,
-    });
-  });
-  return out;
-}
-
 export type ScrollBounds = {
   top: number;
   bottom: number;
