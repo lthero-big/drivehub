@@ -27,6 +27,9 @@ export interface ActiveResultSession {
   loading: boolean;
   error: string | null;
   items: GalleryResultEntry[];
+  unfilteredCount?: number;
+  otherTypeCount?: number;
+  emptyDueToMediaFilter?: boolean;
   canLoadMore?: boolean;
   loadingMore?: boolean;
 }
@@ -348,10 +351,13 @@ export function GalleryResultFilmstrip({
             )}
 
             <span
+              data-filmstrip-count
               className="dh-gal-mono shrink-0 rounded-full px-2 py-0.5 text-[10.5px] font-medium"
               style={{ background: "var(--gal-accent-soft)", color: "var(--gal-accent)" }}
             >
-              {session.loading ? "检索中…" : `${session.items.length} 张`}
+              {session.loading
+                ? "检索中…"
+                : `${session.items.length} ${session.items.some((e) => !isImageItem(e.item)) ? "项" : "张"}`}
             </span>
 
             {modeLabel && (

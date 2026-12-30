@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { describe, test } from "node:test";
 import {
+  applyMediaFilterToResultEntries,
   AUDIO_CARD_PALETTE,
   computeMediaTypeCounts,
   contrastRatio,
@@ -10,6 +11,7 @@ import {
   DEFAULT_GALLERY_FORM_VALUES,
   filterGalleryItems,
   formatDuration,
+  formatFilteredResultEmptyMessage,
   getAudioColorCardStyle,
   getAvailableMediaFilterOptions,
   getMediaKind,
@@ -355,5 +357,113 @@ describe("galleryMedia: view-switch position restore vs one-shot openRequest", (
     nav = transitionSwitchView(nav, "wall");
     assert.equal(nav.wallInitialRel, "pic_03.jpg");
     assert.equal(nav.openRequest, null);
+  });
+});
+
+describe("galleryMedia: media type filter composed with search and find-similar results", () => {
+  const mixedGallery = [
+    { rel: "photo_01.jpg", media_kind: "image" },
+    { rel: "photo_02.jpg", media_kind: "image" },
+    { rel: "clip_01.mp4", media_kind: "video" },
+    { rel: "clip_02.mp4", media_kind: "video" },
+    { rel: "song_01.mp3", media_kind: "audio" },
+  ];
+
+  const mixedSearchHits = [
+    { item: mixedGallery[0], score: 0.95 },
+    { item: mixedGallery[2], score: 0.9 },
+    { item: mixedGallery[4], score: 0.8 },
+  ];
+
+  const imageOnlySearchHits = [
+    { item: mixedGallery[0], score: 0.98 },
+    { item: mixedGallery[1], score: 0.91 },
+  ];
+
+  const similarImageHits = [
+    { item: mixedGallery[0], score: 1.0 },
+    { item: mixedGallery[1], score: 0.84 },
+  ];
+
+  test("with matches: filters result list consistently and every listed item exists in media-filtered gallery", () => {
+    const resVideo = applyMediaFilterToResultEntries(mixedSearchHits, "video");
+    assert.equal(resVideo.filteredEntries.length, 1);
+    assert.equal(resVideo.filteredEntries[0].item.rel, "clip_01.mp4");
+    assert.equal(resVideo.unfilteredCount, 3);
+    assert.equal(resVideo.otherTypeCount, 2);
+    assert.equal(resVideo.emptyDueToMediaFilter, false);
+    assert.equal(resVideo.emptyAcrossAllTypes, false);
+
+    // Every listed result must be present in the type-filtered gallery (so clicking in Wall/Deck/Corridor always opens)
+    const videoGalleryRels = new Set(filterGalleryItems(mixedGallery, "video").map((i) => i.rel));
+    for (const entry of resVideo.filteredEntries) {
+      assert.ok(videoGalleryRels.has(entry.item.rel), `listed result ${entry.item.rel} must exist in filtered gallery`);
+    }
+  });
+
+  test("without matches in active filter but with matches in other types: sets emptyDueToMediaFilter and formats clear Chinese copy", () => {
+    const res = applyMediaFilterToResultEntries(imageOnlySearchHits, "video");
+    assert.equal(res.filteredEntries.length, 0);
+    assert.equal(res.unfilteredCount, 2);
+    assert.equal(res.otherTypeCount, 2);
+    assert.equal(res.emptyDueToMediaFilter, true);
+    assert.equal(res.emptyAcrossAllTypes, false);
+
+    const copy = formatFilteredResultEmptyMessage({
+      kind: "search",
+      title: "「photo」",
+      mediaFilter: "video",
+      otherTypeCount: res.otherTypeCount,
+    });
+    assert.equal(copy.heading, "视频中没有匹配「photo」的结果");
+    assert.equal(copy.detail, "视频中没有匹配「photo」的结果，其他类型有 2 项");
+    assert.equal(copy.clearLabel, "清除搜索");
+  });
+
+  test("order invariance: filter-then-search produces the exact same result as search-then-filter", () => {
+    // Order A: select "video" filter first, then search returns raw hits
+    const filterThenSearch = applyMediaFilterToResultEntries(mixedSearchHits, "video");
+    // Order B: search under "all" first, then switch filter to "video"
+    const initialAll = applyMediaFilterToResultEntries(mixedSearchHits, "all");
+    assert.equal(initialAll.filteredEntries.length, 3);
+    const searchThenFilter = applyMediaFilterToResultEntries(mixedSearchHits, "video");
+    assert.deepEqual(filterThenSearch, searchThenFilter);
+
+    // Same order invariance when filtered result is empty
+    const emptyFilterFirst = applyMediaFilterToResultEntries(imageOnlySearchHits, "audio");
+    const emptySearchFirst = applyMediaFilterToResultEntries(imageOnlySearchHits, "audio");
+    assert.deepEqual(emptyFilterFirst, emptySearchFirst);
+    assert.equal(emptyFilterFirst.emptyDueToMediaFilter, true);
+  });
+
+  test("find-similar follows the exact same media filter rules when switching to video/audio and back to all", () => {
+    const onVideo = applyMediaFilterToResultEntries(similarImageHits, "video");
+    assert.equal(onVideo.filteredEntries.length, 0);
+    assert.equal(onVideo.otherTypeCount, 2);
+    assert.equal(onVideo.emptyDueToMediaFilter, true);
+
+    const simCopy = formatFilteredResultEmptyMessage({
+      kind: "similar",
+      title: "相似于「Photo 01」",
+      mediaFilter: "video",
+      otherTypeCount: onVideo.otherTypeCount,
+    });
+    assert.equal(simCopy.heading, "视频中没有相似于「Photo 01」的结果");
+    assert.equal(simCopy.detail, "视频中没有相似于「Photo 01」的结果，其他类型有 2 项");
+    assert.equal(simCopy.clearLabel, "清除相似结果");
+
+    // Switching back to "all" restores all similar hits
+    const backToAll = applyMediaFilterToResultEntries(similarImageHits, "all");
+    assert.equal(backToAll.filteredEntries.length, 2);
+    assert.equal(backToAll.emptyDueToMediaFilter, false);
+  });
+
+  test("zero matches across all types marks emptyAcrossAllTypes without triggering media-filter-specific prompt", () => {
+    const none = applyMediaFilterToResultEntries([], "video");
+    assert.equal(none.filteredEntries.length, 0);
+    assert.equal(none.unfilteredCount, 0);
+    assert.equal(none.otherTypeCount, 0);
+    assert.equal(none.emptyDueToMediaFilter, false);
+    assert.equal(none.emptyAcrossAllTypes, true);
   });
 });

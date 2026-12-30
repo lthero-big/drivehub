@@ -39,8 +39,10 @@ import {
   type UnlockNeeded,
 } from "../lib/gallery";
 import {
+  applyMediaFilterToResultEntries,
   createGalleryViewNavState,
   filterGalleryItems,
+  formatFilteredResultEmptyMessage,
   galleryPlayback,
   getAvailableMediaFilterOptions,
   isImageItem,
@@ -749,24 +751,27 @@ function GalleryExhibit({
       .map(([t]) => t);
   }, [detail]);
 
-  // Unified persistent search / similar results session (rendered in SpatialWall middle seam & Deck/3D filmstrip)
+  // Unified persistent search / similar results session (filtered uniformly by active mediaFilter
+  // so SpatialWall seam, PhotoDeck, and 3D Corridor always share identical lists, counts, and clickable items)
   const activeResultSession = useMemo<ActiveResultSession | null>(() => {
     const byRel = new Map((detail?.items ?? []).map((it) => [it.rel, it]));
     if (similarSource) {
       const seen = new Set<string>();
-      const entries: ActiveResultSession["items"] = [];
+      const rawEntries: ActiveResultSession["items"] = [];
       const freshSource = byRel.get(similarSource.rel) ?? similarSource;
       seen.add(freshSource.rel);
-      entries.push({ item: freshSource, score: 1 });
+      rawEntries.push({ item: freshSource, score: 1 });
       for (const h of similarResp?.hits ?? []) {
         if (seen.has(h.item.rel)) continue;
         seen.add(h.item.rel);
-        entries.push({ item: byRel.get(h.item.rel) ?? h.item, score: h.score });
+        rawEntries.push({ item: byRel.get(h.item.rel) ?? h.item, score: h.score });
       }
+      const filtered = applyMediaFilterToResultEntries(rawEntries, mediaFilter);
       const totalOtherPhotos = Math.max(0, (detail?.items.length ?? 0) - 1);
       const hitCount = similarResp?.hits.length ?? 0;
       const canLoadMore =
         !similarLoading &&
+        (mediaFilter === "all" || mediaFilter === "image") &&
         similarLimit < SIMILAR_MAX_LIMIT &&
         hitCount >= similarLimit &&
         totalOtherPhotos > hitCount;
@@ -778,13 +783,22 @@ function GalleryExhibit({
         method: similarResp?.method,
         loading: similarLoading,
         error: similarError,
-        items: entries,
+        items: filtered.filteredEntries,
+        unfilteredCount: filtered.unfilteredCount,
+        otherTypeCount: filtered.otherTypeCount,
+        emptyDueToMediaFilter: filtered.emptyDueToMediaFilter,
         canLoadMore,
         loadingMore: similarLoadingMore,
       };
     }
 
     if (searchResult) {
+      const rawEntries: ActiveResultSession["items"] = searchResult.hits.map((h) => ({
+        item: byRel.get(h.item.rel) ?? h.item,
+        score: h.score,
+        matchKind: h.match_kind,
+      }));
+      const filtered = applyMediaFilterToResultEntries(rawEntries, mediaFilter);
       return {
         kind: "search",
         title: `「${searchResult.query}」`,
@@ -792,17 +806,17 @@ function GalleryExhibit({
         totalPhotos: searchResult.total_photos,
         loading: searchLoading,
         error: searchError,
-        items: searchResult.hits.map((h) => ({
-          item: byRel.get(h.item.rel) ?? h.item,
-          score: h.score,
-          matchKind: h.match_kind,
-        })),
+        items: filtered.filteredEntries,
+        unfilteredCount: filtered.unfilteredCount,
+        otherTypeCount: filtered.otherTypeCount,
+        emptyDueToMediaFilter: filtered.emptyDueToMediaFilter,
       };
     }
 
     return null;
   }, [
     detail,
+    mediaFilter,
     similarSource,
     similarResp,
     similarLoading,
@@ -836,20 +850,19 @@ function GalleryExhibit({
   }, [detail, mediaFilter]);
 
   // Effective gallery passed to each view:
-  // - SpatialWall keeps the FULL (type-filtered) wall intact by default while showing results in the persistent middle seam
+  // - SpatialWall keeps the FULL (type-filtered) wall intact by default while showing type-filtered results in the seam
   //   (unless the user explicitly toggles "仅看命中").
-  // - PhotoDeck & 3D Corridor slice to the result items when searching or viewing similar memories.
+  // - PhotoDeck & 3D Corridor slice to the exact same type-filtered result items as `activeResultSession.items`.
   const displayGallery = useMemo<PublicGalleryDetail | null>(() => {
     if (!mediaFilteredDetail) return null;
     if (!activeResultSession) return mediaFilteredDetail;
     if (view === "wall" && !wallFilterOnlyHits) return mediaFilteredDetail;
     if (activeResultSession.loading && activeResultSession.items.length <= 1) return mediaFilteredDetail;
-    const rawItems = activeResultSession.items.map((e) => e.item);
     return {
       ...mediaFilteredDetail,
-      items: mediaFilter === "all" ? rawItems : filterGalleryItems(rawItems, mediaFilter),
+      items: activeResultSession.items.map((e) => e.item),
     };
-  }, [mediaFilteredDetail, activeResultSession, view, wallFilterOnlyHits, mediaFilter]);
+  }, [mediaFilteredDetail, activeResultSession, view, wallFilterOnlyHits]);
 
   // ---- Password Gate Screen ----
   if (status === "locked" && unlockInfo) {
@@ -910,7 +923,30 @@ function GalleryExhibit({
   const lightboxIdx = lightboxRel ? activeGallery.items.findIndex((i) => i.rel === lightboxRel) : -1;
   const needsAdminAuth = detail.can_edit && (detail.visibility !== "public" || detail.items.some((i) => i.hidden));
   const semanticReady = Boolean(detail.search_capabilities?.semantic);
-  const isSearchEmpty = Boolean(searchResult && searchResult.hits.length === 0 && !similarSource && view !== "wall");
+  const isResultFilteredEmpty = Boolean(
+    activeResultSession &&
+      !activeResultSession.loading &&
+      !activeResultSession.error &&
+      activeResultSession.emptyDueToMediaFilter,
+  );
+  const filteredEmptyCopy =
+    isResultFilteredEmpty && activeResultSession
+      ? formatFilteredResultEmptyMessage({
+          kind: activeResultSession.kind,
+          title: activeResultSession.title,
+          mediaFilter,
+          otherTypeCount: activeResultSession.otherTypeCount ?? 0,
+        })
+      : null;
+  const isSearchEmpty = Boolean(
+    !isResultFilteredEmpty &&
+      searchResult &&
+      !searchLoading &&
+      !searchError &&
+      searchResult.hits.length === 0 &&
+      !similarSource &&
+      (view !== "wall" || wallFilterOnlyHits),
+  );
   const hasMediaFilterBar = mediaFilterOptions.length > 0;
 
   return (
@@ -1137,6 +1173,51 @@ function GalleryExhibit({
           <p className="mt-2 max-w-md text-sm" style={{ color: "var(--gal-ink-2)" }}>
             该目录中尚未发现受支持的媒体，或所有内容已被设为隐藏。
           </p>
+        </div>
+      ) : isResultFilteredEmpty && filteredEmptyCopy ? (
+        <div
+          data-gallery-search-empty="media-filter"
+          className="flex min-h-dvh flex-col items-center justify-center px-5 pt-32 pb-16 text-center"
+        >
+          <div
+            className="w-full max-w-md rounded-3xl border p-8"
+            style={{
+              background: "var(--gal-surface)",
+              borderColor: "var(--gal-border)",
+              boxShadow: "var(--gal-card-shadow)",
+            }}
+          >
+            <div
+              className="mx-auto mb-4 flex size-12 items-center justify-center rounded-full border"
+              style={{ borderColor: "var(--gal-border-strong)", background: "var(--gal-bg-alt)", color: "var(--gal-ink-3)" }}
+            >
+              {activeResultSession?.kind === "similar" ? <Sparkles className="size-5" /> : <Search className="size-5" />}
+            </div>
+            <h2 className="dh-gal-serif text-xl font-medium">{filteredEmptyCopy.heading}</h2>
+            <p className="mt-2 text-sm leading-relaxed" style={{ color: "var(--gal-ink-2)" }}>
+              {filteredEmptyCopy.detail}
+            </p>
+            <div className="mt-6 flex flex-wrap items-center justify-center gap-2">
+              <button
+                type="button"
+                data-result-show-all-types
+                onClick={() => handleSelectMediaFilter("all")}
+                className="inline-flex h-9 items-center gap-1.5 rounded-full px-4 text-xs font-medium transition hover:opacity-90"
+                style={{ background: "var(--gal-btn-dark-bg)", color: "var(--gal-btn-dark-fg)" }}
+              >
+                查看全部类型
+              </button>
+              <button
+                type="button"
+                data-result-clear-search
+                onClick={clearAllResults}
+                className="inline-flex h-9 items-center gap-1.5 rounded-full border px-4 text-xs font-medium transition hover:opacity-80"
+                style={{ borderColor: "var(--gal-border-strong)", color: "var(--gal-ink)" }}
+              >
+                {filteredEmptyCopy.clearLabel}
+              </button>
+            </div>
+          </div>
         </div>
       ) : isSearchEmpty && searchResult ? (
         <div

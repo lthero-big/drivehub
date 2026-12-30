@@ -639,7 +639,9 @@ export function SpatialWall({
   const [inlineEditRel, setInlineEditRel] = useState<string | null>(null);
   const [focusBadge, setFocusBadge] = useState<FocusBadgeState | null>(null);
   const [watermarkStyle, , cycleWatermarkStyle] = useWatermarkStyle();
-  const [seamTab, setSeamTab] = useState<"controls" | "results">("controls");
+  const [seamTab, setSeamTab] = useState<"controls" | "results">(() =>
+    activeResultSession ? "results" : "controls",
+  );
   const measuredAspectRef = useRef<Map<string, number>>(new Map());
   const seamShowsResults = Boolean(activeResultSession) && seamTab === "results";
 
@@ -3188,6 +3190,7 @@ export function SpatialWall({
 
     // Initial build
     eng.lastStructuralSig = "";
+    eng.seamOpenW = eng.seamUserCollapsed ? 0 : getDesiredSeamW();
     rebuildLayout(true, { animate: false });
     const mountInitialRel = latestRef.current.initialRel;
     if (mountInitialRel) {

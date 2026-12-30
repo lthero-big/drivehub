@@ -19,7 +19,7 @@ export interface MediaFilterOption {
   count: number;
 }
 
-export function getMediaKind(item: Pick<PublicPhotoItem, "media_kind"> | null | undefined): GalleryMediaKind {
+export function getMediaKind(item: { media_kind?: string | null } | null | undefined): GalleryMediaKind {
   const k = item?.media_kind;
   if (k === "video" || k === "audio") return k;
   return "image";
@@ -665,4 +665,84 @@ export function resolveInitialItemIndex(
   if (!initialRel || items.length === 0) return 0;
   const idx = items.findIndex((it) => it.rel === initialRel);
   return idx >= 0 ? idx : 0;
+}
+
+// ============================================================================
+// Search / Similar Result Composition with Media Type Filter
+// ============================================================================
+
+export const MEDIA_FILTER_LABELS: Record<GalleryMediaFilter, string> = {
+  all: "全部",
+  image: "图片",
+  video: "视频",
+  audio: "音频",
+};
+
+export interface FilteredResultSessionSummary<
+  T extends { item: { media_kind?: string | null; rel: string } },
+> {
+  /** Entries matching the active mediaFilter (always a subset of rawEntries). */
+  filteredEntries: T[];
+  /** Total entries across ALL media types before mediaFilter was applied. */
+  unfilteredCount: number;
+  /** Entries present in OTHER media types (unfilteredCount - filteredEntries.length). */
+  otherTypeCount: number;
+  /** True when mediaFilter !== "all", filteredEntries is empty, and other types have matches. */
+  emptyDueToMediaFilter: boolean;
+  /** True when unfilteredCount === 0 (no matches in any media type). */
+  emptyAcrossAllTypes: boolean;
+}
+
+/**
+ * Applies `mediaFilter` uniformly to search or find-similar result entries so Wall, Deck,
+ * and 3D Corridor always display identical result lists, counts, and clickable items regardless
+ * of whether the user filtered first or searched first.
+ */
+export function applyMediaFilterToResultEntries<
+  T extends { item: { media_kind?: string | null; rel: string } },
+>(
+  rawEntries: readonly T[],
+  mediaFilter: GalleryMediaFilter,
+): FilteredResultSessionSummary<T> {
+  const unfilteredCount = rawEntries.length;
+  const filteredEntries =
+    mediaFilter === "all"
+      ? rawEntries.slice()
+      : rawEntries.filter((e) => getMediaKind(e.item) === mediaFilter);
+  const otherTypeCount = Math.max(0, unfilteredCount - filteredEntries.length);
+  const emptyDueToMediaFilter =
+    mediaFilter !== "all" && filteredEntries.length === 0 && otherTypeCount > 0;
+  const emptyAcrossAllTypes = unfilteredCount === 0;
+  return {
+    filteredEntries,
+    unfilteredCount,
+    otherTypeCount,
+    emptyDueToMediaFilter,
+    emptyAcrossAllTypes,
+  };
+}
+
+/**
+ * Formats the consistent Chinese empty-state message shown across Wall, Deck, and 3D Corridor
+ * when the current media filter hides all search or find-similar matches that exist in other types.
+ */
+export function formatFilteredResultEmptyMessage(params: {
+  kind: "search" | "similar";
+  title: string;
+  mediaFilter: GalleryMediaFilter;
+  otherTypeCount: number;
+}): { heading: string; detail: string; clearLabel: string } {
+  const filterLabel = MEDIA_FILTER_LABELS[params.mediaFilter] ?? "当前类型";
+  if (params.kind === "similar") {
+    return {
+      heading: `${filterLabel}中没有${params.title}的结果`,
+      detail: `${filterLabel}中没有${params.title}的结果，其他类型有 ${params.otherTypeCount} 项`,
+      clearLabel: "清除相似结果",
+    };
+  }
+  return {
+    heading: `${filterLabel}中没有匹配${params.title}的结果`,
+    detail: `${filterLabel}中没有匹配${params.title}的结果，其他类型有 ${params.otherTypeCount} 项`,
+    clearLabel: "清除搜索",
+  };
 }
