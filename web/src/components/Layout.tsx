@@ -46,6 +46,7 @@ import { prefs, usePrefs } from "../lib/prefs";
 import { FilesShellContext } from "../lib/filesShell";
 import { applyContentOverlayVars, clearContentOverlayVars, computeContentOverlayMetrics } from "../lib/overlayLayout";
 import { filesHref, go, type Route } from "../lib/router";
+import { mediaPool } from "../lib/mediaPool";
 import { tabs } from "../lib/tabs";
 import type { ThemePref } from "../lib/theme";
 import { cx } from "../lib/util";
@@ -92,7 +93,10 @@ function NavLink({
   return (
     <a
       href={href}
-      onClick={onClick}
+      onClick={() => {
+        mediaPool.prepareSwitch(null);
+        onClick?.();
+      }}
       title={mini ? tip : undefined}
       aria-label={mini ? tip : undefined}
       aria-current={active ? "page" : undefined}
@@ -461,13 +465,14 @@ export function Layout({
   const at = (name: string, rest?: string) => route.name === name && (rest === undefined || route.rest === rest);
   const filesPath = route.name === "files" ? "/" + route.rest : "";
   const logout = async () => {
+    mediaPool.clearAll();
     await call("POST", "/api/auth/logout").catch(() => {});
     tokens.set(null);
     updateStore.reset();
     sessionStorage.removeItem("dh_guest");
     reload();
   };
-  const toFolder = () => tabs.activate(null);
+  const toFolder = () => (mediaPool.prepareSwitch(null), tabs.activate(null));
 
   const nav = (mini: boolean) => {
     const primaryLinks = (
@@ -580,7 +585,11 @@ export function Layout({
             <a
               key={f.path}
               href={f.is_dir ? filesHref(f.path) : filesHref(f.path.slice(0, f.path.lastIndexOf("/")) || "/")}
-              onClick={() => (f.is_dir ? toFolder() : tabs.open({ ...f, size: 0, is_dir: false }))}
+              onClick={() =>
+                f.is_dir
+                  ? toFolder()
+                  : (mediaPool.prepareSwitch(f.path, { nextName: f.name }), tabs.open({ ...f, size: 0, is_dir: false }))
+              }
               title={f.path}
               tabIndex={pf.favsCollapsed && !mini ? -1 : undefined}
               data-fav-item
@@ -655,6 +664,7 @@ export function Layout({
                       icon={ADMIN_NAV_ICONS[item.id]}
                       active={active}
                       onClick={() => {
+                        mediaPool.prepareSwitch(null);
                         close();
                         go(item.href);
                       }}

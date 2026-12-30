@@ -1,36 +1,83 @@
-// Video + audio players (DEPTAI-485 r3 #2 #3): custom controls, speed, PiP, fullscreen, volume,
-// keyboard shortcuts, seek preview (hover thumbnail), subtitles (sibling .srt/.vtt or local file),
-// remembered position; audio: cover from ID3, waveform, playlist, loop/shuffle modes.
-import { useCallback, useEffect, useMemo, useRef, useState, type PointerEvent as RPointerEvent, type ReactNode } from "react";
-import { Captions, Maximize, Minimize, Music, Pause, PictureInPicture2, Play, Repeat, Repeat1, Shuffle, SkipBack, SkipForward, Volume1, Volume2, VolumeX, Gauge, ListOrdered } from "lucide-react";
+// Video + audio players (DEPTAI-485 r3 #2 #3, RHEA-930):
+// custom controls, loading/buffering/seeking/retry states, speed, PiP (auto on tab switch),
+// fullscreen, volume, keyboard shortcuts (active tab only), seek preview (hover thumbnail),
+// subtitles (sibling .srt/.vtt or local file), remembered position, persistent pool integration;
+// audio: cover from ID3, waveform, playlist, loop/shuffle modes.
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore,
+  type PointerEvent as RPointerEvent,
+  type ReactNode,
+} from "react";
+import {
+  AlertCircle,
+  Captions,
+  Gauge,
+  ListOrdered,
+  Loader2,
+  Maximize,
+  Minimize,
+  Pause,
+  PictureInPicture2,
+  Play,
+  RefreshCw,
+  Repeat,
+  Repeat1,
+  Shuffle,
+  SkipBack,
+  SkipForward,
+  Volume1,
+  Volume2,
+  VolumeX,
+} from "lucide-react";
 import { MorphPlay, reducedMotion } from "../ui/motion";
 import { fileUrl, rawFetch, type FsItem } from "../lib/api";
+import { createMediaLoadingController, isErrorPhase, isWaitingPhase, type MediaLoadState } from "../lib/mediaLoading";
+import { mediaPool, releaseMediaElement } from "../lib/mediaPool";
 import { cx, ext, fmtSize, kindOf } from "../lib/util";
 import { ExternalPlayers } from "./PlayerIcons";
 
 export const clock = (s: number) => {
   if (!isFinite(s) || s < 0) s = 0;
-  const h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60), x = Math.floor(s % 60);
+  const h = Math.floor(s / 3600),
+    m = Math.floor((s % 3600) / 60),
+    x = Math.floor(s % 60);
   return (h ? `${h}:${String(m).padStart(2, "0")}` : String(m)) + `:${String(x).padStart(2, "0")}`;
 };
 const RATES = [0.5, 0.75, 1, 1.25, 1.5, 2, 3];
 const posKey = (p: string) => `dh_pos:${p}`;
 
-function usePos(path: string, el: React.RefObject<HTMLMediaElement | null>) {
+function usePos(
+  path: string,
+  el: React.RefObject<HTMLMediaElement | null>,
+  skipRestoreRef: React.RefObject<boolean>,
+) {
   const [resumed, setResumed] = useState<number | null>(null);
+  const restoredPathRef = useRef<string | null>(null);
   useEffect(() => {
     const m = el.current;
     if (!m) return;
+    let hideTimer: ReturnType<typeof setTimeout> | null = null;
     const save = () => {
-      if (m.duration > 20 && m.currentTime > 5 && m.currentTime < m.duration - 5) localStorage.setItem(posKey(path), String(Math.floor(m.currentTime)));
-      else if (m.duration && m.currentTime >= m.duration - 5) localStorage.removeItem(posKey(path));
+      if (m.duration > 20 && m.currentTime > 5 && m.currentTime < m.duration - 5) {
+        localStorage.setItem(posKey(path), String(Math.floor(m.currentTime)));
+      } else if (m.duration && m.currentTime >= m.duration - 5) {
+        localStorage.removeItem(posKey(path));
+      }
     };
     const meta = () => {
+      if (skipRestoreRef.current || restoredPathRef.current === path) return;
+      restoredPathRef.current = path;
       const v = Number(localStorage.getItem(posKey(path)));
       if (v > 5 && m.duration > v + 5) {
         m.currentTime = v;
         setResumed(v);
-        setTimeout(() => setResumed(null), 4000);
+        if (hideTimer) clearTimeout(hideTimer);
+        hideTimer = setTimeout(() => setResumed(null), 4000);
       }
     };
     m.addEventListener("loadedmetadata", meta);
@@ -40,11 +87,156 @@ function usePos(path: string, el: React.RefObject<HTMLMediaElement | null>) {
     return () => {
       save();
       clearInterval(t);
+      if (hideTimer) clearTimeout(hideTimer);
       m.removeEventListener("loadedmetadata", meta);
       m.removeEventListener("pause", save);
     };
-  }, [path, el]);
+  }, [path, el, skipRestoreRef]);
   return resumed;
+}
+
+function useMediaLoading(
+  path: string,
+  elRef: React.RefObject<HTMLMediaElement | null>,
+  opts: {
+    rate: number;
+    vol: number;
+    muted: boolean;
+    onErrorPause?: () => void;
+  },
+) {
+  const ctrlRef = useRef<ReturnType<typeof createMediaLoadingController> | null>(null);
+  if (!ctrlRef.current) ctrlRef.current = createMediaLoadingController();
+  const ctrl = ctrlRef.current;
+
+  const state = useSyncExternalStore(ctrl.subscribe, ctrl.getState);
+  const lastTimeRef = useRef(0);
+  const prevTimeRef = useRef(0);
+  const pendingRetryRef = useRef<{ time: number; shouldPlay: boolean } | null>(null);
+  const skipPosRestoreRef = useRef(false);
+  const suppressErrorRef = useRef(false);
+  const mountedPathRef = useRef(path);
+
+  const optsRef = useRef(opts);
+  optsRef.current = opts;
+
+  useEffect(() => {
+    if (mountedPathRef.current !== path) {
+      mountedPathRef.current = path;
+      lastTimeRef.current = 0;
+      prevTimeRef.current = 0;
+      pendingRetryRef.current = null;
+      skipPosRestoreRef.current = false;
+      suppressErrorRef.current = false;
+      ctrl.reset();
+    }
+  }, [path, ctrl]);
+
+  useEffect(() => {
+    const onOffline = () => ctrl.onOffline();
+    window.addEventListener("offline", onOffline);
+    return () => window.removeEventListener("offline", onOffline);
+  }, [ctrl]);
+
+  useEffect(() => {
+    const m = elRef.current;
+    if (m && m.readyState >= 3) ctrl.onCanPlay({ seeking: m.seeking });
+  }, [path, elRef, ctrl]);
+
+  useEffect(() => () => ctrl.dispose(), [ctrl]);
+
+  const noteSeekTarget = useCallback((t: number) => {
+    if (isFinite(t) && t >= 0) {
+      lastTimeRef.current = t;
+      prevTimeRef.current = t;
+    }
+  }, []);
+
+  const handleTimeUpdate = useCallback((m: HTMLMediaElement) => {
+    const cur = m.currentTime;
+    if (isFinite(cur) && cur >= 0) {
+      // Only overwrite lastTimeRef when playback actually has metadata/time, so a reset-to-0 on error does not wipe it.
+      if (cur > 0 || m.readyState >= 1) lastTimeRef.current = cur;
+      if (Math.abs(cur - prevTimeRef.current) > 0.05) {
+        prevTimeRef.current = cur;
+        ctrl.onTimeAdvance();
+      }
+    }
+  }, [ctrl]);
+
+  const handleLoadedMetadata = useCallback((m: HTMLMediaElement) => {
+    const pending = pendingRetryRef.current;
+    if (!pending) return;
+    pendingRetryRef.current = null;
+    skipPosRestoreRef.current = false;
+
+    m.playbackRate = optsRef.current.rate;
+    m.volume = optsRef.current.vol;
+    m.muted = optsRef.current.muted;
+
+    if (pending.time > 0.25) {
+      const target = isFinite(m.duration) && m.duration > 0 ? Math.min(pending.time, Math.max(0, m.duration - 0.1)) : pending.time;
+      try {
+        m.currentTime = target;
+        lastTimeRef.current = target;
+        prevTimeRef.current = target;
+      } catch {
+        /* ignore */
+      }
+    }
+    if (pending.shouldPlay) {
+      void m.play().catch(() => {});
+    }
+  }, []);
+
+  const handleError = useCallback(
+    (m: HTMLMediaElement) => {
+      if (suppressErrorRef.current || !m.getAttribute("src")) return;
+      // Firefox emits a non-fatal OnMediaSinkAudioError when switching/falling back audio sinks while playback keeps running.
+      if (!m.paused && (m.error?.message ?? "").toLowerCase().includes("onmediasinkaudioerror")) return;
+      optsRef.current.onErrorPause?.();
+      ctrl.onError({
+        code: m.error?.code,
+        message: m.error?.message,
+        online: typeof navigator === "undefined" ? true : navigator.onLine,
+      });
+    },
+    [ctrl],
+  );
+
+  // Manual retry only (never auto-loops to stay safe with rate-limited cloud mounts like 115/PikPak/OneDrive).
+  const retry = useCallback(() => {
+    const m = elRef.current;
+    if (!m) return;
+    const resumeAt = Math.max(isFinite(m.currentTime) ? m.currentTime : 0, lastTimeRef.current);
+    pendingRetryRef.current = { time: resumeAt, shouldPlay: true };
+    skipPosRestoreRef.current = resumeAt > 0.25;
+    ctrl.onRetry({ resuming: resumeAt > 0.25 });
+
+    const freshUrl = fileUrl(path);
+    suppressErrorRef.current = true;
+    try {
+      m.pause();
+      m.removeAttribute("src");
+      m.load();
+      m.src = freshUrl;
+      m.load();
+    } finally {
+      suppressErrorRef.current = false;
+    }
+  }, [path, elRef, ctrl]);
+
+  return {
+    state,
+    ctrl,
+    retry,
+    noteSeekTarget,
+    handleTimeUpdate,
+    handleLoadedMetadata,
+    handleError,
+    skipPosRestoreRef,
+    suppressErrorRef,
+  };
 }
 
 function srtToVtt(s: string) {
@@ -66,11 +258,132 @@ async function loadSub(path: string): Promise<string> {
 type Sub = { label: string; url: string };
 
 function Pop({ children, right }: { children: ReactNode; right?: number }) {
-  return <div role="menu" className="mp-pop anim-in" style={{ right: right ?? 0 }} onClick={(e) => e.stopPropagation()}>{children}</div>;
+  return (
+    <div role="menu" className="mp-pop anim-in" style={{ right: right ?? 0 }} onClick={(e) => e.stopPropagation()}>
+      {children}
+    </div>
+  );
 }
 
-export function VideoPlayer({ item, siblings }: { item: FsItem; siblings: FsItem[] }) {
-  const url = fileUrl(item.path);
+function VideoStatusOverlay({ load, onRetry }: { load: MediaLoadState; onRetry: () => void }) {
+  if (!load.visible) return null;
+
+  if (load.phase === "unsupported") {
+    return (
+      <div
+        role="alert"
+        data-testid="media-error"
+        data-error-kind="unsupported"
+        onClick={(e) => e.stopPropagation()}
+        className="absolute inset-0 z-[2] grid place-items-center bg-black/80 p-6 text-center text-sm"
+      >
+        <div className="flex max-w-md flex-col items-center gap-3">
+          <AlertCircle className="size-7 text-white/85" aria-hidden />
+          <p>
+            浏览器无法播放此视频（编码不受支持或网络错误）。
+            <br />
+            请使用下方的外部播放器，或下载后观看。
+          </p>
+          <button
+            type="button"
+            data-testid="media-retry"
+            onClick={onRetry}
+            className="btn-key inline-flex items-center gap-1.5 rounded-lg border border-white/25 bg-white/12 px-3.5 py-1.5 text-xs font-medium text-white hover:bg-white/20"
+          >
+            <RefreshCw className="size-3.5" />
+            重试
+          </button>
+        </div>
+      </div>
+    );
+  }
+
+  if (load.phase === "network_error") {
+    return (
+      <div
+        role="alert"
+        data-testid="media-error"
+        data-error-kind="network"
+        onClick={(e) => e.stopPropagation()}
+        className="absolute inset-0 z-[2] grid place-items-center bg-black/80 p-6 text-center text-sm"
+      >
+        <div className="flex max-w-sm flex-col items-center gap-3">
+          <AlertCircle className="size-7 text-white/90" aria-hidden />
+          <div className="space-y-1">
+            <p className="font-medium text-white">{load.offline ? "网络已断开" : "网络连接中断，加载失败"}</p>
+            <p className="text-xs text-white/75">
+              {load.offline ? "请检查网络连接后点击重试，将从原位置继续播放。" : "未能获取视频数据，点击重试可从原位置恢复播放。"}
+            </p>
+          </div>
+          <button
+            type="button"
+            data-testid="media-retry"
+            onClick={onRetry}
+            className="btn-key inline-flex items-center gap-1.5 rounded-lg bg-accent px-4 py-1.5 text-xs font-medium text-accent-fg hover:brightness-110"
+          >
+            <RefreshCw className="size-3.5" />
+            重试
+          </button>
+        </div>
+      </div>
+    );
+  }
+
+  if (isWaitingPhase(load.phase)) {
+    const subHint = load.slow
+      ? "等待时间较长，可能因网络较慢或来源限速，可继续等待或点击重试"
+      : load.phase === "seeking"
+        ? "正在定位进度…"
+        : load.phase === "buffering"
+          ? "缓冲中…"
+          : null;
+    return (
+      <div className="pointer-events-none absolute inset-0 z-[2] grid place-items-center p-4">
+        <div
+          role="status"
+          aria-live="polite"
+          data-testid="media-loading"
+          data-load-phase={load.phase}
+          data-load-slow={load.slow ? "true" : undefined}
+          onClick={(e) => e.stopPropagation()}
+          className="mp-status-pill pointer-events-auto flex max-w-xs flex-col items-center gap-2 rounded-2xl px-4 py-3 text-center text-white"
+        >
+          <div className="flex items-center gap-2 text-sm font-medium">
+            <Loader2 className="mp-spin size-4 shrink-0" aria-hidden />
+            <span>正在加载</span>
+          </div>
+          {subHint && <p className="text-xs text-white/75">{subHint}</p>}
+          {load.slow && (
+            <button
+              type="button"
+              data-testid="media-retry"
+              onClick={onRetry}
+              className="btn-key mt-0.5 inline-flex items-center gap-1.5 rounded-lg border border-white/25 bg-white/15 px-3 py-1 text-xs font-medium text-white hover:bg-white/25"
+            >
+              <RefreshCw className="size-3.5" />
+              重试
+            </button>
+          )}
+        </div>
+      </div>
+    );
+  }
+
+  return null;
+}
+
+export function VideoPlayer({
+  item,
+  siblings,
+  active = true,
+  slotId,
+}: {
+  item: FsItem;
+  siblings: FsItem[];
+  active?: boolean;
+  slotId?: string;
+}) {
+  const url = useMemo(() => fileUrl(item.path), [item.path]);
   const wrap = useRef<HTMLDivElement>(null);
   const v = useRef<HTMLVideoElement>(null);
   const pv = useRef<HTMLVideoElement | null>(null);
@@ -89,28 +402,189 @@ export function VideoPlayer({ item, siblings }: { item: FsItem; siblings: FsItem
   const [subSel, setSubSel] = useState(-1);
   const [hover, setHover] = useState<{ x: number; t: number } | null>(null);
   const [flash, setFlash] = useState<{ k: number; icon: ReactNode } | null>(null);
-  const [err, setErr] = useState(false);
   const [drag, setDrag] = useState(false);
   const idleT = useRef<number>(0);
-  const hls = ext(item.name) === "m3u8";
-  const resumed = usePos(item.path, v);
+  const activeRef = useRef(active);
+  activeRef.current = active;
+  const pathRef = useRef(item.path);
+  pathRef.current = item.path;
+  const exitingPipRef = useRef(false);
+  const pausedByPoolRef = useRef(false);
+  const pausedAtRef = useRef(0);
+  const userClosedPipAtRef = useRef(0);
+  const localSubUrlsRef = useRef<string[]>([]);
+  const autoPlayDoneRef = useRef(false);
+  useEffect(() => {
+    autoPlayDoneRef.current = false;
+  }, [item.path]);
 
-  // sibling subtitles with same stem
+  const hls = ext(item.name) === "m3u8";
+
+  const loading = useMediaLoading(item.path, v, {
+    rate,
+    vol,
+    muted,
+    onErrorPause: () => {
+      setPlaying(false);
+      if (slotId) mediaPool.notifyPause(pathRef.current);
+    },
+  });
+  const resumed = usePos(item.path, v, loading.skipPosRestoreRef);
+
+  // Register handle with persistent media pool for mutual exclusion, PiP, and clean release.
+  useEffect(() => {
+    if (!slotId) return;
+    return mediaPool.registerHandle(slotId, {
+      pause(opts) {
+        const m = v.current;
+        if (!m) return;
+        pausedByPoolRef.current = true;
+        if (opts?.exitPiP && document.pictureInPictureElement === m) {
+          exitingPipRef.current = true;
+          void document.exitPictureInPicture?.().catch(() => {
+            exitingPipRef.current = false;
+          });
+        }
+        m.pause();
+      },
+      release() {
+        loading.suppressErrorRef.current = true;
+        exitingPipRef.current = true;
+        pausedByPoolRef.current = true;
+        releaseMediaElement(v.current);
+      },
+      isPlaying() {
+        const m = v.current;
+        return Boolean(m && !m.paused && !m.ended);
+      },
+      keepAliveInGesture() {
+        const m = v.current;
+        if (m && !m.paused && !m.ended) {
+          void m.play().catch(() => {});
+        }
+      },
+      requestPiP() {
+        const m = v.current as (HTMLVideoElement & {
+          requestPictureInPicture?: () => Promise<unknown>;
+          disablePictureInPicture?: boolean;
+        }) | null;
+        if (!m || m.paused || m.ended || m.readyState < 1) return;
+        if (!("pictureInPictureEnabled" in document) || !document.pictureInPictureEnabled) return;
+        if (m.disablePictureInPicture || typeof m.requestPictureInPicture !== "function") return;
+        if (document.pictureInPictureElement === m) return;
+        try {
+          const p = m.requestPictureInPicture();
+          if (p && typeof p.catch === "function") p.catch(() => {});
+        } catch {
+          /* unsupported or blocked */
+        }
+      },
+      exitPiP() {
+        const m = v.current;
+        if (!m || document.pictureInPictureElement !== m) return;
+        exitingPipRef.current = true;
+        void document.exitPictureInPicture?.().catch(() => {
+          exitingPipRef.current = false;
+        });
+      },
+    });
+  }, [slotId, loading.suppressErrorRef]);
+
+  // Exit PiP automatically whenever this video tab becomes visible again (e.g., via tab click, Dock, or browser Back).
+  useEffect(() => {
+    if (!active) return;
+    const m = v.current;
+    if (m && document.pictureInPictureElement === m) {
+      exitingPipRef.current = true;
+      void document.exitPictureInPicture?.().catch(() => {
+        exitingPipRef.current = false;
+      });
+    }
+  }, [active]);
+
+  // Handle native PiP window closed manually by the user while hidden:
+  // mark dismissed so it does not pop up repeatedly, and keep playing audio in background.
+  useEffect(() => {
+    const m = v.current;
+    if (!m) return;
+    const onLeavePiP = () => {
+      if (exitingPipRef.current) {
+        exitingPipRef.current = false;
+        return;
+      }
+      if (!activeRef.current) {
+        if (slotId) mediaPool.markPiPDismissed(pathRef.current);
+        userClosedPipAtRef.current = performance.now();
+        // Chromium often auto-pauses right before or right after leavepictureinpicture when user clicks X.
+        if (m.paused && !m.ended && !pausedByPoolRef.current && performance.now() - pausedAtRef.current < 250) {
+          void m.play().catch(() => {});
+        }
+      }
+    };
+    m.addEventListener("leavepictureinpicture", onLeavePiP);
+    return () => m.removeEventListener("leavepictureinpicture", onLeavePiP);
+  }, [item.path, slotId]);
+
+  // Release media connection & blob URLs on unmount.
+  useEffect(() => {
+    const m = v.current;
+    const suppressRef = loading.suppressErrorRef;
+    suppressRef.current = false;
+    return () => {
+      suppressRef.current = true;
+      exitingPipRef.current = true;
+      clearTimeout(idleT.current);
+      releaseMediaElement(m);
+      for (const u of localSubUrlsRef.current) URL.revokeObjectURL(u);
+      localSubUrlsRef.current = [];
+    };
+  }, [item.path, loading.suppressErrorRef]);
+
+  // Sibling subtitles with same stem (keyed by path list so unrelated re-renders do not refetch).
+  const subCandList = useMemo(() => {
+    const stem = item.name.replace(/\.[^.]+$/, "").toLowerCase();
+    return siblings.filter((s) => !s.is_dir && ["srt", "vtt"].includes(ext(s.name)) && s.name.toLowerCase().startsWith(stem));
+  }, [item.name, siblings]);
+  const subCandKey = useMemo(() => subCandList.map((s) => s.path).join("\n"), [subCandList]);
+
   useEffect(() => {
     let live = true;
+    const created: string[] = [];
     const stem = item.name.replace(/\.[^.]+$/, "").toLowerCase();
-    const cands = siblings.filter((s) => !s.is_dir && ["srt", "vtt"].includes(ext(s.name)) && s.name.toLowerCase().startsWith(stem));
+    const cands = subCandList;
     setSubs([]);
     setSubSel(-1);
-    Promise.all(cands.map(async (c) => ({ label: c.name.slice(stem.length).replace(/^[._-]/, "").replace(/\.(srt|vtt)$/i, "") || c.name, url: await loadSub(c.path) }))).then((l) => {
-      if (!live) return;
-      setSubs(l);
-      if (l.length) setSubSel(0);
-    }, () => {});
-    return () => {
+    if (!cands.length) return () => {
       live = false;
     };
-  }, [item.path, siblings]);
+    Promise.all(
+      cands.map(async (c) => {
+        const u = await loadSub(c.path);
+        created.push(u);
+        return {
+          label: c.name.slice(stem.length).replace(/^[._-]/, "").replace(/\.(srt|vtt)$/i, "") || c.name,
+          url: u,
+        };
+      }),
+    ).then(
+      (l) => {
+        if (!live) {
+          created.forEach((u) => URL.revokeObjectURL(u));
+          return;
+        }
+        setSubs(l);
+        if (l.length) setSubSel(0);
+      },
+      () => {
+        created.forEach((u) => URL.revokeObjectURL(u));
+      },
+    );
+    return () => {
+      live = false;
+      created.forEach((u) => URL.revokeObjectURL(u));
+    };
+  }, [item.path, item.name, subCandKey]); // eslint-disable-line react-hooks/exhaustive-deps
+
   useEffect(() => {
     const tt = v.current?.textTracks;
     if (!tt) return;
@@ -142,24 +616,40 @@ export function VideoPlayer({ item, siblings }: { item: FsItem; siblings: FsItem
   const toggle = useCallback(() => {
     const m = v.current;
     if (!m) return;
-    if (m.paused) m.play().catch(() => {});
-    else m.pause();
+    if (m.paused) {
+      pausedByPoolRef.current = false;
+      void m.play().catch(() => {});
+    } else {
+      m.pause();
+    }
     doFlash(m.paused ? <Play className="size-8" /> : <Pause className="size-8" />);
   }, []);
-  const seek = useCallback((t: number) => {
-    const m = v.current;
-    if (m && isFinite(m.duration)) m.currentTime = Math.max(0, Math.min(m.duration, t));
-  }, []);
+  const seek = useCallback(
+    (t: number) => {
+      const m = v.current;
+      if (m && isFinite(m.duration)) {
+        const clamped = Math.max(0, Math.min(m.duration, t));
+        loading.noteSeekTarget(clamped);
+        m.currentTime = clamped;
+      }
+    },
+    [loading],
+  );
   const toggleFs = useCallback(() => {
-    if (document.fullscreenElement) document.exitFullscreen();
-    else wrap.current?.requestFullscreen?.();
+    if (document.fullscreenElement) void document.exitFullscreen();
+    else void wrap.current?.requestFullscreen?.();
   }, []);
   const pip = useCallback(async () => {
     const m = v.current as (HTMLVideoElement & { requestPictureInPicture?: () => Promise<unknown> }) | null;
     try {
-      if (document.pictureInPictureElement) await document.exitPictureInPicture();
-      else await m?.requestPictureInPicture?.();
+      if (document.pictureInPictureElement) {
+        exitingPipRef.current = true;
+        await document.exitPictureInPicture();
+      } else {
+        await m?.requestPictureInPicture?.();
+      }
     } catch {
+      exitingPipRef.current = false;
       /* unsupported */
     }
   }, []);
@@ -168,7 +658,9 @@ export function VideoPlayer({ item, siblings }: { item: FsItem; siblings: FsItem
     doFlash(<span className="text-lg font-semibold">{r}×</span>);
   };
 
+  // Keyboard shortcuts are ONLY bound while this player is the active visible tab.
   useEffect(() => {
+    if (!active) return;
     const onKey = (e: KeyboardEvent) => {
       if (!wrap.current || wrap.current.offsetParent === null) return;
       if ((e.target as HTMLElement)?.closest("input,textarea,select,[role=dialog]") || e.metaKey || e.ctrlKey || e.altKey) return;
@@ -185,7 +677,7 @@ export function VideoPlayer({ item, siblings }: { item: FsItem; siblings: FsItem
       else if (k === "ArrowDown") setVol((x) => Math.max(0, +(x - 0.05).toFixed(2)));
       else if (k === "m") setMuted((x) => !x);
       else if (k === "f") toggleFs();
-      else if (k === "p") pip();
+      else if (k === "p") void pip();
       else if (k === "c") setSubSel((s) => (subs.length ? (s + 2 > subs.length ? -1 : s + 1) : -1));
       else if (k === ">" || k === ".") setRateTo(RATES[Math.min(RATES.length - 1, RATES.indexOf(rate) + 1)] ?? 1);
       else if (k === "<" || k === ",") setRateTo(RATES[Math.max(0, RATES.indexOf(rate) - 1)] ?? 1);
@@ -196,7 +688,7 @@ export function VideoPlayer({ item, siblings }: { item: FsItem; siblings: FsItem
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [toggle, seek, toggleFs, pip, wake, rate, subs.length]);
+  }, [active, toggle, seek, toggleFs, pip, wake, rate, subs.length]);
 
   // seek bar
   const pctOf = (e: { clientX: number }, el: HTMLElement) => {
@@ -228,16 +720,18 @@ export function VideoPlayer({ item, siblings }: { item: FsItem; siblings: FsItem
   };
   useEffect(
     () => () => {
-      pv.current?.removeAttribute("src");
+      releaseMediaElement(pv.current);
       pv.current = null;
     },
     [item.path],
   );
 
   const onTime = () => {
-    const m = v.current!;
+    const m = v.current;
+    if (!m) return;
     setCur(m.currentTime);
     if (m.buffered.length) setBuf(m.buffered.end(m.buffered.length - 1));
+    loading.handleTimeUpdate(m);
   };
   const clickT = useRef<number>(0);
   const onSurface = () => {
@@ -247,9 +741,16 @@ export function VideoPlayer({ item, siblings }: { item: FsItem; siblings: FsItem
   };
   const VolIcon = muted || vol === 0 ? VolumeX : vol < 0.5 ? Volume1 : Volume2;
   const pct = dur ? (cur / dur) * 100 : 0;
+
   return (
-    <div className="flex h-full min-h-0 flex-col gap-3" data-testid="video-player">
-      <div ref={wrap} tabIndex={0} onMouseMove={wake} onMouseLeave={() => playing && setIdle(true)} className={cx("mp min-h-0 flex-1 outline-none", idle && playing && "idle", fs && "!rounded-none")}>
+    <div className="flex h-full min-h-0 flex-col gap-3" data-testid="video-player" data-media-path={item.path}>
+      <div
+        ref={wrap}
+        tabIndex={active ? 0 : -1}
+        onMouseMove={wake}
+        onMouseLeave={() => playing && setIdle(true)}
+        className={cx("mp min-h-0 flex-1 outline-none", idle && playing && !loading.state.visible && "idle", fs && "!rounded-none")}
+      >
         <video
           key={item.path}
           ref={v}
@@ -259,25 +760,87 @@ export function VideoPlayer({ item, siblings }: { item: FsItem; siblings: FsItem
           crossOrigin="anonymous"
           onClick={onSurface}
           onDoubleClick={() => (clearTimeout(clickT.current), toggleFs())}
-          onPlay={() => (setPlaying(true), wake())}
-          onPause={() => (setPlaying(false), setIdle(false))}
+          onLoadStart={() => loading.ctrl.onLoadStart()}
+          onLoadedMetadata={(e) => loading.handleLoadedMetadata(e.currentTarget)}
+          onLoadedData={(e) => loading.ctrl.onLoadedData({ seeking: e.currentTarget.seeking })}
+          onCanPlay={(e) => {
+            const m = e.currentTarget;
+            loading.ctrl.onCanPlay({ seeking: m.seeking });
+            if (!autoPlayDoneRef.current && activeRef.current && m.paused && !pausedByPoolRef.current) {
+              autoPlayDoneRef.current = true;
+              void m.play().catch(() => {});
+            }
+          }}
+          onCanPlayThrough={(e) => loading.ctrl.onCanPlay({ seeking: e.currentTarget.seeking })}
+          onPlaying={() => {
+            autoPlayDoneRef.current = true;
+            loading.ctrl.onPlaying();
+            setPlaying(true);
+            pausedByPoolRef.current = false;
+            if (slotId) mediaPool.notifyPlay(pathRef.current);
+            wake();
+          }}
+          onPlay={() => {
+            setPlaying(true);
+            pausedByPoolRef.current = false;
+            if (slotId) mediaPool.notifyPlay(pathRef.current);
+            wake();
+          }}
+          onPause={(e) => {
+            const m = e.currentTarget;
+            pausedAtRef.current = performance.now();
+            // If Chromium auto-paused right after user closed the PiP window while hidden, keep background audio playing.
+            if (!activeRef.current && !pausedByPoolRef.current && !m.ended && performance.now() - userClosedPipAtRef.current < 150) {
+              void m.play().catch(() => {});
+              return;
+            }
+            setPlaying(false);
+            setIdle(false);
+            loading.ctrl.onPause({ seeking: m.seeking });
+            if (slotId) mediaPool.notifyPause(pathRef.current);
+          }}
+          onEnded={() => {
+            setPlaying(false);
+            setIdle(false);
+            if (slotId) mediaPool.notifyPause(pathRef.current);
+          }}
+          onWaiting={() => loading.ctrl.onWaiting()}
+          onStalled={(e) => loading.ctrl.onStalled({ paused: e.currentTarget.paused, readyState: e.currentTarget.readyState })}
+          onSeeking={(e) => {
+            loading.noteSeekTarget(e.currentTarget.currentTime);
+            loading.ctrl.onSeeking();
+          }}
+          onSeeked={(e) => loading.ctrl.onSeeked({ paused: e.currentTarget.paused, readyState: e.currentTarget.readyState })}
           onTimeUpdate={onTime}
           onDurationChange={(e) => setDur(e.currentTarget.duration)}
-          onProgress={onTime}
-          onError={() => setErr(true)}
-          onLoadedMetadata={() => setErr(false)}
+          onProgress={() => {
+            const m = v.current;
+            if (m && m.buffered.length) setBuf(m.buffered.end(m.buffered.length - 1));
+          }}
+          onError={(e) => loading.handleError(e.currentTarget)}
         >
-          {subs.map((s) => <track key={s.url} kind="subtitles" label={s.label} src={s.url} />)}
+          {subs.map((s) => (
+            <track key={s.url} kind="subtitles" label={s.label} src={s.url} />
+          ))}
         </video>
-        {err && (
-          <div className="absolute inset-0 grid place-items-center bg-black/80 p-6 text-center text-sm">
-            <p>浏览器无法播放此视频（编码不受支持或网络错误）。<br />请使用下方的外部播放器，或下载后观看。</p>
+        <VideoStatusOverlay load={loading.state} onRetry={loading.retry} />
+        {flash && (
+          <div className="mp-big" key={flash.k}>
+            <div className="mp-flash">{flash.icon}</div>
           </div>
         )}
-        {flash && <div className="mp-big" key={flash.k}><div className="mp-flash">{flash.icon}</div></div>}
-        {resumed != null && <div className="absolute left-4 bottom-20 rounded-lg bg-black/70 px-3 py-1.5 text-xs anim-in">已从 {clock(resumed)} 继续播放 · <button className="underline" onClick={() => seek(0)}>从头开始</button></div>}
-        <div className="mp-top"><p className="truncate font-medium">{item.name}</p></div>
-        <div className="mp-bar" onClick={(e) => e.stopPropagation()}>
+        {resumed != null && !isErrorPhase(loading.state.phase) && (
+          <div className="absolute left-4 bottom-20 z-[3] rounded-lg bg-black/70 px-3 py-1.5 text-xs anim-in">
+            已从 {clock(resumed)} 继续播放 ·{" "}
+            <button className="underline" onClick={() => seek(0)}>
+              从头开始
+            </button>
+          </div>
+        )}
+        <div className="mp-top">
+          <p className="truncate font-medium">{item.name}</p>
+        </div>
+        <div className="mp-bar z-[3]" onClick={(e) => e.stopPropagation()}>
           <div
             className={cx("mp-seek", drag && "drag")}
             data-testid="seekbar"
@@ -304,48 +867,103 @@ export function VideoPlayer({ item, siblings }: { item: FsItem; siblings: FsItem
             )}
           </div>
           <div className="mt-1 flex items-center gap-0.5">
-            <button className="mp-btn" aria-label={playing ? "暂停" : "播放"} onClick={toggle}><MorphPlay playing={playing} className="size-5" /></button>
-            <button className="mp-btn" aria-label="后退 10 秒" onClick={() => seek(cur - 10)}><SkipBack className="size-[18px]" /></button>
-            <button className="mp-btn" aria-label="前进 10 秒" onClick={() => seek(cur + 10)}><SkipForward className="size-[18px]" /></button>
+            <button className="mp-btn" aria-label={playing ? "暂停" : "播放"} onClick={toggle}>
+              <MorphPlay playing={playing} className="size-5" />
+            </button>
+            <button className="mp-btn" aria-label="后退 10 秒" onClick={() => seek(cur - 10)}>
+              <SkipBack className="size-[18px]" />
+            </button>
+            <button className="mp-btn" aria-label="前进 10 秒" onClick={() => seek(cur + 10)}>
+              <SkipForward className="size-[18px]" />
+            </button>
             <div className="group/vol flex items-center">
-              <button className="mp-btn" aria-label={muted ? "取消静音" : "静音"} onClick={() => setMuted(!muted)}><VolIcon className="size-5" /></button>
-              <input type="range" className="mp-vol" min={0} max={1} step={0.01} value={muted ? 0 : vol} aria-label="音量" onChange={(e) => (setMuted(false), setVol(Number(e.target.value)))} />
+              <button className="mp-btn" aria-label={muted ? "取消静音" : "静音"} onClick={() => setMuted(!muted)}>
+                <VolIcon className="size-5" />
+              </button>
+              <input
+                type="range"
+                className="mp-vol"
+                min={0}
+                max={1}
+                step={0.01}
+                value={muted ? 0 : vol}
+                aria-label="音量"
+                onChange={(e) => (setMuted(false), setVol(Number(e.target.value)))}
+              />
             </div>
-            <span className="ml-2 text-xs tabular-nums text-white/85">{clock(cur)} / {clock(dur)}</span>
+            <span className="ml-2 text-xs tabular-nums text-white/85">
+              {clock(cur)} / {clock(dur)}
+            </span>
             <span className="flex-1" />
             <div className="relative">
-              <button className="mp-btn !w-auto grid-flow-col gap-1 px-2 text-[13px] font-medium" aria-label="倍速" aria-pressed={menu === "rate"} onClick={() => setMenu(menu === "rate" ? null : "rate")}>
+              <button
+                className="mp-btn !w-auto grid-flow-col gap-1 px-2 text-[13px] font-medium"
+                aria-label="倍速"
+                aria-pressed={menu === "rate"}
+                onClick={() => setMenu(menu === "rate" ? null : "rate")}
+              >
                 <Gauge className="size-[18px]" /> {rate}×
               </button>
               {menu === "rate" && (
                 <Pop>
-                  {RATES.map((r) => <button key={r} role="menuitemradio" aria-checked={r === rate} onClick={() => (setRateTo(r), setMenu(null))}>{r === 1 ? "正常" : `${r}×`}{r === rate && "✓"}</button>)}
+                  {RATES.map((r) => (
+                    <button key={r} role="menuitemradio" aria-checked={r === rate} onClick={() => (setRateTo(r), setMenu(null))}>
+                      {r === 1 ? "正常" : `${r}×`}
+                      {r === rate && "✓"}
+                    </button>
+                  ))}
                 </Pop>
               )}
             </div>
             <div className="relative">
-              <button className="mp-btn" aria-label="字幕" aria-pressed={subSel >= 0} onClick={() => setMenu(menu === "sub" ? null : "sub")}><Captions className="size-5" /></button>
+              <button className="mp-btn" aria-label="字幕" aria-pressed={subSel >= 0} onClick={() => setMenu(menu === "sub" ? null : "sub")}>
+                <Captions className="size-5" />
+              </button>
               {menu === "sub" && (
                 <Pop>
-                  <button role="menuitemradio" aria-checked={subSel < 0} onClick={() => (setSubSel(-1), setMenu(null))}>关闭字幕{subSel < 0 && "✓"}</button>
-                  {subs.map((s, i) => <button key={s.url} role="menuitemradio" aria-checked={subSel === i} onClick={() => (setSubSel(i), setMenu(null))}>{s.label}{subSel === i && "✓"}</button>)}
+                  <button role="menuitemradio" aria-checked={subSel < 0} onClick={() => (setSubSel(-1), setMenu(null))}>
+                    关闭字幕{subSel < 0 && "✓"}
+                  </button>
+                  {subs.map((s, i) => (
+                    <button key={s.url} role="menuitemradio" aria-checked={subSel === i} onClick={() => (setSubSel(i), setMenu(null))}>
+                      {s.label}
+                      {subSel === i && "✓"}
+                    </button>
+                  ))}
                   <label className="flex w-full cursor-pointer items-center rounded-lg px-2.5 py-1.5 text-white/80 hover:bg-white/10">
                     加载本地字幕…
-                    <input type="file" accept=".srt,.vtt" hidden onChange={async (e) => {
-                      const f = e.target.files?.[0];
-                      if (!f) return;
-                      const t = await f.text();
-                      const u = URL.createObjectURL(new Blob([f.name.endsWith(".vtt") ? t : srtToVtt(t)], { type: "text/vtt" }));
-                      setSubs((l) => [...l, { label: f.name, url: u }]);
-                      setSubSel(subs.length);
-                      setMenu(null);
-                    }} />
+                    <input
+                      type="file"
+                      accept=".srt,.vtt"
+                      hidden
+                      onChange={async (e) => {
+                        const f = e.target.files?.[0];
+                        if (!f) return;
+                        const t = await f.text();
+                        const u = URL.createObjectURL(new Blob([f.name.endsWith(".vtt") ? t : srtToVtt(t)], { type: "text/vtt" }));
+                        localSubUrlsRef.current.push(u);
+                        setSubs((l) => {
+                          setSubSel(l.length);
+                          return [...l, { label: f.name, url: u }];
+                        });
+                        setMenu(null);
+                      }}
+                    />
                   </label>
                 </Pop>
               )}
             </div>
-            {"pictureInPictureEnabled" in document && <button className="mp-btn" aria-label="画中画" onClick={pip}><PictureInPicture2 className="size-5" /></button>}
-            <button className="mp-btn" aria-label={fs ? "退出全屏" : "全屏"} onClick={toggleFs}>{fs ? <Minimize className="size-5" /> : <Maximize className="size-5" />}</button>
+            {"pictureInPictureEnabled" in document &&
+              document.pictureInPictureEnabled &&
+              typeof HTMLVideoElement !== "undefined" &&
+              "requestPictureInPicture" in HTMLVideoElement.prototype && (
+                <button className="mp-btn" aria-label="画中画" onClick={() => void pip()}>
+                  <PictureInPicture2 className="size-5" />
+                </button>
+              )}
+            <button className="mp-btn" aria-label={fs ? "退出全屏" : "全屏"} onClick={toggleFs}>
+              {fs ? <Minimize className="size-5" /> : <Maximize className="size-5" />}
+            </button>
           </div>
         </div>
       </div>
@@ -424,18 +1042,45 @@ async function peaksOf(path: string, size: number, n: number): Promise<number[] 
     const mx = Math.max(...out) || 1;
     return out.map((x) => x / mx);
   } finally {
-    ac.close();
+    void ac.close();
   }
 }
 
-function Wave({ peaks, seed, progress, onSeek }: { peaks: number[] | null; seed: string; progress: number; onSeek: (p: number) => void }) {
+function Wave({
+  peaks,
+  seed,
+  progress,
+  onSeek,
+  active,
+}: {
+  peaks: number[] | null;
+  seed: string;
+  progress: number;
+  onSeek: (p: number) => void;
+  active: boolean;
+}) {
   const ref = useRef<HTMLCanvasElement>(null);
-  const bars = useMemo(() => peaks ?? Array.from({ length: 120 }, (_, i) => 0.25 + 0.55 * Math.abs(Math.sin(i * 0.37 + hueOf(seed)) * Math.cos(i * 0.11))), [peaks, seed]);
+  const [sizeTick, setSizeTick] = useState(0);
+  const bars = useMemo(
+    () => peaks ?? Array.from({ length: 120 }, (_, i) => 0.25 + 0.55 * Math.abs(Math.sin(i * 0.37 + hueOf(seed)) * Math.cos(i * 0.11))),
+    [peaks, seed],
+  );
+
+  useEffect(() => {
+    const c = ref.current;
+    if (!c || typeof ResizeObserver === "undefined") return;
+    const ro = new ResizeObserver(() => setSizeTick((t) => t + 1));
+    ro.observe(c);
+    return () => ro.disconnect();
+  }, []);
+
   useEffect(() => {
     const c = ref.current;
     if (!c) return;
     const dpr = window.devicePixelRatio || 1;
-    const w = c.clientWidth, h = c.clientHeight;
+    const w = c.clientWidth,
+      h = c.clientHeight;
+    if (w <= 0 || h <= 0) return;
     c.width = w * dpr;
     c.height = h * dpr;
     const g = c.getContext("2d")!;
@@ -452,7 +1097,8 @@ function Wave({ peaks, seed, progress, onSeek }: { peaks: number[] | null; seed:
       g.roundRect(i * bw + 1, (h - bh) / 2, Math.max(1.5, bw - 2), bh, 2);
       g.fill();
     });
-  }, [bars, progress]);
+  }, [bars, progress, sizeTick, active]);
+
   return (
     <canvas
       ref={ref}
@@ -468,6 +1114,83 @@ function Wave({ peaks, seed, progress, onSeek }: { peaks: number[] | null; seed:
   );
 }
 
+function AudioStatusStrip({ load, onRetry }: { load: MediaLoadState; onRetry: () => void }) {
+  if (!load.visible) return null;
+
+  if (load.phase === "network_error" || load.phase === "unsupported") {
+    const isNet = load.phase === "network_error";
+    return (
+      <div
+        role="alert"
+        data-testid="media-error"
+        data-error-kind={isNet ? "network" : "unsupported"}
+        className="flex items-center justify-between gap-2 rounded-xl border border-danger/30 bg-danger-soft px-3 py-2 text-xs text-fg"
+      >
+        <div className="flex min-w-0 items-center gap-2">
+          <AlertCircle className="size-4 shrink-0 text-danger" aria-hidden />
+          <span className="truncate">
+            {isNet
+              ? load.offline
+                ? "网络已断开，请检查连接后重试"
+                : "网络连接中断，加载失败"
+              : "浏览器无法播放此音频（编码不受支持）"}
+          </span>
+        </div>
+        <button
+          type="button"
+          data-testid="media-retry"
+          onClick={onRetry}
+          className="btn-key inline-flex shrink-0 items-center gap-1 rounded-lg bg-accent px-2.5 py-1 text-xs font-medium text-accent-fg hover:brightness-110"
+        >
+          <RefreshCw className="size-3" />
+          重试
+        </button>
+      </div>
+    );
+  }
+
+  if (isWaitingPhase(load.phase)) {
+    const hint = load.slow
+      ? "等待较久，可继续等待或点击重试"
+      : load.phase === "seeking"
+        ? "正在定位进度…"
+        : load.phase === "buffering"
+          ? "缓冲中…"
+          : null;
+    return (
+      <div
+        role="status"
+        aria-live="polite"
+        data-testid="media-loading"
+        data-load-phase={load.phase}
+        data-load-slow={load.slow ? "true" : undefined}
+        className="flex items-center justify-between gap-2 rounded-xl border border-line bg-surface-2/85 px-3 py-2 text-xs text-fg"
+      >
+        <div className="flex min-w-0 items-center gap-2">
+          <Loader2 className="mp-spin size-3.5 shrink-0 text-accent" aria-hidden />
+          <div className="min-w-0">
+            <span className="font-medium">正在加载</span>
+            {hint && <span className="ml-1.5 text-muted">{hint}</span>}
+          </div>
+        </div>
+        {load.slow && (
+          <button
+            type="button"
+            data-testid="media-retry"
+            onClick={onRetry}
+            className="btn-key inline-flex shrink-0 items-center gap-1 rounded-lg border border-line-2 bg-surface-1 px-2.5 py-1 text-xs font-medium text-fg hover:bg-hover"
+          >
+            <RefreshCw className="size-3" />
+            重试
+          </button>
+        )}
+      </div>
+    );
+  }
+
+  return null;
+}
+
 type Mode = "list" | "one" | "shuffle" | "order";
 const MODES: { id: Mode; label: string; icon: ReactNode }[] = [
   { id: "list", label: "列表循环", icon: <Repeat className="size-[18px]" /> },
@@ -476,8 +1199,20 @@ const MODES: { id: Mode; label: string; icon: ReactNode }[] = [
   { id: "order", label: "顺序播放", icon: <ListOrdered className="size-[18px]" /> },
 ];
 
-export function AudioPlayer({ item, siblings, onPick }: { item: FsItem; siblings: FsItem[]; onPick: (i: FsItem) => void }) {
-  const url = fileUrl(item.path);
+export function AudioPlayer({
+  item,
+  siblings,
+  onPick,
+  active = true,
+  slotId,
+}: {
+  item: FsItem;
+  siblings: FsItem[];
+  onPick: (i: FsItem) => void;
+  active?: boolean;
+  slotId?: string;
+}) {
+  const url = useMemo(() => fileUrl(item.path), [item.path]);
   const a = useRef<HTMLAudioElement>(null);
   const list = useMemo(() => siblings.filter((s) => !s.is_dir && kindOf(s.name) === "audio"), [siblings]);
   const idx = Math.max(0, list.findIndex((s) => s.path === item.path));
@@ -491,24 +1226,105 @@ export function AudioPlayer({ item, siblings, onPick }: { item: FsItem; siblings
   const [mode, setMode] = useState<Mode>(() => (localStorage.getItem("dh_amode") as Mode) || "list");
   const [meta, setMeta] = useState<Meta>({});
   const [peaks, setPeaks] = useState<number[] | null>(null);
-  const resumed = usePos(item.path, a);
-  // track change: keep showing the previous track's cover / title / waveform / colour until the new ones
-  // are decoded, then swap once (no blank frame in between — r6 #2 "切歌闪一下")
+  const pathRef = useRef(item.path);
+  pathRef.current = item.path;
+  const activeRef = useRef(active);
+  activeRef.current = active;
+  const autoPlayDoneRef = useRef(false);
+  useEffect(() => {
+    autoPlayDoneRef.current = false;
+  }, [item.path]);
+  const coverUrlRef = useRef<string | null>(null);
+
+  const loading = useMediaLoading(item.path, a, {
+    rate,
+    vol,
+    muted,
+    onErrorPause: () => {
+      setPlaying(false);
+      if (slotId) mediaPool.notifyPause(pathRef.current);
+    },
+  });
+  const resumed = usePos(item.path, a, loading.skipPosRestoreRef);
+
+  // Register handle with persistent media pool for mutual exclusion and clean release.
+  useEffect(() => {
+    if (!slotId) return;
+    return mediaPool.registerHandle(slotId, {
+      pause() {
+        a.current?.pause();
+      },
+      release() {
+        loading.suppressErrorRef.current = true;
+        releaseMediaElement(a.current);
+      },
+      isPlaying() {
+        const m = a.current;
+        return Boolean(m && !m.paused && !m.ended);
+      },
+      keepAliveInGesture() {
+        const m = a.current;
+        if (m && !m.paused && !m.ended) {
+          void m.play().catch(() => {});
+        }
+      },
+    });
+  }, [slotId, loading.suppressErrorRef]);
+
+  // Release active audio element connection when switching track or unmounting.
+  useEffect(() => {
+    const m = a.current;
+    const suppressRef = loading.suppressErrorRef;
+    suppressRef.current = false;
+    return () => {
+      suppressRef.current = true;
+      releaseMediaElement(m);
+    };
+  }, [item.path, loading.suppressErrorRef]);
+
+  // Track change: keep showing the previous track's cover / title / waveform / colour until the new ones
+  // are decoded, then swap once (no blank frame in between — r6 #2 "切歌闪一下").
   const [metaFor, setMetaFor] = useState(item.path);
   const hue = hueOf(metaFor.slice(metaFor.lastIndexOf("/") + 1));
   useEffect(() => {
     let live = true;
-    const done = (m: Meta) => live && ((live = false), setMeta(m), setMetaFor(item.path));
+    const done = (m: Meta) => {
+      if (!live) {
+        if (m.cover) URL.revokeObjectURL(m.cover);
+        return;
+      }
+      live = false;
+      if (coverUrlRef.current && coverUrlRef.current !== m.cover) {
+        URL.revokeObjectURL(coverUrlRef.current);
+      }
+      coverUrlRef.current = m.cover ?? null;
+      setMeta(m);
+      setMetaFor(item.path);
+    };
     let peaksLive = true;
     readId3(item.path).then(done, () => done({}));
     const t = setTimeout(() => done({}), 1500); // slow / huge file: fall back to the file name
-    peaksOf(item.path, item.size, 140).then((p) => peaksLive && setPeaks(p), () => peaksLive && setPeaks(null));
+    peaksOf(item.path, item.size, 140).then(
+      (p) => peaksLive && setPeaks(p),
+      () => peaksLive && setPeaks(null),
+    );
     return () => {
       live = false;
       peaksLive = false;
       clearTimeout(t);
     };
   }, [item.path, item.size]);
+
+  useEffect(
+    () => () => {
+      if (coverUrlRef.current) {
+        URL.revokeObjectURL(coverUrlRef.current);
+        coverUrlRef.current = null;
+      }
+    },
+    [],
+  );
+
   useEffect(() => {
     if (a.current) (a.current.volume = vol, (a.current.muted = muted), localStorage.setItem("dh_vol", String(vol)));
   }, [vol, muted]);
@@ -521,7 +1337,11 @@ export function AudioPlayer({ item, siblings, onPick }: { item: FsItem; siblings
     (d: 1 | -1, auto = false) => {
       if (!list.length) return;
       if (auto && mode === "one") {
-        if (a.current) (a.current.currentTime = 0, a.current.play());
+        if (a.current) {
+          loading.noteSeekTarget(0);
+          a.current.currentTime = 0;
+          void a.current.play().catch(() => {});
+        }
         return;
       }
       if (mode === "shuffle" && list.length > 1) {
@@ -534,19 +1354,30 @@ export function AudioPlayer({ item, siblings, onPick }: { item: FsItem; siblings
       if (n < 0) return onPick(list[list.length - 1]);
       onPick(list[n]);
     },
-    [list, idx, mode, onPick],
+    [list, idx, mode, onPick, loading],
   );
   const toggle = useCallback(() => {
     const m = a.current;
-    if (m) m.paused ? m.play().catch(() => {}) : m.pause();
+    if (m) m.paused ? void m.play().catch(() => {}) : m.pause();
   }, []);
-  const seek = (t: number) => {
-    if (a.current && isFinite(a.current.duration)) a.current.currentTime = Math.max(0, Math.min(a.current.duration, t));
-  };
+  const seek = useCallback(
+    (t: number) => {
+      if (a.current && isFinite(a.current.duration)) {
+        const clamped = Math.max(0, Math.min(a.current.duration, t));
+        loading.noteSeekTarget(clamped);
+        a.current.currentTime = clamped;
+      }
+    },
+    [loading],
+  );
+
+  // Keyboard shortcuts are ONLY bound while this player is the active visible tab.
   useEffect(() => {
+    if (!active) return;
     const onKey = (e: KeyboardEvent) => {
       const el = a.current;
-      if (!el || !el.isConnected || el.closest("[hidden],.hidden") || (e.target as HTMLElement)?.closest("input,textarea,select,[role=dialog]") || e.metaKey || e.ctrlKey || e.altKey) return;
+      if (!el || !el.isConnected || el.closest("[hidden],.hidden") || (e.target as HTMLElement)?.closest("input,textarea,select,[role=dialog]") || e.metaKey || e.ctrlKey || e.altKey)
+        return;
       const k = e.key;
       if (k === " ") toggle();
       else if (k === "ArrowRight") seek(el.currentTime + 5);
@@ -561,7 +1392,8 @@ export function AudioPlayer({ item, siblings, onPick }: { item: FsItem; siblings
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [toggle, step]);
+  }, [active, toggle, seek, step]);
+
   const VolIcon = muted || vol === 0 ? VolumeX : vol < 0.5 ? Volume1 : Volume2;
   const ready = metaFor === item.path;
   const title = meta.title || (ready ? item.name : list.find((x) => x.path === metaFor)?.name ?? item.name).replace(/\.[^.]+$/, "");
@@ -577,53 +1409,177 @@ export function AudioPlayer({ item, siblings, onPick }: { item: FsItem; siblings
     const t = setTimeout(() => (setShown({ title, sub }), setFade(false)), 225);
     return () => clearTimeout(t);
   }, [title, sub]); // eslint-disable-line react-hooks/exhaustive-deps
+
   return (
-    <div className="ap-root mx-auto flex h-full min-h-0 w-full max-w-4xl flex-col gap-4 lg:flex-row" data-testid="audio-player" data-track={metaFor} style={{ ["--ap-h" as string]: `hsl(${hue} 70% 55%)` }}>
+    <div
+      className="ap-root mx-auto flex h-full min-h-0 w-full max-w-4xl flex-col gap-4 lg:flex-row"
+      data-testid="audio-player"
+      data-media-path={item.path}
+      data-track={metaFor}
+      style={{ ["--ap-h" as string]: `hsl(${hue} 70% 55%)` }}
+    >
       <section className="ap relative mt-[98px] flex shrink-0 flex-col gap-4 rounded-[28px] border border-line p-5 pt-[14px] shadow-card lg:w-[22rem]" data-testid="music-player">
         {/* music-player widget (21st smammar): half vinyl peeks out of the card, 7s/turn while playing */}
         <div className="mp-disc-wrap" style={{ top: -98, height: 98, overflow: "hidden" }} aria-hidden>
-          <div data-testid="vinyl" data-playing={playing ? "" : undefined} className={cx("mp-disc spin", !playing && "paused")} style={{ ["--mp-a" as string]: `hsl(${hue} 70% 58%)`, ["--mp-b" as string]: `hsl(${(hue + 60) % 360} 70% 40%)` }}>
+          <div
+            data-testid="vinyl"
+            data-playing={playing ? "" : undefined}
+            className={cx("mp-disc spin", !playing && "paused")}
+            style={{ ["--mp-a" as string]: `hsl(${hue} 70% 58%)`, ["--mp-b" as string]: `hsl(${(hue + 60) % 360} 70% 40%)` }}
+          >
             {meta.cover && <img key={meta.cover} src={meta.cover} alt="" data-testid="audio-cover" className="mp-cover absolute inset-0 size-full rounded-full object-cover opacity-90" />}
             <span className="absolute inset-0 rounded-full" style={{ background: "repeating-radial-gradient(circle, rgb(255 255 255 / .06) 0 2px, rgb(0 0 0 / .08) 2px 4px)" }} />
           </div>
         </div>
         <div className={cx("mp-meta min-w-0", fade && "x")}>
-          <p className="truncate text-base font-semibold" data-testid="audio-title">{shown.title}</p>
+          <p className="truncate text-base font-semibold" data-testid="audio-title">
+            {shown.title}
+          </p>
           <p className="truncate text-xs text-muted">{shown.sub}</p>
         </div>
-        <DotViz playing={playing} />
-        <Wave peaks={peaks} seed={item.name} progress={dur ? cur / dur : 0} onSeek={(p) => seek(p * dur)} />
-        <div className="-mt-3 flex justify-between text-xs tabular-nums text-muted"><span>{clock(cur)}</span><span>{clock(dur)}</span></div>
+        <DotViz playing={playing && active} />
+        <AudioStatusStrip load={loading.state} onRetry={loading.retry} />
+        <Wave peaks={peaks} seed={item.name} progress={dur ? cur / dur : 0} onSeek={(p) => seek(p * dur)} active={active} />
+        <div className="-mt-3 flex justify-between text-xs tabular-nums text-muted">
+          <span>{clock(cur)}</span>
+          <span>{clock(dur)}</span>
+        </div>
         <div className="flex items-center justify-center gap-2">
-          <button aria-label={modeInfo.label} title={modeInfo.label} onClick={() => setMode(MODES[(MODES.findIndex((m) => m.id === mode) + 1) % MODES.length].id)} className="grid size-10 place-items-center rounded-full text-muted hover:bg-hover hover:text-fg">{modeInfo.icon}</button>
-          <button aria-label="上一首" onClick={() => step(-1)} className="grid size-10 place-items-center rounded-full hover:bg-hover"><SkipBack className="size-5" /></button>
-          <button aria-label={playing ? "暂停" : "播放"} onClick={toggle} className="grid size-14 place-items-center rounded-full bg-brand text-white shadow-pop transition active:scale-95 hover:brightness-110"><MorphPlay playing={playing} className="size-6" /></button>
-          <button aria-label="下一首" onClick={() => step(1)} className="grid size-10 place-items-center rounded-full hover:bg-hover"><SkipForward className="size-5" /></button>
+          <button
+            aria-label={modeInfo.label}
+            title={modeInfo.label}
+            onClick={() => setMode(MODES[(MODES.findIndex((m) => m.id === mode) + 1) % MODES.length].id)}
+            className="grid size-10 place-items-center rounded-full text-muted hover:bg-hover hover:text-fg"
+          >
+            {modeInfo.icon}
+          </button>
+          <button aria-label="上一首" onClick={() => step(-1)} className="grid size-10 place-items-center rounded-full hover:bg-hover">
+            <SkipBack className="size-5" />
+          </button>
+          <button
+            aria-label={playing ? "暂停" : "播放"}
+            onClick={toggle}
+            className="grid size-14 place-items-center rounded-full bg-brand text-white shadow-pop transition active:scale-95 hover:brightness-110"
+          >
+            <MorphPlay playing={playing} className="size-6" />
+          </button>
+          <button aria-label="下一首" onClick={() => step(1)} className="grid size-10 place-items-center rounded-full hover:bg-hover">
+            <SkipForward className="size-5" />
+          </button>
           <div className="relative">
-            <button aria-label="倍速" onClick={() => setRateMenu(!rateMenu)} className="grid h-10 min-w-10 place-items-center rounded-full px-2 text-xs font-semibold text-muted hover:bg-hover hover:text-fg">{rate}×</button>
+            <button
+              aria-label="倍速"
+              onClick={() => setRateMenu(!rateMenu)}
+              className="grid h-10 min-w-10 place-items-center rounded-full px-2 text-xs font-semibold text-muted hover:bg-hover hover:text-fg"
+            >
+              {rate}×
+            </button>
             {rateMenu && (
               <div className="pop-surface absolute bottom-12 left-1/2 z-10 -translate-x-1/2 rounded-xl p-1 text-[13px]">
-                {RATES.map((r) => <button key={r} onClick={() => (setRate(r), setRateMenu(false))} className={cx("block w-full rounded-lg px-4 py-1.5 text-left hover:bg-hover", r === rate && "text-brand")}>{r}×</button>)}
+                {RATES.map((r) => (
+                  <button key={r} onClick={() => (setRate(r), setRateMenu(false))} className={cx("block w-full rounded-lg px-4 py-1.5 text-left hover:bg-hover", r === rate && "text-brand")}>
+                    {r}×
+                  </button>
+                ))}
               </div>
             )}
           </div>
         </div>
         <div className="flex items-center gap-2">
-          <button aria-label={muted ? "取消静音" : "静音"} onClick={() => setMuted(!muted)} className="grid size-8 place-items-center rounded-full text-muted hover:bg-hover"><VolIcon className="size-[18px]" /></button>
-          <input type="range" min={0} max={1} step={0.01} value={muted ? 0 : vol} aria-label="音量" onChange={(e) => (setMuted(false), setVol(Number(e.target.value)))} className="h-1 flex-1 accent-[var(--brand)]" />
+          <button aria-label={muted ? "取消静音" : "静音"} onClick={() => setMuted(!muted)} className="grid size-8 place-items-center rounded-full text-muted hover:bg-hover">
+            <VolIcon className="size-[18px]" />
+          </button>
+          <input
+            type="range"
+            min={0}
+            max={1}
+            step={0.01}
+            value={muted ? 0 : vol}
+            aria-label="音量"
+            onChange={(e) => (setMuted(false), setVol(Number(e.target.value)))}
+            className="h-1 flex-1 accent-[var(--brand)]"
+          />
         </div>
-        {resumed != null && <p className="text-center text-xs text-muted">已从 {clock(resumed)} 继续</p>}
-        <audio key={item.path} ref={a} src={url} autoPlay crossOrigin="anonymous" onPlay={() => setPlaying(true)} onPause={() => setPlaying(false)} onTimeUpdate={(e) => setCur(e.currentTarget.currentTime)} onDurationChange={(e) => setDur(e.currentTarget.duration)} onEnded={() => step(1, true)} />
+        {resumed != null && !isErrorPhase(loading.state.phase) && <p className="text-center text-xs text-muted">已从 {clock(resumed)} 继续</p>}
+        <audio
+          key={item.path}
+          ref={a}
+          src={url}
+          autoPlay
+          crossOrigin="anonymous"
+          onLoadStart={() => loading.ctrl.onLoadStart()}
+          onLoadedMetadata={(e) => loading.handleLoadedMetadata(e.currentTarget)}
+          onLoadedData={(e) => loading.ctrl.onLoadedData({ seeking: e.currentTarget.seeking })}
+          onCanPlay={(e) => {
+            const m = e.currentTarget;
+            loading.ctrl.onCanPlay({ seeking: m.seeking });
+            if (!autoPlayDoneRef.current && activeRef.current && m.paused) {
+              autoPlayDoneRef.current = true;
+              void m.play().catch(() => {});
+            }
+          }}
+          onCanPlayThrough={(e) => loading.ctrl.onCanPlay({ seeking: e.currentTarget.seeking })}
+          onPlaying={() => {
+            autoPlayDoneRef.current = true;
+            loading.ctrl.onPlaying();
+            setPlaying(true);
+            if (slotId) mediaPool.notifyPlay(pathRef.current);
+          }}
+          onPlay={() => {
+            setPlaying(true);
+            if (slotId) mediaPool.notifyPlay(pathRef.current);
+          }}
+          onPause={(e) => {
+            setPlaying(false);
+            loading.ctrl.onPause({ seeking: e.currentTarget.seeking });
+            if (slotId) mediaPool.notifyPause(pathRef.current);
+          }}
+          onWaiting={() => loading.ctrl.onWaiting()}
+          onStalled={(e) => loading.ctrl.onStalled({ paused: e.currentTarget.paused, readyState: e.currentTarget.readyState })}
+          onSeeking={(e) => {
+            loading.noteSeekTarget(e.currentTarget.currentTime);
+            loading.ctrl.onSeeking();
+          }}
+          onSeeked={(e) => loading.ctrl.onSeeked({ paused: e.currentTarget.paused, readyState: e.currentTarget.readyState })}
+          onTimeUpdate={(e) => {
+            setCur(e.currentTarget.currentTime);
+            loading.handleTimeUpdate(e.currentTarget);
+          }}
+          onDurationChange={(e) => setDur(e.currentTarget.duration)}
+          onEnded={() => {
+            setPlaying(false);
+            if (slotId) mediaPool.notifyPause(pathRef.current);
+            step(1, true);
+          }}
+          onError={(e) => loading.handleError(e.currentTarget)}
+        />
       </section>
       <section className="flex min-h-0 flex-1 flex-col overflow-hidden rounded-2xl border border-line bg-panel">
-        <header className="flex items-center justify-between border-b border-line px-4 py-2 text-xs text-muted"><span>播放列表 · {list.length} 首</span><span>N 下一首 · P 上一首 · 空格 播放</span></header>
+        <header className="flex items-center justify-between border-b border-line px-4 py-2 text-xs text-muted">
+          <span>播放列表 · {list.length} 首</span>
+          <span>N 下一首 · P 上一首 · 空格 播放</span>
+        </header>
         <ol className="min-h-0 flex-1 overflow-auto scroll-thin text-[13px]" data-testid="playlist">
           {list.map((s, i) => {
             const on = s.path === item.path;
             return (
               <li key={s.path}>
-                <button onClick={() => onPick(s)} aria-current={on} className={cx("flex w-full items-center gap-3 px-4 py-2.5 text-left transition hover:bg-hover", on && "bg-brand-soft text-brand")}>
-                  <span className="grid w-6 place-items-center text-right text-xs text-faint">{on ? <span className={cx("eq text-brand", !playing && "paused")}><i /><i /><i /></span> : i + 1}</span>
+                <button
+                  onClick={() => onPick(s)}
+                  aria-current={on}
+                  className={cx("flex w-full items-center gap-3 px-4 py-2.5 text-left transition hover:bg-hover", on && "bg-brand-soft text-brand")}
+                >
+                  <span className="grid w-6 place-items-center text-right text-xs text-faint">
+                    {on ? (
+                      <span className={cx("eq text-brand", !playing && "paused")}>
+                        <i />
+                        <i />
+                        <i />
+                      </span>
+                    ) : (
+                      i + 1
+                    )}
+                  </span>
                   <span className="min-w-0 flex-1 truncate">{s.name.replace(/\.[^.]+$/, "")}</span>
                   <span className="text-xs text-faint">{fmtSize(s.size)}</span>
                 </button>
@@ -652,5 +1608,11 @@ function DotViz({ playing }: { playing: boolean }) {
     }, 60);
     return () => clearInterval(id);
   }, [playing]);
-  return <div ref={ref} className="mp-viz" data-testid="dot-viz" aria-hidden>{Array.from({ length: 21 }, (_, i) => <span key={i} />)}</div>;
+  return (
+    <div ref={ref} className="mp-viz" data-testid="dot-viz" aria-hidden>
+      {Array.from({ length: 21 }, (_, i) => (
+        <span key={i} />
+      ))}
+    </div>
+  );
 }
