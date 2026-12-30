@@ -71,27 +71,27 @@ export function ShareDialog({ items, onClose }: { items: FsItem[]; onClose: () =
       {!res ? (
         <div className="space-y-3">
           <Field label="权限">
-            <Select value={perm} onChange={(e) => setPerm(e.target.value)}>
+            <Select size="sm" value={perm} onChange={(e) => setPerm(e.target.value)}>
               {permOpts.map(([k, v]) => <option key={k} value={k}>{v}</option>)}
             </Select>
             {!canUpload && <p className="mt-1 text-xs text-faint" data-upload-hint>「可上传（收集文件）」仅在分享单个文件夹时可用</p>}
           </Field>
           <div className="grid grid-cols-3 gap-2">
-            <Field label="有效天数"><Input type="number" min={0} placeholder="永久" value={days} onChange={(e) => setDays(e.target.value)} /></Field>
-            <Field label="最大访问"><Input type="number" min={0} placeholder="不限" value={visits} onChange={(e) => setVisits(e.target.value)} /></Field>
-            <Field label="最大下载"><Input type="number" min={0} placeholder="不限" value={downloads} onChange={(e) => setDownloads(e.target.value)} /></Field>
+            <Field label="有效天数"><Input ctl="sm" type="number" min={0} placeholder="永久" value={days} onChange={(e) => setDays(e.target.value)} /></Field>
+            <Field label="最大访问"><Input ctl="sm" type="number" min={0} placeholder="不限" value={visits} onChange={(e) => setVisits(e.target.value)} /></Field>
+            <Field label="最大下载"><Input ctl="sm" type="number" min={0} placeholder="不限" value={downloads} onChange={(e) => setDownloads(e.target.value)} /></Field>
           </div>
           <Field label="提取码 (PIN)">
-            <div className="flex gap-2">
-              <Select value={pinMode} onChange={(e) => setPinMode(e.target.value as "none")}>
+            <div className="flex items-center gap-2">
+              <Select size="sm" className="shrink-0" value={pinMode} onChange={(e) => setPinMode(e.target.value as "none")}>
                 <option value="none">无</option>
                 <option value="random">随机生成</option>
                 <option value="custom">自定义</option>
               </Select>
-              {pinMode === "custom" && <Input placeholder="3-16 位字母数字" value={pin} onChange={(e) => setPin(e.target.value)} />}
+              {pinMode === "custom" && <Input ctl="sm" className="min-w-0 flex-1" aria-label="自定义提取码" placeholder="3-16 位字母数字" value={pin} onChange={(e) => setPin(e.target.value)} />}
             </div>
           </Field>
-          <Switch checked={login} onChange={setLogin} label="需要登录才能访问" />
+          <Switch checked={login} onChange={setLogin} label="需要登录才能访问" hint="开启后，对方必须登录本站账号才能打开分享" />
         </div>
       ) : (
         <div className="share-result min-w-0 space-y-3 text-[13px]">

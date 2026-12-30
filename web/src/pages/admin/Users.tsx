@@ -143,10 +143,12 @@ export function UsersPage() {
             <Field label="空间配额（GB）" hint="留空 = 不限"><Input type="number" min={0} step="0.1" value={edit.quota_gb} onChange={(e) => setEdit({ ...edit, quota_gb: e.target.value })} /></Field>
             <Field label="重设密码" hint="留空不修改"><Input type="password" autoComplete="new-password" value={edit.password} onChange={(e) => setEdit({ ...edit, password: e.target.value })} /></Field>
             <div className="space-y-2 text-[13px]">
-              <span className="text-[13px] font-medium text-muted">状态</span>
-              <label className="flex items-center gap-2"><Switch label="禁用" checked={edit.disabled} onChange={(v) => setEdit({ ...edit, disabled: v })} /> 禁用账号</label>
-              <label className="flex items-center gap-2"><Switch label="邮箱已验证" checked={edit.email_verified} onChange={(v) => setEdit({ ...edit, email_verified: v })} /> 邮箱已验证</label>
-              {edit.u.totp_enabled && <label className="flex items-center gap-2"><Switch label="重置两步验证" checked={edit.reset_totp} onChange={(v) => setEdit({ ...edit, reset_totp: v })} /> 重置两步验证</label>}
+              <span className="block text-[13px] font-medium text-muted">状态</span>
+              <div className="flex flex-col items-start gap-1">
+                <Switch label="禁用账号" checked={edit.disabled} onChange={(v) => setEdit({ ...edit, disabled: v })} />
+                <Switch label="邮箱已验证" checked={edit.email_verified} onChange={(v) => setEdit({ ...edit, email_verified: v })} />
+                {edit.u.totp_enabled && <Switch label="重置两步验证" checked={edit.reset_totp} onChange={(v) => setEdit({ ...edit, reset_totp: v })} />}
+              </div>
             </div>
             <fieldset className="space-y-1.5 text-[13px]">
               <legend className="mb-1 font-medium text-muted">可见挂载点</legend>
