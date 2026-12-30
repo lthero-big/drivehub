@@ -95,7 +95,7 @@ export function UpdatePage() {
 
   if (!o || !s) {
     return (
-      <div className="max-w-4xl space-y-5" data-update-page="">
+      <div className="mx-auto max-w-4xl space-y-5" data-update-page="">
         <PageHeader title="系统更新" desc="检查发行版本、管理更新策略与查看升级进度" />
         <div className="flex justify-center py-20">
           {offline ? <p className="text-sm text-muted">服务正在重启…</p> : <Spinner />}
@@ -113,7 +113,7 @@ export function UpdatePage() {
   const docker = m?.artifacts.find((a) => a.kind === "docker");
 
   return (
-    <div className="max-w-4xl space-y-5" data-update-page="">
+    <div className="mx-auto max-w-4xl space-y-5" data-update-page="">
       <PageHeader title="系统更新" desc="检查发行版本、管理更新策略与查看升级进度" />
       <SectionPanel
         title="系统版本"

@@ -34,7 +34,7 @@ export function AccessPage() {
   };
 
   return (
-    <div className="max-w-4xl space-y-5" data-access-page="">
+    <div className="mx-auto max-w-4xl space-y-5" data-access-page="">
       <PageHeader title="注册与登录" desc="管理自助注册策略、邮箱验证要求与第三方登录" />
 
       <SectionPanel
