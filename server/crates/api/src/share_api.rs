@@ -405,7 +405,16 @@ fn check_perm(p: &str) -> ApiResult<()> {
 }
 
 /// Creates a share (needs `share` + `read` on every item; `download` / `upload` for those modes).
-#[utoipa::path(operation_id = "share_create", post, path = "/api/shares", request_body = NewShare, responses((status = 200, description = "share")))]
+#[utoipa::path(
+    operation_id = "share_create",
+    post,
+    path = "/api/shares",
+    request_body = NewShare,
+    responses(
+        (status = 200, description = "share"),
+        (status = 400, description = "invalid share or drop-room location", body = crate::error::ErrorBody)
+    )
+)]
 pub async fn create(
     State(st): State<AppState>,
     Extension(p): Extension<Principal>,
@@ -418,6 +427,10 @@ pub async fn create(
         let parent = b.paths.first().cloned().unwrap_or_else(|| "/".into());
         let up = b.allow_upload.unwrap_or(true);
         let preal = p.map_in(&parent)?;
+        if preal.is_empty() {
+            return Err(ApiError::bad("room location must be a mount or folder")
+                .with_code("room_parent_root"));
+        }
         st.authorize(
             &p,
             &preal,

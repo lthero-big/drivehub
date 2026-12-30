@@ -87,9 +87,28 @@ export function cx(...a: (string | false | null | undefined)[]) {
   return a.filter(Boolean).join(" ");
 }
 
+const PERM_ZH: Record<string, string> = {
+  read: "浏览",
+  download: "下载",
+  upload: "上传",
+  create: "新建",
+  edit: "编辑",
+  rename: "重命名",
+  move: "移动",
+  copy: "复制",
+  delete: "删除",
+  share: "创建分享",
+  share_upload: "收集分享",
+  share_manage: "管理全部分享",
+  tag: "打标签",
+};
+
 export function errMsg(e: unknown): string {
   if (e && typeof e === "object") {
     const errObj = e as { errorCode?: string; status?: number; retryAfterSecs?: number; message?: string };
+    if (errObj.errorCode === "room_parent_root") {
+      return "请选择一个具体的网盘或文件夹";
+    }
     if (
       errObj.errorCode === "p115_rate_limited" ||
       (errObj.status === 429 && (errObj.message ?? "").includes("115"))
@@ -107,6 +126,7 @@ export function errMsg(e: unknown): string {
     "admin only": "仅管理员可用",
     "file exists": "文件已存在",
     "is a directory": "这是一个文件夹",
+    "room location must be a mount or folder": "请选择一个具体的网盘或文件夹",
     "bad credentials": "用户名或密码错误",
     "invalid credentials": "用户名、密码或验证码不正确",
     "bad totp": "两步验证码不正确",
@@ -119,7 +139,17 @@ export function errMsg(e: unknown): string {
     "too many attempts": "尝试次数过多，请稍后再试",
   };
   for (const [k, v] of Object.entries(map)) if (m.startsWith(k)) return v;
-  if (m.startsWith("permission denied")) return `没有权限（${m.replace("permission denied: ", "")}）`;
+  if (m.startsWith("permission denied")) {
+    const raw = m.replace(/^permission denied:?\s*/i, "").trim();
+    if (!raw) return "没有权限";
+    const labels = raw
+      .split(",")
+      .map((s) => s.trim())
+      .filter(Boolean)
+      .map((k) => PERM_ZH[k] ?? k);
+    return `没有权限（缺少：${labels.join("、")}）`;
+  }
   if (/^mount ['"].+['"] is read-only$/i.test(m) || m.includes("read-only")) return "没有写入权限（目标存储为只读）";
+  if (/^mount ['"].+['"] is disabled$/i.test(m)) return "目标存储已停用，请选择其他位置";
   return m;
 }

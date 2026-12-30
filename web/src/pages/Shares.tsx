@@ -1,14 +1,16 @@
-import { useEffect, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 import { LoadingButton } from "../ui/motion";
-import { ArrowRight, BarChart3, Copy, Files, Inbox, Link2, Pencil, QrCode, RefreshCw, Trash2 } from "lucide-react";
+import { ArrowRight, BarChart3, Copy, Files, FolderOpen, Inbox, Link2, Pencil, QrCode, RefreshCw, Trash2 } from "lucide-react";
+import { DirPicker } from "../components/DirPicker";
 import { FileIcon } from "../components/FileIcon";
 import { extractExt, resolveFileIcon } from "../lib/fileIcons";
-import { call, type FsItem } from "../lib/api";
+import { call, client, ok, type FsItem } from "../lib/api";
+import { buildCreateRoomBody, hasUserRoot, pickDefaultRoomParent, ROOM_DESCRIPTION } from "../lib/dropRoom";
 import { go } from "../lib/router";
 import { useApp } from "../lib/app";
 import { shareTrash, undoableDelete } from "../lib/trash";
 import { abs, copy, PERM_NAMES, qrDataUrl, STATUS_NAMES, type Share } from "../lib/shares";
-import { baseName, errMsg, fmtSize, fmtTime } from "../lib/util";
+import { baseName, cx, errMsg, fmtSize, fmtTime } from "../lib/util";
 import { Badge, Button, confirmDlg, Empty, Field, IconButton, Input, Modal, PageHeader, Pager, Select, Switch, toast, usePaged } from "../ui/ui";
 import { PickupBox } from "./SharePublic";
 import { SkTable } from "../ui/r6";
@@ -216,9 +218,15 @@ function EditShare({ s, onClose, onSaved }: { s: Share; onClose: () => void; onS
 }
 
 /** Create a drop room (快传房间): a temporary folder share visitors can upload into / download from. */
-function NewRoom({ onClose, onCreated }: { onClose: () => void; onCreated: (s: Share) => void }) {
+export function NewRoom({ onClose, onCreated }: { onClose: () => void; onCreated: (s: Share) => void }) {
+  const { me, isAdmin } = useApp();
+  const initialAllowRoot = hasUserRoot(me, isAdmin);
+  const [allowRoot, setAllowRoot] = useState(initialAllowRoot);
   const [name, setName] = useState("");
-  const [parent, setParent] = useState("/");
+  const [parent, setParent] = useState(initialAllowRoot ? "/" : "");
+  const [pickDir, setPickDir] = useState(false);
+  const [locErr, setLocErr] = useState("");
+  const [busy, setBusy] = useState(false);
   const [hours, setHours] = useState("24");
   const [usePin, setUsePin] = useState(false);
   const [pin, setPin] = useState("");
@@ -227,40 +235,147 @@ function NewRoom({ onClose, onCreated }: { onClose: () => void; onCreated: (s: S
   const [visits, setVisits] = useState("");
   const [maxUp, setMaxUp] = useState("");
   const [maxMb, setMaxMb] = useState("");
+  const touchedRef = useRef(false);
+  const defaultTaskRef = useRef<Promise<{ path: string; allowRoot: boolean }> | null>(null);
+  const locLabelId = useId();
+  const locHintId = useId();
+
+  useEffect(() => {
+    if (initialAllowRoot) {
+      setAllowRoot(true);
+      if (!touchedRef.current) setParent("/");
+      defaultTaskRef.current = null;
+      return;
+    }
+    let cancelled = false;
+    const task = ok(client.GET("/api/fs/list", { params: { query: { path: "/", per_page: 1000 } } }))
+      .then((r) => {
+        const nextAllowRoot = Boolean(r.mount_kind);
+        const path = pickDefaultRoomParent(r.items, nextAllowRoot, r.mount_kind);
+        if (!cancelled) {
+          setAllowRoot(nextAllowRoot);
+          if (!touchedRef.current) setParent(path);
+        }
+        return { path, allowRoot: nextAllowRoot };
+      })
+      .catch(() => ({ path: "", allowRoot: false }));
+    defaultTaskRef.current = task;
+    return () => {
+      cancelled = true;
+    };
+  }, [initialAllowRoot]);
+
   const create = async () => {
+    if (busy) return;
+    let curParent = parent;
+    let curAllowRoot = allowRoot;
+    if (!touchedRef.current && defaultTaskRef.current) {
+      const resolved = await defaultTaskRef.current;
+      if (!touchedRef.current) {
+        curParent = resolved.path;
+        curAllowRoot = resolved.allowRoot;
+      }
+    }
+    const payload = buildCreateRoomBody({
+      parent: curParent,
+      allowRoot: curAllowRoot,
+      name,
+      hours,
+      usePin,
+      pin,
+      allowUp,
+      allowDl,
+      visits,
+      maxUp,
+      maxMb,
+    });
+    if (!payload.ok) {
+      setLocErr(payload.error);
+      toast.err(payload.error);
+      return;
+    }
+    setLocErr("");
+    setBusy(true);
     try {
-      const s = await call<Share>("POST", "/api/shares", {
-        room: true,
-        paths: [parent || "/"],
-        name: name || null,
-        ...(hours ? { expires_in_secs: Math.round(Number(hours) * 3600) } : {}),
-        ...(usePin ? (pin ? { pin } : { random_pin: true }) : {}),
-        allow_upload: allowUp,
-        allow_download: allowDl,
-        max_visits: visits ? Number(visits) : null,
-        max_uploads: maxUp ? Number(maxUp) : null,
-        max_bytes: maxMb ? Math.round(Number(maxMb) * 2 ** 20) : null,
-      });
+      const s = await call<Share>("POST", "/api/shares", payload.body);
       onCreated(s);
     } catch (e) {
-      toast.err(errMsg(e));
+      const msg = errMsg(e);
+      setLocErr(msg);
+      toast.err(msg);
+    } finally {
+      setBusy(false);
     }
   };
+
   return (
-    <Modal open onClose={onClose} title="新建快传房间" footer={<><Button variant="ghost" onClick={onClose}>取消</Button><LoadingButton variant="primary" onClick={create}>创建</LoadingButton></>}>
-      <div className="space-y-3">
-        <p className="text-xs text-muted">在所选目录下创建临时文件夹 <code>.droprooms/…</code>，通过 /r/&lt;code&gt; 链接让他人上传 / 下载；到期后房间及文件自动清理。</p>
-        <Field label="名称（可选）"><Input ctl="sm" value={name} placeholder="快传房间" onChange={(e) => setName(e.target.value)} /></Field>
-        <Field label="存放位置" hint="例如 /local/inbox；需要该目录的上传 + 新建 + 分享权限"><Input ctl="sm" value={parent} onChange={(e) => setParent(e.target.value)} /></Field>
-        <div className="grid grid-cols-2 gap-2">
-          <Field label="有效期（小时）" hint="留空 = 永久"><Input ctl="sm" type="number" min={0} value={hours} onChange={(e) => setHours(e.target.value)} /></Field>
-          <Field label="最大访问次数"><Input ctl="sm" type="number" min={0} placeholder="不限" value={visits} onChange={(e) => setVisits(e.target.value)} /></Field>
-          <Field label="最多上传文件数"><Input ctl="sm" type="number" min={0} placeholder="不限" value={maxUp} onChange={(e) => setMaxUp(e.target.value)} /></Field>
-          <Field label="总大小上限（MB）"><Input ctl="sm" type="number" min={0} placeholder="不限" value={maxMb} onChange={(e) => setMaxMb(e.target.value)} /></Field>
+    <>
+      <Modal
+        open
+        onClose={onClose}
+        title="新建快传房间"
+        footer={
+          <>
+            <Button type="button" variant="ghost" onClick={onClose}>取消</Button>
+            <Button type="button" variant="primary" loading={busy} onClick={create} data-room-submit>创建</Button>
+          </>
+        }
+      >
+        <div className="space-y-3">
+          <p className="text-xs text-muted">{ROOM_DESCRIPTION}</p>
+          <Field label="名称（可选）"><Input ctl="sm" value={name} placeholder="快传房间" onChange={(e) => setName(e.target.value)} /></Field>
+          <div className="space-y-1.5">
+            <span id={locLabelId} className="block text-[13px] font-medium text-muted">存放位置</span>
+            <button
+              type="button"
+              aria-labelledby={locLabelId}
+              aria-describedby={locHintId}
+              aria-invalid={locErr ? true : undefined}
+              data-room-location
+              onClick={() => setPickDir(true)}
+              className={cx(
+                "btn-key field-input flex h-8 w-full min-w-0 items-center justify-between gap-2 rounded-md border bg-panel px-2.5 text-left text-[13px] hover:border-faint/60 focus-visible:border-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/30",
+                locErr ? "border-danger" : "border-line",
+              )}
+            >
+              <span className="flex min-w-0 flex-1 items-center gap-2">
+                <FolderOpen className="size-4 shrink-0 text-muted" aria-hidden />
+                <span className={cx("min-w-0 truncate", parent ? "font-mono text-fg" : "text-faint")} title={parent || "请选择"}>
+                  {parent || "请选择"}
+                </span>
+              </span>
+              <span className="shrink-0 text-xs font-medium text-accent">选择文件夹</span>
+            </button>
+            <span id={locHintId} className="block text-xs text-faint">需要该目录的上传、新建与分享权限</span>
+            {locErr && (
+              <p role="alert" data-room-location-error className="text-xs text-danger">
+                {locErr}
+              </p>
+            )}
+          </div>
+          <div className="grid grid-cols-2 gap-2">
+            <Field label="有效期（小时）" hint="留空 = 永久"><Input ctl="sm" type="number" min={0} value={hours} onChange={(e) => setHours(e.target.value)} /></Field>
+            <Field label="最大访问次数"><Input ctl="sm" type="number" min={0} placeholder="不限" value={visits} onChange={(e) => setVisits(e.target.value)} /></Field>
+            <Field label="最多上传文件数"><Input ctl="sm" type="number" min={0} placeholder="不限" value={maxUp} onChange={(e) => setMaxUp(e.target.value)} /></Field>
+            <Field label="总大小上限（MB）"><Input ctl="sm" type="number" min={0} placeholder="不限" value={maxMb} onChange={(e) => setMaxMb(e.target.value)} /></Field>
+          </div>
+          <div className="flex flex-wrap gap-x-4 gap-y-1"><Switch checked={allowUp} onChange={setAllowUp} label="允许上传" /><Switch checked={allowDl} onChange={setAllowDl} label="允许下载" /><Switch checked={usePin} onChange={setUsePin} label="需要提取码" /></div>
+          {usePin && <Field label="提取码" hint="留空则随机生成 4 位"><Input ctl="sm" value={pin} onChange={(e) => setPin(e.target.value)} /></Field>}
         </div>
-        <div className="flex flex-wrap gap-x-4 gap-y-1"><Switch checked={allowUp} onChange={setAllowUp} label="允许上传" /><Switch checked={allowDl} onChange={setAllowDl} label="允许下载" /><Switch checked={usePin} onChange={setUsePin} label="需要提取码" /></div>
-        {usePin && <Field label="提取码" hint="留空则随机生成 4 位"><Input ctl="sm" value={pin} onChange={(e) => setPin(e.target.value)} /></Field>}
-      </div>
-    </Modal>
+      </Modal>
+      <DirPicker
+        open={pickDir}
+        title="选择存放位置"
+        start={parent || "/"}
+        allowRoot={allowRoot}
+        onClose={() => setPickDir(false)}
+        onPick={(dir) => {
+          touchedRef.current = true;
+          setParent(dir);
+          setLocErr("");
+          setPickDir(false);
+        }}
+      />
+    </>
   );
 }

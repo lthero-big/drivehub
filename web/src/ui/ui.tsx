@@ -538,22 +538,38 @@ export function Empty({ icon, title, children }: { icon?: ReactNode; title: stri
   );
 }
 
+const modalStack: symbol[] = [];
+
 export function Modal({ open, onClose, title, children, footer, wide, dataAttr }: { open: boolean; onClose: () => void; title: ReactNode; children: ReactNode; footer?: ReactNode; wide?: boolean; dataAttr?: boolean }) {
   const ref = useRef<HTMLDivElement>(null);
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
+  const [depth, setDepth] = useState(0);
   useEffect(() => {
     if (!open) return;
+    const id = Symbol("modal");
+    const myDepth = modalStack.length;
+    modalStack.push(id);
+    setDepth(myDepth);
     const prev = document.activeElement as HTMLElement | null;
     const f = (e: KeyboardEvent) => {
-      if (e.key === "Escape" && !e.defaultPrevented) onCloseRef.current();
+      if (e.key !== "Escape" || e.defaultPrevented) return;
+      if (modalStack[modalStack.length - 1] !== id) return;
+      e.preventDefault();
+      e.stopPropagation();
+      onCloseRef.current();
     };
     window.addEventListener("keydown", f);
     // Autofocus only when the dialog opens. Do not depend on onClose — callers often
     // pass an inline lambda, which would re-run this effect on every keystroke and
     // steal focus back to the first field (e.g. PikPak password → 名称).
-    const t = setTimeout(() => ref.current?.querySelector<HTMLElement>("input:not([type=checkbox]),textarea,button[data-autofocus]")?.focus(), 0);
+    const t = setTimeout(() => {
+      const target = ref.current?.querySelector<HTMLElement>("input:not([type=checkbox]),textarea,button[data-autofocus]");
+      (target ?? ref.current)?.focus();
+    }, 0);
     return () => {
+      const idx = modalStack.lastIndexOf(id);
+      if (idx >= 0) modalStack.splice(idx, 1);
       window.removeEventListener("keydown", f);
       clearTimeout(t);
       prev?.focus?.();
@@ -561,16 +577,25 @@ export function Modal({ open, onClose, title, children, footer, wide, dataAttr }
   }, [open]);
   if (!open) return null;
   return createPortal(
-    <div className="fixed inset-0 z-50 flex items-end justify-center bg-black/30 p-0 backdrop-blur-[4px] backdrop-in sm:items-center sm:p-4" onMouseDown={(e) => e.target === e.currentTarget && onClose()}>
-      <div ref={ref} role="dialog" aria-modal="true" data-ask-dialog={dataAttr ? "" : undefined} className={cx("pop-in dh-glass-dialog flex max-h-[92dvh] w-full flex-col overflow-hidden rounded-t-[20px] sm:rounded-[20px]", wide ? "sm:max-w-3xl" : "sm:max-w-md")}>
+    <div
+      style={{ zIndex: 50 + Math.min(depth, 15) }}
+      className="fixed inset-0 flex items-end justify-center bg-black/30 p-0 backdrop-blur-[4px] backdrop-in sm:items-center sm:p-4"
+      onMouseDown={(e) => {
+        if (e.target === e.currentTarget) {
+          e.stopPropagation();
+          onClose();
+        }
+      }}
+    >
+      <div ref={ref} tabIndex={-1} role="dialog" aria-modal="true" data-ask-dialog={dataAttr ? "" : undefined} className={cx("pop-in dh-glass-dialog flex max-h-[92dvh] w-full flex-col overflow-hidden rounded-t-[20px] outline-none sm:rounded-[20px]", wide ? "sm:max-w-3xl" : "sm:max-w-md")}>
         <header className="flex items-center justify-between gap-2 border-b border-line-1/80 px-5 py-3.5">
           <h2 className="truncate text-base font-semibold tracking-tight">{title}</h2>
-          <IconButton label="关闭" size="sm" onClick={onClose}>
+          <IconButton type="button" label="关闭" size="sm" onClick={onClose}>
             <X className="size-4" />
           </IconButton>
         </header>
         <div className="scroll-thin min-h-0 flex-1 overflow-auto p-5">{children}</div>
-        {footer && <footer className="flex justify-end gap-2 border-t border-line-1/80 px-5 py-3.5">{footer}</footer>}
+        {footer && <footer className="flex flex-wrap items-center justify-end gap-2 border-t border-line-1/80 px-5 py-3.5">{footer}</footer>}
       </div>
     </div>,
     document.body,
