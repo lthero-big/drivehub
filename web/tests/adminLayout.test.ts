@@ -62,12 +62,21 @@ describe("admin narrow form pages centering & skeleton alignment (RHEA-921)", ()
     assert.equal(updateMatches.length, 2, "Update.tsx must center both loading and loaded states");
   });
 
+  test("desktop scrollbar-gutter is reserved only for the three centered form pages and form skeleton", () => {
+    const css = readFileSync(new URL("../src/index.css", import.meta.url), "utf8");
+    assert.match(
+      css,
+      /@media\s*\(min-width:\s*1024px\)\s*\{\s*#main:has\(\[data-update-page\],\s*\[data-access-page\],\s*\[data-service-page\],\s*\[data-page-skeleton="form"\]\)\s*\{\s*scrollbar-gutter:\s*stable;\s*\}\s*\}/,
+    );
+  });
+
   test("modified files do not introduce forbidden motion classes or overshoot easing", () => {
     for (const rel of [
       "../src/pages/admin/Access.tsx",
       "../src/pages/admin/Service.tsx",
       "../src/pages/admin/Update.tsx",
       "../src/ui/r6.tsx",
+      "../src/index.css",
     ]) {
       const src = readFileSync(new URL(rel, import.meta.url), "utf8");
       assert.ok(!src.includes("transition-all"), `${rel} must not contain transition-all`);

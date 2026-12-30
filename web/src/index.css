@@ -381,6 +381,12 @@ table, time, [data-tabular] {
   scrollbar-color: color-mix(in oklab, var(--fg) 18%, transparent) transparent;
 }
 
+@media (min-width: 1024px) {
+  #main:has([data-update-page], [data-access-page], [data-service-page], [data-page-skeleton="form"]) {
+    scrollbar-gutter: stable;
+  }
+}
+
 /* ---- Workspace shell & Liquid Glass Chrome primitives ---- */
 .dh-app-shell {
   border-radius: var(--radius-shell);
