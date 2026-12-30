@@ -99,7 +99,7 @@ class OAuthViewModelTest {
     private fun login(vm: AppViewModel) = (vm.stage.value as Stage.Login)
     private fun atLogin(): AppViewModel = launchApp().also { vm -> until("login") { vm.stage.value is Stage.Login } }
     private fun atMain(): AppViewModel {
-        prefs.accessToken = "A0"; prefs.refreshToken = "R0"
+        prefs.accessToken = "old.access"; prefs.refreshToken = "old.refresh"
         return launchApp().also { vm -> until("main") { vm.stage.value == Stage.Main } }
     }
     private fun page(vm: AppViewModel): String {
@@ -220,14 +220,14 @@ class OAuthViewModelTest {
         vm.oauthLink("github")
         val url = page(vm)
         assertTrue(url.startsWith("https://public.example/api/auth/oauth/github/start?link_ticket=T&"))
-        listOf("A0", "R0").forEach { assertFalse(url.contains(it)) }
+        listOf("old.access", "old.refresh").forEach { assertFalse(url.contains(it)) }
         s.exchange = MockResponse().setBody("""{"result":"linked","provider":"github"}""")
         s.identities = """[{"provider":"github","subject":"1","email":"bob@example.com","created_at":1}]"""
         back("code=C&state=${state(url)}")
         until("linked") { vm.linked.value.ids?.singleOrNull()?.email == "bob@example.com" }
         assertEquals("GitHub 已绑定，下次可直接用它登录", vm.message.value)
-        assertEquals("Bearer A0", s.seen.single { it.requestUrl!!.encodedPath == "/api/auth/oauth/exchange" }.getHeader("Authorization"))
-        assertEquals("A0", prefs.accessToken)
+        assertEquals("Bearer old.access", s.seen.single { it.requestUrl!!.encodedPath == "/api/auth/oauth/exchange" }.getHeader("Authorization"))
+        assertEquals("old.access", prefs.accessToken)
     }
 
     @Test fun linkConflictAndLastMethodShowTheServersReason() {
@@ -263,7 +263,7 @@ class OAuthViewModelTest {
         vm.changeServer(); vm.connect(other.url)
         until("update check") { vm.stage.value is Stage.Blocked && other.count("/api/client/android/latest") == 1 }
         other.seen.forEach { assertNull(it.path, it.getHeader("Authorization")) }
-        assertEquals("A0", prefs.accessToken)
+        assertEquals("old.access", prefs.accessToken)
     }
 
     @Test fun failedServerChangeKeepsTheLogin() {
@@ -271,7 +271,7 @@ class OAuthViewModelTest {
         val dead = fake().also { it.srv.shutdown() }
         vm.changeServer(); vm.connect(dead.url)
         until("error") { (vm.stage.value as? Stage.Setup)?.error != null }
-        assertEquals("A0", prefs.accessToken)
+        assertEquals("old.access", prefs.accessToken)
         vm.connect(s.url)
         until("main") { vm.stage.value == Stage.Main }
     }
