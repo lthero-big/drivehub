@@ -9312,12 +9312,6 @@
           "error"
         ],
         "properties": {
-          "code": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
           "error": {
             "type": "string"
           },

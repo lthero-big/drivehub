@@ -241,12 +241,13 @@ export default function PdfViewer({ item, pdfUrl }: { item: FsItem; pdfUrl?: str
   }, [item.path, pdfUrl]);
 
   const baseWidth = rotation % 180 !== 0 ? pageMetrics.height : pageMetrics.width;
-  const fitScale = Math.max(0.4, Math.min(2.2, containerWidth / Math.max(baseWidth, 1)));
+  // Allow scaling down to 20% so wide 16:9 landscape slides fit mobile viewports without clipping.
+  const fitScale = Math.max(0.2, Math.min(2.2, containerWidth / Math.max(baseWidth, 1)));
   const effectiveScale = fitMode ? fitScale : manualScale;
 
   const zoomBy = useCallback(
     (factor: number) => {
-      const next = Math.max(0.4, Math.min(3.5, +(effectiveScale * factor).toFixed(2)));
+      const next = Math.max(0.2, Math.min(3.5, +(effectiveScale * factor).toFixed(2)));
       setFitMode(false);
       setManualScale(next);
     },
@@ -377,7 +378,7 @@ export default function PdfViewer({ item, pdfUrl }: { item: FsItem; pdfUrl?: str
         </div>
 
         <div className="flex items-center gap-1">
-          <IconButton size="sm" label="缩小" disabled={effectiveScale <= 0.45} onClick={() => zoomBy(1 / 1.2)}>
+          <IconButton size="sm" label="缩小" disabled={effectiveScale <= 0.22} onClick={() => zoomBy(1 / 1.2)}>
             <ZoomOut className="size-4" />
           </IconButton>
           <span className="w-12 text-center font-mono text-xs text-muted tabular-nums">

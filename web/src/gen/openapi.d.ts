@@ -3073,7 +3073,6 @@ export interface components {
             trusted_key_ids: string[];
         };
         ErrorBody: {
-            code?: string | null;
             error: string;
             error_code?: string | null;
             /** Format: int64 */

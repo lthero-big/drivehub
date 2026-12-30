@@ -781,7 +781,7 @@ async fn preview_pdf_rejects_fake_encrypted_oversized_and_unavailable() {
         assert_eq!(st, expected_status, "path={path}");
         let v: Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(
-            v["code"].as_str(),
+            v["error_code"].as_str(),
             Some(expected_code),
             "path={path} body={v}"
         );
@@ -831,7 +831,7 @@ async fn preview_pdf_rejects_fake_encrypted_oversized_and_unavailable() {
     .await;
     assert_eq!(st_off, StatusCode::SERVICE_UNAVAILABLE);
     let v: Value = serde_json::from_slice(&body_off).unwrap();
-    assert_eq!(v["code"].as_str(), Some(codes::UNAVAILABLE));
+    assert_eq!(v["error_code"].as_str(), Some(codes::UNAVAILABLE));
     let (st_h, _, _) = send_req(&app2, "GET", "/api/v1/health", None, &[], None).await;
     assert_eq!(st_h, StatusCode::OK);
 }
@@ -917,7 +917,7 @@ async fn preview_pdf_single_flight_queue_limit_timeout_and_eviction() {
     assert_eq!(st_c, StatusCode::TOO_MANY_REQUESTS);
     assert!(hdr_c.contains_key(header::RETRY_AFTER));
     let vc: Value = serde_json::from_slice(&body_c).unwrap();
-    assert_eq!(vc["code"].as_str(), Some(codes::BUSY));
+    assert_eq!(vc["error_code"].as_str(), Some(codes::BUSY));
     let (st_h, _, _) = send_req(&app, "GET", "/api/v1/health", None, &[], None).await;
     assert_eq!(st_h, StatusCode::OK);
     let (st_b, _, _) = h_b.await.unwrap();
@@ -960,7 +960,7 @@ async fn preview_pdf_single_flight_queue_limit_timeout_and_eviction() {
     .await;
     assert_eq!(st_to, StatusCode::GATEWAY_TIMEOUT);
     let vto: Value = serde_json::from_slice(&body_to).unwrap();
-    assert_eq!(vto["code"].as_str(), Some(codes::TIMEOUT));
+    assert_eq!(vto["error_code"].as_str(), Some(codes::TIMEOUT));
     let leftover = std::fs::read_dir(data_to.join("preview_cache"))
         .unwrap()
         .flatten()
@@ -1098,4 +1098,308 @@ async fn preview_pdf_works_on_mock_remote_webdav_mount_with_rate_limit() {
         std::fs::read_to_string(&counter).unwrap().lines().count(),
         1
     );
+}
+
+#[tokio::test]
+async fn preview_pdf_cancels_when_all_waiters_disconnect_and_frees_slots() {
+    let tmp = tempfile::tempdir().unwrap();
+    let data_dir = tmp.path().join("data");
+    let mount_dir = tmp.path().join("files");
+    std::fs::create_dir_all(&mount_dir).unwrap();
+    std::fs::write(mount_dir.join("slow1.pptx"), minimal_pptx()).unwrap();
+    std::fs::write(mount_dir.join("slow2.pptx"), minimal_pptx()).unwrap();
+    std::fs::write(mount_dir.join("fast3.pptx"), minimal_pptx()).unwrap();
+
+    let pid_file = tmp.path().join("slow.pid");
+    let fast_marker = tmp.path().join("fast.ok");
+    let script_body = format!(
+        r#"#!/bin/sh
+set -eu
+if [ "${{1:-}}" = "--version" ]; then
+  echo "LibreOffice Mock Cancel 1.0"
+  exit 0
+fi
+OUTDIR=""
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --outdir) OUTDIR="$2"; shift 2 ;;
+    *) shift ;;
+  esac
+done
+if [ ! -f '{fast}' ]; then
+  echo $$ > '{pid}'
+  sleep 30
+fi
+printf '%%PDF-1.4\n1 0 obj << /Type /Catalog >> endobj\n%%%%EOF\n' > "$OUTDIR/input.pdf"
+"#,
+        fast = fast_marker.display(),
+        pid = pid_file.display()
+    );
+    let bin = write_exec_script(tmp.path(), "mock-cancel.sh", &script_body);
+    let cfg = PreviewConfig {
+        converter: Some(ConverterInfo {
+            bin,
+            version: "MockCancel 1.0".into(),
+            net_isolation: NetIsolationMode::FallbackProfileOnly,
+        }),
+        cache_dir: data_dir.join("preview_cache"),
+        max_file_bytes: 1024 * 1024,
+        timeout: Duration::from_secs(30),
+        concurrency: 1,
+        max_queue: 1, // total 2 slots: slow1 runs, slow2 queues
+        cache_max_bytes: 10 * 1024 * 1024,
+    };
+    let (app, _, tok) = setup_app_with_preview(&data_dir, &mount_dir, cfg).await;
+
+    let app1 = app.clone();
+    let tok1 = tok.clone();
+    let h1 = tokio::spawn(async move {
+        send_req(
+            &app1,
+            "GET",
+            "/api/fs/preview/pdf?path=/docs/slow1.pptx",
+            Some(&tok1),
+            &[],
+            None,
+        )
+        .await
+    });
+    for _ in 0..40 {
+        if pid_file.exists() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        pid_file.exists(),
+        "slow1 mock converter should have started"
+    );
+    let spawned_pid: i32 = std::fs::read_to_string(&pid_file)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+
+    let app2 = app.clone();
+    let tok2 = tok.clone();
+    let h2 = tokio::spawn(async move {
+        send_req(
+            &app2,
+            "GET",
+            "/api/fs/preview/pdf?path=/docs/slow2.pptx",
+            Some(&tok2),
+            &[],
+            None,
+        )
+        .await
+    });
+    tokio::time::sleep(Duration::from_millis(150)).await;
+
+    // Both clients disconnect (close preview).
+    h1.abort();
+    h2.abort();
+    let _ = h1.await;
+    let _ = h2.await;
+
+    // Switch mock to fast mode and wait briefly for cancellation & cleanup.
+    std::fs::write(&fast_marker, "1").unwrap();
+    tokio::time::sleep(Duration::from_millis(600)).await;
+
+    let alive = unsafe { libc::kill(spawned_pid, 0) } == 0;
+    assert!(
+        !alive,
+        "abandoned converter pid {spawned_pid} should have been killed"
+    );
+
+    // 3rd request must succeed immediately (slots freed, not 429).
+    let (st3, _, body3) = send_req(
+        &app,
+        "GET",
+        "/api/fs/preview/pdf?path=/docs/fast3.pptx",
+        Some(&tok),
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(
+        st3,
+        StatusCode::OK,
+        "body={}",
+        String::from_utf8_lossy(&body3)
+    );
+    assert!(body3.starts_with(b"%PDF-"));
+}
+
+#[tokio::test]
+async fn preview_pdf_timeout_kills_sigterm_ignoring_grandchild_without_hanging() {
+    let tmp = tempfile::tempdir().unwrap();
+    let data_dir = tmp.path().join("data");
+    let mount_dir = tmp.path().join("files");
+    std::fs::create_dir_all(&mount_dir).unwrap();
+    std::fs::write(mount_dir.join("hang.pptx"), minimal_pptx()).unwrap();
+
+    let grandchild_pid_file = tmp.path().join("grandchild.pid");
+    // Parent exits on SIGTERM while leaving a SIGTERM-ignoring grandchild holding stdout/stderr open.
+    let script_body = format!(
+        r#"#!/bin/sh
+if [ "${{1:-}}" = "--version" ]; then
+  echo "LibreOffice Mock Hang 1.0"
+  exit 0
+fi
+sh -c 'trap "" TERM; echo $$ > "{gpid}"; sleep 60' &
+trap 'exit 143' TERM
+sleep 60 &
+wait
+"#,
+        gpid = grandchild_pid_file.display()
+    );
+    let bin = write_exec_script(tmp.path(), "mock-hang.sh", &script_body);
+    let cfg = PreviewConfig {
+        converter: Some(ConverterInfo {
+            bin,
+            version: "MockHang 1.0".into(),
+            net_isolation: NetIsolationMode::FallbackProfileOnly,
+        }),
+        cache_dir: data_dir.join("preview_cache"),
+        max_file_bytes: 1024 * 1024,
+        timeout: Duration::from_millis(500),
+        concurrency: 1,
+        max_queue: 1,
+        cache_max_bytes: 10 * 1024 * 1024,
+    };
+    let (app, _, tok) = setup_app_with_preview(&data_dir, &mount_dir, cfg).await;
+
+    let started = std::time::Instant::now();
+    let (st, _, body) = tokio::time::timeout(
+        Duration::from_secs(5),
+        send_req(
+            &app,
+            "GET",
+            "/api/fs/preview/pdf?path=/docs/hang.pptx",
+            Some(&tok),
+            &[],
+            None,
+        ),
+    )
+    .await
+    .expect("timeout response must return promptly without hanging on pipes");
+
+    assert_eq!(st, StatusCode::GATEWAY_TIMEOUT);
+    let v: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(v["error_code"].as_str(), Some(codes::TIMEOUT));
+    assert!(started.elapsed() < Duration::from_secs(4));
+
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    if let Ok(raw) = std::fs::read_to_string(&grandchild_pid_file) {
+        if let Ok(gpid) = raw.trim().parse::<i32>() {
+            let alive = unsafe { libc::kill(gpid, 0) } == 0;
+            assert!(
+                !alive,
+                "SIGTERM-ignoring grandchild pid {gpid} must be killed by SIGKILL"
+            );
+        }
+    }
+
+    let leftover = std::fs::read_dir(data_dir.join("preview_cache"))
+        .unwrap()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().starts_with(".work-"))
+        .count();
+    assert_eq!(leftover, 0);
+}
+
+#[tokio::test]
+async fn preview_pdf_times_out_when_remote_download_stalls() {
+    let pptx_len = minimal_pptx().len();
+    let dav_app = axum::Router::new().fallback(move |req: Request<Body>| async move {
+        let method = req.method().as_str();
+        if method == "PROPFIND" {
+            let xml = format!(
+                r#"<?xml version="1.0" encoding="utf-8"?>
+<D:multistatus xmlns:D="DAV:">
+  <D:response>
+    <D:href>/stalled.pptx</D:href>
+    <D:propstat>
+      <D:prop>
+        <D:getcontentlength>{pptx_len}</D:getcontentlength>
+        <D:getlastmodified>Tue, 29 Dec 2026 12:00:00 GMT</D:getlastmodified>
+        <D:resourcetype/>
+      </D:prop>
+      <D:status>HTTP/1.1 200 OK</D:status>
+    </D:propstat>
+  </D:response>
+</D:multistatus>"#
+            );
+            return (
+                StatusCode::MULTI_STATUS,
+                [(header::CONTENT_TYPE, "application/xml")],
+                xml,
+            )
+                .into_response();
+        }
+        if method == "HEAD" {
+            return (
+                StatusCode::OK,
+                [(header::CONTENT_LENGTH, pptx_len.to_string())],
+            )
+                .into_response();
+        }
+        tokio::time::sleep(Duration::from_secs(30)).await;
+        StatusCode::OK.into_response()
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, dav_app).await;
+    });
+
+    let tmp = tempfile::tempdir().unwrap();
+    let data_dir = tmp.path().join("data");
+    let mount_dir = tmp.path().join("files");
+    std::fs::create_dir_all(&mount_dir).unwrap();
+    let counter = tmp.path().join("stall_cnt.txt");
+    let bin = mock_converter_script(tmp.path(), &counter, None, None);
+    let cfg = PreviewConfig {
+        converter: Some(ConverterInfo {
+            bin,
+            version: "MockLO 1.0".into(),
+            net_isolation: NetIsolationMode::FallbackProfileOnly,
+        }),
+        cache_dir: data_dir.join("preview_cache"),
+        max_file_bytes: 1024 * 1024,
+        timeout: Duration::from_millis(600),
+        concurrency: 1,
+        max_queue: 1,
+        cache_max_bytes: 10 * 1024 * 1024,
+    };
+    let (app, _, tok) = setup_app_with_preview(&data_dir, &mount_dir, cfg).await;
+    let mut opts = HashMap::new();
+    opts.insert("endpoint".to_string(), format!("http://{addr}"));
+    let (ms, _, _) = send_req(
+        &app,
+        "POST",
+        "/api/mounts",
+        Some(&tok),
+        &[],
+        Some(json!({"name": "slow_dav", "kind": "webdav", "options": opts, "auto_index": false})),
+    )
+    .await;
+    assert_eq!(ms, StatusCode::OK);
+
+    let (st, _, body) = tokio::time::timeout(
+        Duration::from_secs(4),
+        send_req(
+            &app,
+            "GET",
+            "/api/fs/preview/pdf?path=/slow_dav/stalled.pptx",
+            Some(&tok),
+            &[],
+            None,
+        ),
+    )
+    .await
+    .expect("stalled remote read must respect preview timeout");
+    assert_eq!(st, StatusCode::GATEWAY_TIMEOUT);
+    let v: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(v["error_code"].as_str(), Some(codes::TIMEOUT));
 }

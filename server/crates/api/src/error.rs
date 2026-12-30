@@ -30,8 +30,6 @@ pub fn ApiError(status: StatusCode, message: String) -> ApiError {
 pub struct ErrorBody {
     pub error: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub code: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error_code: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retry_after_secs: Option<u64>,
@@ -71,7 +69,6 @@ impl IntoResponse for ApiError {
             self.status,
             Json(ErrorBody {
                 error: self.message,
-                code: None,
                 error_code: self.error_code,
                 retry_after_secs: self.retry_after_secs,
             }),

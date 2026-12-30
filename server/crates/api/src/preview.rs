@@ -23,11 +23,12 @@ use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 use tokio::fs::File;
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
-use tokio::sync::{watch, Mutex as AsyncMutex, Semaphore};
+use tokio::sync::{watch, Mutex as AsyncMutex, Notify, Semaphore};
 use tokio_util::io::ReaderStream;
 use utoipa::{IntoParams, ToSchema};
 
@@ -327,7 +328,6 @@ impl IntoResponse for PreviewError {
             self.status,
             Json(ErrorBody {
                 error: self.message,
-                code: self.code.clone(),
                 error_code: self.code,
                 retry_after_secs: self.retry_after,
             }),
@@ -343,17 +343,95 @@ impl IntoResponse for PreviewError {
 }
 
 type InFlightOutcome = Result<PathBuf, PreviewError>;
-type InFlightMap = HashMap<String, watch::Receiver<Option<InFlightOutcome>>>;
+
+struct InFlightSlot {
+    rx: watch::Receiver<Option<InFlightOutcome>>,
+    waiters: AtomicUsize,
+    zero_waiters: Notify,
+}
+
+impl InFlightSlot {
+    fn new(rx: watch::Receiver<Option<InFlightOutcome>>) -> Arc<Self> {
+        Arc::new(Self {
+            rx,
+            waiters: AtomicUsize::new(1),
+            zero_waiters: Notify::new(),
+        })
+    }
+
+    fn try_add_waiter(&self) -> bool {
+        let mut cur = self.waiters.load(Ordering::Acquire);
+        loop {
+            if cur == 0 {
+                return false;
+            }
+            match self.waiters.compare_exchange_weak(
+                cur,
+                cur + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return true,
+                Err(next) => cur = next,
+            }
+        }
+    }
+
+    fn is_abandoned(&self) -> bool {
+        self.waiters.load(Ordering::Acquire) == 0
+    }
+
+    async fn abandoned(&self) {
+        loop {
+            let notified = self.zero_waiters.notified();
+            if self.is_abandoned() {
+                return;
+            }
+            notified.await;
+            if self.is_abandoned() {
+                return;
+            }
+        }
+    }
+}
+
+type InFlightMap = HashMap<String, Arc<InFlightSlot>>;
+
+struct WaiterGuard {
+    map: Arc<Mutex<InFlightMap>>,
+    key: String,
+    slot: Arc<InFlightSlot>,
+}
+
+impl Drop for WaiterGuard {
+    fn drop(&mut self) {
+        if self.slot.waiters.fetch_sub(1, Ordering::AcqRel) == 1 {
+            if let Ok(mut g) = self.map.lock() {
+                if g.get(&self.key)
+                    .is_some_and(|cur| Arc::ptr_eq(cur, &self.slot))
+                {
+                    g.remove(&self.key);
+                }
+            }
+            self.slot.zero_waiters.notify_waiters();
+        }
+    }
+}
 
 struct InFlightGuard {
     map: Arc<Mutex<InFlightMap>>,
     key: String,
+    slot: Arc<InFlightSlot>,
 }
 
 impl Drop for InFlightGuard {
     fn drop(&mut self) {
         if let Ok(mut g) = self.map.lock() {
-            g.remove(&self.key);
+            if g.get(&self.key)
+                .is_some_and(|cur| Arc::ptr_eq(cur, &self.slot))
+            {
+                g.remove(&self.key);
+            }
         }
     }
 }
@@ -499,35 +577,58 @@ impl PreviewEngine {
             return Ok((target_pdf, true));
         }
 
-        // Single-flight join or initiate.
+        // Single-flight join or initiate with active-waiter tracking.
         enum Action {
-            Wait(watch::Receiver<Option<InFlightOutcome>>),
+            Wait(Arc<InFlightSlot>),
             Start {
                 tx: watch::Sender<Option<InFlightOutcome>>,
-                rx: watch::Receiver<Option<InFlightOutcome>>,
+                slot: Arc<InFlightSlot>,
             },
         }
 
         let action = {
             let mut map = self.in_flight.lock().unwrap();
-            if let Some(existing) = map.get(&key) {
-                Action::Wait(existing.clone())
+            if let Some(existing) = map.get(&key).cloned() {
+                if existing.try_add_waiter() {
+                    Action::Wait(existing)
+                } else {
+                    // Existing job has 0 active waiters and is tearing down; replace it.
+                    let (tx, rx) = watch::channel(None);
+                    let slot = InFlightSlot::new(rx);
+                    map.insert(key.clone(), Arc::clone(&slot));
+                    Action::Start { tx, slot }
+                }
             } else {
                 let (tx, rx) = watch::channel(None);
-                map.insert(key.clone(), rx.clone());
-                Action::Start { tx, rx }
+                let slot = InFlightSlot::new(rx);
+                map.insert(key.clone(), Arc::clone(&slot));
+                Action::Start { tx, slot }
             }
         };
 
-        let mut rx = match action {
-            Action::Wait(rx) => rx,
-            Action::Start { tx, rx } => {
+        let (slot, _waiter_guard) = match action {
+            Action::Wait(slot) => {
+                let guard = WaiterGuard {
+                    map: Arc::clone(&self.in_flight),
+                    key: key.clone(),
+                    slot: Arc::clone(&slot),
+                };
+                (slot, guard)
+            }
+            Action::Start { tx, slot } => {
+                let guard = WaiterGuard {
+                    map: Arc::clone(&self.in_flight),
+                    key: key.clone(),
+                    slot: Arc::clone(&slot),
+                };
                 // Enforce queue limit before spawning the conversion job.
                 let queue_permit = match self.queue_sem.clone().try_acquire_owned() {
                     Ok(p) => p,
                     Err(_) => {
                         if let Ok(mut map) = self.in_flight.lock() {
-                            map.remove(&key);
+                            if map.get(&key).is_some_and(|cur| Arc::ptr_eq(cur, &slot)) {
+                                map.remove(&key);
+                            }
                         }
                         let err = PreviewError::busy();
                         let _ = tx.send(Some(Err(err.clone())));
@@ -538,23 +639,34 @@ impl PreviewEngine {
                 let engine = Arc::clone(self);
                 let key_clone = key.clone();
                 let target_clone = target_pdf.clone();
+                let slot_clone = Arc::clone(&slot);
                 tokio::spawn(async move {
                     let _guard = InFlightGuard {
                         map: Arc::clone(&engine.in_flight),
                         key: key_clone.clone(),
+                        slot: Arc::clone(&slot_clone),
                     };
                     let _queue_permit = queue_permit;
                     let outcome = engine
-                        .run_conversion_job(&tx, conv, mount, &rel, fmt, &key_clone, &target_clone)
+                        .run_conversion_job(
+                            &slot_clone,
+                            conv,
+                            mount,
+                            &rel,
+                            fmt,
+                            &key_clone,
+                            &target_clone,
+                        )
                         .await;
                     let _ = tx.send(Some(outcome));
                 });
-                rx
+                (slot, guard)
             }
         };
 
-        // Wait for single-flight result (if HTTP client disconnects, dropping `rx`
-        // signals `tx.closed()` when no other client is waiting).
+        // Wait for single-flight result. When every HTTP client disconnects, dropping all
+        // `WaiterGuard`s drives `slot.waiters` to 0 and immediately cancels the job.
+        let mut rx = slot.rx.clone();
         loop {
             if let Some(res) = rx.borrow().clone() {
                 return res.map(|p| (p, false));
@@ -572,7 +684,7 @@ impl PreviewEngine {
     #[allow(clippy::too_many_arguments)]
     async fn run_conversion_job(
         &self,
-        tx: &watch::Sender<Option<InFlightOutcome>>,
+        slot: &InFlightSlot,
         conv: ConverterInfo,
         mount: Arc<Mount>,
         rel: &str,
@@ -583,7 +695,7 @@ impl PreviewEngine {
         // Acquire execution slot while still listening for all callers cancelling.
         let _exec_permit = tokio::select! {
             biased;
-            _ = tx.closed() => {
+            _ = slot.abandoned() => {
                 return Err(PreviewError::coded(
                     StatusCode::REQUEST_TIMEOUT,
                     codes::CONVERSION_FAILED,
@@ -595,11 +707,23 @@ impl PreviewEngine {
             }
         };
 
+        if slot.is_abandoned() {
+            return Err(PreviewError::coded(
+                StatusCode::REQUEST_TIMEOUT,
+                codes::CONVERSION_FAILED,
+                "预览已取消",
+            ));
+        }
+
         // Re-check cache in case another run just finished.
         if is_valid_cached_pdf(target_pdf).await {
             touch_mtime(target_pdf);
             return Ok(target_pdf.to_path_buf());
         }
+
+        // Share conversion timeout budget across remote download and LibreOffice execution
+        // so a stalled remote storage driver cannot hold a conversion slot indefinitely.
+        let deadline = tokio::time::Instant::now() + self.cfg.timeout;
 
         tokio::fs::create_dir_all(&self.cfg.cache_dir)
             .await
@@ -656,14 +780,22 @@ impl PreviewEngine {
         // Respect mount rate-limit and perform a single bounded download (no automatic retries).
         tokio::select! {
             biased;
-            _ = tx.closed() => {
+            _ = slot.abandoned() => {
                 return Err(PreviewError::coded(
                     StatusCode::REQUEST_TIMEOUT,
                     codes::CONVERSION_FAILED,
                     "预览已取消",
                 ));
             }
-            _ = self.pace_mount(&mount) => {}
+            res = tokio::time::timeout_at(deadline, self.pace_mount(&mount)) => {
+                if res.is_err() {
+                    return Err(PreviewError::coded(
+                        StatusCode::GATEWAY_TIMEOUT,
+                        codes::TIMEOUT,
+                        "等待网盘限流超时，请稍后重试",
+                    ));
+                }
+            }
         }
 
         let raw_path = in_dir.join(format!("raw.{}", fmt.ext()));
@@ -671,19 +803,31 @@ impl PreviewEngine {
 
         tokio::select! {
             biased;
-            _ = tx.closed() => {
+            _ = slot.abandoned() => {
                 return Err(PreviewError::coded(
                     StatusCode::REQUEST_TIMEOUT,
                     codes::CONVERSION_FAILED,
                     "预览已取消",
                 ));
             }
-            res = stream_mount_file_bounded(&mount, rel, &raw_path, self.cfg.max_file_bytes) => {
-                res?;
+            res = tokio::time::timeout_at(
+                deadline,
+                stream_mount_file_bounded(&mount, rel, &raw_path, self.cfg.max_file_bytes),
+            ) => {
+                match res {
+                    Ok(inner) => inner?,
+                    Err(_) => {
+                        return Err(PreviewError::coded(
+                            StatusCode::GATEWAY_TIMEOUT,
+                            codes::TIMEOUT,
+                            "读取源文件超时，请稍后重试或下载原文件查看",
+                        ));
+                    }
+                }
             }
         }
 
-        // Validate content against extension, detect encryption, and sanitize OOXML external refs.
+        // Validate content against extension, detect encryption, and sanitize OOXML/ODF external refs.
         let raw_clone = raw_path.clone();
         let staged_clone = staged_path.clone();
         tokio::task::spawn_blocking(move || validate_and_stage(fmt, &raw_clone, &staged_clone))
@@ -696,6 +840,15 @@ impl PreviewEngine {
                 )
             })??;
 
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return Err(PreviewError::coded(
+                StatusCode::GATEWAY_TIMEOUT,
+                codes::TIMEOUT,
+                "文档转换超时，请稍后重试或下载原文件查看",
+            ));
+        }
+
         // Run LibreOffice in an isolated process group & network namespace (when available).
         run_libreoffice(
             &conv,
@@ -706,8 +859,8 @@ impl PreviewEngine {
             &sub_tmp,
             &xdg_cfg,
             &xdg_cache,
-            self.cfg.timeout,
-            tx,
+            remaining,
+            slot,
         )
         .await?;
 
@@ -916,7 +1069,7 @@ async fn run_libreoffice(
     xdg_cfg: &Path,
     xdg_cache: &Path,
     timeout: Duration,
-    tx: &watch::Sender<Option<InFlightOutcome>>,
+    slot: &InFlightSlot,
 ) -> Result<(), PreviewError> {
     let profile_url = format!("file://{}", profile_dir.display());
     let lo_args: Vec<std::ffi::OsString> = vec![
@@ -1028,7 +1181,7 @@ async fn run_libreoffice(
 
     let wait_res = tokio::select! {
         biased;
-        _ = tx.closed() => WaitOutcome::Cancelled,
+        _ = slot.abandoned() => WaitOutcome::Cancelled,
         res = tokio::time::timeout(timeout, child.wait()) => match res {
             Ok(status) => WaitOutcome::Done(status),
             Err(_) => WaitOutcome::Timeout,
@@ -1038,8 +1191,8 @@ async fn run_libreoffice(
     match wait_res {
         WaitOutcome::Timeout => {
             kill_process_group(pid, &mut child).await;
-            let _ = out_task.await;
-            let _ = err_task.await;
+            out_task.abort();
+            err_task.abort();
             return Err(PreviewError::coded(
                 StatusCode::GATEWAY_TIMEOUT,
                 codes::TIMEOUT,
@@ -1048,8 +1201,8 @@ async fn run_libreoffice(
         }
         WaitOutcome::Cancelled => {
             kill_process_group(pid, &mut child).await;
-            let _ = out_task.await;
-            let _ = err_task.await;
+            out_task.abort();
+            err_task.abort();
             return Err(PreviewError::coded(
                 StatusCode::REQUEST_TIMEOUT,
                 codes::CONVERSION_FAILED,
@@ -1064,8 +1217,25 @@ async fn run_libreoffice(
                     format!("等待转换进程失败：{e}"),
                 )
             })?;
-            let stdout = String::from_utf8_lossy(&out_task.await.unwrap_or_default()).to_string();
-            let stderr = String::from_utf8_lossy(&err_task.await.unwrap_or_default()).to_string();
+            // Ensure no stray grandchild outlives the converter and keeps stdout/stderr open.
+            #[cfg(unix)]
+            if let Some(p) = pid {
+                unsafe {
+                    libc::kill(-(p as libc::pid_t), libc::SIGKILL);
+                }
+            }
+            let out_bytes = tokio::time::timeout(Duration::from_secs(2), out_task)
+                .await
+                .ok()
+                .and_then(|r| r.ok())
+                .unwrap_or_default();
+            let err_bytes = tokio::time::timeout(Duration::from_secs(2), err_task)
+                .await
+                .ok()
+                .and_then(|r| r.ok())
+                .unwrap_or_default();
+            let stdout = String::from_utf8_lossy(&out_bytes).to_string();
+            let stderr = String::from_utf8_lossy(&err_bytes).to_string();
             if !status.success() {
                 let combined = format!("{stdout}\n{stderr}").to_ascii_lowercase();
                 if combined.contains("password") || combined.contains("encrypt") {
@@ -1099,19 +1269,17 @@ async fn kill_process_group(pid: Option<u32>, child: &mut tokio::process::Child)
         unsafe {
             libc::kill(pgid, libc::SIGTERM);
         }
-        match tokio::time::timeout(Duration::from_millis(250), child.wait()).await {
-            Ok(_) => return,
-            Err(_) => {
-                unsafe {
-                    libc::kill(pgid, libc::SIGKILL);
-                }
-                let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
-                return;
-            }
+        let _ = tokio::time::timeout(Duration::from_millis(250), child.wait()).await;
+        // Always SIGKILL the entire process group so grandchildren that ignore SIGTERM
+        // or outlived the leader are terminated and cannot hold pipes or slots open.
+        unsafe {
+            libc::kill(pgid, libc::SIGKILL);
         }
+        let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
+        return;
     }
     let _ = child.kill().await;
-    let _ = child.wait().await;
+    let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
 }
 
 // ---------------------------------------------------------------- format validation & sanitization
@@ -1204,8 +1372,8 @@ fn validate_ole2(data: &[u8], fmt: PreviewFormat) -> Result<(), PreviewError> {
         if off.saturating_add(sector_size) > data.len() {
             break;
         }
-        for chunk in data[off..off + sector_size].chunks_exact(4) {
-            fat.push(u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+        for chunk in data[off..off + sector_size].as_chunks::<4>().0 {
+            fat.push(u32::from_le_bytes(*chunk));
         }
     }
 
@@ -1220,7 +1388,7 @@ fn validate_ole2(data: &[u8], fmt: PreviewFormat) -> Result<(), PreviewError> {
             break;
         }
         let sec_slice = &data[off..off + sector_size];
-        for entry in sec_slice.chunks_exact(128) {
+        for entry in sec_slice.as_chunks::<128>().0 {
             let obj_type = entry[66];
             if obj_type == 0 {
                 continue;
@@ -1228,8 +1396,10 @@ fn validate_ole2(data: &[u8], fmt: PreviewFormat) -> Result<(), PreviewError> {
             let name_bytes = u16::from_le_bytes([entry[64], entry[65]]) as usize;
             if (2..=64).contains(&name_bytes) {
                 let u16s: Vec<u16> = entry[..name_bytes - 2]
-                    .chunks_exact(2)
-                    .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|c| u16::from_le_bytes(*c))
                     .collect();
                 let name = String::from_utf16_lossy(&u16s);
                 let start_sec =

@@ -9,6 +9,7 @@ import {
   EXCEL_MAX_COLS,
   EXCEL_MAX_FILE_BYTES,
   EXCEL_MAX_ROWS,
+  visibleOffscreenMerges,
   type ParsedSheet,
   type ParsedWorkbook,
   type SheetCell,
@@ -313,8 +314,8 @@ export default function SpreadsheetViewer({ item }: { item: FsItem }) {
       let nc = cur.c;
       if (e.key === "ArrowDown") nr = Math.min(sheet.rows - 1, cur.r + 1);
       else if (e.key === "ArrowUp") nr = Math.max(0, cur.r - 1);
-      else if (e.key === "ArrowRight" || (e.key === "Tab" && !e.shiftKey)) nc = Math.min(sheet.cols - 1, cur.c + 1);
-      else if (e.key === "ArrowLeft" || (e.key === "Tab" && e.shiftKey)) nc = Math.max(0, cur.c - 1);
+      else if (e.key === "ArrowRight") nc = Math.min(sheet.cols - 1, cur.c + 1);
+      else if (e.key === "ArrowLeft") nc = Math.max(0, cur.c - 1);
       else if (e.key === "PageDown") nr = Math.min(sheet.rows - 1, cur.r + 15);
       else if (e.key === "PageUp") nr = Math.max(0, cur.r - 15);
       else if (e.key === "Home") nc = 0;
@@ -432,22 +433,50 @@ export default function SpreadsheetViewer({ item }: { item: FsItem }) {
     );
   };
 
-  // Collect extra merge origins starting above visible viewport whose vertical span enters the visible body.
-  const spanningBodyMerges: SheetMerge[] = [];
-  if (layout && !sheet.tooLarge) {
-    for (const m of sheet.merges) {
-      if (
-        m.r >= effectiveFrozenRows &&
-        m.r < bodyStartRow &&
-        m.r + m.rs > bodyStartRow &&
-        m.c >= effectiveFrozenCols &&
-        m.c <= bodyEndCol &&
-        m.c + m.cs > bodyStartCol
-      ) {
-        spanningBodyMerges.push(m);
-      }
-    }
-  }
+  // Collect merge origins outside each virtualized viewport window whose span intersects the window
+  // (covers horizontal wide merges, vertical tall merges, and 2D diagonal merges across body, frozen rows, and frozen cols).
+  const spanningBodyMerges =
+    layout && !sheet.tooLarge
+      ? visibleOffscreenMerges(
+          sheet.merges,
+          effectiveFrozenRows,
+          sheet.rows - 1,
+          effectiveFrozenCols,
+          sheet.cols - 1,
+          bodyStartRow,
+          bodyEndRow,
+          bodyStartCol,
+          bodyEndCol,
+        )
+      : [];
+  const spanningTopMerges =
+    layout && !sheet.tooLarge && effectiveFrozenRows > 0
+      ? visibleOffscreenMerges(
+          sheet.merges,
+          0,
+          effectiveFrozenRows - 1,
+          effectiveFrozenCols,
+          sheet.cols - 1,
+          0,
+          effectiveFrozenRows - 1,
+          bodyStartCol,
+          bodyEndCol,
+        )
+      : [];
+  const spanningLeftMerges =
+    layout && !sheet.tooLarge && effectiveFrozenCols > 0
+      ? visibleOffscreenMerges(
+          sheet.merges,
+          effectiveFrozenRows,
+          sheet.rows - 1,
+          0,
+          effectiveFrozenCols - 1,
+          bodyStartRow,
+          bodyEndRow,
+          0,
+          effectiveFrozenCols - 1,
+        )
+      : [];
 
   const focusedValue =
     focusCell && layout ? layout.cellMap[focusCell.r]?.get(focusCell.c)?.v ?? "" : "";
@@ -580,6 +609,11 @@ export default function SpreadsheetViewer({ item }: { item: FsItem }) {
                   {Array.from({ length: effectiveFrozenCols }, (_, c) => renderCell(r, c, "left"))}
                 </div>
               ))}
+              {spanningLeftMerges.map((m) => (
+                <div key={`slm:${m.r}:${m.c}`} className="pointer-events-auto">
+                  {renderCell(m.r, m.c, "left")}
+                </div>
+              ))}
             </div>
 
             {/* 3. Sticky column headers + frozen rows (top) */}
@@ -626,6 +660,11 @@ export default function SpreadsheetViewer({ item }: { item: FsItem }) {
                   </div>
                 )),
               )}
+              {spanningTopMerges.map((m) => (
+                <div key={`stm:${m.r}:${m.c}`} className="pointer-events-auto">
+                  {renderCell(m.r, m.c, "top")}
+                </div>
+              ))}
             </div>
 
             {/* 4. Top-left sticky corner (gutter corner + frozen col headers + frozen intersection) */}

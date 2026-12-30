@@ -1,5 +1,7 @@
-// Pure spreadsheet preview constants, types, link sanitizer, and `.xlsx` freeze-pane extractor.
+// Pure spreadsheet preview constants, types, link sanitizer, merge window helper,
+// `.xlsx` freeze-pane prefix extractor, and workbook parser (XLSX passed in to keep bundle lazy).
 // Kept DOM/React-free so it can run inside the Web Worker and in `node --test` unit tests.
+import type * as XLSX from "xlsx";
 
 export const EXCEL_MAX_FILE_BYTES = 20 * 1024 * 1024; // 20 MiB
 export const EXCEL_MAX_CELLS = 200_000;
@@ -88,6 +90,41 @@ export function sanitizeCellLink(raw?: string | null): string | null {
   }
 }
 
+/**
+ * Returns merge cells whose origin lies inside `[zoneRowMin..zoneRowMax] × [zoneColMin..zoneColMax]`
+ * and OUTSIDE the normal rendered cell loop (`r < visRowStart || c < visColStart`), yet whose
+ * spanned rectangle intersects `[visRowStart..visRowEnd] × [visColStart..visColEnd]`.
+ * Prevents wide or tall merged cells from disappearing when scrolling horizontally or vertically.
+ */
+export function visibleOffscreenMerges(
+  merges: SheetMerge[],
+  zoneRowMin: number,
+  zoneRowMax: number,
+  zoneColMin: number,
+  zoneColMax: number,
+  visRowStart: number,
+  visRowEnd: number,
+  visColStart: number,
+  visColEnd: number,
+): SheetMerge[] {
+  if (visRowEnd < visRowStart || visColEnd < visColStart) return [];
+  const out: SheetMerge[] = [];
+  for (const m of merges) {
+    if (m.r < zoneRowMin || m.r > zoneRowMax || m.c < zoneColMin || m.c > zoneColMax) {
+      continue;
+    }
+    const originInsideLoop =
+      m.r >= visRowStart && m.r <= visRowEnd && m.c >= visColStart && m.c <= visColEnd;
+    if (originInsideLoop) continue;
+    const rowIntersects = m.r <= visRowEnd && m.r + m.rs - 1 >= visRowStart;
+    const colIntersects = m.c <= visColEnd && m.c + m.cs - 1 >= visColStart;
+    if (rowIntersects && colIntersects) {
+      out.push(m);
+    }
+  }
+  return out;
+}
+
 // ---------------------------------------------------------------- `.xlsx` freeze-pane extractor
 
 interface ZipDirItem {
@@ -137,7 +174,12 @@ function parseZipEntries(bytes: Uint8Array): Map<string, ZipDirItem> {
   return out;
 }
 
-async function readZipText(bytes: Uint8Array, item: ZipDirItem, maxBytes = 2 * 1024 * 1024): Promise<string | null> {
+async function readZipTextPrefix(
+  bytes: Uint8Array,
+  item: ZipDirItem,
+  maxPrefixBytes = 128 * 1024,
+  stopToken?: string,
+): Promise<string | null> {
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   const off = item.localOffset;
   if (off + 30 > bytes.byteLength || view.getUint32(off, true) !== 0x04034b50) return null;
@@ -148,43 +190,83 @@ async function readZipText(bytes: Uint8Array, item: ZipDirItem, maxBytes = 2 * 1
   if (end > bytes.byteLength) return null;
   const raw = bytes.subarray(start, end);
 
-  let inflated: Uint8Array;
   if (item.compression === 0) {
-    if (raw.byteLength > maxBytes) return null;
-    inflated = raw;
-  } else if (item.compression === 8 && typeof DecompressionStream !== "undefined") {
-    try {
-      const ds = new DecompressionStream("deflate-raw");
-      const writer = ds.writable.getWriter();
-      const copy = new Uint8Array(raw.byteLength);
-      copy.set(raw);
-      void writer.write(copy).then(() => writer.close()).catch(() => {});
-      const reader = ds.readable.getReader();
-      const chunks: Uint8Array[] = [];
-      let total = 0;
-      for (;;) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        total += value.byteLength;
-        if (total > maxBytes) {
-          await reader.cancel().catch(() => {});
-          return null;
-        }
-        chunks.push(value);
-      }
-      inflated = new Uint8Array(total);
-      let pos = 0;
-      for (const ch of chunks) {
-        inflated.set(ch, pos);
-        pos += ch.byteLength;
-      }
-    } catch {
-      return null;
-    }
-  } else {
+    const slice = raw.subarray(0, Math.min(raw.byteLength, maxPrefixBytes));
+    return new TextDecoder("utf-8").decode(slice);
+  }
+  if (item.compression !== 8 || typeof DecompressionStream === "undefined") {
     return null;
   }
-  return new TextDecoder("utf-8").decode(inflated);
+
+  try {
+    const ds = new DecompressionStream("deflate-raw");
+    const writer = ds.writable.getWriter();
+    const reader = ds.readable.getReader();
+
+    let stopWriting = false;
+    const writePromise = (async () => {
+      const CHUNK = 16 * 1024;
+      for (let pos = 0; pos < raw.byteLength && !stopWriting; pos += CHUNK) {
+        const piece = raw.slice(pos, Math.min(pos + CHUNK, raw.byteLength));
+        try {
+          await writer.write(piece);
+        } catch {
+          return;
+        }
+      }
+      if (!stopWriting) {
+        await writer.close().catch(() => {});
+      }
+    })();
+
+    const chunks: Uint8Array[] = [];
+    let total = 0;
+    const dec = new TextDecoder("utf-8");
+    let textSoFar = "";
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      const take = Math.min(value.byteLength, maxPrefixBytes - total);
+      if (take > 0) {
+        const clipped = take === value.byteLength ? value : value.subarray(0, take);
+        chunks.push(clipped);
+        total += take;
+        if (stopToken) {
+          textSoFar += dec.decode(clipped, { stream: true });
+          if (textSoFar.includes(stopToken)) {
+            stopWriting = true;
+            await reader.cancel().catch(() => {});
+            await writer.abort().catch(() => {});
+            break;
+          }
+        }
+      }
+      if (total >= maxPrefixBytes) {
+        stopWriting = true;
+        await reader.cancel().catch(() => {});
+        await writer.abort().catch(() => {});
+        break;
+      }
+    }
+    await writePromise.catch(() => {});
+
+    if (stopToken) {
+      return textSoFar + dec.decode();
+    }
+    const merged = new Uint8Array(total);
+    let p = 0;
+    for (const ch of chunks) {
+      merged.set(ch, p);
+      p += ch.byteLength;
+    }
+    return new TextDecoder("utf-8").decode(merged);
+  } catch {
+    return null;
+  }
+}
+
+async function readZipText(bytes: Uint8Array, item: ZipDirItem, maxBytes = 2 * 1024 * 1024): Promise<string | null> {
+  return readZipTextPrefix(bytes, item, maxBytes);
 }
 
 function unescapeXml(s: string): string {
@@ -246,8 +328,9 @@ export async function extractXlsxFreezePanes(
     if (!targetPath) continue;
     const wsEntry = entries.get(targetPath);
     if (!wsEntry) continue;
-    // Only need the first portion of worksheet XML where <sheetViews> lives, but readZipText is bounded.
-    const wsXml = await readZipText(bytes, wsEntry, 4 * 1024 * 1024);
+    // `<sheetViews>` always appears in the header before `<sheetData>`, so read only the XML prefix
+    // (works even on 10+ MiB large sheets without inflating the full worksheet XML).
+    const wsXml = await readZipTextPrefix(bytes, wsEntry, 128 * 1024, "<sheetData");
     if (!wsXml) continue;
     const paneMatch = /<pane\b[^>]*>/i.exec(wsXml);
     if (!paneMatch) continue;
@@ -263,4 +346,208 @@ export async function extractXlsxFreezePanes(
   }
 
   return result;
+}
+
+// ---------------------------------------------------------------- workbook parser (true A1 origin)
+
+function estimateDisplayChars(s: string): number {
+  let n = 0;
+  for (let i = 0; i < Math.min(s.length, 48); i++) {
+    const code = s.charCodeAt(i);
+    n += code > 0xff ? 1.8 : 1;
+  }
+  return Math.ceil(n);
+}
+
+function estimateColWidths(
+  ws: XLSX.WorkSheet,
+  colCount: number,
+  cells: Array<Array<[number, SheetCell]>>,
+): number[] {
+  const widths = new Array<number>(colCount).fill(108);
+  const wsCols = ws["!cols"] as Array<{ wpx?: number; wch?: number; hidden?: boolean }> | undefined;
+  for (let c = 0; c < colCount; c++) {
+    const info = wsCols?.[c];
+    if (info?.hidden) {
+      widths[c] = 0;
+      continue;
+    }
+    if (info?.wpx && info.wpx > 0) {
+      widths[c] = Math.max(64, Math.min(360, Math.round(info.wpx)));
+      continue;
+    }
+    if (info?.wch && info.wch > 0) {
+      widths[c] = Math.max(64, Math.min(360, Math.round(info.wch * 8.2 + 18)));
+      continue;
+    }
+    widths[c] = 0;
+  }
+
+  const maxChars = new Array<number>(colCount).fill(0);
+  let sampled = 0;
+  for (let r = 0; r < cells.length && sampled < 120; r++) {
+    if (cells[r].length === 0) continue;
+    sampled++;
+    for (const [c, cell] of cells[r]) {
+      if (widths[c] > 0) continue;
+      const len = estimateDisplayChars(cell.v);
+      if (len > maxChars[c]) maxChars[c] = len;
+    }
+  }
+  for (let c = 0; c < colCount; c++) {
+    const info = wsCols?.[c];
+    if (info?.hidden) continue;
+    if (widths[c] === 0) {
+      widths[c] = Math.max(84, Math.min(280, Math.round(maxChars[c] * 8.4 + 24)));
+    }
+  }
+  return widths;
+}
+
+export type ParseWorkbookResult =
+  | { ok: true; workbook: ParsedWorkbook }
+  | { ok: false; code: "encrypted" | "corrupted" | "too_large" | "empty"; message: string };
+
+/**
+ * Parses `.xlsx`, `.xls`, or `.ods` bytes into a `ParsedWorkbook` anchored at true Excel
+ * coordinate `(0, 0) = A1` so sheets starting at non-A1 cells (e.g. `C5`) keep exact row/col
+ * headers, merge ranges, and freeze-pane coordinates.
+ */
+export async function parseSpreadsheetWith(
+  xlsxMod: typeof XLSX,
+  bytes: Uint8Array,
+  filename: string,
+  limits: { maxCells?: number; maxRows?: number; maxCols?: number } = {},
+): Promise<ParseWorkbookResult> {
+  const maxCells = limits.maxCells ?? EXCEL_MAX_CELLS;
+  const maxRows = limits.maxRows ?? EXCEL_MAX_ROWS;
+  const maxCols = limits.maxCols ?? EXCEL_MAX_COLS;
+
+  const lowerName = filename.toLowerCase();
+  const format: "xlsx" | "xls" | "ods" = lowerName.endsWith(".xlsx")
+    ? "xlsx"
+    : lowerName.endsWith(".ods")
+      ? "ods"
+      : "xls";
+  const isXlsx = format === "xlsx";
+
+  let wb: XLSX.WorkBook;
+  try {
+    wb = xlsxMod.read(bytes, {
+      type: "array",
+      cellFormula: false,
+      cellHTML: false,
+      cellNF: true,
+      cellDates: false,
+      cellStyles: false,
+      sheetStubs: false,
+    });
+  } catch (err) {
+    const raw = err instanceof Error ? err.message : String(err);
+    const lower = raw.toLowerCase();
+    const isEncrypted =
+      lower.includes("password") || lower.includes("encrypt") || lower.includes("protected");
+    return {
+      ok: false,
+      code: isEncrypted ? "encrypted" : "corrupted",
+      message: isEncrypted ? "此表格已受密码保护，无法在线预览" : `无法解析表格文件：${raw}`,
+    };
+  }
+
+  if (!wb.SheetNames || wb.SheetNames.length === 0) {
+    return { ok: false, code: "empty", message: "工作簿不包含任何工作表" };
+  }
+
+  const freezeMap = isXlsx
+    ? await extractXlsxFreezePanes(bytes).catch(
+        () => ({}) as Record<string, { frozenRows: number; frozenCols: number }>,
+      )
+    : {};
+
+  const sheets: ParsedSheet[] = [];
+  for (const name of wb.SheetNames) {
+    const ws = wb.Sheets[name];
+    if (!ws || !ws["!ref"]) {
+      sheets.push({
+        name,
+        rows: 0,
+        cols: 0,
+        colWidths: [],
+        merges: [],
+        frozenRows: 0,
+        frozenCols: 0,
+        cells: [],
+      });
+      continue;
+    }
+
+    const range = xlsxMod.utils.decode_range(ws["!ref"]);
+    const rowCount = Math.max(0, range.e.r + 1);
+    const colCount = Math.max(0, range.e.c + 1);
+    const cellTotal = rowCount * colCount;
+
+    if (rowCount > maxRows || colCount > maxCols || cellTotal > maxCells) {
+      sheets.push({
+        name,
+        rows: rowCount,
+        cols: colCount,
+        colWidths: [],
+        merges: [],
+        frozenRows: 0,
+        frozenCols: 0,
+        cells: [],
+        tooLarge: { rows: rowCount, cols: colCount, cells: cellTotal },
+      });
+      continue;
+    }
+
+    const merges: SheetMerge[] = [];
+    for (const m of (ws["!merges"] ?? []) as XLSX.Range[]) {
+      const r = m.s.r;
+      const c = m.s.c;
+      const rs = m.e.r - m.s.r + 1;
+      const cs = m.e.c - m.s.c + 1;
+      if (r >= 0 && c >= 0 && r < rowCount && c < colCount && (rs > 1 || cs > 1)) {
+        merges.push({
+          r,
+          c,
+          rs: Math.min(rs, rowCount - r),
+          cs: Math.min(cs, colCount - c),
+        });
+      }
+    }
+
+    const cells: Array<Array<[number, SheetCell]>> = Array.from({ length: rowCount }, () => []);
+    for (let r = range.s.r; r <= range.e.r; r++) {
+      const rowBucket = cells[r];
+      for (let c = range.s.c; c <= range.e.c; c++) {
+        const addr = xlsxMod.utils.encode_cell({ r, c });
+        const cell = ws[addr] as XLSX.CellObject | undefined;
+        if (!cell) continue;
+        const text = xlsxMod.utils.format_cell(cell);
+        const link = sanitizeCellLink((cell as { l?: { Target?: string } }).l?.Target);
+        if (!text && !link) continue;
+        const isNum = cell.t === "n" && !link;
+        const item: SheetCell = { v: text || link || "" };
+        if (isNum) item.num = true;
+        if (link) item.link = link;
+        rowBucket.push([c, item]);
+      }
+    }
+
+    const colWidths = estimateColWidths(ws, colCount, cells);
+    const freeze = freezeMap[name];
+    sheets.push({
+      name,
+      rows: rowCount,
+      cols: colCount,
+      colWidths,
+      merges,
+      frozenRows: Math.min(freeze?.frozenRows ?? 0, rowCount),
+      frozenCols: Math.min(freeze?.frozenCols ?? 0, colCount),
+      cells,
+    });
+  }
+
+  return { ok: true, workbook: { format, sheets } };
 }
