@@ -20,8 +20,11 @@ interface OfficePdfError {
   canRetry: boolean;
 }
 
-function classifyError(status: number, body: { code?: string; error?: string }): OfficePdfError {
-  const code = body.code ?? "";
+function classifyError(
+  status: number,
+  body: { code?: string; error_code?: string; error?: string },
+): OfficePdfError {
+  const code = body.code ?? body.error_code ?? "";
   const msg = body.error ?? "";
 
   if (code === "preview_converter_unavailable" || status === 503) {
@@ -98,7 +101,11 @@ export default function OfficePdfView({ item }: { item: FsItem }) {
         });
         if (!alive) return;
         if (!resp.ok) {
-          const body = (await resp.json().catch(() => ({}))) as { code?: string; error?: string };
+          const body = (await resp.json().catch(() => ({}))) as {
+            code?: string;
+            error_code?: string;
+            error?: string;
+          };
           setErr(classifyError(resp.status, body));
           setState("error");
           return;

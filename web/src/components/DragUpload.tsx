@@ -122,65 +122,37 @@ export function PhCard({ p }: { p: Ph }) {
 // vs the bin centre (radius 30 × 1.15), not card overlap. Hot: disc 1.42× red #dc2626, lid −24°.
 // After a delete the red bin lingers ~0.8s in place.
 const BIN_R = 30, BIN_PAD = 46, BIN_GAP = 56;
+export const BIN_HIT_RADIUS = BIN_R * 1.2;
 export const binSpot = (home: DOMRect) => ({
   x: Math.min(Math.max(home.right + BIN_GAP, BIN_PAD), window.innerWidth - BIN_PAD),
   y: Math.min(Math.max(home.top + home.height / 2, BIN_PAD), window.innerHeight - BIN_PAD),
 });
+export const isOverBin = (x: number, y: number, spot: { x: number; y: number } | null) =>
+  !!spot && Math.hypot(x - spot.x, y - spot.y) <= BIN_HIT_RADIUS;
+
 /** Bin that appears while one of our own items is dragged; dropping on it deletes. */
-export function TrashZone({ active, home, count, onDelete }: { active: boolean; home: DOMRect | null; count: number; onDelete: () => void }) {
-  const [hot, setHot] = useState(false);
-  const [gulp, setGulp] = useState<{ x: number; y: number; n: number } | null>(null);
-  const [pos, setPos] = useState<{ x: number; y: number } | null>(null);
+export function TrashZone({
+  active,
+  spot,
+  count,
+  hot,
+  gulp,
+}: {
+  active: boolean;
+  spot: { x: number; y: number } | null;
+  count: number;
+  hot: boolean;
+  gulp: { x: number; y: number; n: number } | null;
+}) {
   const [shown, setShown] = useState(false);
-  const hotRef = useRef(false);
-  const posRef = useRef<{ x: number; y: number } | null>(null);
-  const cb = useRef(onDelete);
-  cb.current = onDelete;
-  const nRef = useRef(count);
-  nRef.current = count;
-  // freeze the spot when the drag starts; never follow the pointer
   useLayoutEffect(() => {
-    if (!active || !home) return void ((posRef.current = null), setPos(null), setShown(false));
-    const p = binSpot(home);
-    posRef.current = p;
-    setPos(p);
+    if (!active || !spot) return void setShown(false);
     setShown(false);
     const r = requestAnimationFrame(() => setShown(true));
     return () => cancelAnimationFrame(r);
-  }, [active, home]);
-  useEffect(() => {
-    if (!active) return void ((hotRef.current = false), setHot(false));
-    const near = (x: number, y: number) => {
-      const p = posRef.current;
-      return !!p && Math.hypot(x - p.x, y - p.y) <= BIN_R * 1.15;
-    };
-    const over = (e: DragEvent) => {
-      if (e.clientX === 0 && e.clientY === 0) return; // Firefox "drag" events carry no coordinates
-      const h = near(e.clientX, e.clientY);
-      if (h !== hotRef.current) ((hotRef.current = h), setHot(h));
-      if (h && e.type === "dragover") (e.preventDefault(), e.dataTransfer && (e.dataTransfer.dropEffect = "move"));
-    };
-    const drop = (e: DragEvent) => {
-      if (!near(e.clientX, e.clientY)) return;
-      e.preventDefault();
-      e.stopPropagation();
-      hotRef.current = false;
-      setHot(false);
-      const p = posRef.current!;
-      setGulp({ ...p, n: nRef.current });
-      setTimeout(() => setGulp(null), 800);
-      cb.current();
-    };
-    window.addEventListener("dragover", over, true);
-    window.addEventListener("drag", over, true); // source-side events keep the hot state live between dragovers
-    window.addEventListener("drop", drop, true);
-    return () => {
-      window.removeEventListener("dragover", over, true);
-      window.removeEventListener("drag", over, true);
-      window.removeEventListener("drop", drop, true);
-    };
-  }, [active]);
-  const at = gulp ?? (active ? pos : null);
+  }, [active, spot]);
+
+  const at = gulp ?? (active ? spot : null);
   if (!at) return null;
   const isHot = hot || !!gulp;
   return createPortal(

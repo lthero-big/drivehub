@@ -245,10 +245,32 @@ export function useScrollTimeline(root: RefObject<HTMLElement | null>, deps: unk
 
 /* ───────── HoverReveal: preview follows the pointer at +26px, q tween 0.25 s easeOutCubic ───────── */
 export function useHoverReveal() {
-  const [src, setSrc] = useState<string | null>(null);
+  const [item, setItem] = useState<{ src: string; kind: "image" | "video"; poster?: string | null } | null>(null);
   const [blur, setBlur] = useState(false);
   const box = useRef<HTMLDivElement | null>(null);
+  const videoRef = useRef<HTMLVideoElement | null>(null);
+  const delayRef = useRef<number | null>(null);
   const st = useRef({ q: 0, from: 0, to: 0, t0: 0, x: 0, y: 0, raf: 0 });
+
+  const stopVideo = useCallback(() => {
+    const v = videoRef.current;
+    if (!v) return;
+    try {
+      v.pause();
+      v.removeAttribute("src");
+      v.load();
+    } catch {
+      // ignore media teardown errors
+    }
+  }, []);
+
+  const clearDelay = useCallback(() => {
+    if (delayRef.current != null) {
+      window.clearTimeout(delayRef.current);
+      delayRef.current = null;
+    }
+  }, []);
+
   const frame = useCallback(() => {
     const s = st.current;
     const p = clamp((performance.now() - s.t0) / (reduced() ? 1 : 250));
@@ -263,34 +285,94 @@ export function useHoverReveal() {
       el.style.transform = `translate(${x}px,${y}px) scale(${reduced() ? 1 : 0.85 + 0.15 * s.q})`;
     }
     if (p < 1 || s.to > 0) s.raf = requestAnimationFrame(frame);
-    else (s.raf = 0, setSrc(null));
-  }, []);
-  const go = (to: number) => {
-    const s = st.current;
-    s.from = s.q;
-    s.to = to;
-    s.t0 = performance.now();
-    if (!s.raf) s.raf = requestAnimationFrame(frame);
-  };
-  useEffect(() => () => cancelAnimationFrame(st.current.raf), []);
-  const bind = (url: string | null, opts?: { blur?: boolean }) =>
+    else {
+      s.raf = 0;
+      stopVideo();
+      setItem(null);
+    }
+  }, [stopVideo]);
+
+  const go = useCallback(
+    (to: number) => {
+      const s = st.current;
+      s.from = s.q;
+      s.to = to;
+      s.t0 = performance.now();
+      if (!s.raf) s.raf = requestAnimationFrame(frame);
+    },
+    [frame],
+  );
+
+  useEffect(
+    () => () => {
+      clearDelay();
+      stopVideo();
+      cancelAnimationFrame(st.current.raf);
+    },
+    [clearDelay, stopVideo],
+  );
+
+  const bind = (
+    url: string | null,
+    opts?: { blur?: boolean; kind?: "image" | "video"; poster?: string | null; delayMs?: number },
+  ) =>
     url
       ? {
           onPointerEnter: (e: React.PointerEvent) => {
             if (e.pointerType === "touch") return;
+            clearDelay();
             st.current.x = e.clientX;
             st.current.y = e.clientY;
-            setBlur(!!opts?.blur);
-            setSrc(url);
-            go(1);
+            const kind = opts?.kind ?? "image";
+            const delayMs = opts?.delayMs ?? (kind === "video" ? 350 : 0);
+            const show = () => {
+              setBlur(!!opts?.blur);
+              setItem({ src: url, kind, poster: opts?.poster ?? null });
+              go(1);
+            };
+            if (delayMs > 0) {
+              delayRef.current = window.setTimeout(() => {
+                delayRef.current = null;
+                show();
+              }, delayMs);
+            } else {
+              show();
+            }
           },
           onPointerMove: (e: React.PointerEvent) => void ((st.current.x = e.clientX), (st.current.y = e.clientY)),
-          onPointerLeave: () => go(0),
+          onPointerLeave: () => {
+            clearDelay();
+            // Stop video network reading immediately on leave rather than waiting for fade-out.
+            stopVideo();
+            if (item?.kind === "video") {
+              cancelAnimationFrame(st.current.raf);
+              st.current.raf = 0;
+              st.current.q = 0;
+              st.current.to = 0;
+              setItem(null);
+            } else {
+              go(0);
+            }
+          },
         }
       : {};
-  const node = src ? (
+
+  const node = item ? (
     <div ref={box} className={cx("hrv", blur && "dh-cover-blur")} data-hover-reveal data-blur={blur ? "" : undefined} style={{ opacity: 0 }} aria-hidden>
-      <img src={src} alt="" />
+      {item.kind === "video" ? (
+        <video
+          ref={videoRef}
+          src={item.src}
+          poster={item.poster ?? undefined}
+          muted
+          playsInline
+          autoPlay
+          loop
+          preload="metadata"
+        />
+      ) : (
+        <img src={item.src} alt="" />
+      )}
       {blur && <span className="dh-cover-hint">已模糊</span>}
     </div>
   ) : null;

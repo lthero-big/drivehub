@@ -59,7 +59,7 @@ export function UploadQueue() {
   const loaded = view.reduce((a, j) => a + (j.status === "canceled" ? 0 : j.loaded), 0);
 
   return (
-    <section aria-label="上传队列" data-leaving={panelOut ? "" : undefined} className="up-panel anim-in fixed right-3 bottom-3 z-40 w-[calc(100vw-1.5rem)] max-w-sm overflow-hidden rounded-xl border border-line bg-panel shadow-pop">
+    <section aria-label="上传队列" data-leaving={panelOut ? "" : undefined} className="up-panel anim-in pointer-events-auto w-full overflow-hidden rounded-xl border border-line bg-panel shadow-pop">
       <header className="flex items-center gap-2 border-b border-line px-3 py-2">
         <div className="min-w-0 flex-1">
           <p className="text-[13px] font-semibold">{active.length ? `正在上传 ${active.length} 项` : failed ? `${failed} 项失败` : "上传完成"}</p>

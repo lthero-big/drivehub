@@ -2926,6 +2926,90 @@
         }
       }
     },
+    "/api/fs/cover": {
+      "get": {
+        "tags": [
+          "video_cover"
+        ],
+        "summary": "Returns a small cached WebP cover image (default 480px max edge) for a video file.\nEnforces the exact same ACL check as file preview on every request (including cache hits)\nwithout emitting per-item `preview` audit log records.",
+        "operationId": "get_cover",
+        "parameters": [
+          {
+            "name": "path",
+            "in": "query",
+            "description": "Virtual path `/mount/...`",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "size",
+            "in": "query",
+            "description": "Longest edge in pixels (default 480, range 128–720).",
+            "required": false,
+            "schema": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "int32",
+              "minimum": 0
+            }
+          },
+          {
+            "name": "v",
+            "in": "query",
+            "description": "Optional client cache-busting fingerprint (ignored for cache key; backend uses file metadata).",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "image/webp video cover"
+          },
+          "304": {
+            "description": "Not Modified"
+          },
+          "403": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/fs/delete": {
       "post": {
         "tags": [
@@ -9236,6 +9320,20 @@
           },
           "error": {
             "type": "string"
+          },
+          "error_code": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "retry_after_secs": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "minimum": 0
           }
         }
       },
@@ -9645,6 +9743,13 @@
               "$ref": "#/components/schemas/FsItem"
             }
           },
+          "mount_kind": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Storage driver kind of the active mount (omitted on virtual root `/`)."
+          },
           "page": {
             "type": "integer",
             "minimum": 0
@@ -9656,9 +9761,36 @@
             "type": "integer",
             "minimum": 0
           },
+          "retry_after_secs": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Remaining cooldown seconds before retrying upstream.",
+            "minimum": 0
+          },
+          "stale": {
+            "type": "boolean",
+            "description": "True when served from stale directory cache (e.g. while mount is cooling down)."
+          },
           "total": {
             "type": "integer",
             "minimum": 0
+          },
+          "warning": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Optional user-facing notice banner when returning cached/degraded results."
+          },
+          "warning_code": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Optional machine-readable warning code (e.g. `p115_rate_limited`)."
           }
         }
       },
@@ -9774,12 +9906,29 @@
             "description": "Read-only runtime field: round-trip latency in milliseconds from the last health check.",
             "minimum": 0
           },
+          "health_retry_after_secs": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Read-only runtime field: remaining cooldown seconds when rate-limited.",
+            "minimum": 0
+          },
+          "health_retry_at": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Read-only runtime field: Unix timestamp (seconds) when a rate-limited mount may retry."
+          },
           "health_status": {
             "type": [
               "string",
               "null"
             ],
-            "description": "Read-only runtime field: last health status (`ok` | `error` | `unknown`)."
+            "description": "Read-only runtime field: last health status (`ok` | `rate_limited` | `error` | `unknown`)."
           },
           "hidden": {
             "type": "boolean"
@@ -9863,7 +10012,7 @@
           },
           "health_status": {
             "type": "string",
-            "description": "ok | error | unknown"
+            "description": "ok | rate_limited | error | unknown"
           },
           "kind": {
             "type": "string"
@@ -9878,6 +10027,21 @@
           },
           "name": {
             "type": "string"
+          },
+          "retry_after_secs": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "minimum": 0
+          },
+          "retry_at": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
           },
           "space": {
             "oneOf": [

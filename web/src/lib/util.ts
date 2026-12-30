@@ -88,7 +88,20 @@ export function cx(...a: (string | false | null | undefined)[]) {
 }
 
 export function errMsg(e: unknown): string {
+  if (e && typeof e === "object") {
+    const errObj = e as { errorCode?: string; status?: number; retryAfterSecs?: number; message?: string };
+    if (
+      errObj.errorCode === "p115_rate_limited" ||
+      (errObj.status === 429 && (errObj.message ?? "").includes("115"))
+    ) {
+      const secs = errObj.retryAfterSecs;
+      return secs ? `115 访问过于频繁，请稍后再试（预计 ${secs} 秒后可重试）` : "115 访问过于频繁，请稍后再试";
+    }
+  }
   const m = e instanceof Error ? e.message : String(e);
+  if (m.includes("error decoding response body") && m.includes("115")) {
+    return "115 访问过于频繁，请稍后再试";
+  }
   const map: Record<string, string> = {
     "login required": "需要登录",
     "admin only": "仅管理员可用",
@@ -107,5 +120,6 @@ export function errMsg(e: unknown): string {
   };
   for (const [k, v] of Object.entries(map)) if (m.startsWith(k)) return v;
   if (m.startsWith("permission denied")) return `没有权限（${m.replace("permission denied: ", "")}）`;
+  if (/^mount ['"].+['"] is read-only$/i.test(m) || m.includes("read-only")) return "没有写入权限（目标存储为只读）";
   return m;
 }

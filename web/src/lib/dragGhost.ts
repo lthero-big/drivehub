@@ -1,111 +1,173 @@
-// Drag "lift" for internal file drags (DEPTAI-485 r6, ref design.lthero.com motion-dropit-drag-trash):
-// the whole card / row is cloned and follows the pointer (HTML5 DnD keeps the folder-drop semantics,
-// the native drag image is a transparent pixel); it tilts 2–5° with horizontal velocity and levels out
-// when the pointer pauses. On release: deleted -> vanishes in place (250 ms fade + scale .92);
-// dropped on a folder -> quick fade; cancelled (Esc / outside) -> flies back to its slot (280 ms).
-const BLANK = typeof Image !== "undefined" ? new Image() : null;
-if (BLANK) BLANK.src = "data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7";
+// Compact, zero-jitter drag ghost for internal file drags (RHEA-829).
+// Pure translation at a constant offset from the pointer, updated at most once per animation frame
+// from a single coordinate source (Pointer Events). Zero tilt, zero velocity calculation.
+import { computeGhostPosition, GHOST_OFFSET_X, GHOST_OFFSET_Y } from "./dragLogic";
 
-const TILT_MAX = 5, TILT_MIN = 2, MAX_W = 720;
-type G = { el: HTMLElement; src: HTMLElement; offX: number; offY: number; x: number; y: number; lastX: number; lastT: number; vel: number; tilt: number; raf: number; outcome: "" | "delete" | "drop"; home: DOMRect };
-let g: G | null = null;
-const reduced = () => typeof matchMedia !== "undefined" && matchMedia("(prefers-reduced-motion: reduce)").matches;
+export type GhostTone = "neutral" | "accent" | "danger" | "muted";
+
+export type GhostStartOpts = {
+  x: number;
+  y: number;
+  name: string;
+  count: number;
+  isDir: boolean;
+  /** Optional small icon element cloned from the dragged row/card. */
+  iconEl?: Element | null;
+};
+
+type GhostState = {
+  el: HTMLElement;
+  hintEl: HTMLElement;
+  x: number;
+  y: number;
+  raf: number;
+};
+
+let state: GhostState | null = null;
+
+const reducedMotion = () =>
+  typeof matchMedia !== "undefined" && matchMedia("(prefers-reduced-motion: reduce)").matches;
+
+function fallbackIconSvg(isDir: boolean): string {
+  if (isDir) {
+    return `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" style="width:18px;height:18px;color:var(--folder-front-2,#f2b136)"><path d="M3 6.5A2.5 2.5 0 0 1 5.5 4h4.1c.6 0 1.1.3 1.5.7l1.3 1.6c.4.4.9.7 1.5.7H18.5A2.5 2.5 0 0 1 21 9.5v8A2.5 2.5 0 0 1 18.5 20h-13A2.5 2.5 0 0 1 3 17.5z"/></svg>`;
+  }
+  return `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" style="width:18px;height:18px;color:var(--fg-3)"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6"/></svg>`;
+}
+
+function currentPos(s: GhostState) {
+  return computeGhostPosition(s.x, s.y, GHOST_OFFSET_X, GHOST_OFFSET_Y, {
+    width: window.innerWidth,
+    height: window.innerHeight,
+    cardWidth: s.el.offsetWidth,
+    cardHeight: s.el.offsetHeight,
+    margin: 14,
+  });
+}
 
 function paint() {
-  if (!g) return;
-  g.raf = 0;
-  const t = Math.max(-TILT_MAX, Math.min(TILT_MAX, g.vel * 3.2));
-  const m = Math.abs(t);
-  g.tilt = reduced() ? 0 : m > 0.05 ? Math.sign(t) * Math.max(TILT_MIN, m) : t;
-  g.el.style.transform = `translate(${g.x - g.offX - g.home.left}px, ${g.y - g.offY - g.home.top}px) rotate(${g.tilt.toFixed(2)}deg)`;
-  g.vel *= 0.86;
-  if (Math.abs(g.vel) > 0.02) g.raf = requestAnimationFrame(paint); // decay to level while the pointer rests
-}
-function onMove(e: DragEvent) {
-  if (!g || (e.clientX === 0 && e.clientY === 0)) return; // Firefox "drag" events carry 0,0
-  const now = performance.now();
-  const dt = Math.max(1, now - g.lastT);
-  g.vel = 0.7 * g.vel + 0.3 * ((e.clientX - g.lastX) / dt) * 16.7;
-  g.lastX = e.clientX;
-  g.lastT = now;
-  g.x = e.clientX;
-  g.y = e.clientY;
-  if (!g.raf) g.raf = requestAnimationFrame(paint);
+  if (!state) return;
+  state.raf = 0;
+  const pos = currentPos(state);
+  state.el.style.transform = `translate3d(${pos.x.toFixed(1)}px, ${pos.y.toFixed(1)}px, 0)`;
 }
 
-/** Call from onDragStart. Returns the lifted card's home rect (the bin anchors to it). */
-export function liftStart(e: { currentTarget: EventTarget | null; clientX: number; clientY: number; dataTransfer: DataTransfer | null }, count: number): DOMRect {
-  liftAbort();
-  const src = e.currentTarget as HTMLElement;
-  const r = src.getBoundingClientRect();
-  const w = Math.min(r.width, MAX_W);
-  const home = new DOMRect(r.left, r.top, w, r.height);
-  if (BLANK && e.dataTransfer) e.dataTransfer.setDragImage(BLANK, 0, 0);
-  const el = src.cloneNode(true) as HTMLElement;
-  el.removeAttribute("data-sel-path");
-  el.removeAttribute("id");
-  el.querySelectorAll("[id]").forEach((n) => n.removeAttribute("id"));
+/** Mounts the compact drag card at (x + offsetX, y + offsetY). */
+export function ghostStart(opts: GhostStartOpts): void {
+  ghostAbort();
+
+  const el = document.createElement("div");
   el.setAttribute("aria-hidden", "true");
   el.setAttribute("data-drag-lift", "");
-  el.classList.remove("drag-ghost-src", "drag-slot", "drop-folder");
-  el.classList.add("drag-lift");
-  if (count > 1) {
-    el.dataset.many = "";
-    const b = document.createElement("span");
-    b.className = "drag-count";
-    b.textContent = String(count);
-    el.appendChild(b);
+  el.className = "drag-lift";
+  if (opts.count > 1) el.dataset.many = "";
+
+  const row = document.createElement("div");
+  row.className = "drag-lift-row";
+
+  const iconWrap = document.createElement("span");
+  iconWrap.className = "drag-lift-icon";
+  if (opts.iconEl) {
+    const clone = opts.iconEl.cloneNode(true) as HTMLElement;
+    clone.removeAttribute("id");
+    clone.querySelectorAll?.("[id]").forEach((n) => n.removeAttribute("id"));
+    clone.style.width = "20px";
+    clone.style.height = "20px";
+    clone.style.margin = "0";
+    iconWrap.appendChild(clone);
+  } else {
+    iconWrap.innerHTML = fallbackIconSvg(opts.isDir);
   }
-  Object.assign(el.style, { position: "fixed", left: `${home.left}px`, top: `${home.top}px`, width: `${w}px`, height: `${r.height}px`, margin: "0", zIndex: "65", pointerEvents: "none", boxSizing: "border-box" });
+
+  const labelWrap = document.createElement("span");
+  labelWrap.className = "drag-lift-text";
+
+  const titleEl = document.createElement("span");
+  titleEl.className = "drag-lift-name";
+  titleEl.textContent = opts.count > 1 ? `${opts.name} 等 ${opts.count} 项` : opts.name;
+
+  const hintEl = document.createElement("span");
+  hintEl.className = "drag-lift-hint";
+  hintEl.dataset.tone = "neutral";
+  hintEl.hidden = true;
+
+  labelWrap.appendChild(titleEl);
+  labelWrap.appendChild(hintEl);
+
+  row.appendChild(iconWrap);
+  row.appendChild(labelWrap);
+  el.appendChild(row);
+
+  if (opts.count > 1) {
+    const badge = document.createElement("span");
+    badge.className = "drag-count";
+    badge.textContent = String(opts.count);
+    el.appendChild(badge);
+  }
+
+  Object.assign(el.style, {
+    position: "fixed",
+    left: "0px",
+    top: "0px",
+    margin: "0",
+    zIndex: "68",
+    pointerEvents: "none",
+    boxSizing: "border-box",
+  });
+
   document.body.appendChild(el);
-  const offX = Math.min(e.clientX - r.left, w - 24);
-  g = { el, src, offX, offY: e.clientY - r.top, x: e.clientX, y: e.clientY, lastX: e.clientX, lastT: performance.now(), vel: 0, tilt: 0, raf: 0, outcome: "", home };
+  state = { el, hintEl, x: opts.x, y: opts.y, raf: 0 };
   paint();
-  document.addEventListener("dragover", onMove, true);
-  document.addEventListener("drag", onMove, true);
-  return home;
 }
 
-/** The drop handled it (bin / folder): fade the ghost out in place right away — the source row may be
- *  removed from the DOM by the delete / move, and then its dragend never reaches React. */
-export function liftOutcome(o: "delete" | "drop") {
-  if (!g) return;
-  g.outcome = o;
-  liftEnd("move");
+/** Updates pointer coordinates and schedules at most one paint per animation frame. */
+export function ghostMove(x: number, y: number): void {
+  if (!state) return;
+  state.x = x;
+  state.y = y;
+  if (!state.raf) state.raf = requestAnimationFrame(paint);
 }
 
-function detach() {
-  document.removeEventListener("dragover", onMove, true);
-  document.removeEventListener("drag", onMove, true);
-  if (g?.raf) cancelAnimationFrame(g.raf);
-}
-export function liftAbort() {
-  if (!g) return;
-  detach();
-  g.el.remove();
-  g = null;
-}
-
-/** Call from onDragEnd. */
-export function liftEnd(dropEffect: string) {
-  if (!g) return;
-  const s = g;
-  g = null;
-  detach();
-  const el = s.el;
-  const cur = `translate(${s.x - s.offX - s.home.left}px, ${s.y - s.offY - s.home.top}px)`;
-  const done = (ms: number) => setTimeout(() => el.remove(), ms);
-  if (reduced()) return void el.remove();
-  if (s.outcome === "delete" || s.outcome === "drop" || dropEffect !== "none") {
-    el.style.transition = `opacity ${s.outcome === "delete" ? 250 : 180}ms ease, transform ${s.outcome === "delete" ? 250 : 180}ms ease`;
-    requestAnimationFrame(() => ((el.style.opacity = "0"), (el.style.transform = `${cur} scale(.92)`)));
-    el.dataset.out = s.outcome || "drop";
-    return done(270);
+/** Updates the compact card's target hint line without disturbing position. */
+export function ghostHint(text: string, tone: GhostTone = "neutral"): void {
+  if (!state) return;
+  if (!text) {
+    state.hintEl.hidden = true;
+    state.hintEl.textContent = "";
+    state.hintEl.dataset.tone = "neutral";
+    return;
   }
-  // cancelled: fly back to the slot and level out
-  const to = s.src.isConnected ? s.src.getBoundingClientRect() : s.home;
-  el.dataset.out = "back";
-  el.style.transition = "transform .28s cubic-bezier(.3,.9,.3,1), box-shadow .28s";
-  requestAnimationFrame(() => (el.style.transform = `translate(${to.left - s.home.left}px, ${to.top - s.home.top}px) rotate(0deg)`, el.classList.add("landing")));
-  done(300);
+  state.hintEl.hidden = false;
+  state.hintEl.textContent = text;
+  state.hintEl.dataset.tone = tone;
+}
+
+/** Immediately destroys the ghost without animation. */
+export function ghostAbort(): void {
+  if (!state) return;
+  if (state.raf) cancelAnimationFrame(state.raf);
+  state.el.remove();
+  state = null;
+}
+
+/** Fades out the ghost cleanly on drop, delete, or cancel. */
+export function ghostEnd(outcome: "drop" | "delete" | "cancel"): void {
+  if (!state) return;
+  const s = state;
+  state = null;
+  if (s.raf) cancelAnimationFrame(s.raf);
+  const el = s.el;
+  if (reducedMotion()) {
+    el.remove();
+    return;
+  }
+  const pos = currentPos(s);
+  const dur = outcome === "delete" ? 200 : 150;
+  el.dataset.out = outcome;
+  el.style.transition = `opacity ${dur}ms var(--ease-exit), transform ${dur}ms var(--ease-exit)`;
+  requestAnimationFrame(() => {
+    el.style.opacity = "0";
+    el.style.transform = `translate3d(${pos.x.toFixed(1)}px, ${pos.y.toFixed(1)}px, 0) scale(0.95)`;
+  });
+  setTimeout(() => el.remove(), dur + 30);
 }

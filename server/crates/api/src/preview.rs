@@ -279,7 +279,7 @@ fn probe_net_isolation() -> NetIsolationMode {
 #[derive(Debug, Clone)]
 pub struct PreviewError {
     pub status: StatusCode,
-    pub code: Option<&'static str>,
+    pub code: Option<String>,
     pub message: String,
     pub retry_after: Option<u64>,
 }
@@ -288,7 +288,7 @@ impl PreviewError {
     pub fn coded(status: StatusCode, code: &'static str, msg: impl Into<String>) -> Self {
         Self {
             status,
-            code: Some(code),
+            code: Some(code.into()),
             message: msg.into(),
             retry_after: None,
         }
@@ -297,7 +297,7 @@ impl PreviewError {
     pub fn busy() -> Self {
         Self {
             status: StatusCode::TOO_MANY_REQUESTS,
-            code: Some(codes::BUSY),
+            code: Some(codes::BUSY.into()),
             message: "预览转换队列已满，请稍后重试".into(),
             retry_after: Some(5),
         }
@@ -307,10 +307,10 @@ impl PreviewError {
 impl From<ApiError> for PreviewError {
     fn from(e: ApiError) -> Self {
         Self {
-            status: e.0,
-            code: None,
-            message: e.1,
-            retry_after: None,
+            status: e.status,
+            code: e.error_code,
+            message: e.message,
+            retry_after: e.retry_after_secs,
         }
     }
 }
@@ -327,7 +327,9 @@ impl IntoResponse for PreviewError {
             self.status,
             Json(ErrorBody {
                 error: self.message,
-                code: self.code.map(String::from),
+                code: self.code.clone(),
+                error_code: self.code,
+                retry_after_secs: self.retry_after,
             }),
         )
             .into_response();

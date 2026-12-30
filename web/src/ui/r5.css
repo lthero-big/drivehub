@@ -82,7 +82,7 @@
 
 /* ---- hover reveal (mp-hover-reveal): photo follows the pointer, q-driven ---- */
 .hrv { position: fixed; z-index: 70; left: 0; top: 0; width: 264px; height: 168px; border-radius: 12px; overflow: hidden; pointer-events: none; background: var(--panel-2); box-shadow: 0 10px 40px rgb(0 0 0 / .22); transform-origin: left center; }
-.hrv img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.hrv img, .hrv video { width: 100%; height: 100%; object-fit: cover; display: block; }
 
 /* ---- music player (21st music-player): half vinyl peeking from the card, dot visualizer ----
    NB: the card itself is .ap (MediaPlayer); never define bare .mp / .mp-bar here — those belong to the

@@ -377,7 +377,7 @@ impl GalleryEngine {
                         Ok((bytes, etag))
                     }
                     Err(e) => {
-                        let _ = tx.send(Some(Err((e.0.as_u16(), e.1.clone()))));
+                        let _ = tx.send(Some(Err((e.status.as_u16(), e.message.clone()))));
                         Err(e)
                     }
                 }
@@ -554,76 +554,79 @@ impl GalleryEngine {
         }
         let warmups = self.warmups.clone();
         tokio::spawn(async move {
-            st.gallery.invalidate_gallery_manifest(gid);
-            let scanned = super::scan_gallery_entries(&st, &g).await;
-            let entries = match scanned {
-                Ok(v) => v.as_ref().clone(),
-                Err(e) => {
-                    tracing::warn!(gallery_id = gid, error = %e.1, "gallery warmup scan failed");
+            crate::mount_guard::with_op_kind(crate::mount_guard::OpKind::Background, async move {
+                st.gallery.invalidate_gallery_manifest(gid);
+                let scanned = super::scan_gallery_entries(&st, &g).await;
+                let entries = match scanned {
+                    Ok(v) => v.as_ref().clone(),
+                    Err(e) => {
+                        tracing::warn!(gallery_id = gid, error = %e.message, "gallery warmup scan failed");
+                        let mut m = warmups.lock().unwrap();
+                        if let Some(s) = m.get_mut(&gid) {
+                            s.running = false;
+                        }
+                        return;
+                    }
+                };
+                let total = entries.len();
+                {
+                    let mut m = warmups.lock().unwrap();
+                    if let Some(s) = m.get_mut(&gid) {
+                        s.total = total;
+                    }
+                }
+                let root_no_slash = g.root_path.trim_start_matches('/');
+                let resolved = st.vfs.resolve_in(root_no_slash, false);
+                let Ok((mount, base_rel)) = resolved else {
                     let mut m = warmups.lock().unwrap();
                     if let Some(s) = m.get_mut(&gid) {
                         s.running = false;
+                        s.failed = total;
                     }
                     return;
-                }
-            };
-            let total = entries.len();
-            {
-                let mut m = warmups.lock().unwrap();
-                if let Some(s) = m.get_mut(&gid) {
-                    s.total = total;
-                }
-            }
-            let root_no_slash = g.root_path.trim_start_matches('/');
-            let resolved = st.vfs.resolve_in(root_no_slash, false);
-            let Ok((mount, base_rel)) = resolved else {
+                };
+
+                let warmups_c = warmups.clone();
+                let st_c = st.clone();
+                let root_path = g.root_path.trim_end_matches('/').to_string();
+                stream::iter(entries)
+                    .map(|(rel, entry)| {
+                        let st = st_c.clone();
+                        let mount = mount.clone();
+                        let warmups = warmups_c.clone();
+                        let real_path = format!("{root_path}/{rel}");
+                        let driver_rel = if base_rel.is_empty() {
+                            rel
+                        } else {
+                            format!("{base_rel}/{rel}")
+                        };
+                        async move {
+                            let ok = st
+                                .gallery
+                                .warmup_one(&st, &real_path, &mount, &driver_rel, &entry)
+                                .await
+                                .is_ok();
+                            let mut m = warmups.lock().unwrap();
+                            if let Some(s) = m.get_mut(&gid) {
+                                if ok {
+                                    s.done += 1;
+                                } else {
+                                    s.failed += 1;
+                                }
+                            }
+                        }
+                    })
+                    .buffer_unordered(4)
+                    .collect::<Vec<()>>()
+                    .await;
+
+                st.gallery.invalidate_gallery_manifest(gid);
                 let mut m = warmups.lock().unwrap();
                 if let Some(s) = m.get_mut(&gid) {
                     s.running = false;
-                    s.failed = total;
                 }
-                return;
-            };
-
-            let warmups_c = warmups.clone();
-            let st_c = st.clone();
-            let root_path = g.root_path.trim_end_matches('/').to_string();
-            stream::iter(entries)
-                .map(|(rel, entry)| {
-                    let st = st_c.clone();
-                    let mount = mount.clone();
-                    let warmups = warmups_c.clone();
-                    let real_path = format!("{root_path}/{rel}");
-                    let driver_rel = if base_rel.is_empty() {
-                        rel
-                    } else {
-                        format!("{base_rel}/{rel}")
-                    };
-                    async move {
-                        let ok = st
-                            .gallery
-                            .warmup_one(&st, &real_path, &mount, &driver_rel, &entry)
-                            .await
-                            .is_ok();
-                        let mut m = warmups.lock().unwrap();
-                        if let Some(s) = m.get_mut(&gid) {
-                            if ok {
-                                s.done += 1;
-                            } else {
-                                s.failed += 1;
-                            }
-                        }
-                    }
-                })
-                .buffer_unordered(4)
-                .collect::<Vec<()>>()
-                .await;
-
-            st.gallery.invalidate_gallery_manifest(gid);
-            let mut m = warmups.lock().unwrap();
-            if let Some(s) = m.get_mut(&gid) {
-                s.running = false;
-            }
+            })
+            .await;
         });
         self.warmup_status(gid)
     }

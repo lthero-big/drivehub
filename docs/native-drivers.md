@@ -31,7 +31,14 @@
 | `page_size` | 可选，默认 1000（上限 1150） |
 | `upload_part_size` | 可选，OSS 分片大小（字节，默认 16 MiB） |
 
-已实现：扫码登录与 Cookie 校验（`check/sso`）、空间容量查询（`/files/index_info`）、Cookie 过期识别（`401` / `99`）、分页列目录、stat、下载（`proapi` downurl，m115 RSA+XOR 信封）与 Range、`mkdir -p`、重命名 / 移动、复制、删除。`link()` 返回 `None`（115 直链绑定 UA/Cookie，Auto 模式自动走服务端代理）。
+已实现：扫码登录与 Cookie 校验（`check/sso`）、空间容量查询（`/files/index_info`）、Cookie 过期识别（`401` / `99`）、**访问拦截识别与冷却保护**（先校验 HTTP 状态码与 `Content-Type`，将 `405` HTML / `429` / WAF 拦截页识别为独立限流错误 `p115_rate_limited`，绝不误报 Cookie 失效）、分页列目录、stat、下载（`proapi` downurl，m115 RSA+XOR 信封）与 Range、`mkdir -p`、重命名 / 移动、复制、删除。`link()` 返回 `None`（115 直链绑定 UA/Cookie，Auto 模式自动走服务端代理）。
+
+### 115 防拦截冷却与视频封面策略
+
+- **自动冷却与指数退避**：任一 115 接口返回 `405`/HTML 等拦截响应后，该挂载立即进入冷却（默认初始 `60s`、逐次倍增上限 `1800s`，成功后自动恢复）；冷却期间后台巡检、索引与视频封面请求不再访问 115，其他挂载不受影响。
+- **缓存兜底与受限提示**：浏览已缓存目录时，冷却期间直接展示缓存条目并提示「可能不是最新」；无缓存目录返回 HTTP `429`（附 `Retry-After` 与错误码 `p115_rate_limited`）及「115 访问过于频繁，请稍后再试」与重试入口，并串行化低频试探（默认间隔 `15s`，禁止并发重试）；上传、下载、移动等主动操作在冷却期间返回明确提示。
+- **挂载健康状态**：受限期间挂载卡片状态如实显示「访问受限」与预计重试时间，不会误报 Cookie 失效或要求重新扫码。
+- **视频封面（`GET /api/fs/cover`）**：优先命中服务端磁盘缓存（`<data_dir>/video_covers`），其次抓取网盘自带缩略图（PikPak `thumbnail_link`、OneDrive Graph `/thumbnails`、115 列表响应中确有可用缩略图字段时；严格校验各网盘可信域名与公网 IP 防 SSRF），最后通过无 shell 参数数组的 `ffmpeg` 经本机回环 Range 桥接按需截帧（不把网盘凭据或直链暴露给命令行，限制读取量与超时并支持 `moov` 位于末尾的 MP4）。115 挂载默认封面并发 `1`、间隔 `1500ms`，前端悬停默认不读取 115 原视频。
 
 上传（`RapidUploadOrByOSS`）：`app/uploadinfo` 取 `user_id`/`userkey` → 全文件 SHA1 → `uplb.115.com/4.0/initupload.php`（ec115 信封）；status `7` 时按 `sign_check` 区间补算 SHA1 重试；status `2` 秒传成功；status `1` 走 STS 签名 OSS 单次 PUT 或分片上传（瞬时 5xx/网络错误指数退避重试，显式识别 HTTP `203 CallbackFailed` 与回调 JSON `state: false` 错误）。
 

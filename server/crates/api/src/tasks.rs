@@ -142,10 +142,10 @@ impl Tasks {
     async fn run(&self, vfs: &Vfs, t: &TaskInfo) -> anyhow::Result<()> {
         let (sm, srel) = vfs
             .resolve_in(&t.src, t.kind == "move")
-            .map_err(|e| anyhow::anyhow!(e.1))?;
+            .map_err(|e| anyhow::anyhow!(e.message))?;
         let (dm, drel) = vfs
             .resolve_in(&t.dst, true)
-            .map_err(|e| anyhow::anyhow!(e.1))?;
+            .map_err(|e| anyhow::anyhow!(e.message))?;
         let st = sm.driver.stat(&srel).await?;
         let items: Vec<(String, String, bool)> = if st.is_dir {
             let mut v = vec![(srel.clone(), drel.clone(), true)];

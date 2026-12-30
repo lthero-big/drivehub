@@ -303,11 +303,14 @@ pub async fn index_mount(st: &AppState, name: &str) -> ApiResult<usize> {
         .get(name)
         .ok_or_else(|| ApiError::not_found("no such mount"))?;
     let rps = m.cfg.rate_limit();
-    let entries = if rps > 0 {
-        list_recursive_rate_limited(m.driver.as_ref(), rps).await?
-    } else {
-        m.driver.list_recursive("").await?
-    };
+    let entries = crate::mount_guard::with_op_kind(crate::mount_guard::OpKind::Background, async {
+        if rps > 0 {
+            list_recursive_rate_limited(m.driver.as_ref(), rps).await
+        } else {
+            Ok(m.driver.list_recursive("").await?)
+        }
+    })
+    .await?;
     let docs: Vec<FileDoc> = entries.iter().map(|e| to_doc(name, e)).collect();
     sqlx::query("DELETE FROM files WHERE mount = ?")
         .bind(name)
