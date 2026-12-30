@@ -41,6 +41,8 @@ import { DirPicker } from "./DirPicker";
 import { DetailsDialog } from "./FileDialogs";
 import { GalleryFormModal } from "./GalleryFormModal";
 import { ShareDialog } from "./ShareDialog";
+import { isOverShareFolder, ShareFolderDragTarget, shareFolderSpot } from "./ShareFolder";
+import { shareFolder, useShareFolder, type ShareFolderSpot } from "../lib/shareFolder";
 import { TagDialog } from "./TagDialog";
 import { WavePlayerBar, WaveRowExtra } from "./WaveList";
 import { tagStore, useTags, type Tag } from "../lib/tags";
@@ -74,6 +76,7 @@ function findScrollContainer(el: HTMLElement | null): HTMLElement {
 type DragTarget =
   | { kind: "none" }
   | { kind: "trash" }
+  | { kind: "share-folder" }
   | { kind: "crumb"; path: string; label: string }
   | { kind: "folder"; path: string; label: string }
   | { kind: "current-dir"; path: string; label: string }
@@ -96,6 +99,7 @@ type DragSession = {
   items: FsItem[];
   paths: string[];
   trashSpot: { x: number; y: number } | null;
+  shareSpot: ShareFolderSpot | null;
   target: DragTarget;
   scrollEl: HTMLElement | null;
   rafId: number;
@@ -228,7 +232,8 @@ export function FileBrowser({
     warningCode: string | null;
     retryAfterSecs: number | null;
     mountKind: string | null;
-  }>({ stale: false, warning: null, warningCode: null, retryAfterSecs: null, mountKind: null });
+    canShare: boolean;
+  }>({ stale: false, warning: null, warningCode: null, retryAfterSecs: null, mountKind: null, canShare: false });
   const [view, setView] = useStored<View>("dh_view", "list");
   const [sort, setSort] = useStored<Sort>("dh_sort", { by: "name", desc: false });
   const [cols, setCols] = useStored<number>("dh_gallery_cols", 4);
@@ -250,6 +255,15 @@ export function FileBrowser({
   const [trashSpot, setTrashSpot] = useState<{ x: number; y: number } | null>(null);
   const [trashHot, setTrashHot] = useState(false);
   const [trashGulp, setTrashGulp] = useState<{ x: number; y: number; n: number } | null>(null);
+  const [shareSpot, setShareSpot] = useState<ShareFolderSpot | null>(null);
+  const [shareHot, setShareHot] = useState(false);
+  const [shareGulp, setShareGulp] = useState<{ x: number; y: number; added: number; skipped: number } | null>(null);
+  const shareFolderItems = useShareFolder();
+  const shareFolderItemsRef = useRef(shareFolderItems);
+  shareFolderItemsRef.current = shareFolderItems;
+  const canShareHere = !!me && (isAdmin || listMeta.canShare);
+  const canShareRef = useRef(canShareHere);
+  canShareRef.current = canShareHere;
   const [dropFolder, setDropFolder] = useState<string | null>(null);
   const [hoverEnterFolder, setHoverEnterFolder] = useState<string | null>(null);
   const [hoverEnterSeq, setHoverEnterSeq] = useState(0);
@@ -274,6 +288,7 @@ export function FileBrowser({
   const dragSessionRef = useRef<DragSession | null>(null);
   const dragCleanupRef = useRef<(() => void) | null>(null);
   const trashGulpTimerRef = useRef<number>(0);
+  const shareGulpTimerRef = useRef<number>(0);
   const ups = useUploads();
   const [tick, setTick] = useState(0);
   const fileInput = useRef<HTMLInputElement>(null);
@@ -296,6 +311,7 @@ export function FileBrowser({
           warning_code?: string | null;
           retry_after_secs?: number | null;
           mount_kind?: string | null;
+          can_share?: boolean;
         };
         const r = (await ok(client.GET("/api/fs/list", { params: { query: { path, page: pg, per_page: PAGE, sort: sort.by, order: sort.desc ? "desc" : "asc", refresh } } }))) as ListRespExt;
         if (loadSeqRef.current !== seq || !isSameListQuery(req, queryRef.current)) return;
@@ -322,6 +338,7 @@ export function FileBrowser({
           warningCode: finalRes.warning_code ?? null,
           retryAfterSecs: finalRes.retry_after_secs ?? null,
           mountKind: finalRes.mount_kind ?? null,
+          canShare: finalRes.can_share ?? !!me,
         });
         const mnt = mountOfPath(path);
         if (mnt) {
@@ -644,6 +661,7 @@ export function FileBrowser({
       await ok(client.POST("/api/fs/rename", { body: { path: i.path, new_name: name.trim() } }));
       tabs.forget([i.path]);
       favorites.forget([i.path]);
+      shareFolder.onRename(i.path, name.trim());
       load(true);
     } catch (e) {
       toast.err(errMsg(e));
@@ -663,6 +681,7 @@ export function FileBrowser({
       after: (ok) => {
         tabs.forget(ok);
         favorites.forget(ok);
+        shareFolder.onDelete(ok);
         bumpFs();
         return load(true);
       },
@@ -850,12 +869,13 @@ export function FileBrowser({
       return !!srcMount && srcMount === dstMount;
     };
 
-    // 1. Trash bin has highest priority (z-index 66)
+    // 1. Trash bin and share folder have highest priority (z-index 66)
     if (isOverBin(x, y, s.trashSpot)) {
       s.target = { kind: "trash" };
       clearHoverEnter();
       clearHoverPage();
       setTrashHot(true);
+      setShareHot(false);
       setDropCrumb(null);
       setDropFolder(null);
       setDropCurrentDir(false);
@@ -863,6 +883,28 @@ export function FileBrowser({
       return;
     }
     setTrashHot(false);
+
+    if (isOverShareFolder(x, y, s.shareSpot)) {
+      s.target = { kind: "share-folder" };
+      clearHoverEnter();
+      clearHoverPage();
+      setShareHot(true);
+      setDropCrumb(null);
+      setDropFolder(null);
+      setDropCurrentDir(false);
+      const existing = new Set(shareFolderItemsRef.current.map((it) => it.path));
+      const allIn = s.paths.length > 0 && s.paths.every((p) => existing.has(p));
+      setBannerAndHint(
+        allIn
+          ? "已在分享夹中"
+          : s.paths.length > 1
+            ? `松手放入分享夹（${s.paths.length} 项）`
+            : "松手放入分享夹",
+        allIn ? "muted" : "accent",
+      );
+      return;
+    }
+    setShareHot(false);
 
     const el = document.elementFromPoint(x, y) as HTMLElement | null;
 
@@ -1020,6 +1062,7 @@ export function FileBrowser({
   useEffect(() => () => {
     dragCleanupRef.current?.();
     if (trashGulpTimerRef.current) window.clearTimeout(trashGulpTimerRef.current);
+    if (shareGulpTimerRef.current) window.clearTimeout(shareGulpTimerRef.current);
   }, []);
 
   const onItemPointerDown = (e: RPointerEvent<HTMLElement>, i: FsItem) => {
@@ -1047,6 +1090,7 @@ export function FileBrowser({
       items: [],
       paths: [],
       trashSpot: null,
+      shareSpot: null,
       target: { kind: "none" },
       scrollEl: null,
       rafId: 0,
@@ -1065,6 +1109,8 @@ export function FileBrowser({
       document.body.classList.remove("dh-dragging");
       setTrashSpot(null);
       setTrashHot(false);
+      setShareSpot(null);
+      setShareHot(false);
       setDropFolder(null);
       setHoverEnterFolder(null);
       setDropCrumb(null);
@@ -1123,6 +1169,7 @@ export function FileBrowser({
       const sc = session.scrollEl;
       const pausedByTarget =
         session.target.kind === "trash" ||
+        session.target.kind === "share-folder" ||
         session.target.kind === "crumb" ||
         session.target.kind === "pager";
 
@@ -1181,6 +1228,7 @@ export function FileBrowser({
       session.paths = safeItems.map((x) => x.path);
       const home = srcEl.getBoundingClientRect();
       session.trashSpot = binSpot(home);
+      session.shareSpot = canShareRef.current ? shareFolderSpot(home, session.trashSpot) : null;
       session.scrollEl = findScrollContainer(areaRef.current);
 
       document.body.classList.add("dh-dragging");
@@ -1197,8 +1245,13 @@ export function FileBrowser({
         count: safeItems.length,
       });
 
+      if (trashGulpTimerRef.current) window.clearTimeout(trashGulpTimerRef.current);
+      if (shareGulpTimerRef.current) window.clearTimeout(shareGulpTimerRef.current);
+      setTrashGulp(null);
+      setShareGulp(null);
       setDragPaths(session.paths);
       setTrashSpot(session.trashSpot);
+      setShareSpot(session.shareSpot);
 
       evaluateDragHit(session);
       session.lastFrameTs = performance.now();
@@ -1243,6 +1296,7 @@ export function FileBrowser({
       const finalItems = session.items;
       const finalPaths = session.paths;
       const spot = session.trashSpot;
+      const sfSpot = session.shareSpot;
 
       session.active = false;
       detachListeners();
@@ -1258,6 +1312,35 @@ export function FileBrowser({
           trashGulpTimerRef.current = window.setTimeout(() => setTrashGulp(null), 800);
         }
         if (finalItems.length) scheduleDeleteRef.current(finalItems);
+      } else if (finalTarget.kind === "share-folder") {
+        clearDragSlots();
+        ghostEnd("drop");
+        const addedRes = shareFolder.add(finalItems);
+        if (sfSpot) {
+          setShareGulp({
+            x: sfSpot.x,
+            y: sfSpot.y,
+            added: addedRes.added.length,
+            skipped: addedRes.skipped.length,
+          });
+          if (shareGulpTimerRef.current) window.clearTimeout(shareGulpTimerRef.current);
+          shareGulpTimerRef.current = window.setTimeout(() => setShareGulp(null), 750);
+        }
+        if (addedRes.added.length > 0 && addedRes.skipped.length === 0) {
+          toast.ok(
+            addedRes.added.length === 1
+              ? `已放入分享夹：${addedRes.added[0].name}`
+              : `已放入分享夹（${addedRes.added.length} 项）`,
+          );
+        } else if (addedRes.added.length > 0) {
+          toast.ok(`已放入 ${addedRes.added.length} 项（${addedRes.skipped.length} 项已在分享夹中）`);
+        } else {
+          toast.info(
+            finalItems.length === 1
+              ? `「${finalItems[0].name}」已在分享夹中`
+              : "所选文件已在分享夹中",
+          );
+        }
       } else if (
         finalTarget.kind === "folder" ||
         finalTarget.kind === "crumb" ||
@@ -1417,7 +1500,7 @@ export function FileBrowser({
         {many.length === 1 && <MenuItem icon={<Eye />} kbd="↵" onClick={run(() => open(i))}>打开</MenuItem>}
         {many.length === 1 && !i.mount_kind && <MenuItem icon={<ExternalLink />} onClick={run(() => openInNewTab(i))}>在新标签页打开</MenuItem>}
         <MenuItem icon={many.length > 1 || i.is_dir ? <FileArchive /> : <Download />} onClick={run(() => download(many))}>{many.length > 1 || i.is_dir ? "打包下载" : "下载"}</MenuItem>
-        {many.length === 1 && <MenuItem icon={<Share2 />} onClick={run(() => setSharing([i]))}>分享…</MenuItem>}
+        {canShareHere && <MenuItem icon={<Share2 />} onClick={run(() => setSharing(many))}>分享{many.length > 1 ? ` ${many.length} 项` : ""}…</MenuItem>}
         {me && many.length === 1 && i.is_dir && <MenuItem icon={<Images />} onClick={run(() => setPublishGalleryPath(i.path))}>发布为公开相册…</MenuItem>}
         <MenuSep />
         {!isRoot && many.length === 1 && <MenuItem icon={<Pencil />} kbd="F2" onClick={run(() => rename(i))}>重命名</MenuItem>}
@@ -2057,6 +2140,7 @@ export function FileBrowser({
       )}
       {band && band.w + band.h > 0 && <div className="band" data-testid="band" style={{ left: band.l, top: band.t, width: band.w, height: band.h }} />}
       <TrashZone active={!!dragPaths} spot={trashSpot} count={dragPaths?.length ?? 0} hot={trashHot} gulp={trashGulp} />
+      <ShareFolderDragTarget active={!!dragPaths && !!shareSpot} spot={shareSpot} items={shareFolderItems} dragPaths={dragPaths ?? []} hot={shareHot} gulp={shareGulp} />
       {dragPaths && dragBanner && createPortal(
         <div
           role="status"
@@ -2092,7 +2176,7 @@ export function FileBrowser({
           </span>
           {selected.length === 1 && <DockBtn icon={<Eye />} label="打开" onClick={() => open(selected[0])} />}
           <DockBtn icon={selected.length === 1 && !selected[0].is_dir ? <Download /> : <FileArchive />} label={selected.length === 1 && !selected[0].is_dir ? "下载" : "打包下载"} onClick={() => download(selected)} />
-          {selected.length === 1 && <DockBtn className="max-sm:hidden" icon={<Share2 />} label="分享" onClick={() => setSharing(selected)} />}
+          {canShareHere && <DockBtn icon={<Share2 />} label="分享" onClick={() => setSharing(selected)} />}
           {me && selected.length === 1 && selected[0].is_dir && <DockBtn className="max-sm:hidden" icon={<Images />} label="发布相册" onClick={() => setPublishGalleryPath(selected[0].path)} />}
           {!isRoot && selected.length === 1 && <DockBtn icon={<Pencil />} label="重命名" onClick={() => rename(selected[0])} />}
           {!isRoot && <DockBtn icon={<FolderInput />} label="移动到…" onClick={() => setPicker("move")} />}

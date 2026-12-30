@@ -12,7 +12,7 @@ use axum::{
     response::{IntoResponse, Response},
     Extension, Json,
 };
-use drivehub_core::acl::{COPY, CREATE, DELETE, DOWNLOAD, EDIT, MOVE, READ, RENAME, UPLOAD};
+use drivehub_core::acl::{COPY, CREATE, DELETE, DOWNLOAD, EDIT, MOVE, READ, RENAME, SHARE, UPLOAD};
 use drivehub_core::crypto::{is_secret_option_key, redact_secrets};
 use drivehub_storage::{build_driver, ByteRange, Entry, TransferMode};
 use futures::TryStreamExt;
@@ -155,6 +155,9 @@ pub struct ListResp {
     /// Storage driver kind of the active mount (omitted on virtual root `/`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mount_kind: Option<String>,
+    /// Whether the current principal may create shares in this directory.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub can_share: Option<bool>,
 }
 
 /// Lists a virtual directory ("/" lists visible mount points).
@@ -245,6 +248,18 @@ pub async fn list(
         .skip((page - 1) * per_page)
         .take(per_page)
         .collect();
+    let can_share = Some(if real.is_empty() {
+        p.user.is_some()
+            && (p.is_admin()
+                || st.perms(&p, "").has(SHARE)
+                || st.vfs.mounts().iter().any(|m| {
+                    m.cfg.listed()
+                        && st.can_see_mount(&p, &m.cfg.name)
+                        && st.perms(&p, &m.cfg.name).has(SHARE)
+                }))
+    } else {
+        p.user.is_some() && st.perms(&p, &real).has(SHARE)
+    });
     Ok(Json(ListResp {
         path: format!("/{}", drivehub_storage::norm(&path)?),
         total,
@@ -256,6 +271,7 @@ pub async fn list(
         warning_code,
         retry_after_secs,
         mount_kind,
+        can_share,
     }))
 }
 

@@ -1231,6 +1231,225 @@ pub async fn visit_download(
     serve_shared(&st, &p, &s, &real, &headers, inline, "share_download").await
 }
 
+#[derive(Debug, Deserialize, IntoParams)]
+pub struct VisitZipQuery {
+    /// Share-relative path to pack (omit or "/" to pack all shared items)
+    pub path: Option<String>,
+    /// Visitor token from `/api/s/{code}`
+    pub t: Option<String>,
+    /// Optional archive filename (defaults to the share name)
+    pub name: Option<String>,
+    /// When true, validate access, files, and size/count limits without counting a download or streaming zip bytes
+    pub check: Option<bool>,
+}
+
+/// Streams all files in a share (or a folder inside it) as an uncompressed zip archive.
+/// Reuses `/api/fs/zip`'s streaming writer without temporary files, enforces all visitor checks,
+/// and counts the whole archive as one download.
+#[utoipa::path(
+    operation_id = "share_visit_zip",
+    get,
+    path = "/api/s/{code}/zip",
+    params(("code" = String, Path), VisitZipQuery),
+    responses(
+        (status = 200, content_type = "application/zip", body = Vec<u8>),
+        (status = 400, body = crate::error::ErrorBody),
+        (status = 401, body = crate::error::ErrorBody),
+        (status = 403, body = crate::error::ErrorBody),
+        (status = 404, body = crate::error::ErrorBody),
+        (status = 410, body = crate::error::ErrorBody),
+        (status = 429, body = crate::error::ErrorBody)
+    )
+)]
+pub async fn visit_zip(
+    State(st): State<AppState>,
+    Extension(p): Extension<Principal>,
+    Path(code): Path<String>,
+    Query(q): Query<VisitZipQuery>,
+) -> ApiResult<Response> {
+    let (code_part, _) = split_code(&code);
+    if st.share_guard.blocked(&p.ip, &code_part) {
+        st.audit(
+            &p,
+            CH_SHARE,
+            "share_zip",
+            "",
+            false,
+            &format!("rate limited code={code_part}"),
+        );
+        return Err(ApiError(
+            StatusCode::TOO_MANY_REQUESTS,
+            "too many attempts, try again later".into(),
+        ));
+    }
+    let s = match visitor(&st, &p, &code, q.t.as_deref()).await {
+        Ok(s) => s,
+        Err(e) => {
+            st.audit(
+                &p,
+                CH_SHARE,
+                "share_zip",
+                "",
+                false,
+                &format!("code={code_part}: {}", e.message),
+            );
+            return Err(e);
+        }
+    };
+    if !s.allow_download {
+        st.audit_ev(
+            AuditEvent::new(
+                &p,
+                CH_SHARE,
+                "share_zip",
+                "",
+                false,
+                "downloads disabled for this share",
+            )
+            .share(s.id),
+        );
+        return Err(ApiError::forbidden("downloads are disabled for this room"));
+    }
+    if perm_level(&s.perm) < 2 {
+        st.audit_ev(
+            AuditEvent::new(&p, CH_SHARE, "share_zip", "", false, "preview-only share").share(s.id),
+        );
+        return Err(ApiError::forbidden("this share is preview only"));
+    }
+    let raw_path = q.path.as_deref().unwrap_or("/");
+    if raw_path.contains('\\') || raw_path.contains('\0') {
+        st.audit_ev(
+            AuditEvent::new(&p, CH_SHARE, "share_zip", raw_path, false, "invalid path").share(s.id),
+        );
+        return Err(ApiError::bad("invalid path"));
+    }
+    let req_rel = match drivehub_storage::norm(raw_path) {
+        Ok(r) => r,
+        Err(e) => {
+            st.audit_ev(
+                AuditEvent::new(&p, CH_SHARE, "share_zip", raw_path, false, "invalid path")
+                    .share(s.id),
+            );
+            return Err(e.into());
+        }
+    };
+    let explicit_subpath = !req_rel.is_empty();
+    let roots: Vec<String> = if explicit_subpath {
+        match s.resolve(&req_rel) {
+            Ok(Some(real)) => vec![real],
+            Ok(None) => return Err(ApiError::bad("path required")),
+            Err(e) => {
+                st.audit_ev(
+                    AuditEvent::new(&p, CH_SHARE, "share_zip", &req_rel, false, &e.message)
+                        .share(s.id),
+                );
+                return Err(e);
+            }
+        }
+    } else {
+        s.items()
+    };
+
+    let mut items: Vec<crate::transfer_api::ZipItem> = Vec::new();
+    let mut total: u64 = 0;
+    let mut missing: usize = 0;
+    for real in &roots {
+        let (mount, rel) = st.vfs.resolve_in(real, false)?;
+        let e = match mount.driver.stat(&rel).await {
+            Ok(e) => e,
+            Err(drivehub_storage::StorageError::NotFound(_)) if !explicit_subpath => {
+                missing += 1;
+                continue;
+            }
+            Err(e) => return Err(e.into()),
+        };
+        let base = if rel.is_empty() {
+            mount.cfg.name.clone()
+        } else {
+            e.name.clone()
+        };
+        if !e.is_dir {
+            total += e.size;
+            items.push(crate::transfer_api::ZipItem {
+                mount: mount.clone(),
+                rel: rel.clone(),
+                name: base,
+                size: e.size,
+            });
+            if items.len() > crate::transfer_api::ZIP_MAX_ENTRIES
+                || total > crate::transfer_api::ZIP_MAX_BYTES
+            {
+                break;
+            }
+            continue;
+        }
+        let prefix = if rel.is_empty() {
+            String::new()
+        } else {
+            format!("{rel}/")
+        };
+        for c in mount.driver.list_recursive(&rel).await? {
+            if c.is_dir {
+                continue;
+            }
+            if s.kind != "room" && is_room_path(&c.path) {
+                continue;
+            }
+            let sub = c.path.strip_prefix(&prefix).unwrap_or(&c.path);
+            total += c.size;
+            items.push(crate::transfer_api::ZipItem {
+                mount: mount.clone(),
+                rel: c.path.clone(),
+                name: format!("{base}/{sub}"),
+                size: c.size,
+            });
+            if items.len() > crate::transfer_api::ZIP_MAX_ENTRIES
+                || total > crate::transfer_api::ZIP_MAX_BYTES
+            {
+                break;
+            }
+        }
+        if items.len() > crate::transfer_api::ZIP_MAX_ENTRIES
+            || total > crate::transfer_api::ZIP_MAX_BYTES
+        {
+            break;
+        }
+    }
+    crate::transfer_api::check_zip_limits(items.len(), total)?;
+    if q.check.unwrap_or(false) {
+        return Ok(Json(json!({
+            "ok": true,
+            "files": items.len(),
+            "total_bytes": total,
+            "missing": missing,
+        }))
+        .into_response());
+    }
+    count_download(&st, &s, total as i64).await?;
+    let audit_target = roots.first().map(String::as_str).unwrap_or("");
+    let detail = if missing > 0 {
+        format!("{} files, {total} bytes, missing={missing}", items.len())
+    } else {
+        format!("{} files, {total} bytes", items.len())
+    };
+    st.audit_ev(
+        AuditEvent::new(&p, CH_SHARE, "share_zip", audit_target, true, &detail)
+            .bytes(total as i64)
+            .share(s.id),
+    );
+    let archive_name = q
+        .name
+        .filter(|n| !n.trim().is_empty())
+        .unwrap_or_else(|| s.name.clone());
+    let mut resp = crate::transfer_api::stream_zip_response(items, archive_name);
+    if missing > 0 {
+        if let Ok(v) = header::HeaderValue::from_str(&missing.to_string()) {
+            resp.headers_mut().insert("x-drivehub-zip-missing", v);
+        }
+    }
+    Ok(resp)
+}
+
 /// Signed direct link for one file of a share: `{"url": "/d/<token>/<name>"}`.
 #[utoipa::path(operation_id = "share_visit_direct", get, path = "/api/s/{code}/direct", params(("code" = String, Path), VisitQuery), responses((status = 200, description = "url")))]
 pub async fn visit_direct(

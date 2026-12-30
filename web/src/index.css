@@ -883,6 +883,29 @@ body.dh-dragging .dh-queue-stack { opacity: 0.3; }
 .dbin.hot .lid { transform: rotate(-24deg) translate(1px, -1px); }
 .dbin .blabel { position: absolute; left: 0; top: 38px; transform: translateX(-50%); background: var(--surface-1); color: var(--fg-3); font-size: 12px; white-space: nowrap; padding: 4px 10px; border-radius: 999px; box-shadow: var(--elev-1); border: 1px solid var(--line-1); transition: color .12s ease, transform .18s var(--ease-enter); }
 .dbin.hot .blabel { color: var(--danger); font-weight: 600; transform: translateX(-50%) translateY(9px); }
+
+/* drag-to-share-folder (mirrors drag-to-trash on the left) */
+.dh-sf-drag { position: fixed; left: 0; top: 0; z-index: 66; width: 0; height: 0; opacity: 0; pointer-events: none; transition: opacity var(--dur-fast) ease; }
+.dh-sf-drag.show { opacity: 1; }
+.dh-sf-drag-inner { position: absolute; left: 0; top: 0; display: flex; flex-direction: column; align-items: center; transform: translate(-50%, -50%) scale(.76); transition: transform var(--dur-base) var(--ease-enter); }
+.dh-sf-drag.show .dh-sf-drag-inner { transform: translate(-50%, -50%) scale(1); }
+.dh-sf-drag.hot .dh-sf-drag-inner { transform: translate(-50%, -50%) scale(1.12); }
+.dh-sf-back { transition: border-color var(--dur-fast) ease; }
+.dh-sf-sheet { transition: transform var(--dur-base) var(--ease-enter); }
+.dh-sf-lid { transition: transform var(--dur-base) var(--ease-enter); }
+.dh-sf-label { margin-top: 8px; background: var(--surface-1); color: var(--fg-3); font-size: 12px; white-space: nowrap; padding: 4px 10px; border-radius: 999px; box-shadow: var(--elev-1); border: 1px solid var(--line-1); transition: color var(--dur-fast) ease, border-color var(--dur-fast) ease; }
+.dh-sf-drag.hot .dh-sf-label { color: var(--accent); border-color: color-mix(in oklab, var(--accent) 45%, var(--line-2)); font-weight: 600; }
+.dh-share-dock { transition: opacity var(--dur-fast) ease; }
+body.dh-dragging .dh-share-dock { opacity: 0 !important; pointer-events: none !important; }
+body:has([data-wave-bar]) .dh-queue-stack { bottom: 5.25rem; }
+body:has([data-wave-bar]):has([data-selection-dock]) .dh-queue-stack { bottom: 12.25rem; }
+@media (max-width: 1120px) {
+  body:has([data-selection-dock]) .dh-queue-stack { bottom: 5.25rem; }
+  body:has([data-wave-bar]):has([data-selection-dock]) .dh-queue-stack { bottom: 12.25rem; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .dh-sf-drag, .dh-sf-drag-inner, .dh-sf-sheet, .dh-sf-lid, .dh-sf-label, .dh-share-dock { transition: none; }
+}
 .drag-lift { opacity: 1 !important; overflow: visible; will-change: transform; }
 .drag-lift-body { width: 100%; height: 100%; overflow: hidden; border-radius: var(--radius-xl); background: var(--surface-1); color: var(--fg); border: 1px solid var(--line-2); box-shadow: var(--elev-3); }
 .drag-lift-hint-pill { position: absolute; left: 0; top: calc(100% + 8px); max-width: min(280px, calc(100vw - 24px)); padding: 4px 10px; border-radius: var(--radius-md); background: var(--surface-1); border: 1px solid var(--line-2); box-shadow: var(--elev-2); font-size: 12px; line-height: 1.3; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; color: var(--fg-3); pointer-events: none; }

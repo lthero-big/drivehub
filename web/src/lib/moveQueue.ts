@@ -4,6 +4,7 @@ import { useSyncExternalStore } from "react";
 import { ApiError, client, ok } from "./api";
 import { createMoveQueue, type MoveQueueSnapshot } from "./dragLogic";
 import { favorites } from "./favs";
+import { shareFolder } from "./shareFolder";
 import { tabs } from "./tabs";
 import { baseName, errMsg } from "./util";
 
@@ -20,9 +21,10 @@ export const moveQueue = createMoveQueue({
   execMove: (src, dst) => ok(client.POST("/api/fs/move", { body: { src, dst } })),
   getTask: (id) => ok(client.GET("/api/tasks/{id}", { params: { path: { id } } })),
   pollIntervalMs: 1500,
-  onItemDone: (src) => {
+  onItemDone: (src, dst) => {
     tabs.forget([src]);
     favorites.forget([src]);
+    shareFolder.onMove(src, dst);
   },
   formatError: (e, dstDir) =>
     e instanceof ApiError && e.status === 403
