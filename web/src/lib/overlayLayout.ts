@@ -19,6 +19,8 @@ export type ContentOverlayInput = {
   viewportWidth: number;
   viewportHeight: number;
   contentRect?: ContentRectLike | null;
+  /** Height (px) of any sticky subbar at the top of `<main>` (e.g. files Row 2) so notices never cover its buttons. */
+  stickySubbarHeight?: number;
   mobileBreakpoint?: number;
   topGap?: number;
   sideMargin?: number;
@@ -29,7 +31,7 @@ export type ContentOverlayInput = {
 export type ContentOverlayMetrics = {
   /** Horizontal center line (px from viewport left) shared by all floating notices. */
   centerX: number;
-  /** Top offset (px from viewport top) keeping notices below the top bar buttons. */
+  /** Top offset (px from viewport top) keeping notices below the top bar and sticky subbar buttons. */
   topY: number;
   /** Maximum container width (px) so notices never overflow the content area or viewport. */
   maxWidth: number;
@@ -44,11 +46,14 @@ export function computeContentOverlayMetrics(input: ContentOverlayInput): Conten
   const sideMargin = input.sideMargin ?? DEFAULT_OVERLAY_SIDE_MARGIN;
   const maxWidthCap = input.maxWidth ?? DEFAULT_OVERLAY_MAX_WIDTH;
   const fallbackTop = input.fallbackTop ?? DEFAULT_FALLBACK_TOP;
+  const stickySubbarHeight = Math.max(0, input.stickySubbarHeight ?? 0);
   const rect = input.contentRect;
   const hasContentRect = !!rect && rect.width > 0;
   const isMobile = viewportWidth < mobileBreakpoint;
 
-  const topY = hasContentRect ? Math.max(0, Math.round(rect.top + topGap)) : fallbackTop;
+  const topY = hasContentRect
+    ? Math.max(0, Math.round(rect.top + stickySubbarHeight + topGap))
+    : fallbackTop;
 
   if (isMobile || !hasContentRect) {
     const avail = Math.max(0, viewportWidth - sideMargin * 2);

@@ -43,6 +43,7 @@ import { call, client, ok, tokens, WEB_VERSION, type FsItem } from "../lib/api";
 import { useApp } from "../lib/app";
 import { useFavorites } from "../lib/favs";
 import { prefs, usePrefs } from "../lib/prefs";
+import { FilesShellContext } from "../lib/filesShell";
 import { applyContentOverlayVars, clearContentOverlayVars, computeContentOverlayMetrics } from "../lib/overlayLayout";
 import { filesHref, go, type Route } from "../lib/router";
 import { tabs } from "../lib/tabs";
@@ -302,6 +303,8 @@ export function Layout({
   const [collapsed, setCollapsed] = useCollapsed();
   const [adminMenuOpen, setAdminMenuOpen] = useState(false);
   const [scrolled, setScrolled] = useState(false);
+  const [topbarSlotEl, setTopbarSlotEl] = useState<HTMLDivElement | null>(null);
+  const [subbarHeight, setSubbarHeight] = useState(0);
   const [miniFade, setMiniFade] = useState({ top: false, bottom: false });
   const miniScrollRef = useRef<HTMLDivElement>(null);
   const miniScrollContentRef = useRef<HTMLDivElement>(null);
@@ -349,6 +352,13 @@ export function Layout({
       window.removeEventListener("resize", updateMiniFade);
     };
   }, [collapsed, mounts.length, favs.length, adminItems.length, updateMiniFade]);
+  useEffect(() => {
+    if (route.name !== "files") setSubbarHeight(0);
+  }, [route.name]);
+  const filesShellValue = useMemo(
+    () => ({ topbarSlotEl, setSubbarHeight, scrolled }),
+    [topbarSlotEl, scrolled],
+  );
   useLayoutEffect(() => {
     const root = document.documentElement;
     const syncOverlay = () => {
@@ -360,6 +370,7 @@ export function Layout({
         viewportWidth: vw,
         viewportHeight: vh,
         contentRect: rect ? { left: rect.left, top: rect.top, width: rect.width, right: rect.right } : null,
+        stickySubbarHeight: route.name === "files" ? subbarHeight : 0,
       });
       applyContentOverlayVars(root, metrics);
     };
@@ -378,7 +389,7 @@ export function Layout({
       window.removeEventListener("resize", syncOverlay);
       clearContentOverlayVars(root);
     };
-  }, [collapsed]);
+  }, [collapsed, route.name, subbarHeight]);
   useEffect(() => {
     const k = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "b" && !(e.target as HTMLElement).closest("input,textarea")) {
@@ -817,7 +828,15 @@ export function Layout({
             <IconButton label={collapsed ? "展开侧栏（Ctrl/⌘ B）" : "收起侧栏（Ctrl/⌘ B）"} aria-expanded={!collapsed} className="max-lg:hidden" onClick={() => setCollapsed(!collapsed)}>
               {collapsed ? <PanelLeftOpen className="size-[18px]" /> : <PanelLeftClose className="size-[18px]" />}
             </IconButton>
-            <h2 className="min-w-0 flex-1 truncate text-base font-semibold tracking-tight">{crumb}</h2>
+            {route.name === "files" ? (
+              <div
+                ref={setTopbarSlotEl}
+                data-files-topbar-slot=""
+                className="flex min-w-0 flex-1 items-center gap-2 overflow-hidden"
+              />
+            ) : (
+              <h2 className="min-w-0 flex-1 truncate text-base font-semibold tracking-tight">{crumb}</h2>
+            )}
             <IconButton label="搜索（⌘K）" onClick={openPalette}>
               <Search className="size-[18px]" />
             </IconButton>
@@ -833,7 +852,9 @@ export function Layout({
             }}
             className={cx("scroll-thin min-h-0 flex-1 overflow-y-auto bg-surface-1 px-4 pb-8 sm:px-8", route.name !== "files" && "pt-5")}
           >
-            {children}
+            <FilesShellContext.Provider value={filesShellValue}>
+              {children}
+            </FilesShellContext.Provider>
           </main>
         </div>
       </div>

@@ -1,7 +1,7 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type DragEvent, type MouseEvent as RMouseEvent, type PointerEvent as RPointerEvent, type ReactNode } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type DragEvent, type MouseEvent as RMouseEvent, type PointerEvent as RPointerEvent, type ReactNode, type RefObject } from "react";
 import { createPortal } from "react-dom";
 import {
-  ArrowDownAZ, Check, CheckSquare, ChevronRight, ClipboardCopy, Clock, Copy, Download, ExternalLink, Eye, FileArchive, FolderInput, FolderPlus, FolderUp, Grid2x2, Images, Info, KeyRound, Link2, List,
+  ArrowDownAZ, Check, CheckSquare, ClipboardCopy, Clock, Copy, Download, ExternalLink, Eye, FileArchive, Filter, FolderInput, FolderPlus, FolderUp, Grid2x2, Images, Info, KeyRound, Link2, List,
   MoreHorizontal, Pencil, RefreshCw, Share2, Shield, Star, StarOff, Trash2, Upload, X, Lock, Tag as TagIcon,
 } from "lucide-react";
 import { ApiError, client, fileUrl, ok, pathPassword, rawFetch, zipUrl, type FsItem } from "../lib/api";
@@ -18,7 +18,6 @@ import {
   computeRowClickSelection,
   computeScrollDelta,
   DRAG_THRESHOLD_PX,
-  getCrumbSegments,
   HOVER_ENTER_MS,
   HOVER_PAGE_MS,
   invalidDropMessage,
@@ -28,6 +27,8 @@ import {
   type DropInvalidReason,
   type ListQueryKey,
 } from "../lib/dragLogic";
+import { chooseFolderToolbarTier } from "../lib/toolbarLayout";
+import { FileBreadcrumb } from "./FileBreadcrumb";
 import { moveQueue, useMoveQueue } from "../lib/moveQueue";
 import { useApp } from "../lib/app";
 import { filesHref, go } from "../lib/router";
@@ -125,49 +126,6 @@ function useStored<T>(key: string, init: T): [T, (v: T) => void] {
   return [v, (x: T) => (set(x), localStorage.setItem(key, JSON.stringify(x)))];
 }
 
-function Crumbs({ path, dropCrumb }: { path: string; dropCrumb?: string | null }) {
-  const segs = getCrumbSegments(path);
-  return (
-    <nav aria-label="路径" className="flex min-w-0 items-center gap-0.5 text-sm">
-      {segs.map((seg) => {
-        const href = seg.isVirtualRoot ? "#/files" : filesHref(seg.path);
-        const active = dropCrumb === seg.path;
-        if (seg.isVirtualRoot) {
-          return (
-            <a
-              key="/"
-              href={href}
-              data-drop-crumb="/"
-              data-virtual-root="true"
-              className="rounded-md px-1.5 py-1 text-muted hover:bg-hover hover:text-fg"
-            >
-              {seg.label}
-            </a>
-          );
-        }
-        return (
-          <span key={seg.path} className={cx("flex min-w-0 items-center gap-0.5", !seg.isCurrent && "hidden sm:flex")}>
-            <ChevronRight className="size-3.5 shrink-0 text-faint" />
-            <a
-              href={href}
-              aria-current={seg.isCurrent ? "page" : undefined}
-              data-drop-crumb={seg.path}
-              data-drop-active={active ? "true" : undefined}
-              className={cx(
-                "truncate rounded-md px-1.5 py-1 hover:bg-hover",
-                seg.isCurrent ? "font-semibold" : "text-muted",
-                active && "drop-crumb",
-              )}
-            >
-              {seg.label}
-            </a>
-          </span>
-        );
-      })}
-    </nav>
-  );
-}
-
 function Readme({ item }: { item: FsItem }) {
   const [html, setHtml] = useState<string | null>(null);
   useEffect(() => {
@@ -225,12 +183,30 @@ function DockBtn({ icon, label, onClick, danger, className }: { icon: ReactNode;
   );
 }
 
-export function FileBrowser({ path, hidden }: { path: string; hidden?: boolean }) {
+export function FileBrowser({
+  path,
+  hidden,
+  subbarRef,
+  subbarWidth = 0,
+  hasTabs = false,
+  topbarSlotEl = null,
+  actionsSlotEl = null,
+}: {
+  path: string;
+  hidden?: boolean;
+  subbarRef?: RefObject<HTMLDivElement | null>;
+  subbarWidth?: number;
+  hasTabs?: boolean;
+  topbarSlotEl?: HTMLDivElement | null;
+  actionsSlotEl?: HTMLDivElement | null;
+}) {
   const { fsVersion, bumpFs, isAdmin, me } = useApp();
   const pf = usePrefs();
   const myTags = useTags();
   const [tagMap, setTagMap] = useState<Record<string, Tag[]>>({});
   const [tagBar, setTagBar] = useState(false);
+  const [filterBar, setFilterBar] = useState(false);
+  const filterInputRef = useRef<HTMLInputElement>(null);
   const [tagFilter, setTagFilter] = useState<string[]>([]);
   const [tagMode, setTagMode] = useState<"any" | "all">("any");
   const [tagging, setTagging] = useState<FsItem[] | null>(null);
@@ -281,7 +257,6 @@ export function FileBrowser({ path, hidden }: { path: string; hidden?: boolean }
   const [band, setBand] = useState<{ l: number; t: number; w: number; h: number } | null>(null);
   const bandRef = useRef<{ x0: number; y0: number; lx: number; ly: number; base: Set<string>; mode: "new" | "add" | "toggle"; moved: boolean; sc: HTMLElement } | null>(null);
   const areaRef = useRef<HTMLDivElement>(null);
-  const toolbarRef = useRef<HTMLDivElement>(null);
   const pendingPageRef = useRef<number | null>(null);
   const loadSeqRef = useRef<number>(0);
   const pathRef = useRef(path);
@@ -588,7 +563,6 @@ export function FileBrowser({ path, hidden }: { path: string; hidden?: boolean }
   );
   const galleryImages = galleryItems.filter((i) => kindOf(i.name) === "image");
   const galleryVideos = galleryItems.filter((i) => kindOf(i.name) === "video");
-  const pageMedia = useMemo(() => list.filter(isMedia).slice(0, 3), [list]);
   const colsUsed = cols < 3 ? 3 : cols > 5 ? 5 : cols;
   const phs = useMemo(() => placeholdersFor(ups, path, new Set((items ?? []).map((i) => i.name)), Date.now()), [ups, path, items, tick]); // eslint-disable-line react-hooks/exhaustive-deps
   useEffect(() => {
@@ -1154,7 +1128,7 @@ export function FileBrowser({ path, hidden }: { path: string; hidden?: boolean }
           sc === document.scrollingElement || sc === document.documentElement
             ? { top: 0, bottom: window.innerHeight, left: 0, right: window.innerWidth }
             : sc.getBoundingClientRect();
-        const stickyBottom = toolbarRef.current?.getBoundingClientRect().bottom;
+        const stickyBottom = subbarRef?.current?.getBoundingClientRect().bottom;
         vel = computeAutoScrollVelocity(session.x, session.y, {
           top: Math.max(0, rc.top),
           bottom: Math.min(window.innerHeight, rc.bottom),
@@ -1396,7 +1370,9 @@ export function FileBrowser({ path, hidden }: { path: string; hidden?: boolean }
       if (!b) return;
       if (b.moved) {
         const rc = b.sc === document.scrollingElement ? { top: 0, bottom: window.innerHeight } : b.sc.getBoundingClientRect();
-        const dy = b.ly < rc.top + 36 ? -14 : b.ly > rc.bottom - 36 ? 14 : 0;
+        const stickyBottom = subbarRef?.current?.getBoundingClientRect().bottom ?? rc.top;
+        const effectiveTop = Math.max(rc.top, stickyBottom);
+        const dy = b.ly < effectiveTop + 36 ? -14 : b.ly > rc.bottom - 36 ? 14 : 0;
         if (dy) (b.sc.scrollTop += dy, updateBand());
       }
       raf = requestAnimationFrame(loop);
@@ -1483,109 +1459,301 @@ export function FileBrowser({ path, hidden }: { path: string; hidden?: boolean }
     setCtxMenu({ x: e.clientX, y: e.clientY, item: null });
   };
 
-  return (
-    <div data-has-dock={selected.length > 0 || !!dragPaths ? "true" : undefined} className={cx("dh-file-browser relative flex flex-1 flex-col", hidden && "hidden", (selected.length > 0 || !!dragPaths) && "pb-20")} onContextMenu={onBlankContext} onDragOver={(e) => hasExternalFiles(e.dataTransfer) && (e.preventDefault(), !isRoot && setDragging(true))} onDragLeave={(e) => e.currentTarget === e.target && setDragging(false)} onDrop={onDrop}>
-      <div ref={toolbarRef} data-file-toolbar className="dh-glass-bar sticky top-[var(--tabs-h,0px)] z-10 -mx-4 flex flex-wrap items-center gap-2 px-4 py-2 sm:-mx-8 sm:px-8">
-        <div className="min-w-0 basis-full sm:flex-1 sm:basis-auto">
-          <Crumbs path={path} dropCrumb={dropCrumb} />
-        </div>
-        <div className="ml-auto flex items-center gap-1">
-          <Input className="hidden !h-9 w-40 sm:block" placeholder="筛选本页…" aria-label="筛选文件" value={q} onChange={(e) => setQ(e.target.value)} />
+  const toolbarTier = chooseFolderToolbarTier({ barWidth: subbarWidth, hasTabs, isRoot });
+  const hasActiveFilter = q.trim().length > 0 || tagFilter.length > 0;
+  const countText =
+    items && !err
+      ? hasActiveFilter
+        ? `${list.length}/${total} 项`
+        : `${total} 项`
+      : null;
+  const countReservedWidth = countText ? Math.min(120, countText.length * 9 + 24) : 0;
+  const openCompactFilter = () => {
+    setFilterBar(true);
+    window.setTimeout(() => filterInputRef.current?.focus(), 0);
+  };
+  const toggleSort = (b: Sort["by"]) => setSort({ by: b, desc: sort.by === b ? !sort.desc : b !== "name" });
+
+  const uploadBtn = !isRoot && (
+    toolbarTier === "narrow" ? (
+      <Button
+        size="sm"
+        variant="primary"
+        aria-label="上传"
+        title="上传"
+        className="!w-8 !px-0"
+        onClick={(e) => {
+          const r = e.currentTarget.getBoundingClientRect();
+          setUploadOrigin(r.left + r.width / 2, r.top + r.height / 2);
+          fileInput.current?.click();
+        }}
+      >
+        <Upload className="size-4" />
+      </Button>
+    ) : (
+      <Button
+        size="sm"
+        variant="primary"
+        onClick={(e) => {
+          const r = e.currentTarget.getBoundingClientRect();
+          setUploadOrigin(r.left + r.width / 2, r.top + r.height / 2);
+          fileInput.current?.click();
+        }}
+      >
+        <Upload className="size-4" /> <span>上传</span>
+      </Button>
+    )
+  );
+
+  const sortMenu = (
+    <Menu
+      label="排序"
+      trigger={(t, { open, menuId }) => (
+        <IconButton
+          size="sm"
+          label={`排序：${sortLabel}`}
+          aria-haspopup="menu"
+          aria-expanded={open}
+          aria-controls={open ? menuId : undefined}
+          onClick={t}
+        >
+          <ArrowDownAZ className="size-4" />
+        </IconButton>
+      )}
+    >
+      {(close) =>
+        (["name", "size", "modified"] as const).map((b) => (
+          <MenuItem key={b} icon={sort.by === b ? <Check /> : <span className="inline-block size-4" />} onClick={() => (close(), toggleSort(b))}>
+            {{ name: "名称", size: "大小", modified: "修改时间" }[b]} {sort.by === b && (sort.desc ? "↓" : "↑")}
+          </MenuItem>
+        ))
+      }
+    </Menu>
+  );
+
+  const viewControl = (
+    <SegmentedDrag<View>
+      label="视图"
+      size="sm"
+      iconOnly
+      value={view}
+      onChange={setView}
+      options={[
+        { value: "list", icon: <List className="size-4" />, title: "列表" },
+        { value: "grid", icon: <Grid2x2 className="size-4" />, title: "网格" },
+        { value: "gallery", icon: <Images className="size-4" />, title: "相册" },
+      ]}
+    />
+  );
+
+  const moreToolsMenu = (includeInlineReduced: boolean) => (
+    <Menu
+      label="更多工具"
+      trigger={(t, { open, menuId }) => (
+        <IconButton
+          size="sm"
+          label="更多工具"
+          aria-haspopup="menu"
+          aria-expanded={open}
+          aria-controls={open ? menuId : undefined}
+          data-tools-more=""
+          className={cx((tagFilter.length > 0 || (includeInlineReduced && q.trim().length > 0)) && "text-accent")}
+          onClick={t}
+        >
+          <MoreHorizontal className="size-4" />
+        </IconButton>
+      )}
+    >
+      {(close) => (
+        <div data-tools-more-menu="">
+          {includeInlineReduced && (
+            <MenuItem icon={<Filter />} active={filterBar || q.trim().length > 0} onClick={() => (close(), openCompactFilter())}>
+              {q.trim() ? `筛选本页（${q.trim()}）` : "筛选本页"}
+            </MenuItem>
+          )}
           {!isRoot && (
             <>
-              <Button size="sm" variant="primary" onClick={(e) => { const r = e.currentTarget.getBoundingClientRect(); setUploadOrigin(r.left + r.width / 2, r.top + r.height / 2); fileInput.current?.click(); }}>
-                <Upload className="size-4" /> <span className="hidden sm:inline">上传</span>
-              </Button>
-              <IconButton label="上传文件夹" onClick={() => dirInput.current?.click()}>
-                <FolderUp className="size-4" />
-              </IconButton>
-              <IconButton label="新建文件夹" onClick={mkdir}>
-                <FolderPlus className="size-4" />
-              </IconButton>
+              <MenuItem icon={<FolderPlus />} onClick={() => (close(), mkdir())}>
+                新建文件夹
+              </MenuItem>
+              <MenuItem icon={<FolderUp />} onClick={() => (close(), dirInput.current?.click())}>
+                上传文件夹
+              </MenuItem>
               {me && (
-                <IconButton label="发布此文件夹为公开相册" onClick={() => setPublishGalleryPath(path)} data-publish-current-gallery>
-                  <Images className="size-4" />
-                </IconButton>
+                <MenuItem icon={<Images />} onClick={() => (close(), setPublishGalleryPath(path))}>
+                  发布此文件夹为公开相册
+                </MenuItem>
               )}
             </>
           )}
-          <Menu
-            trigger={(t) => (
-              <IconButton label={`排序：${sortLabel}`} onClick={t}>
-                <ArrowDownAZ className="size-4" />
+          {me && (
+            <MenuItem icon={<TagIcon />} active={tagBar || tagFilter.length > 0} onClick={() => (close(), setTagBar((v) => !v))}>
+              {tagFilter.length ? `按标签筛选（已选 ${tagFilter.length}）` : "按标签筛选"}
+            </MenuItem>
+          )}
+          {includeInlineReduced && (
+            <>
+              <MenuSep />
+              {(["name", "size", "modified"] as const).map((b) => (
+                <MenuItem key={b} icon={sort.by === b ? <Check /> : <ArrowDownAZ />} active={sort.by === b} onClick={() => (close(), toggleSort(b))}>
+                  排序：{{ name: "名称", size: "大小", modified: "修改时间" }[b]} {sort.by === b && (sort.desc ? "↓" : "↑")}
+                </MenuItem>
+              ))}
+              <MenuSep />
+              {([
+                ["list", "列表视图", <List key="l" />],
+                ["grid", "网格视图", <Grid2x2 key="g" />],
+                ["gallery", "相册视图", <Images key="a" />],
+              ] as const).map(([v, label, icon]) => (
+                <MenuItem key={v} icon={icon} active={view === v} onClick={() => (close(), setView(v))}>
+                  {label}
+                </MenuItem>
+              ))}
+            </>
+          )}
+          <MenuSep />
+          <MenuItem icon={<RefreshCw />} onClick={() => (close(), load(true))}>
+            刷新
+          </MenuItem>
+        </div>
+      )}
+    </Menu>
+  );
+
+  const folderTools =
+    toolbarTier === "full" ? (
+      <>
+        <Input ctl="sm" className="!w-40 shrink-0" placeholder="筛选本页…" aria-label="筛选文件" value={q} onChange={(e) => setQ(e.target.value)} />
+        {uploadBtn}
+        {!isRoot && (
+          <>
+            <IconButton size="sm" label="上传文件夹" onClick={() => dirInput.current?.click()}>
+              <FolderUp className="size-4" />
+            </IconButton>
+            <IconButton size="sm" label="新建文件夹" onClick={mkdir}>
+              <FolderPlus className="size-4" />
+            </IconButton>
+            {me && (
+              <IconButton size="sm" label="发布此文件夹为公开相册" onClick={() => setPublishGalleryPath(path)} data-publish-current-gallery>
+                <Images className="size-4" />
               </IconButton>
             )}
-          >
-            {(close) =>
-              (["name", "size", "modified"] as const).map((b) => (
-                <MenuItem key={b} icon={sort.by === b ? <Check /> : <span className="inline-block size-4" />} onClick={() => (close(), setSort({ by: b, desc: sort.by === b ? !sort.desc : b !== "name" }))}>
-                  {{ name: "名称", size: "大小", modified: "修改时间" }[b]} {sort.by === b && (sort.desc ? "↓" : "↑")}
-                </MenuItem>
-              ))
-            }
-          </Menu>
-          {me && (
-            <IconButton label={tagFilter.length ? `按标签筛选（已选 ${tagFilter.length}）` : "按标签筛选"} aria-pressed={tagBar} onClick={() => setTagBar(!tagBar)} className={cx(tagFilter.length > 0 && "text-accent")}>
-              <TagIcon className="size-4" />
-            </IconButton>
-          )}
-          <SegmentedDrag<View> label="视图" size="sm" iconOnly value={view} onChange={setView} options={[{ value: "list", icon: <List className="size-4" />, title: "列表" }, { value: "grid", icon: <Grid2x2 className="size-4" />, title: "网格" }, { value: "gallery", icon: <Images className="size-4" />, title: "相册" }]} />
-          <IconButton label="刷新" onClick={() => load(true)}>
-            <RefreshCw className="size-4" />
-          </IconButton>
-        </div>
-        {tagBar && me && (
-          <div className="anim-in basis-full space-y-2 pt-1" data-tag-filter>
-            {myTags.length === 0 ? <p className="text-[13px] text-faint">还没有标签：右键文件 →「标签…」创建第一个标签</p> : (
-              <>
-                <div className="flex flex-wrap items-center gap-2">
-                  <span className="text-xs font-medium text-muted">按标签筛选</span>
-                  <span className="ml-auto inline-flex rounded-lg border border-line p-0.5 text-xs" role="radiogroup" aria-label="匹配方式">
-                    {(["any", "all"] as const).map((m) => <button key={m} type="button" role="radio" aria-checked={tagMode === m} onClick={() => setTagMode(m)} className={cx("rounded-md px-2 py-0.5", tagMode === m ? "bg-hover text-fg" : "text-muted")}>{m === "any" ? "任一" : "全部"}</button>)}
-                  </span>
-                </div>
-                <ChipGroup label="标签" options={myTags.map((t) => ({ value: String(t.id), label: `${t.name}${t.count ? ` ${t.count}` : ""}`, color: t.color }))} value={tagFilter} onChange={setTagFilter} maxVisible={6} />
-                {tagElsewhere.length > 0 && (
-                  <p className="text-[12px] text-muted" data-tag-elsewhere>其他目录还有 {tagElsewhere.length} 项：{tagElsewhere.slice(0, 6).map((x) => <a key={x.path} className="mr-2 text-accent hover:underline" href={filesHref(x.path.slice(0, x.path.lastIndexOf("/")) || "/")} title={x.path}>{x.name}</a>)}{tagElsewhere.length > 6 && "…"}</p>
-                )}
-              </>
-            )}
-          </div>
+          </>
         )}
-        <input ref={fileInput} type="file" multiple hidden onChange={(e) => (e.target.files && addFiles(fromFileList(e.target.files, path)), (e.target.value = ""))} />
-        <input ref={dirInput} type="file" hidden {...({ webkitdirectory: "" } as object)} onChange={(e) => (e.target.files && addFiles(fromFileList(e.target.files, path)), (e.target.value = ""))} />
-      </div>
+        {sortMenu}
+        {me && (
+          <IconButton size="sm" label={tagFilter.length ? `按标签筛选（已选 ${tagFilter.length}）` : "按标签筛选"} aria-pressed={tagBar} onClick={() => setTagBar(!tagBar)} className={cx(tagFilter.length > 0 && "text-accent")}>
+            <TagIcon className="size-4" />
+          </IconButton>
+        )}
+        {viewControl}
+        <IconButton size="sm" label="刷新" onClick={() => load(true)}>
+          <RefreshCw className="size-4" />
+        </IconButton>
+      </>
+    ) : toolbarTier === "compact" || !hasTabs ? (
+      <>
+        <IconButton
+          size="sm"
+          label="筛选文件"
+          aria-pressed={filterBar || q.trim().length > 0}
+          className={cx((filterBar || q.trim().length > 0) && "text-accent")}
+          onClick={() => (filterBar ? setFilterBar(false) : openCompactFilter())}
+        >
+          <Filter className="size-4" />
+        </IconButton>
+        {uploadBtn}
+        {sortMenu}
+        {viewControl}
+        {moreToolsMenu(false)}
+      </>
+    ) : (
+      <>
+        {uploadBtn}
+        {moreToolsMenu(true)}
+      </>
+    );
 
-      <div ref={areaRef} onMouseDown={onAreaDown} data-testid="file-area" data-drop-current-dir={dropCurrentDir ? "true" : undefined} className={cx("min-h-[55vh] flex-1 py-3", band && "sel-none", dropCurrentDir && "drop-area-active")}>
-        <div className="mb-6 flex items-end justify-between gap-4" data-folder-hero>
-          <div className="min-w-0">
-            <h1 className="truncate text-[36px] leading-none font-semibold tracking-tight">{isRoot ? "全部文件" : path.split("/").filter(Boolean).slice(-1)[0]}</h1>
-            {items && !err && (
-              <p className="mt-2.5 text-[13px] text-muted tabular-nums">
-                {total} 项
-                {view === "gallery" && galleryItems.length > 0 ? (" · " + galleryImages.length + " 张图片" + (galleryVideos.length ? " · " + galleryVideos.length + " 个视频" : "")) : pageMedia.length ? " · 含图片或视频" : ""}
-              </p>
-            )}
-          </div>
-          {view !== "gallery" && pageMedia.length > 0 && (
-            <div className="dh-hero-mosaic hidden sm:grid" data-hero-mosaic aria-hidden>
-              {pageMedia.map((i) => (
-                <MediaCover
-                  key={i.path}
-                  path={i.path}
-                  name={i.name}
-                  size={i.size}
-                  modifiedUnix={i.modified_unix}
-                  mountKind={listMeta.mountKind ?? undefined}
-                  tags={tagMap[i.path]}
-                  alt=""
-                  className="size-full"
-                  iconClass="size-6"
-                />
-              ))}
+  const showCompactFilterRow = toolbarTier !== "full" && (filterBar || q.trim().length > 0);
+  const showSubDrawer = showCompactFilterRow || (tagBar && !!me);
+
+  return (
+    <div data-has-dock={selected.length > 0 || !!dragPaths ? "true" : undefined} className={cx("dh-file-browser relative flex flex-1 flex-col", hidden && "hidden", (selected.length > 0 || !!dragPaths) && "pb-20")} onContextMenu={onBlankContext} onDragOver={(e) => hasExternalFiles(e.dataTransfer) && (e.preventDefault(), !isRoot && setDragging(true))} onDragLeave={(e) => e.currentTarget === e.target && setDragging(false)} onDrop={onDrop}>
+      {!hidden && topbarSlotEl && createPortal(
+        <FileBreadcrumb
+          dirPath={path}
+          dropCrumb={dropCrumb}
+          reservedRightWidth={countReservedWidth}
+          meta={
+            countText && (
+              <span data-folder-count="" className="ml-1 shrink-0 text-xs text-fg-4 tabular-nums">
+                {countText}
+              </span>
+            )
+          }
+          mobileMeta={
+            countText && (
+              <span className="shrink-0 text-xs text-fg-4 tabular-nums">
+                {countText}
+              </span>
+            )
+          }
+          onNavigateFolder={() => tabs.activate(null)}
+        />,
+        topbarSlotEl,
+      )}
+      {!hidden && actionsSlotEl && createPortal(folderTools, actionsSlotEl)}
+      <input ref={fileInput} type="file" multiple hidden onChange={(e) => (e.target.files && addFiles(fromFileList(e.target.files, path)), (e.target.value = ""))} />
+      <input ref={dirInput} type="file" hidden {...({ webkitdirectory: "" } as object)} onChange={(e) => (e.target.files && addFiles(fromFileList(e.target.files, path)), (e.target.value = ""))} />
+
+      {showSubDrawer && (
+        <div className="-mx-4 space-y-2 border-b border-line bg-surface-0/80 px-4 py-2 sm:-mx-8 sm:px-8" data-subbar-drawer="">
+          {showCompactFilterRow && (
+            <div className="anim-in flex items-center gap-2" data-compact-filter="">
+              <Input
+                ref={filterInputRef}
+                ctl="sm"
+                className="flex-1"
+                placeholder="筛选本页…"
+                aria-label="筛选文件"
+                value={q}
+                onChange={(e) => setQ(e.target.value)}
+              />
+              {q && (
+                <IconButton size="sm" label="清空筛选" onClick={() => setQ("")}>
+                  <X className="size-4" />
+                </IconButton>
+              )}
+              {!q && (
+                <IconButton size="sm" label="收起筛选" onClick={() => setFilterBar(false)}>
+                  <X className="size-4" />
+                </IconButton>
+              )}
+            </div>
+          )}
+          {tagBar && me && (
+            <div className="anim-in space-y-2" data-tag-filter>
+              {myTags.length === 0 ? <p className="text-[13px] text-faint">还没有标签：右键文件 →「标签…」创建第一个标签</p> : (
+                <>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="text-xs font-medium text-muted">按标签筛选</span>
+                    <span className="ml-auto inline-flex rounded-lg border border-line p-0.5 text-xs" role="radiogroup" aria-label="匹配方式">
+                      {(["any", "all"] as const).map((m) => <button key={m} type="button" role="radio" aria-checked={tagMode === m} onClick={() => setTagMode(m)} className={cx("rounded-md px-2 py-0.5", tagMode === m ? "bg-hover text-fg" : "text-muted")}>{m === "any" ? "任一" : "全部"}</button>)}
+                    </span>
+                  </div>
+                  <ChipGroup label="标签" options={myTags.map((t) => ({ value: String(t.id), label: `${t.name}${t.count ? ` ${t.count}` : ""}`, color: t.color }))} value={tagFilter} onChange={setTagFilter} maxVisible={6} />
+                  {tagElsewhere.length > 0 && (
+                    <p className="text-[12px] text-muted" data-tag-elsewhere>其他目录还有 {tagElsewhere.length} 项：{tagElsewhere.slice(0, 6).map((x) => <a key={x.path} className="mr-2 text-accent hover:underline" href={filesHref(x.path.slice(0, x.path.lastIndexOf("/")) || "/")} title={x.path}>{x.name}</a>)}{tagElsewhere.length > 6 && "…"}</p>
+                  )}
+                </>
+              )}
             </div>
           )}
         </div>
+      )}
+
+      <div ref={areaRef} onMouseDown={onAreaDown} data-testid="file-area" data-drop-current-dir={dropCurrentDir ? "true" : undefined} className={cx("min-h-[55vh] flex-1 pt-2.5 pb-3", band && "sel-none", dropCurrentDir && "drop-area-active")}>
+        {!hidden && <h1 className="sr-only">{isRoot ? "全部文件" : baseName(path)}</h1>}
         {listMeta.stale && listMeta.warning && !err && (
           <div
             role="status"
