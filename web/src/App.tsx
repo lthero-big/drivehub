@@ -2,6 +2,7 @@ import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } fro
 import { call, client, CLIENT_HEADERS, ok, tokens, type AuthStatus, type VersionInfo } from "./lib/api";
 import { Ctx } from "./lib/app";
 import { mediaPool, shouldClearMediaPoolOnUserChange } from "./lib/mediaPool";
+import { shareFolder } from "./lib/shareFolder";
 import { tabs } from "./lib/tabs";
 import { linkNotice, oauthReturn } from "./lib/oauth";
 import { canAccessAdminRoute, go, legacyRouteRedirect, replaceRoute, useRoute } from "./lib/router";
@@ -12,6 +13,7 @@ import { AuthPage, OAuthPending, TokenPage } from "./pages/Auth";
 import { Layout } from "./components/Layout";
 import { FilesArea } from "./components/Editor";
 import { UploadQueue } from "./components/UploadQueue";
+import { ShareFolderDock } from "./components/ShareFolder";
 import { MoveQueue } from "./components/MoveQueue";
 import { CommandPalette } from "./components/CommandPalette";
 import { UpdateBanner } from "./components/UpdateBanner";
@@ -137,6 +139,7 @@ function DriveHubApp() {
     const uid = me?.id ?? null;
     if (shouldClearMediaPoolOnUserChange(prevUserIdRef.current, uid)) {
       mediaPool.clearAll();
+      shareFolder.clear();
       if (uid !== null) {
         const cur = tabs.get();
         mediaPool.syncTabs(cur.tabs, cur.active);
@@ -145,7 +148,10 @@ function DriveHubApp() {
     prevUserIdRef.current = uid;
   }, [me?.id]);
   useEffect(() => {
-    if (status && !me && !guest) mediaPool.clearAll();
+    if (status && !me && !guest) {
+      mediaPool.clearAll();
+      shareFolder.clear();
+    }
   }, [status, me, guest]);
   const ctx = useMemo(
     () =>
@@ -271,7 +277,8 @@ function DriveHubApp() {
           </Layout>
         </div>
       </div>
-      <div className="dh-queue-stack pointer-events-none fixed right-3 bottom-3 z-40 flex w-[calc(100vw-1.5rem)] max-w-sm flex-col gap-2">
+      <div className="dh-queue-stack pointer-events-none fixed right-3 bottom-3 z-40 flex w-[calc(100vw-1.5rem)] max-w-sm flex-col items-end gap-3">
+        <ShareFolderDock enabled={!!me} />
         <UploadQueue />
       </div>
       <CommandPalette open={palette} onClose={() => setPalette(false)} setTheme={setTheme} />

@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { Download, Eye, KeyRound, Link2, Upload } from "lucide-react";
+import { Download, Eye, FileArchive, KeyRound, Link2, Upload } from "lucide-react";
 import { FileIcon } from "../components/FileIcon";
 import { CLIENT_HEADERS, tokens } from "../lib/api";
 import { abs, copy, PERM_NAMES } from "../lib/shares";
@@ -96,8 +96,34 @@ export function SharePublicPage() {
     if (r.ok) setList(r.body.items);
     else toast.err(r.body.error ?? "加载失败");
   };
+  const authParam = (): Record<string, string> => {
+    const t = tokens.get();
+    return t ? { access_token: t.access_token } : {};
+  };
   const url = (i: Item, inline: boolean) =>
-    `/api/s/${code}/download?${new URLSearchParams({ path: i.path, t: share!.token, ...(inline ? { inline: "true" } : {}) })}`;
+    `/api/s/${code}/download?${new URLSearchParams({ path: i.path, t: share!.token, ...authParam(), ...(inline ? { inline: "true" } : {}) })}`;
+  const zipAllUrl = () =>
+    `/api/s/${code}/zip?${new URLSearchParams({ t: share!.token, name: share!.name, ...authParam() })}`;
+  const downloadAll = () => {
+    if (!share) return;
+    if (share.downloads_left === 0) {
+      toast.err("剩余下载次数已用尽");
+      return;
+    }
+    const a = document.createElement("a");
+    a.href = zipAllUrl();
+    a.download = "";
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    if (share.downloads_left !== null) {
+      setShare((prev) =>
+        prev && prev.downloads_left !== null
+          ? { ...prev, downloads_left: Math.max(0, prev.downloads_left - 1) }
+          : prev,
+      );
+    }
+  };
   const direct = async (i: Item) => {
     const r = await getJson(`/api/s/${code}/direct?${new URLSearchParams({ path: i.path, t: share!.token })}`);
     if (r.ok) (copy(abs(r.body.url)), toast.ok("直链已复制"));
@@ -114,6 +140,11 @@ export function SharePublicPage() {
   };
   const room = share?.kind === "room";
   const canDl = share ? share.perm !== "preview" && share.allow_download !== false : false;
+  const canZipAll = Boolean(
+    share &&
+      canDl &&
+      (share.items.length > 1 || share.items.some((i) => i.is_dir)),
+  );
   const roomDir = room && share ? share.items[0]?.path : null;
 
   return (
@@ -139,7 +170,29 @@ export function SharePublicPage() {
       {state === "open" && share && (
         <Card
           title={<span>{share.name} <span className="text-xs font-normal text-muted">来自 {share.owner} · {room ? [share.allow_upload ? "可上传" : null, share.allow_download !== false ? "可下载" : "不可下载", share.uploads_left != null ? `剩余 ${share.uploads_left} 个文件` : null, share.bytes_left != null ? `剩余 ${fmtSize(share.bytes_left)}` : null].filter(Boolean).join(" · ") : PERM_NAMES[share.perm]}{share.expires_at ? ` · ${fmtTime(share.expires_at)} 到期` : ""}</span></span>}
-          actions={share.perm === "upload" && <><Button size="sm" onClick={() => fileInput.current?.click()}><Upload className="size-4" /> 上传文件</Button><input ref={fileInput} type="file" multiple hidden onChange={(e) => e.target.files && upload(e.target.files).catch((x) => toast.err(errMsg(x)))} /></>}
+          actions={
+            (canZipAll || share.perm === "upload") && (
+              <>
+                {canZipAll && (
+                  <Button
+                    size="sm"
+                    variant="primary"
+                    data-share-download-all=""
+                    disabled={share.downloads_left === 0}
+                    onClick={downloadAll}
+                  >
+                    <FileArchive className="size-4" aria-hidden="true" /> 全部下载
+                  </Button>
+                )}
+                {share.perm === "upload" && (
+                  <>
+                    <Button size="sm" onClick={() => fileInput.current?.click()}><Upload className="size-4" /> 上传文件</Button>
+                    <input ref={fileInput} type="file" multiple hidden onChange={(e) => e.target.files && upload(e.target.files).catch((x) => toast.err(errMsg(x)))} />
+                  </>
+                )}
+              </>
+            )
+          }
         >
           {dir !== "/" && dir !== roomDir && (
             <button className="mb-2 text-[13px] text-accent underline" onClick={() => browse(dir.split("/").slice(0, -1).join("/") || "/")}>← 返回上级 ({dir})</button>

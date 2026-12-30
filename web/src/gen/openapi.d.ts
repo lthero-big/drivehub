@@ -2156,6 +2156,27 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/s/{code}/zip": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Streams all files in a share (or a folder inside it) as an uncompressed zip archive.
+         *     Reuses `/api/fs/zip`'s streaming writer without temporary files, enforces all visitor checks,
+         *     and counts the whole archive as one download.
+         */
+        get: operations["share_visit_zip"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/search": {
         parameters: {
             query?: never;
@@ -3191,6 +3212,8 @@ export interface components {
             subject: string;
         };
         ListResp: {
+            /** @description Whether the current principal may create shares in this directory. */
+            can_share?: boolean | null;
             items: components["schemas"]["FsItem"][];
             /** @description Storage driver kind of the active mount (omitted on virtual root `/`). */
             mount_kind?: string | null;
@@ -8247,6 +8270,82 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content?: never;
+            };
+        };
+    };
+    share_visit_zip: {
+        parameters: {
+            query?: {
+                /** @description Share-relative path to pack (omit or "/" to pack all shared items) */
+                path?: string | null;
+                /** @description Visitor token from `/api/s/{code}` */
+                t?: string | null;
+                /** @description Optional archive filename (defaults to the share name) */
+                name?: string | null;
+            };
+            header?: never;
+            path: {
+                code: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/zip": number[];
+                };
+            };
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            410: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
             };
         };
     };

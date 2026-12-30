@@ -379,6 +379,7 @@ impl AppState {
         share_api::captcha,
         share_api::visit_list,
         share_api::visit_download,
+        share_api::visit_zip,
         share_api::visit_direct,
         share_api::visit_upload,
         stats_api::access,
@@ -828,6 +829,7 @@ pub fn router(mut state: AppState, web_dir: Option<PathBuf>) -> Router {
         .route("/s/{code}", get(share_api::open))
         .route("/s/{code}/list", get(share_api::visit_list))
         .route("/s/{code}/download", get(share_api::visit_download))
+        .route("/s/{code}/zip", get(share_api::visit_zip))
         .route("/s/{code}/direct", get(share_api::visit_direct))
         .route(
             "/s/{code}/upload",

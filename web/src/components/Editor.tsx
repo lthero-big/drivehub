@@ -18,7 +18,8 @@ import { cx, fmtSize, fmtTime, kindOf } from "../lib/util";
 import { ContextMenu, IconButton, Menu, MenuItem, MenuSep, toast } from "../ui/ui";
 import { FileBreadcrumb } from "./FileBreadcrumb";
 import { FileBrowser } from "./FileBrowser";
-import { DetailsDialog, ShareDialog } from "./FileDialogs";
+import { DetailsDialog } from "./FileDialogs";
+import { ShareDialog } from "./ShareDialog";
 import { FileIcon, FolderIcon } from "./FileIcon";
 import { Sk, SkPreview, SkWrap } from "../ui/r6";
 
@@ -379,7 +380,7 @@ function FileTabChrome({
           topbarSlotEl,
         )}
       {actionsSlotEl && createPortal(fileActions, actionsSlotEl)}
-      <ShareDialog item={share} onClose={() => setShare(null)} />
+      <ShareDialog items={share ? [share] : []} onClose={() => setShare(null)} />
       <DetailsDialog item={details} onClose={() => setDetails(null)} />
     </>
   );

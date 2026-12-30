@@ -316,16 +316,71 @@ pub struct ZipQuery {
     pub name: Option<String>,
 }
 
-struct ZipItem {
-    mount: std::sync::Arc<crate::vfs::Mount>,
-    rel: String,
-    name: String,
-    size: u64,
+pub(crate) struct ZipItem {
+    pub(crate) mount: std::sync::Arc<crate::vfs::Mount>,
+    pub(crate) rel: String,
+    pub(crate) name: String,
+    pub(crate) size: u64,
 }
 
 /// Max total bytes / entries in one archive (classic zip32, no zip64).
-const ZIP_MAX_BYTES: u64 = 0xFFFF_0000;
-const ZIP_MAX_ENTRIES: usize = 65_000;
+pub(crate) const ZIP_MAX_BYTES: u64 = 0xFFFF_0000;
+pub(crate) const ZIP_MAX_ENTRIES: usize = 65_000;
+
+/// Sanitizes an archive name and ensures it ends with `.zip`.
+pub(crate) fn sanitize_zip_name(raw: &str) -> String {
+    let clean: String = raw
+        .trim()
+        .chars()
+        .map(|c| match c {
+            '/' | '\\' | '\0' | '\r' | '\n' => '_',
+            _ => c,
+        })
+        .collect();
+    let base = if clean.is_empty() {
+        "drivehub".to_string()
+    } else {
+        clean
+    };
+    if base.to_lowercase().ends_with(".zip") {
+        base
+    } else {
+        format!("{base}.zip")
+    }
+}
+
+/// Checks zip32 entry-count and byte limits, returning a localized message when exceeded.
+pub(crate) fn check_zip_limits(count: usize, total: u64) -> ApiResult<()> {
+    if count == 0 {
+        return Err(ApiError::bad("没有可打包下载的文件"));
+    }
+    if count > ZIP_MAX_ENTRIES || total > ZIP_MAX_BYTES {
+        return Err(ApiError::bad(
+            "文件过多或体积过大，无法打包下载（上限约 4 GiB / 65000 个文件）",
+        ));
+    }
+    Ok(())
+}
+
+/// Streams `items` as an uncompressed zip archive without writing temporary files.
+pub(crate) fn stream_zip_response(items: Vec<ZipItem>, name: String) -> Response {
+    let (w, r) = tokio::io::duplex(1 << 16);
+    tokio::spawn(async move {
+        if let Err(e) = write_zip(w, items).await {
+            tracing::warn!(error = %e, "zip stream aborted");
+        }
+    });
+    let name = sanitize_zip_name(&name);
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "application/zip")
+        .header(
+            header::CONTENT_DISPOSITION,
+            format!("attachment; filename*=UTF-8''{}", crate::fs_api::pct(&name)),
+        )
+        .body(Body::from_stream(tokio_util::io::ReaderStream::new(r)))
+        .unwrap()
+}
 
 /// Streams the selected files/folders as an uncompressed zip. Entries the caller may not
 /// read+download are skipped silently inside folders and rejected when named directly.
@@ -400,27 +455,8 @@ pub async fn zip(
         true,
         &format!("{} files, {total} bytes", items.len()),
     );
-    let (w, r) = tokio::io::duplex(1 << 16);
-    tokio::spawn(async move {
-        if let Err(e) = write_zip(w, items).await {
-            tracing::warn!(error = %e, "zip stream aborted");
-        }
-    });
     let name = q.name.unwrap_or_else(|| "drivehub.zip".into());
-    let name = if name.to_lowercase().ends_with(".zip") {
-        name
-    } else {
-        format!("{name}.zip")
-    };
-    Ok(Response::builder()
-        .status(StatusCode::OK)
-        .header(header::CONTENT_TYPE, "application/zip")
-        .header(
-            header::CONTENT_DISPOSITION,
-            format!("attachment; filename*=UTF-8''{}", crate::fs_api::pct(&name)),
-        )
-        .body(Body::from_stream(tokio_util::io::ReaderStream::new(r)))
-        .unwrap())
+    Ok(stream_zip_response(items, name))
 }
 
 async fn write_zip(mut w: DuplexStream, items: Vec<ZipItem>) -> anyhow::Result<()> {
@@ -496,4 +532,37 @@ async fn write_zip(mut w: DuplexStream, items: Vec<ZipItem>) -> anyhow::Result<(
     w.write_all(&cd).await?;
     w.shutdown().await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn zip_limits_return_chinese_errors() {
+        assert!(check_zip_limits(1, 1024).is_ok());
+        assert!(check_zip_limits(ZIP_MAX_ENTRIES, ZIP_MAX_BYTES).is_ok());
+
+        let empty = check_zip_limits(0, 0).unwrap_err();
+        assert_eq!(empty.status, StatusCode::BAD_REQUEST);
+        assert!(empty.message.contains("没有可打包"));
+
+        let too_many = check_zip_limits(ZIP_MAX_ENTRIES + 1, 100).unwrap_err();
+        assert_eq!(too_many.status, StatusCode::BAD_REQUEST);
+        assert!(too_many.message.contains("4 GiB"));
+        assert!(too_many.message.contains("65000"));
+
+        let too_big = check_zip_limits(2, ZIP_MAX_BYTES + 1).unwrap_err();
+        assert_eq!(too_big.status, StatusCode::BAD_REQUEST);
+        assert!(too_big.message.contains("4 GiB"));
+        assert!(too_big.message.contains("65000"));
+    }
+
+    #[test]
+    fn sanitize_zip_name_cleans_separators_and_suffix() {
+        assert_eq!(sanitize_zip_name(""), "drivehub.zip");
+        assert_eq!(sanitize_zip_name("测试合集"), "测试合集.zip");
+        assert_eq!(sanitize_zip_name("bundle.ZIP"), "bundle.ZIP");
+        assert_eq!(sanitize_zip_name("a/b\\c"), "a_b_c.zip");
+    }
 }
