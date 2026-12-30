@@ -6,6 +6,7 @@ import {
   computeMediaTypeCounts,
   contrastRatio,
   createGalleryPlaybackCoordinator,
+  createGalleryViewNavState,
   DEFAULT_GALLERY_FORM_VALUES,
   filterGalleryItems,
   formatDuration,
@@ -16,7 +17,13 @@ import {
   isP115RootPath,
   markAudioNoCover,
   probeGalleryPlayError,
+  resolveInitialItemIndex,
   shouldAttemptAudioCover,
+  transitionActiveRelChange,
+  transitionConsumeOpenRequest,
+  transitionMediaFilterChange,
+  transitionOpenResultHit,
+  transitionSwitchView,
 } from "../src/lib/galleryMedia.ts";
 
 const webRoot = new URL("..", import.meta.url).pathname;
@@ -243,5 +250,110 @@ describe("galleryMedia: form defaults, 115 detection, duration & error probe", (
     const fbSrc = readFileSync(`${webRoot}src/components/FileBrowser.tsx`, "utf8");
     assert.ok(!fbSrc.includes("公开相册"), "FileBrowser.tsx must not contain 公开相册");
     assert.match(fbSrc, /title:\s*"相册"/, "FileBrowser gallery view must keep 相册 label");
+
+    const publicSrc = readFileSync(`${webRoot}src/pages/GalleryPublic.tsx`, "utf8");
+    assert.match(publicSrc, /transitionSwitchView/, "GalleryPublic must delegate view switching to transitionSwitchView");
+    assert.match(publicSrc, /onConsumeFocusRequest/, "GalleryPublic must clear one-shot openRequest upon consumption");
+  });
+});
+
+describe("galleryMedia: view-switch position restore vs one-shot openRequest", () => {
+  const pics = [
+    { rel: "pic_00.jpg" },
+    { rel: "pic_01.jpg" },
+    { rel: "pic_02.jpg" },
+    { rel: "pic_03.jpg" },
+  ];
+  const videos = [
+    { rel: "vid_00.mp4" },
+    { rel: "vid_01.mp4" },
+  ];
+
+  test("Case 1 & 2: mixed gallery filtered to video, deck -> wall -> corridor restores position without opening or playing", () => {
+    let nav = createGalleryViewNavState("deck");
+    nav = transitionMediaFilterChange(nav);
+    nav = transitionActiveRelChange(nav, "vid_00.mp4");
+
+    // Case 1: deck -> wall
+    nav = transitionSwitchView(nav, "wall");
+    assert.equal(nav.view, "wall");
+    assert.equal(nav.wallInitialRel, "vid_00.mp4");
+    assert.equal(nav.openRequest, null, "deck -> wall must NEVER emit an openRequest");
+
+    // Case 2: wall -> corridor
+    nav = transitionSwitchView(nav, "corridor");
+    assert.equal(nav.view, "corridor");
+    assert.equal(nav.corridorInitialRel, "vid_00.mp4");
+    assert.equal(nav.openRequest, null, "wall -> corridor must NEVER emit or replay an openRequest");
+    assert.equal(resolveInitialItemIndex(videos, nav.corridorInitialRel), 0);
+  });
+
+  test("Case 3: image-only gallery wall -> deck -> wall never auto-expands Pic 00", () => {
+    let nav = createGalleryViewNavState("wall");
+
+    // wall -> deck
+    nav = transitionSwitchView(nav, "deck");
+    assert.equal(nav.view, "deck");
+    assert.equal(nav.openRequest, null);
+    nav = transitionActiveRelChange(nav, "pic_00.jpg");
+
+    // deck -> wall
+    nav = transitionSwitchView(nav, "wall");
+    assert.equal(nav.view, "wall");
+    assert.equal(nav.wallInitialRel, "pic_00.jpg");
+    assert.equal(nav.openRequest, null, "returning to wall must NOT trigger card expansion");
+  });
+
+  test("Case 4: deck -> wall -> deck, flip to pic_03 -> corridor -> deck stays on pic_03", () => {
+    let nav = createGalleryViewNavState("deck");
+    nav = transitionActiveRelChange(nav, "pic_00.jpg");
+
+    // deck -> wall -> deck
+    nav = transitionSwitchView(nav, "wall");
+    assert.equal(nav.openRequest, null);
+    nav = transitionSwitchView(nav, "deck");
+    assert.equal(nav.openRequest, null);
+    assert.equal(resolveInitialItemIndex(pics, nav.deckInitialRel), 0);
+
+    // Flip to pic_03 on deck
+    nav = transitionActiveRelChange(nav, "pic_03.jpg");
+    assert.equal(nav.anchorRel, "pic_03.jpg");
+
+    // deck -> corridor: Corridor resolves initialCursorIdx = 3 immediately on mount
+    nav = transitionSwitchView(nav, "corridor");
+    assert.equal(nav.corridorInitialRel, "pic_03.jpg");
+    assert.equal(nav.openRequest, null);
+    const corridorCursor = resolveInitialItemIndex(pics, nav.corridorInitialRel);
+    assert.equal(corridorCursor, 3);
+    nav = transitionActiveRelChange(nav, pics[corridorCursor].rel);
+
+    // corridor -> deck: Deck stays on pic_03 (index 3), never snaps back to pic_00
+    nav = transitionSwitchView(nav, "deck");
+    assert.equal(nav.deckInitialRel, "pic_03.jpg");
+    assert.equal(nav.openRequest, null);
+    assert.equal(resolveInitialItemIndex(pics, nav.deckInitialRel), 3);
+  });
+
+  test("search / find-similar click opens once and never replays after switching views", () => {
+    let nav = createGalleryViewNavState("wall");
+    nav = transitionOpenResultHit(nav, "pic_02.jpg");
+    assert.deepEqual(nav.openRequest, { rel: "pic_02.jpg", seq: 1 });
+    assert.equal(nav.anchorRel, "pic_02.jpg");
+
+    // View executes and immediately consumes the one-shot request
+    nav = transitionConsumeOpenRequest(nav, 1);
+    assert.equal(nav.openRequest, null);
+
+    // Switching to corridor then back to wall must NOT replay pic_02 open
+    nav = transitionSwitchView(nav, "corridor");
+    assert.equal(nav.corridorInitialRel, "pic_02.jpg");
+    assert.equal(nav.openRequest, null);
+
+    // Even if user switches view before an openRequest is consumed, switchView clears it
+    nav = transitionOpenResultHit(nav, "pic_03.jpg");
+    assert.deepEqual(nav.openRequest, { rel: "pic_03.jpg", seq: 2 });
+    nav = transitionSwitchView(nav, "wall");
+    assert.equal(nav.wallInitialRel, "pic_03.jpg");
+    assert.equal(nav.openRequest, null);
   });
 });

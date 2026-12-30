@@ -38,6 +38,7 @@ import {
   getMediaKind,
   isImageItem,
   isVideoItem,
+  resolveInitialItemIndex,
   shouldPlayerOwnArrowKeys,
 } from "../lib/galleryMedia";
 import { GalleryMediaVisual } from "./GalleryMediaTile";
@@ -155,6 +156,7 @@ export function CorridorGallery({
   hasMediaFilterBar,
   lightboxOpen,
   focusRequest,
+  onConsumeFocusRequest,
   clearMonthSeq,
   activeResultSession,
   onActiveRelChange,
@@ -177,6 +179,7 @@ export function CorridorGallery({
   hasMediaFilterBar?: boolean;
   lightboxOpen?: boolean;
   focusRequest?: { rel: string; seq: number } | null;
+  onConsumeFocusRequest?: (seq: number) => void;
   clearMonthSeq?: number;
   activeResultSession?: ActiveResultSession | null;
   onActiveRelChange?: (rel: string | null) => void;
@@ -262,9 +265,11 @@ export function CorridorGallery({
   const [focusedPhotoIdx, setFocusedPhotoIdx] = useState<number | null>(null);
   const focusedSlotRef = useRef<CorridorSlot | null>(null);
 
-  // Live strolling cursor index (0..activeItems.length-1), updated only on frame-step changes
-  const [cursorPhotoIdx, setCursorPhotoIdx] = useState(0);
-  const cursorIdxRef = useRef(0);
+  // Live strolling cursor index (0..activeItems.length-1), initialized from initialRel so mount never clobbers anchorRel
+  const initialStructureKeyRef = useRef(activeStructureKey);
+  const initialCursorIdx = resolveInitialItemIndex(activeItems, initialRel);
+  const [cursorPhotoIdx, setCursorPhotoIdx] = useState(initialCursorIdx);
+  const cursorIdxRef = useRef(initialCursorIdx);
 
   // Detail narrative overlay state
   const [detailPhotoIdx, setDetailPhotoIdx] = useState<number | null>(null);
@@ -560,9 +565,17 @@ export function CorridorGallery({
     setDetailContentReady(false);
     setMonthMenuOpen(false);
     setEntered(false);
-    cursorIdxRef.current = 0;
-    setCursorPhotoIdx(0);
     hidePill();
+
+    const shouldRestoreInitial = Boolean(
+      initialRel && activeStructureKey === initialStructureKeyRef.current,
+    );
+    const initialIdx = shouldRestoreInitial
+      ? activeItemsRef.current.findIndex((it) => it.rel === initialRel)
+      : -1;
+    const startIdx = initialIdx >= 0 ? initialIdx : 0;
+    cursorIdxRef.current = startIdx;
+    setCursorPhotoIdx(startIdx);
 
     const engine = createCorridorEngine({
       container: vp,
@@ -586,7 +599,6 @@ export function CorridorGallery({
 
     // Entry camera pose + 1400ms exponential ease-out push-in (1 - 2^(-10t)),
     // or jump directly to `initialRel` when preserving position across view switches.
-    const initialIdx = initialRel ? activeItemsRef.current.findIndex((it) => it.rel === initialRel) : -1;
     if (initialIdx > 0) {
       const walk = engine.computeWalkTargetForPhoto(initialIdx, WALK_D);
       camRef.current = { ...WALK_POSE, th: walk.targetTh };
@@ -730,9 +742,10 @@ export function CorridorGallery({
 
   useEffect(() => {
     if (!focusRequest || focusRequest.seq <= lastFocusSeqRef.current) return;
+    lastFocusSeqRef.current = focusRequest.seq;
+    onConsumeFocusRequest?.(focusRequest.seq);
     const existsInGallery = gallery.items.some((it) => it.rel === focusRequest.rel);
     if (!existsInGallery) return;
-    lastFocusSeqRef.current = focusRequest.seq;
 
     const idxInActive = activeItems.findIndex((it) => it.rel === focusRequest.rel);
     if (idxInActive >= 0) {
@@ -742,7 +755,7 @@ export function CorridorGallery({
       pendingFocusRelRef.current = focusRequest.rel;
       setSelectedMonth("");
     }
-  }, [focusRequest, gallery.items, activeItems, jumpToActivePhoto]);
+  }, [focusRequest, onConsumeFocusRequest, gallery.items, activeItems, jumpToActivePhoto]);
 
   useEffect(() => {
     const pending = pendingFocusRelRef.current;

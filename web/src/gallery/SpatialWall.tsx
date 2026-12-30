@@ -568,10 +568,12 @@ export function SpatialWall({
   gallery,
   guestToken,
   editMode,
+  initialRel,
   hasMediaFilterBar,
   lightboxOpen,
   isSearchFiltered,
   focusRequest,
+  onConsumeFocusRequest,
   clearMonthSeq,
   activeResultSession,
   resultSessionSeq,
@@ -591,10 +593,12 @@ export function SpatialWall({
   gallery: PublicGalleryDetail;
   guestToken: string | null;
   editMode: boolean;
+  initialRel?: string | null;
   hasMediaFilterBar?: boolean;
   lightboxOpen?: boolean;
   isSearchFiltered?: boolean;
   focusRequest?: { rel: string; seq: number } | null;
+  onConsumeFocusRequest?: (seq: number) => void;
   clearMonthSeq?: number;
   activeResultSession?: ActiveResultSession | null;
   resultSessionSeq?: number;
@@ -794,6 +798,7 @@ export function SpatialWall({
     guestToken,
     needsAdminAuth,
     editMode,
+    initialRel,
     inlineEditRel,
     watermarkStyle,
     grouping,
@@ -813,6 +818,7 @@ export function SpatialWall({
     guestToken,
     needsAdminAuth,
     editMode,
+    initialRel,
     inlineEditRel,
     watermarkStyle,
     grouping,
@@ -957,6 +963,7 @@ export function SpatialWall({
     goHome: () => void;
     expandCard: (key: string) => void;
     collapseExpanded: () => void;
+    panToPhotoByRel: (rel: string) => boolean;
     focusPhotoByRel: (rel: string, opts?: { keepSeamVisible?: boolean }) => boolean;
     handleSeamFocusClick: () => void;
     rebuildLayout: (resetCam: boolean, opts?: { animate?: boolean }) => void;
@@ -2581,6 +2588,100 @@ export function SpatialWall({
       }
     };
 
+    /**
+     * Passively moves the camera to bring `rel` into view without expanding any card,
+     * opening any drawer, or requesting any media stream. Used when restoring position on view switch.
+     */
+    const panToPhotoByRel = (rel: string): boolean => {
+      if (!eng.mounted || !eng.layout) return false;
+      const idx = eng.layout.items.findIndex((e) => e.kind === "photo" && e.photo.rel === rel);
+      if (idx < 0) return false;
+
+      // Keep the resting camera intact for item 0 so wall -> deck -> wall lands identically to initial load.
+      if (idx === 0) {
+        const firstDomEl = vpEl.querySelector<HTMLElement>(`[data-wall-card="${CSS.escape(rel)}"]`);
+        if (firstDomEl && firstDomEl.dataset.key && eng.mountedCards.has(firstDomEl.dataset.key)) {
+          return true;
+        }
+      }
+
+      const centerOnMountedKey = (key: string): boolean => {
+        const rec = eng.mountedCards.get(key);
+        if (!rec || !eng.layout) return false;
+        let nextX = rec.tx + rec.tw * 0.5;
+        let nextY = rec.ty + rec.th * 0.5;
+        if (eng.layout.bounds) {
+          const cl = clampCamera({ x: nextX, y: nextY }, eng.layout.bounds, eng.vw, eng.vh, getClampOpts());
+          nextX = cl.x;
+          nextY = cl.y;
+        }
+        eng.cam.x = nextX;
+        eng.cam.y = nextY;
+        eng.cam.vx = 0;
+        eng.cam.vy = 0;
+        eng.camGoal = null;
+        syncViewport(true);
+        return true;
+      };
+
+      const existingEl = vpEl.querySelector<HTMLElement>(`[data-wall-card="${CSS.escape(rel)}"]`);
+      if (existingEl && existingEl.dataset.key && eng.mountedCards.has(existingEl.dataset.key)) {
+        return centerOnMountedKey(existingEl.dataset.key);
+      }
+
+      if (eng.layout.mode === "continuous") {
+        const targetBlockIdx = Math.floor(idx / CARDS_PER_BLOCK);
+        let foundBx = 0;
+        let foundBy = 0;
+        const maxRing = Math.ceil(Math.sqrt(targetBlockIdx + 1)) + 1;
+        outer: for (let by = -maxRing; by <= maxRing; by++) {
+          for (let bx = -maxRing; bx <= maxRing; bx++) {
+            if (spiralIndex(bx, by) === targetBlockIdx) {
+              foundBx = bx;
+              foundBy = by;
+              break outer;
+            }
+          }
+        }
+        eng.cam.x = foundBx * eng.layout.blockPxW + BLOCK_W * eng.layout.cellPx * 0.5;
+        eng.cam.y = foundBy * eng.layout.blockPxH + BLOCK_H * eng.layout.cellPx * 0.5;
+        eng.cam.vx = 0;
+        eng.cam.vy = 0;
+        eng.camGoal = null;
+        syncViewport(true);
+        const key = `c:${foundBx},${foundBy}:${idx % CARDS_PER_BLOCK}`;
+        if (eng.mountedCards.has(key)) {
+          return centerOnMountedKey(key);
+        }
+      } else if (eng.layout.mode === "grouped") {
+        const targetItem = eng.layout.items[idx];
+        const chKey = targetItem.kind === "photo" ? targetItem.photo.chapter || "未分类" : "";
+        const dist = eng.layout.districts.find((d) => d.key === chKey);
+        if (dist) {
+          eng.cam.x = dist.centerX;
+          eng.cam.y = dist.centerY;
+          eng.cam.vx = 0;
+          eng.cam.vy = 0;
+          eng.camGoal = null;
+          syncViewport(true);
+        }
+      } else {
+        const blkIdx = Math.floor(idx / CARDS_PER_BLOCK);
+        eng.cam.x = blkIdx * eng.layout.blockPxW + BLOCK_W * eng.layout.cellPx * 0.5;
+        eng.cam.y = BLOCK_H * eng.layout.cellPx * 0.5;
+        eng.cam.vx = 0;
+        eng.cam.vy = 0;
+        eng.camGoal = null;
+        syncViewport(true);
+      }
+
+      const afterEl = vpEl.querySelector<HTMLElement>(`[data-wall-card="${CSS.escape(rel)}"]`);
+      if (afterEl && afterEl.dataset.key && eng.mountedCards.has(afterEl.dataset.key)) {
+        return centerOnMountedKey(afterEl.dataset.key);
+      }
+      return false;
+    };
+
     const focusPhotoByRel = (rel: string, opts?: { keepSeamVisible?: boolean }): boolean => {
       if (!eng.mounted || !eng.layout) return false;
       const keepSeamVisible = Boolean(opts?.keepSeamVisible);
@@ -2725,6 +2826,7 @@ export function SpatialWall({
       goHome,
       expandCard,
       collapseExpanded,
+      panToPhotoByRel,
       focusPhotoByRel,
       handleSeamFocusClick,
       rebuildLayout,
@@ -3087,9 +3189,16 @@ export function SpatialWall({
     // Initial build
     eng.lastStructuralSig = "";
     rebuildLayout(true, { animate: false });
+    const mountInitialRel = latestRef.current.initialRel;
+    if (mountInitialRel) {
+      panToPhotoByRel(mountInitialRel);
+    }
     requestAnimationFrame(() => {
       if (eng.mounted) {
         onResize();
+        if (mountInitialRel && !eng.expandedKey) {
+          panToPhotoByRel(mountInitialRel);
+        }
         syncAllThumbs(true);
       }
     });
@@ -3199,13 +3308,39 @@ export function SpatialWall({
     [photoByRel, selectedMonth, grouping, isMobile, handleSelectMonth],
   );
 
-  // External focusRequest (e.g. clicking a hit inside GalleryResultFilmstrip)
+  // Mobile passive position restore on view switch: scroll to initialRel without opening drawer or media
+  const lastMobileInitialRelRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (!isMobile || !initialRel) return;
+    if (lastMobileInitialRelRef.current === initialRel) return;
+    const idx = filteredPhotos.findIndex((p) => p.rel === initialRel);
+    if (idx < 0) return;
+    lastMobileInitialRelRef.current = initialRel;
+    const raf = requestAnimationFrame(() => {
+      if (idx === 0) {
+        window.scrollTo({ top: 0, behavior: "instant" as ScrollBehavior });
+        return;
+      }
+      const el = rootRef.current?.querySelector<HTMLElement>(
+        `[data-wall-card="${CSS.escape(initialRel)}"]`,
+      );
+      el?.scrollIntoView({ block: "center", behavior: "instant" as ScrollBehavior });
+    });
+    return () => cancelAnimationFrame(raf);
+  }, [isMobile, initialRel, filteredPhotos]);
+
+  // External one-shot openRequest (ONLY from Search / Find-Similar clicks; never from view switching)
   const lastFocusSeqRef = useRef(0);
   const pendingFocusRelRef = useRef<string | null>(null);
   useEffect(() => {
     if (!focusRequest || focusRequest.seq <= lastFocusSeqRef.current) return;
-    if (!photoByRel.has(focusRequest.rel)) return;
+    if (!photoByRel.has(focusRequest.rel)) {
+      lastFocusSeqRef.current = focusRequest.seq;
+      onConsumeFocusRequest?.(focusRequest.seq);
+      return;
+    }
     lastFocusSeqRef.current = focusRequest.seq;
+    onConsumeFocusRequest?.(focusRequest.seq);
 
     // If current month filter or monthly cover mode hides target photo, clear/switch first
     const targetPhoto = photoByRel.get(focusRequest.rel)!;
@@ -3229,7 +3364,7 @@ export function SpatialWall({
     } else {
       engineApiRef.current?.focusPhotoByRel(focusRequest.rel, { keepSeamVisible: seamShowsResults });
     }
-  }, [focusRequest, photoByRel, selectedMonth, grouping, isMobile, handleSelectMonth, seamShowsResults]);
+  }, [focusRequest, onConsumeFocusRequest, photoByRel, selectedMonth, grouping, isMobile, handleSelectMonth, seamShowsResults]);
 
   // Fulfill deferred focusRequest after month filter/mode state settles and layout rebuilds
   useEffect(() => {

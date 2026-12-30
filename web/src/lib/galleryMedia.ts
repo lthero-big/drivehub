@@ -550,3 +550,119 @@ export function drawMediaBadgeOnCanvas(
   ctx.fillText(label, x + padX, y + boxH / 2 + 0.5);
   ctx.restore();
 }
+
+// ============================================================================
+// View Navigation State Machine (Passive Position Restore vs One-Shot Open)
+// ============================================================================
+
+export type GalleryViewKind = "wall" | "deck" | "corridor";
+
+export interface GalleryOpenRequest {
+  rel: string;
+  seq: number;
+}
+
+export interface GalleryViewNavState {
+  view: GalleryViewKind;
+  /** Last known active item rel for passive position restoration across views. */
+  anchorRel: string | null;
+  /** Per-view passive initial position (positions camera/scroll only; NEVER opens/expands or requests media). */
+  wallInitialRel: string | null;
+  deckInitialRel: string | null;
+  corridorInitialRel: string | null;
+  /** Explicit one-shot open request (ONLY created by Search / Find-Similar clicks). */
+  openRequest: GalleryOpenRequest | null;
+  nextOpenSeq: number;
+}
+
+export function createGalleryViewNavState(initialView: GalleryViewKind): GalleryViewNavState {
+  return {
+    view: initialView,
+    anchorRel: null,
+    wallInitialRel: null,
+    deckInitialRel: null,
+    corridorInitialRel: null,
+    openRequest: null,
+    nextOpenSeq: 1,
+  };
+}
+
+/**
+ * Switches between Wall, Deck, and 3D Corridor while preserving current position passively.
+ * Never creates an open/expand request and always clears any stale openRequest so it cannot replay.
+ */
+export function transitionSwitchView(
+  state: GalleryViewNavState,
+  nextView: GalleryViewKind,
+  focusRel?: string | null,
+): GalleryViewNavState {
+  const anchor = focusRel ?? state.anchorRel;
+  return {
+    ...state,
+    view: nextView,
+    anchorRel: anchor,
+    wallInitialRel: nextView === "wall" ? anchor : null,
+    deckInitialRel: nextView === "deck" ? anchor : null,
+    corridorInitialRel: nextView === "corridor" ? anchor : null,
+    openRequest: null,
+  };
+}
+
+/**
+ * Records passive active-item changes reported by the mounted view (e.g. Deck card flip,
+ * Corridor strolling cursor, or Wall card expand). Ignores null so collapsing a card keeps the anchor.
+ */
+export function transitionActiveRelChange(
+  state: GalleryViewNavState,
+  rel: string | null | undefined,
+): GalleryViewNavState {
+  if (!rel || rel === state.anchorRel) return state;
+  return { ...state, anchorRel: rel };
+}
+
+/**
+ * Explicit user click on a Search or Find-Similar result hit: creates a one-shot open request.
+ */
+export function transitionOpenResultHit(
+  state: GalleryViewNavState,
+  rel: string,
+): GalleryViewNavState {
+  return {
+    ...state,
+    anchorRel: rel,
+    openRequest: { rel, seq: state.nextOpenSeq },
+    nextOpenSeq: state.nextOpenSeq + 1,
+  };
+}
+
+/**
+ * Marks a one-shot openRequest as consumed so remounting any view can never replay it.
+ */
+export function transitionConsumeOpenRequest(
+  state: GalleryViewNavState,
+  seq: number,
+): GalleryViewNavState {
+  if (!state.openRequest || state.openRequest.seq !== seq) return state;
+  return { ...state, openRequest: null };
+}
+
+/**
+ * Clears any pending openRequest when changing media type filter.
+ */
+export function transitionMediaFilterChange(state: GalleryViewNavState): GalleryViewNavState {
+  if (!state.openRequest) return state;
+  return { ...state, openRequest: null };
+}
+
+/**
+ * Resolves the starting item index for a view given an optional passive `initialRel`.
+ * Returns `0` when `initialRel` is absent or not found in `items` (and `0` for empty lists).
+ */
+export function resolveInitialItemIndex(
+  items: readonly { rel: string }[],
+  initialRel: string | null | undefined,
+): number {
+  if (!initialRel || items.length === 0) return 0;
+  const idx = items.findIndex((it) => it.rel === initialRel);
+  return idx >= 0 ? idx : 0;
+}

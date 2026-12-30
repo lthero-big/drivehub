@@ -31,6 +31,7 @@ import {
   isAudioItem,
   isImageItem,
   isVideoItem,
+  resolveInitialItemIndex,
   shouldPlayerOwnArrowKeys,
 } from "../lib/galleryMedia";
 import { GalleryMediaVisual } from "./GalleryMediaTile";
@@ -113,6 +114,7 @@ export function PhotoDeck({
   hasMediaFilterBar,
   lightboxOpen,
   focusRequest,
+  onConsumeFocusRequest,
   activeResultSession,
   onActiveRelChange,
   onSelectResultPhoto,
@@ -133,6 +135,7 @@ export function PhotoDeck({
   hasMediaFilterBar?: boolean;
   lightboxOpen?: boolean;
   focusRequest?: { rel: string; seq: number } | null;
+  onConsumeFocusRequest?: (seq: number) => void;
   activeResultSession?: ActiveResultSession | null;
   onActiveRelChange?: (rel: string | null) => void;
   onSelectResultPhoto?: (rel: string) => void;
@@ -170,11 +173,9 @@ export function PhotoDeck({
     return gallery.items.filter((i) => (i.chapter || "未分类") === selectedChapter);
   }, [gallery.items, showChapterFilter, selectedChapter]);
 
-  const [activeIndex, setActiveIndex] = useState(() => {
-    if (!initialRel) return 0;
-    const idx = gallery.items.findIndex((i) => i.rel === initialRel);
-    return idx >= 0 ? idx : 0;
-  });
+  const [activeIndex, setActiveIndex] = useState(() =>
+    resolveInitialItemIndex(gallery.items, initialRel),
+  );
   const consumedInitialRelRef = useRef<string | null>(initialRel ?? null);
 
   // Consume initialRel once per explicit handoff so subsequent inline edits never snap back
@@ -192,17 +193,18 @@ export function PhotoDeck({
     }
   }, [initialRel, gallery.items]);
 
-  // External focus jump (e.g. clicking a photo inside SimilarPanel)
+  // External one-shot openRequest (e.g. clicking a photo inside SimilarPanel or Search)
   const lastFocusSeqRef = useRef(0);
   useEffect(() => {
     if (!focusRequest || focusRequest.seq <= lastFocusSeqRef.current) return;
+    lastFocusSeqRef.current = focusRequest.seq;
+    onConsumeFocusRequest?.(focusRequest.seq);
     const idx = gallery.items.findIndex((i) => i.rel === focusRequest.rel);
     if (idx >= 0) {
-      lastFocusSeqRef.current = focusRequest.seq;
       setSelectedChapter("__all__");
       setActiveIndex(idx);
     }
-  }, [focusRequest, gallery.items]);
+  }, [focusRequest, onConsumeFocusRequest, gallery.items]);
 
   // Keep activeIndex strictly in bounds when filtering or hiding items
   useEffect(() => {

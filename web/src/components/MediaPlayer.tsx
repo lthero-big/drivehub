@@ -506,7 +506,10 @@ function VideoStatusOverlay({
         data-testid="media-error"
         data-error-kind={probeResult.kind}
         onClick={(e) => e.stopPropagation()}
-        className="absolute inset-0 z-[2] grid place-items-center bg-black/82 p-6 text-center text-sm"
+        className={cx(
+          "absolute inset-0 z-[2] grid place-items-center bg-black/82 text-center text-sm",
+          isPublicGallery ? "px-14 py-6 sm:px-8" : "p-6",
+        )}
       >
         <div className="flex max-w-sm flex-col items-center gap-3">
           <AlertCircle className="size-7 text-white/90" aria-hidden />
@@ -541,7 +544,10 @@ function VideoStatusOverlay({
         data-testid="media-error"
         data-error-kind="unsupported"
         onClick={(e) => e.stopPropagation()}
-        className="absolute inset-0 z-[2] grid place-items-center bg-black/80 p-6 text-center text-sm"
+        className={cx(
+          "absolute inset-0 z-[2] grid place-items-center bg-black/80 text-center text-sm",
+          isPublicGallery ? "px-14 py-6 sm:px-8" : "p-6",
+        )}
       >
         <div className="flex max-w-md flex-col items-center gap-3">
           <AlertCircle className="size-7 text-white/85" aria-hidden />
@@ -596,7 +602,10 @@ function VideoStatusOverlay({
         data-testid="media-error"
         data-error-kind="network"
         onClick={(e) => e.stopPropagation()}
-        className="absolute inset-0 z-[2] grid place-items-center bg-black/80 p-6 text-center text-sm"
+        className={cx(
+          "absolute inset-0 z-[2] grid place-items-center bg-black/80 text-center text-sm",
+          isPublicGallery ? "px-14 py-6 sm:px-8" : "p-6",
+        )}
       >
         <div className="flex max-w-sm flex-col items-center gap-3">
           <AlertCircle className="size-7 text-white/90" aria-hidden />
@@ -1109,7 +1118,7 @@ export function VideoPlayer({
           role="alert"
           data-testid="media-error"
           data-error-kind="unsupported"
-          className="relative z-[1] flex flex-1 flex-col items-center justify-center gap-3 bg-black/55 p-6 text-center text-sm"
+          className="relative z-[1] flex flex-1 flex-col items-center justify-center gap-3 bg-black/55 px-14 py-6 text-center text-sm sm:px-8"
         >
           <AlertCircle className="size-8 text-white/90" aria-hidden />
           <div className="max-w-sm space-y-1">

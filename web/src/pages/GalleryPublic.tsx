@@ -39,10 +39,16 @@ import {
   type UnlockNeeded,
 } from "../lib/gallery";
 import {
+  createGalleryViewNavState,
   filterGalleryItems,
   galleryPlayback,
   getAvailableMediaFilterOptions,
   isImageItem,
+  transitionActiveRelChange,
+  transitionConsumeOpenRequest,
+  transitionMediaFilterChange,
+  transitionOpenResultHit,
+  transitionSwitchView,
   type GalleryMediaFilter,
 } from "../lib/galleryMedia";
 import { CorridorGallery } from "../gallery/CorridorGallery";
@@ -430,16 +436,14 @@ function GalleryExhibit({
   const [unlockInfo, setUnlockInfo] = useState<UnlockNeeded | null>(null);
   const [errMsgText, setErrMsgText] = useState("");
 
-  const [view, setView] = useState<GalleryViewMode>(() => {
-    return parseViewParam(initialSearch) ?? "wall";
-  });
+  const [navState, setNavState] = useState(() =>
+    createGalleryViewNavState(parseViewParam(initialSearch) ?? "wall"),
+  );
+  const view = navState.view;
   const viewInitializedRef = useRef(Boolean(parseViewParam(initialSearch)));
   const applyDefaultThemeRef = useRef(onApplyDefaultTheme);
   applyDefaultThemeRef.current = onApplyDefaultTheme;
-  const [deckInitialRel, setDeckInitialRel] = useState<string | null>(null);
-  const [corridorInitialRel, setCorridorInitialRel] = useState<string | null>(null);
   const [mediaFilter, setMediaFilter] = useState<GalleryMediaFilter>("all");
-  const currentRelRef = useRef<string | null>(null);
 
   const [editMode, setEditMode] = useState(false);
   const [includeHidden, setIncludeHidden] = useState(false);
@@ -467,9 +471,6 @@ function GalleryExhibit({
   const [wallFilterOnlyHits, setWallFilterOnlyHits] = useState(false);
   const [resultSessionSeq, setResultSessionSeq] = useState(0);
   const [clearMonthSeq, setClearMonthSeq] = useState(0);
-
-  // External focus request so clicking a result jumps directly inside any active view
-  const [focusRequest, setFocusRequest] = useState<{ rel: string; seq: number } | null>(null);
 
   useEffect(() => {
     const stopOnLeave = () => galleryPlayback.stopAll();
@@ -499,7 +500,7 @@ function GalleryExhibit({
             res.data.default_view === "deck" || res.data.default_view === "corridor"
               ? res.data.default_view
               : "wall";
-          setView(dv);
+          setNavState((prev) => ({ ...prev, view: dv }));
           viewInitializedRef.current = true;
         }
       } else if (res.kind === "locked") {
@@ -524,18 +525,14 @@ function GalleryExhibit({
   }, [load]);
 
   const handleActiveRelChange = useCallback((rel: string | null) => {
-    if (rel) currentRelRef.current = rel;
+    if (rel) {
+      setNavState((prev) => transitionActiveRelChange(prev, rel));
+    }
   }, []);
 
   const switchView = useCallback((next: GalleryViewMode, focusRel?: string) => {
     galleryPlayback.stopAll();
-    const anchorRel = focusRel ?? currentRelRef.current;
-    setView(next);
-    setDeckInitialRel(next === "deck" ? anchorRel : null);
-    setCorridorInitialRel(next === "corridor" ? anchorRel : null);
-    if (next === "wall" && anchorRel) {
-      setFocusRequest((prev) => ({ rel: anchorRel, seq: (prev?.seq ?? 0) + 1 }));
-    }
+    setNavState((prev) => transitionSwitchView(prev, next, focusRel));
     const u = new URL(window.location.href);
     u.searchParams.set("view", next);
     window.history.replaceState(null, "", u.pathname + u.search);
@@ -543,6 +540,7 @@ function GalleryExhibit({
 
   const handleSelectMediaFilter = useCallback((next: GalleryMediaFilter) => {
     galleryPlayback.stopAll();
+    setNavState((prev) => transitionMediaFilterChange(prev));
     setMediaFilter(next);
   }, []);
 
@@ -728,7 +726,11 @@ function GalleryExhibit({
   }, [similarSource, similarLoading, similarLoadingMore, similarLimit, fetchSimilarWithLimit]);
 
   const handleFocusResultHit = useCallback((rel: string) => {
-    setFocusRequest((prev) => ({ rel, seq: (prev?.seq ?? 0) + 1 }));
+    setNavState((prev) => transitionOpenResultHit(prev, rel));
+  }, []);
+
+  const handleConsumeOpenRequest = useCallback((seq: number) => {
+    setNavState((prev) => transitionConsumeOpenRequest(prev, seq));
   }, []);
 
   // Popular AI tags across the gallery for quick suggestions inside the search popover
@@ -1188,10 +1190,11 @@ function GalleryExhibit({
           themeMode={themeMode}
           guestToken={guestToken}
           editMode={editMode}
-          initialRel={corridorInitialRel}
+          initialRel={navState.corridorInitialRel}
           hasMediaFilterBar={hasMediaFilterBar}
           lightboxOpen={lightboxIdx >= 0}
-          focusRequest={focusRequest}
+          focusRequest={navState.openRequest}
+          onConsumeFocusRequest={handleConsumeOpenRequest}
           clearMonthSeq={clearMonthSeq}
           activeResultSession={activeResultSession}
           onActiveRelChange={handleActiveRelChange}
@@ -1215,10 +1218,11 @@ function GalleryExhibit({
           themeMode={themeMode}
           guestToken={guestToken}
           editMode={editMode}
-          initialRel={deckInitialRel}
+          initialRel={navState.deckInitialRel}
           hasMediaFilterBar={hasMediaFilterBar}
           lightboxOpen={lightboxIdx >= 0}
-          focusRequest={focusRequest}
+          focusRequest={navState.openRequest}
+          onConsumeFocusRequest={handleConsumeOpenRequest}
           activeResultSession={activeResultSession}
           onActiveRelChange={handleActiveRelChange}
           onSelectResultPhoto={handleFocusResultHit}
@@ -1239,10 +1243,12 @@ function GalleryExhibit({
           gallery={activeGallery}
           guestToken={guestToken}
           editMode={editMode}
+          initialRel={navState.wallInitialRel}
           hasMediaFilterBar={hasMediaFilterBar}
           lightboxOpen={lightboxIdx >= 0}
           isSearchFiltered={Boolean(activeResultSession && wallFilterOnlyHits) || mediaFilter !== "all"}
-          focusRequest={focusRequest}
+          focusRequest={navState.openRequest}
+          onConsumeFocusRequest={handleConsumeOpenRequest}
           clearMonthSeq={clearMonthSeq}
           activeResultSession={activeResultSession}
           resultSessionSeq={resultSessionSeq}
@@ -1273,7 +1279,7 @@ function GalleryExhibit({
             const it = activeGallery.items[next];
             if (it) {
               setLightboxRel(it.rel);
-              currentRelRef.current = it.rel;
+              setNavState((prev) => transitionActiveRelChange(prev, it.rel));
             }
           }}
           onClose={() => {
