@@ -1,4 +1,4 @@
-import { useEffect, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import {
   ArrowUpCircle,
   BadgeCheck,
@@ -32,6 +32,13 @@ import {
   Users,
   X,
 } from "lucide-react";
+import {
+  getVisibleAdminNavItems,
+  hasAdminUpdateIndicator,
+  isAdminNavItemActive,
+  isAnyAdminNavItemActive,
+  type AdminNavId,
+} from "../lib/adminNav";
 import { call, client, ok, tokens, WEB_VERSION, type FsItem } from "../lib/api";
 import { useApp } from "../lib/app";
 import { useFavorites } from "../lib/favs";
@@ -250,6 +257,20 @@ function NavSection({
   );
 }
 
+const ADMIN_NAV_ICONS: Record<AdminNavId, ReactNode> = {
+  dashboard: <LayoutDashboard />,
+  mounts: <HardDrive />,
+  users: <UserCog />,
+  groups: <Users />,
+  roles: <BadgeCheck />,
+  acl: <FolderLock />,
+  audit: <ScrollText />,
+  update: <ArrowUpCircle />,
+  ai: <Cpu />,
+  access: <ShieldCheck />,
+  service: <Mail />,
+};
+
 const useCollapsed = (): [boolean, (v: boolean) => void] => {
   const [v, set] = useState(() => localStorage.getItem("dh_sidebar_collapsed") === "1");
   return [v, (x) => (set(x), localStorage.setItem("dh_sidebar_collapsed", x ? "1" : "0"))];
@@ -271,12 +292,18 @@ export function Layout({
   updateAvailable?: boolean;
 }) {
   const { me, isAdmin, openPalette, fsVersion, reload } = useApp();
-  const caps: string[] = me?.caps ?? [];
-  const can = (c: string) => isAdmin || caps.includes(c);
+  const caps: string[] = useMemo(() => me?.caps ?? [], [me?.caps]);
+  const adminItems = useMemo(() => getVisibleAdminNavItems(isAdmin, caps), [isAdmin, caps]);
+  const adminActive = useMemo(() => isAnyAdminNavItemActive(adminItems, route), [adminItems, route]);
+  const adminHasUpdate = useMemo(() => hasAdminUpdateIndicator(adminItems, updateAvailable), [adminItems, updateAvailable]);
   const [mounts, setMounts] = useState<FsItem[]>([]);
   const [drawer, setDrawer] = useState(false);
   const [collapsed, setCollapsed] = useCollapsed();
+  const [adminMenuOpen, setAdminMenuOpen] = useState(false);
   const [scrolled, setScrolled] = useState(false);
+  const [miniFade, setMiniFade] = useState({ top: false, bottom: false });
+  const miniScrollRef = useRef<HTMLDivElement>(null);
+  const miniScrollContentRef = useRef<HTMLDivElement>(null);
   const favs = useFavorites();
   const pf = usePrefs();
   useEffect(() => {
@@ -284,7 +311,41 @@ export function Layout({
       .then((r) => setMounts(r.items))
       .catch(() => setMounts([]));
   }, [me?.id, fsVersion]);
-  useEffect(() => setDrawer(false), [route.name, route.rest]);
+  useEffect(() => {
+    setDrawer(false);
+    setAdminMenuOpen(false);
+  }, [route.name, route.rest]);
+  useEffect(() => {
+    if (!collapsed) setAdminMenuOpen(false);
+  }, [collapsed]);
+  const updateMiniFade = useCallback(() => {
+    const el = miniScrollRef.current;
+    if (!el) {
+      setMiniFade((prev) => (prev.top || prev.bottom ? { top: false, bottom: false } : prev));
+      return;
+    }
+    const top = el.scrollTop > 2;
+    const bottom = el.scrollTop + el.clientHeight < el.scrollHeight - 2;
+    setMiniFade((prev) => (prev.top === top && prev.bottom === bottom ? prev : { top, bottom }));
+  }, []);
+  useLayoutEffect(() => {
+    if (!collapsed) {
+      setMiniFade((prev) => (prev.top || prev.bottom ? { top: false, bottom: false } : prev));
+      return;
+    }
+    updateMiniFade();
+    const el = miniScrollRef.current;
+    const content = miniScrollContentRef.current;
+    if (!el) return;
+    const ro = new ResizeObserver(updateMiniFade);
+    ro.observe(el);
+    if (content) ro.observe(content);
+    window.addEventListener("resize", updateMiniFade);
+    return () => {
+      ro.disconnect();
+      window.removeEventListener("resize", updateMiniFade);
+    };
+  }, [collapsed, mounts.length, favs.length, adminItems.length, updateMiniFade]);
   useEffect(() => {
     const k = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "b" && !(e.target as HTMLElement).closest("input,textarea")) {
@@ -306,17 +367,8 @@ export function Layout({
   };
   const toFolder = () => tabs.activate(null);
 
-  const nav = (mini: boolean) => (
-    <nav className={cx("flex min-h-full flex-col gap-3 py-3", mini ? "px-2" : "px-3")} aria-label="主导航">
-      <div className={cx("flex items-center gap-1.5 pt-0.5 pb-0.5", mini ? "justify-center" : "px-0.5")}>
-        <UpdatePopover mini={mini} serverVersion={serverVersion} updateAvailable={updateAvailable} onNavigate={() => setDrawer(false)} />
-        {!mini && (
-          <button className="rounded-md p-1 text-muted hover:bg-hover lg:hidden" aria-label="关闭菜单" onClick={() => setDrawer(false)}>
-            <X className="size-4" />
-          </button>
-        )}
-      </div>
-
+  const nav = (mini: boolean) => {
+    const primaryLinks = (
       <div className="space-y-0.5">
         <NavSection
           id="files"
@@ -391,158 +443,192 @@ export function Layout({
           </NavLink>
         )}
       </div>
+    );
 
-      {favs.length > 0 && (
-        <NavSection
-          id="favs"
-          title="收藏"
-          icon={<Star />}
-          count={favs.length}
-          collapsed={pf.favsCollapsed}
-          onToggle={() => prefs.set({ favsCollapsed: !pf.favsCollapsed })}
-          mini={mini}
-          divider
-          footer={
-            !mini && favs.length > FAV_LIMIT ? (
-              <button
-                type="button"
-                data-favs-more
-                tabIndex={pf.favsCollapsed ? -1 : undefined}
-                onClick={() => prefs.set({ favsShowAll: !pf.favsShowAll })}
-                className="ml-7 flex min-h-8 items-center gap-1 rounded-lg px-2 text-[12px] text-accent hover:bg-hover"
-              >
-                {pf.favsShowAll ? "只显示前 " + FAV_LIMIT + " 个" : "查看全部 " + favs.length + " 个"}
-              </button>
-            ) : undefined
-          }
+    const favSection = favs.length > 0 && (
+      <NavSection
+        id="favs"
+        title="收藏"
+        icon={<Star />}
+        count={favs.length}
+        collapsed={pf.favsCollapsed}
+        onToggle={() => prefs.set({ favsCollapsed: !pf.favsCollapsed })}
+        mini={mini}
+        divider
+        footer={
+          !mini && favs.length > FAV_LIMIT ? (
+            <button
+              type="button"
+              data-favs-more
+              tabIndex={pf.favsCollapsed ? -1 : undefined}
+              onClick={() => prefs.set({ favsShowAll: !pf.favsShowAll })}
+              className="ml-7 flex min-h-8 items-center gap-1 rounded-lg px-2 text-[12px] text-accent hover:bg-hover"
+            >
+              {pf.favsShowAll ? "只显示前 " + FAV_LIMIT + " 个" : "查看全部 " + favs.length + " 个"}
+            </button>
+          ) : undefined
+        }
+      >
+        <div
+          className={cx("space-y-0.5", !mini && "nav-tree", !mini && pf.favsShowAll && favs.length > FAV_LIMIT && "scroll-thin max-h-72 overflow-y-auto")}
+          data-favs-list
+          data-favs-shown={mini || pf.favsShowAll ? favs.length : Math.min(FAV_LIMIT, favs.length)}
         >
-          <div
-            className={cx("space-y-0.5", !mini && "nav-tree", !mini && pf.favsShowAll && favs.length > FAV_LIMIT && "scroll-thin max-h-72 overflow-y-auto")}
-            data-favs-list
-            data-favs-shown={mini || pf.favsShowAll ? favs.length : Math.min(FAV_LIMIT, favs.length)}
-          >
-            {(mini || pf.favsShowAll ? favs : favs.slice(0, FAV_LIMIT)).map((f) => (
-              <a
-                key={f.path}
-                href={f.is_dir ? filesHref(f.path) : filesHref(f.path.slice(0, f.path.lastIndexOf("/")) || "/")}
-                onClick={() => (f.is_dir ? toFolder() : tabs.open({ ...f, size: 0, is_dir: false }))}
-                title={f.path}
-                tabIndex={pf.favsCollapsed && !mini ? -1 : undefined}
-                data-fav-item
-                className={cx(
-                  "nav-item flex min-h-8 items-center gap-2 rounded-xl py-1 text-[13px] text-fg-3 hover:bg-hover hover:text-fg",
-                  mini ? "justify-center px-0" : "px-2.5",
-                )}
-              >
-                <FileIcon name={f.name} isDir={f.is_dir} className="size-4" />
-                {!mini && <span className="truncate">{f.name}</span>}
-              </a>
-            ))}
-          </div>
-        </NavSection>
-      )}
+          {(mini || pf.favsShowAll ? favs : favs.slice(0, FAV_LIMIT)).map((f) => (
+            <a
+              key={f.path}
+              href={f.is_dir ? filesHref(f.path) : filesHref(f.path.slice(0, f.path.lastIndexOf("/")) || "/")}
+              onClick={() => (f.is_dir ? toFolder() : tabs.open({ ...f, size: 0, is_dir: false }))}
+              title={f.path}
+              tabIndex={pf.favsCollapsed && !mini ? -1 : undefined}
+              data-fav-item
+              className={cx(
+                "nav-item flex min-h-8 items-center gap-2 rounded-xl py-1 text-[13px] text-fg-3 hover:bg-hover hover:text-fg",
+                mini ? "justify-center px-0" : "px-2.5",
+              )}
+            >
+              <FileIcon name={f.name} isDir={f.is_dir} className="size-4" />
+              {!mini && <span className="truncate">{f.name}</span>}
+            </a>
+          ))}
+        </div>
+      </NavSection>
+    );
 
-      {(isAdmin || caps.length > 0) && (
+    const adminSection = adminItems.length > 0 && (
+      mini ? (
+        <div data-sec="admin">
+          <div className="mx-3 mb-1.5 h-px bg-line-1" />
+          <Menu
+            side="right"
+            gap={10}
+            label="管理后台"
+            open={adminMenuOpen}
+            onOpenChange={setAdminMenuOpen}
+            className="block"
+            menuClassName="min-w-44"
+            trigger={(toggle, { open, menuId }) => {
+              const tip = adminHasUpdate ? "管理后台（有可用更新）" : "管理后台";
+              return (
+                <button
+                  type="button"
+                  onClick={toggle}
+                  title={tip}
+                  aria-label={tip}
+                  aria-haspopup="menu"
+                  aria-expanded={open}
+                  aria-controls={open ? menuId : undefined}
+                  data-admin-menu-trigger=""
+                  data-active={adminActive ? "" : undefined}
+                  className={cx(
+                    "nav-item relative flex min-h-9 w-full items-center justify-center rounded-xl px-0 py-1.5 [&>svg]:size-4 [&>svg]:shrink-0 [&>svg]:stroke-[1.6]",
+                    adminActive
+                      ? "bg-accent-soft font-medium text-accent shadow-[inset_0_0_0_1px_color-mix(in_oklab,var(--accent)_18%,transparent)]"
+                      : open
+                        ? "bg-hover text-fg"
+                        : "text-fg-3 hover:bg-hover hover:text-fg",
+                  )}
+                >
+                  <Shield />
+                  {adminHasUpdate && (
+                    <span
+                      data-admin-update-dot=""
+                      aria-hidden="true"
+                      className="absolute top-1.5 right-2.5 size-1.5 rounded-full bg-accent ring-2 ring-bg"
+                    />
+                  )}
+                </button>
+              );
+            }}
+          >
+            {(close) => (
+              <div data-admin-menu-list="">
+                <div className="px-2.5 pt-1 pb-1.5 text-[11px] font-medium text-fg-4 select-none">管理后台</div>
+                {adminItems.map((item) => {
+                  const active = isAdminNavItemActive(item, route);
+                  const showDot = Boolean(item.showUpdateDot && updateAvailable);
+                  return (
+                    <MenuItem
+                      key={item.id}
+                      icon={ADMIN_NAV_ICONS[item.id]}
+                      active={active}
+                      onClick={() => {
+                        close();
+                        go(item.href);
+                      }}
+                    >
+                      <span className="flex items-center gap-1.5">
+                        <span>{item.label}</span>
+                        {showDot && (
+                          <span
+                            data-admin-item-update-dot=""
+                            className="size-1.5 shrink-0 rounded-full bg-accent"
+                            aria-label="有可用更新"
+                          />
+                        )}
+                      </span>
+                    </MenuItem>
+                  );
+                })}
+              </div>
+            )}
+          </Menu>
+        </div>
+      ) : (
         <NavSection
           id="admin"
           title="管理后台"
           icon={<Shield />}
           collapsed={pf.adminCollapsed}
           onToggle={() => prefs.set({ adminCollapsed: !pf.adminCollapsed })}
-          mini={mini}
+          mini={false}
           divider
         >
-          <div className={cx("min-h-0 space-y-0.5 overflow-hidden", !mini && "nav-tree")}>
-            {isAdmin && (
-              <NavLink mini={mini} nested href="#/admin/dashboard" icon={<LayoutDashboard />} active={at("admin", "dashboard") || at("admin", "")}>
-                仪表盘
-              </NavLink>
-            )}
-            {can("admin_mounts") && (
-              <NavLink mini={mini} nested href="#/admin/mounts" icon={<HardDrive />} active={at("admin", "mounts")}>
-                挂载点
-              </NavLink>
-            )}
-            {can("admin_users") && (
-              <NavLink mini={mini} nested href="#/admin/users" icon={<UserCog />} active={at("admin", "users")}>
-                用户
-              </NavLink>
-            )}
-            {can("admin_groups") && (
-              <NavLink mini={mini} nested href="#/admin/groups" icon={<Users />} active={at("admin", "groups")}>
-                用户组
-              </NavLink>
-            )}
-            {can("admin_roles") && (
-              <NavLink mini={mini} nested href="#/admin/roles" icon={<BadgeCheck />} active={at("admin", "roles")}>
-                角色
-              </NavLink>
-            )}
-            {can("admin_acl") && (
-              <NavLink mini={mini} nested href="#/admin/acl" icon={<FolderLock />} active={at("admin", "acl")}>
-                目录权限
-              </NavLink>
-            )}
-            {can("admin_audit") && (
-              <NavLink mini={mini} nested href="#/admin/audit" icon={<ScrollText />} active={at("admin", "audit")}>
-                审计日志
-              </NavLink>
-            )}
-            {isAdmin && (
-              <NavLink mini={mini} nested label="系统更新" href="#/admin/update" icon={<ArrowUpCircle />} active={at("admin", "update")}>
-                <span className="flex items-center gap-1.5">
-                  系统更新
-                  {updateAvailable && <span className="size-1.5 rounded-full bg-accent" aria-label="有可用更新" />}
-                </span>
-              </NavLink>
-            )}
-            {can("admin_settings") && (
-              <NavLink
-                mini={mini}
-                nested
-                href="#/admin/ai"
-                icon={<Cpu />}
-                active={route.name === "admin" && (route.rest === "ai" || route.rest.startsWith("ai/"))}
-              >
-                AI 中心
-              </NavLink>
-            )}
-            {can("admin_settings") && (
-              <NavLink
-                mini={mini}
-                nested
-                href="#/admin/access"
-                icon={<ShieldCheck />}
-                active={at("admin", "access")}
-              >
-                注册与登录
-              </NavLink>
-            )}
-            {can("admin_settings") && (
-              <NavLink
-                mini={mini}
-                nested
-                href="#/admin/service"
-                icon={<Mail />}
-                active={at("admin", "service")}
-              >
-                服务状态
-              </NavLink>
-            )}
+          <div className="nav-tree min-h-0 space-y-0.5 overflow-hidden">
+            {adminItems.map((item) => {
+              const active = isAdminNavItemActive(item, route);
+              const showDot = Boolean(item.showUpdateDot && updateAvailable);
+              return (
+                <NavLink
+                  key={item.id}
+                  mini={false}
+                  nested
+                  label={item.label}
+                  href={item.href}
+                  icon={ADMIN_NAV_ICONS[item.id]}
+                  active={active}
+                >
+                  {showDot ? (
+                    <span className="flex items-center gap-1.5">
+                      {item.label}
+                      <span className="size-1.5 rounded-full bg-accent" aria-label="有可用更新" />
+                    </span>
+                  ) : (
+                    item.label
+                  )}
+                </NavLink>
+              );
+            })}
           </div>
         </NavSection>
-      )}
+      )
+    );
 
-      <div className="mt-auto space-y-1.5 border-t border-line-1/80 pt-3">
+    const footerContent = (
+      <>
         <Menu
           align="left"
           side="top"
           matchWidth={!mini}
           className="block"
-          trigger={(t) => (
+          trigger={(t, { open, menuId }) => (
             <button
+              type="button"
               onClick={t}
               aria-label="账户菜单"
+              aria-haspopup="menu"
+              aria-expanded={open}
+              aria-controls={open ? menuId : undefined}
               className={cx(
                 "btn-key flex min-h-11 w-full items-center gap-2.5 rounded-xl py-1.5 text-left hover:bg-hover",
                 mini ? "justify-center px-0" : "px-2",
@@ -582,6 +668,7 @@ export function Layout({
           type="button"
           onClick={() => setCollapsed(!collapsed)}
           aria-label={collapsed ? "展开侧栏" : "收起侧栏"}
+          title={mini ? "展开侧栏" : undefined}
           data-sidebar-toggle
           className={cx(
             "flex min-h-8.5 w-full items-center gap-2 rounded-xl py-1 text-[13px] text-fg-4 hover:bg-hover hover:text-fg max-lg:hidden",
@@ -592,9 +679,68 @@ export function Layout({
           {!mini && "收起侧栏"}
         </button>
         {!mini && <p className="px-2.5 text-xs text-fg-4 tabular-nums">Web {WEB_VERSION} · Server {serverVersion ?? "…"}</p>}
-      </div>
-    </nav>
-  );
+      </>
+    );
+
+    if (mini) {
+      return (
+        <nav className="flex h-full flex-col overflow-hidden py-3" aria-label="主导航">
+          <div className="flex shrink-0 items-center justify-center px-2 pt-0.5 pb-2.5">
+            <UpdatePopover mini serverVersion={serverVersion} updateAvailable={updateAvailable} onNavigate={() => setDrawer(false)} />
+          </div>
+          <div
+            className="relative flex min-h-0 flex-1 flex-col"
+            data-mini-scroll-wrap=""
+            data-fade-top={miniFade.top ? "true" : undefined}
+            data-fade-bottom={miniFade.bottom ? "true" : undefined}
+          >
+            <div
+              aria-hidden="true"
+              data-visible={miniFade.top ? "true" : undefined}
+              className="mini-scroll-fade mini-scroll-fade-top"
+            />
+            <div
+              ref={miniScrollRef}
+              onScroll={updateMiniFade}
+              data-mini-scroll=""
+              className="scroll-none min-h-0 flex-1 overflow-x-hidden overflow-y-auto px-2 pb-2"
+            >
+              <div ref={miniScrollContentRef} className="flex flex-col gap-3">
+                {primaryLinks}
+                {favSection}
+                {adminSection}
+              </div>
+            </div>
+            <div
+              aria-hidden="true"
+              data-visible={miniFade.bottom ? "true" : undefined}
+              className="mini-scroll-fade mini-scroll-fade-bottom"
+            />
+          </div>
+          <div data-mini-footer="" className="shrink-0 space-y-1.5 border-t border-line-1/80 px-2 pt-3">
+            {footerContent}
+          </div>
+        </nav>
+      );
+    }
+
+    return (
+      <nav className="flex min-h-full flex-col gap-3 px-3 py-3" aria-label="主导航">
+        <div className="flex items-center gap-1.5 px-0.5 pt-0.5 pb-0.5">
+          <UpdatePopover mini={false} serverVersion={serverVersion} updateAvailable={updateAvailable} onNavigate={() => setDrawer(false)} />
+          <button className="rounded-md p-1 text-muted hover:bg-hover lg:hidden" aria-label="关闭菜单" onClick={() => setDrawer(false)}>
+            <X className="size-4" />
+          </button>
+        </div>
+        {primaryLinks}
+        {favSection}
+        {adminSection}
+        <div className="mt-auto space-y-1.5 border-t border-line-1/80 pt-3">
+          {footerContent}
+        </div>
+      </nav>
+    );
+  };
 
   const TITLES: Record<string, string> = {
     stats: "访问统计",
@@ -609,7 +755,14 @@ export function Layout({
   const crumb = route.name === "files" ? (filesPath === "/" ? "全部文件" : filesPath.split("/").filter(Boolean).slice(-1)[0]) : TITLES[route.name] ?? "DriveHub";
   return (
     <div className="flex h-full bg-bg">
-      <aside aria-label="侧栏" data-collapsed={collapsed ? "" : undefined} className={cx("sidebar scroll-thin hidden shrink-0 overflow-x-hidden overflow-y-auto lg:block", collapsed ? "w-16" : "w-64")}>
+      <aside
+        aria-label="侧栏"
+        data-collapsed={collapsed ? "" : undefined}
+        className={cx(
+          "sidebar hidden h-full shrink-0 overflow-x-hidden lg:block",
+          collapsed ? "w-16 overflow-hidden" : "scroll-thin w-64 overflow-y-auto",
+        )}
+      >
         {nav(collapsed)}
       </aside>
       {drawer && (

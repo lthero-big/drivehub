@@ -823,7 +823,12 @@ type Anchor = { el: HTMLElement } | { x: number; y: number };
  * Position a portaled popover next to an anchor element (or a point) and keep it inside the viewport:
  * flips to the other side when there is not enough room, shifts horizontally, and caps the height.
  */
-export function usePopoverPos(open: boolean, anchor: Anchor | null, pop: React.RefObject<HTMLElement | null>, opts: { side?: "top" | "bottom"; align?: "left" | "right"; gap?: number; matchWidth?: boolean } = {}) {
+export function usePopoverPos(
+  open: boolean,
+  anchor: Anchor | null,
+  pop: React.RefObject<HTMLElement | null>,
+  opts: { side?: "top" | "bottom" | "left" | "right"; align?: "left" | "right"; gap?: number; matchWidth?: boolean } = {},
+) {
   const [st, setSt] = useState<React.CSSProperties>({ position: "fixed", top: -9999, left: -9999, visibility: "hidden" });
   const { side = "bottom", align = "left", gap = 6, matchWidth } = opts;
   useLayoutEffect(() => {
@@ -836,7 +841,29 @@ export function usePopoverPos(open: boolean, anchor: Anchor | null, pop: React.R
       const r = "el" in anchor ? anchor.el.getBoundingClientRect() : { left: anchor.x, right: anchor.x, top: anchor.y, bottom: anchor.y, width: 0, height: 0 };
       el.style.maxHeight = "";
       const w = Math.max(el.offsetWidth, matchWidth ? r.width : 0);
-      const h = el.scrollHeight;
+      const borderY = el.offsetHeight - el.clientHeight;
+      const h = Math.max(el.offsetHeight, el.scrollHeight + borderY);
+      if (side === "right" || side === "left") {
+        const rightRoom = vw - r.right - gap - M;
+        const leftRoom = r.left - gap - M;
+        let hs: "left" | "right" = side;
+        if (hs === "right" && w > rightRoom && leftRoom > rightRoom) hs = "left";
+        else if (hs === "left" && w > leftRoom && rightRoom > leftRoom) hs = "right";
+        let left = hs === "right" ? r.right + gap : r.left - gap - w;
+        left = Math.max(M, Math.min(left, vw - M - w));
+        const maxH = Math.max(0, vh - 2 * M);
+        const height = Math.min(h, maxH);
+        const top = Math.max(M, Math.min(r.top, vh - M - height));
+        setSt({
+          position: "fixed",
+          top,
+          left,
+          minWidth: matchWidth ? r.width : undefined,
+          maxHeight: h > maxH ? maxH : undefined,
+          transformOrigin: `${hs === "right" ? "left" : "right"} top`,
+        });
+        return;
+      }
       const below = vh - r.bottom - gap - M, above = r.top - gap - M;
       let s = side;
       if (s === "bottom" && h > below && above > below) s = "top";
@@ -859,6 +886,7 @@ export function usePopoverPos(open: boolean, anchor: Anchor | null, pop: React.R
     place();
     const ro = new ResizeObserver(place);
     if (pop.current) ro.observe(pop.current);
+    if ("el" in anchor) ro.observe(anchor.el);
     window.addEventListener("resize", place);
     window.addEventListener("scroll", place, true);
     return () => {
@@ -875,35 +903,93 @@ function menuKeys(e: React.KeyboardEvent<HTMLElement>) {
   if (e.key !== "ArrowDown" && e.key !== "ArrowUp" && e.key !== "Home" && e.key !== "End") return;
   e.preventDefault();
   const items = Array.from(e.currentTarget.querySelectorAll<HTMLElement>("[role=menuitem]:not([disabled])"));
+  if (items.length === 0) return;
   const i = items.indexOf(document.activeElement as HTMLElement);
   const n = e.key === "Home" ? 0 : e.key === "End" ? items.length - 1 : e.key === "ArrowDown" ? (i + 1) % items.length : (i - 1 + items.length) % items.length;
   items[n]?.focus();
 }
 
 /** Anchored dropdown menu, portaled to <body> so it is never clipped by scroll containers; opaque surface. */
-export function Menu({ trigger, children, align = "right", side = "bottom", matchWidth, className }: { trigger: (open: () => void) => ReactNode; children: (close: () => void) => ReactNode; align?: "left" | "right"; side?: "top" | "bottom"; matchWidth?: boolean; className?: string }) {
-  const [open, setOpen] = useState(false);
+export function Menu({
+  trigger,
+  children,
+  align = "right",
+  side = "bottom",
+  gap,
+  matchWidth,
+  className,
+  menuClassName,
+  label,
+  open: controlledOpen,
+  onOpenChange,
+}: {
+  trigger: (open: () => void, state: { open: boolean; menuId: string }) => ReactNode;
+  children: (close: () => void) => ReactNode;
+  align?: "left" | "right";
+  side?: "top" | "bottom" | "left" | "right";
+  gap?: number;
+  matchWidth?: boolean;
+  className?: string;
+  menuClassName?: string;
+  label?: string;
+  open?: boolean;
+  onOpenChange?: (open: boolean) => void;
+}) {
+  const [innerOpen, setInnerOpen] = useState(false);
+  const open = controlledOpen ?? innerOpen;
+  const setOpen = useCallback(
+    (next: boolean) => {
+      if (controlledOpen === undefined) setInnerOpen(next);
+      onOpenChange?.(next);
+    },
+    [controlledOpen, onOpenChange],
+  );
+  const menuId = useId();
   const ref = useRef<HTMLDivElement>(null);
   const pop = useRef<HTMLDivElement>(null);
   const anchor = useMemo(() => (open && ref.current ? { el: (ref.current.firstElementChild as HTMLElement) ?? ref.current } : null), [open]);
-  const style = usePopoverPos(open, anchor, pop, { side, align, matchWidth });
+  const style = usePopoverPos(open, anchor, pop, { side, align, gap, matchWidth });
+  const ready = open && style.visibility !== "hidden";
+  useEffect(() => {
+    if (!ready) return;
+    const target =
+      pop.current?.querySelector<HTMLElement>('[role="menuitem"][aria-current="page"]:not([disabled])') ??
+      pop.current?.querySelector<HTMLElement>('[role="menuitem"]:not([disabled])');
+    target?.focus({ preventScroll: true });
+  }, [ready]);
   useEffect(() => {
     if (!open) return;
     const f = (e: MouseEvent) => !ref.current?.contains(e.target as Node) && !pop.current?.contains(e.target as Node) && setOpen(false);
-    const k = (e: KeyboardEvent) => e.key === "Escape" && (setOpen(false), (ref.current?.querySelector("button") as HTMLElement | null)?.focus());
+    const k = (e: KeyboardEvent) => {
+      if (e.key !== "Escape") return;
+      e.preventDefault();
+      e.stopPropagation();
+      setOpen(false);
+      (ref.current?.querySelector("button") as HTMLElement | null)?.focus();
+    };
     document.addEventListener("mousedown", f);
-    window.addEventListener("keydown", k);
+    window.addEventListener("keydown", k, true);
     return () => {
       document.removeEventListener("mousedown", f);
-      window.removeEventListener("keydown", k);
+      window.removeEventListener("keydown", k, true);
     };
-  }, [open]);
+  }, [open, setOpen]);
   return (
     <div ref={ref} className={className ?? "relative"}>
-      {trigger(() => setOpen((o) => !o))}
+      {trigger(() => setOpen(!open), { open, menuId })}
       {open &&
         createPortal(
-          <div ref={pop} role="menu" style={style} onKeyDown={menuKeys} onClick={(e) => e.stopPropagation()} onContextMenu={(e) => e.preventDefault()} className="pop-in dh-glass-popover pop-surface scroll-thin z-[75] min-w-48 overflow-auto rounded-2xl p-1.5">
+          <div
+            ref={pop}
+            id={menuId}
+            role="menu"
+            aria-label={label}
+            style={style}
+            onKeyDown={menuKeys}
+            onClick={(e) => e.stopPropagation()}
+            onContextMenu={(e) => e.preventDefault()}
+            className={cx("pop-in dh-glass-popover pop-surface scroll-thin z-[75] min-w-48 overflow-auto rounded-2xl p-1.5", menuClassName)}
+          >
             {children(() => setOpen(false))}
           </div>,
           document.body,
@@ -943,10 +1029,41 @@ export function MenuSep() {
   return <div role="separator" className="mx-2 my-1 h-px bg-line" />;
 }
 
-export function MenuItem({ icon, children, onClick, danger, kbd, disabled }: { icon?: ReactNode; children: ReactNode; onClick: () => void; danger?: boolean; kbd?: string; disabled?: boolean }) {
+export function MenuItem({
+  icon,
+  children,
+  onClick,
+  danger,
+  kbd,
+  disabled,
+  active,
+}: {
+  icon?: ReactNode;
+  children: ReactNode;
+  onClick: () => void;
+  danger?: boolean;
+  kbd?: string;
+  disabled?: boolean;
+  active?: boolean;
+}) {
   return (
-    <button role="menuitem" disabled={disabled} onClick={onClick} className={cx("flex min-h-9 w-full items-center gap-2 rounded-xl px-2.5 py-1.5 text-left text-[13px] whitespace-nowrap outline-none transition-colors duration-150 hover:bg-hover focus-visible:bg-hover active:scale-[0.98] disabled:pointer-events-none disabled:opacity-40", danger && "text-danger hover:bg-danger/10 focus-visible:bg-danger/10")}>
-      <span className={cx("[&>svg]:size-4", danger ? "text-danger" : "text-muted")}>{icon}</span>
+    <button
+      type="button"
+      role="menuitem"
+      aria-current={active ? "page" : undefined}
+      data-active={active ? "" : undefined}
+      disabled={disabled}
+      onClick={onClick}
+      className={cx(
+        "flex min-h-9 w-full items-center gap-2 rounded-xl px-2.5 py-1.5 text-left text-[13px] whitespace-nowrap outline-none transition-colors duration-150 active:scale-[0.98] disabled:pointer-events-none disabled:opacity-40",
+        danger
+          ? "text-danger hover:bg-danger/10 focus-visible:bg-danger/10"
+          : active
+            ? "bg-accent-soft font-medium text-accent shadow-[inset_0_0_0_1px_color-mix(in_oklab,var(--accent)_18%,transparent)] hover:bg-accent-soft focus-visible:bg-accent-soft focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-accent/45"
+            : "text-fg-2 hover:bg-hover hover:text-fg focus-visible:bg-hover focus-visible:text-fg",
+      )}
+    >
+      <span className={cx("shrink-0 [&>svg]:size-4", danger ? "text-danger" : active ? "text-accent" : "text-muted")}>{icon}</span>
       <span className="flex-1">{children}</span>
       {kbd && <kbd className="pl-4 font-sans text-[11px] text-faint">{kbd}</kbd>}
     </button>
