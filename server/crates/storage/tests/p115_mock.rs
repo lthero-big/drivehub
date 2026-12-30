@@ -44,6 +44,8 @@ struct Mock {
     fail_part_once: bool,
     part_retries_seen: u32,
     qr_statuses: std::collections::VecDeque<(i64, i64, i64)>, // (state, code, data.status)
+    block_html_mode: Option<u16>, // Some(405) -> 405 HTML; Some(200) -> 200 HTML WAF
+    thumb_by_id: HashMap<String, String>,
 }
 type S = Arc<Mutex<Mock>>;
 
@@ -119,6 +121,18 @@ async fn files(
 ) -> impl IntoResponse {
     assert!(ok_cookie(&h));
     let m = s.lock().unwrap();
+    if let Some(code) = m.block_html_mode {
+        let st = StatusCode::from_u16(code).unwrap_or(StatusCode::METHOD_NOT_ALLOWED);
+        return (
+            st,
+            [
+                ("content-type", "text/html; charset=utf-8"),
+                ("retry-after", "45"),
+            ],
+            "<!DOCTYPE html><html><head><title>405 Not Allowed</title></head><body>405</body></html>",
+        )
+            .into_response();
+    }
     if let Some(mode) = m.expire_files_mode {
         if mode == 401 {
             return (StatusCode::UNAUTHORIZED, Json(json!({"state": false}))).into_response();
@@ -130,7 +144,13 @@ async fn files(
     let lim: usize = q["limit"].parse().unwrap();
     let all: Vec<Value> = m.objs.iter().filter(|o| o.parent == cid).map(|o| {
         if o.dir { json!({"cid": o.id, "pid": o.parent, "n": o.name, "t": "1763520000"}) }
-        else { json!({"fid": o.id, "cid": o.parent, "n": o.name, "s": o.data.len(), "pc": format!("pc{}", o.id), "te": "1763520000"}) }
+        else {
+            let mut obj = json!({"fid": o.id, "cid": o.parent, "n": o.name, "s": o.data.len(), "pc": format!("pc{}", o.id), "te": "1763520000"});
+            if let Some(u) = m.thumb_by_id.get(&o.id) {
+                obj["u"] = json!(u);
+            }
+            obj
+        }
     }).collect();
     let known = cid == "0" || m.objs.iter().any(|o| o.id == cid && o.dir);
     let page: Vec<Value> = all.iter().skip(off).take(lim).cloned().collect();
@@ -289,8 +309,20 @@ async fn downurl(
     State(s): State<S>,
     h: HeaderMap,
     Form(f): Form<HashMap<String, String>>,
-) -> Json<Value> {
+) -> impl IntoResponse {
     assert_eq!(h["user-agent"], UA_DEFAULT);
+    {
+        let m = s.lock().unwrap();
+        if let Some(code) = m.block_html_mode {
+            let st = StatusCode::from_u16(code).unwrap_or(StatusCode::METHOD_NOT_ALLOWED);
+            return (
+                st,
+                [("content-type", "text/html; charset=utf-8")],
+                "<html><body>405 Not Allowed</body></html>",
+            )
+                .into_response();
+        }
+    }
     let (key, body) = server_decode(&f["data"]);
     let req: Value = serde_json::from_slice(&body).unwrap();
     let pc = req["pickcode"].as_str().unwrap().to_string();
@@ -301,6 +333,7 @@ async fn downurl(
     Json(
         json!({"state": true, "msg": "", "data": server_encode(info.to_string().as_bytes(), &key)}),
     )
+    .into_response()
 }
 
 async fn dl(State(s): State<S>, h: HeaderMap, Path(id): Path<String>) -> impl IntoResponse {
@@ -910,6 +943,70 @@ async fn p115_qr_state_machine_space_expiry_and_callback_errors() {
     let err99 = drv.space().await.unwrap_err();
     assert!(matches!(err99, StorageError::Config(_)));
     assert!(err99.to_string().contains("99"));
+}
+
+#[tokio::test]
+async fn p115_405_html_and_waf_are_rate_limited_never_cookie_expired_or_leaked() {
+    let (s, base) = start().await;
+    {
+        let mut m = s.lock().unwrap();
+        m.thumb_by_id
+            .insert("f1".into(), format!("{base}/thumb/f1.jpg"));
+    }
+    let drv = build_driver("p115", &opts(&base, COOKIE)).unwrap();
+    // Initial list succeeds and populates optional listing thumbnail.
+    let list = drv.list("").await.unwrap();
+    assert_eq!(list.len(), 1);
+    let th = drv
+        .thumbnail("hello.txt")
+        .await
+        .unwrap()
+        .expect("thumbnail from listing u field");
+    assert_eq!(th.url, format!("{base}/thumb/f1.jpg"));
+
+    // 1. 405 HTML block on /files -> RateLimited (not Config, no URL/cookie leak).
+    s.lock().unwrap().block_html_mode = Some(405);
+    let err405 = drv.list("").await.unwrap_err();
+    match &err405 {
+        StorageError::RateLimited {
+            code,
+            message,
+            retry_after_secs,
+        } => {
+            assert_eq!(code, p115::RATE_LIMITED_CODE);
+            assert_eq!(message, p115::RATE_LIMITED_MSG);
+            assert_eq!(*retry_after_secs, 45);
+        }
+        other => panic!("expected RateLimited, got {other:?}"),
+    }
+    let msg = err405.to_string();
+    assert!(!msg.contains("http://"), "must not leak URL: {msg}");
+    assert!(!msg.contains("SEID"), "must not leak cookie: {msg}");
+    assert!(
+        !msg.contains("error decoding"),
+        "must not leak English reqwest decode error: {msg}"
+    );
+
+    // 2. 200 HTML WAF page on /files -> also RateLimited.
+    s.lock().unwrap().block_html_mode = Some(200);
+    let err200 = drv.list("").await.unwrap_err();
+    assert!(
+        matches!(err200, StorageError::RateLimited { .. }),
+        "expected RateLimited on 200 HTML, got {err200:?}"
+    );
+
+    // 3. 405 HTML on downurl -> RateLimited.
+    s.lock().unwrap().block_html_mode = Some(405);
+    let err_dl = drv.read("hello.txt", None).await.err().unwrap();
+    assert!(
+        matches!(err_dl, StorageError::RateLimited { .. }),
+        "expected RateLimited on downurl 405 HTML, got {err_dl:?}"
+    );
+
+    // 4. Recovery once 115 stops blocking (cookie was NOT invalidated!).
+    s.lock().unwrap().block_html_mode = None;
+    let recovered = drv.list("").await.unwrap();
+    assert_eq!(recovered.len(), 1);
 }
 
 /// Live 115 test; runs only with DRIVEHUB_TEST_115_COOKIE.

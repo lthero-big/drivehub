@@ -1243,6 +1243,27 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/fs/cover": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Returns a small cached WebP cover image (default 480px max edge) for a video file.
+         *     Enforces the exact same ACL check as file preview on every request (including cache hits)
+         *     without emitting per-item `preview` audit log records.
+         */
+        get: operations["get_cover"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/fs/delete": {
         parameters: {
             query?: never;
@@ -1325,6 +1346,27 @@ export interface paths {
         put?: never;
         /** Moves; same storage = synchronous rename, cross-storage = background copy+delete task. */
         post: operations["move_"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/fs/preview/pdf": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Converts a supported Office document (`.pptx`, `.ppt`, `.doc`, `.odt`, `.odp`) into PDF via LibreOffice
+         *     and serves the cached PDF with `Range` support. Enforces full file ACL, mount visibility,
+         *     directory password gates, and audit logging on every request (including cache hits).
+         */
+        get: operations["preview_pdf"];
+        put?: never;
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -3032,6 +3074,9 @@ export interface components {
         };
         ErrorBody: {
             error: string;
+            error_code?: string | null;
+            /** Format: int64 */
+            retry_after_secs?: number | null;
         };
         ForgotBody: {
             email: string;
@@ -3147,10 +3192,23 @@ export interface components {
         };
         ListResp: {
             items: components["schemas"]["FsItem"][];
+            /** @description Storage driver kind of the active mount (omitted on virtual root `/`). */
+            mount_kind?: string | null;
             page: number;
             path: string;
             per_page: number;
+            /**
+             * Format: int64
+             * @description Remaining cooldown seconds before retrying upstream.
+             */
+            retry_after_secs?: number | null;
+            /** @description True when served from stale directory cache (e.g. while mount is cooling down). */
+            stale?: boolean;
             total: number;
+            /** @description Optional user-facing notice banner when returning cached/degraded results. */
+            warning?: string | null;
+            /** @description Optional machine-readable warning code (e.g. `p115_rate_limited`). */
+            warning_code?: string | null;
         };
         LoginBody: {
             /** @description username or e-mail */
@@ -3192,7 +3250,17 @@ export interface components {
              * @description Read-only runtime field: round-trip latency in milliseconds from the last health check.
              */
             health_latency_ms?: number | null;
-            /** @description Read-only runtime field: last health status (`ok` | `error` | `unknown`). */
+            /**
+             * Format: int64
+             * @description Read-only runtime field: remaining cooldown seconds when rate-limited.
+             */
+            health_retry_after_secs?: number | null;
+            /**
+             * Format: int64
+             * @description Read-only runtime field: Unix timestamp (seconds) when a rate-limited mount may retry.
+             */
+            health_retry_at?: number | null;
+            /** @description Read-only runtime field: last health status (`ok` | `rate_limited` | `error` | `unknown`). */
             health_status?: string | null;
             hidden?: boolean;
             /**
@@ -3221,12 +3289,16 @@ export interface components {
             /** Format: int64 */
             health_checked_at?: number | null;
             health_error?: string | null;
-            /** @description ok | error | unknown */
+            /** @description ok | rate_limited | error | unknown */
             health_status: string;
             kind: string;
             /** Format: int64 */
             latency_ms?: number | null;
             name: string;
+            /** Format: int64 */
+            retry_after_secs?: number | null;
+            /** Format: int64 */
+            retry_at?: number | null;
             space?: null | components["schemas"]["MountSpace"];
         };
         /** @description Storage capacity / quota in bytes. */
@@ -3512,6 +3584,12 @@ export interface components {
              * @description Keep events this many days (0 = forever).
              */
             retention_days: number;
+        };
+        PreviewPdfPrepareResp: {
+            cached: boolean;
+            ready: boolean;
+            /** Format: int64 */
+            size: number;
         };
         /** @description EXIF metadata exposed on public gallery items (GPS omitted when `strip_gps = 1`). */
         PublicExif: {
@@ -6051,6 +6129,62 @@ export interface operations {
             };
         };
     };
+    get_cover: {
+        parameters: {
+            query: {
+                /** @description Virtual path `/mount/...` */
+                path: string;
+                /** @description Longest edge in pixels (default 480, range 128–720). */
+                size?: number | null;
+                /** @description Optional client cache-busting fingerprint (ignored for cache key; backend uses file metadata). */
+                v?: string | null;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description image/webp video cover */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Not Modified */
+            304: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
     delete: {
         parameters: {
             query?: never;
@@ -6213,6 +6347,115 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["OkResp"];
+                };
+            };
+        };
+    };
+    preview_pdf: {
+        parameters: {
+            query: {
+                /** @description Virtual file path `/mount/...` */
+                path: string;
+                /** @description When true, prepares/validates the PDF conversion and returns JSON metadata instead of PDF bytes. */
+                prepare?: boolean | null;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Converted PDF bytes (or JSON readiness when prepare=true) */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Partial PDF content */
+            206: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            415: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description Invalid Range */
+            416: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            504: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
                 };
             };
         };

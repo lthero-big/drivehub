@@ -13,6 +13,8 @@ import { AudioPlayer, VideoPlayer } from "./MediaPlayer";
 import { ExternalPlayers } from "./PlayerIcons";
 
 const PdfViewer = lazy(() => import("./PdfViewer"));
+const SpreadsheetViewer = lazy(() => import("./SpreadsheetViewer"));
+const OfficePdfView = lazy(() => import("./OfficePdfView"));
 
 const TEXT_MAX = 1 << 20;
 
@@ -374,8 +376,25 @@ function Body({ item, siblings, onPick }: { item: FsItem; siblings: FsItem[]; on
       return <CodeView item={item} />;
     case "archive":
       return ext(item.name) === "zip" ? <ZipView item={item} /> : <Fallback item={item} why="此类压缩包暂不支持在线查看（支持 zip）" />;
-    case "office":
-      return ext(item.name) === "docx" ? <DocxView item={item} /> : <Fallback item={item} why="此 Office 格式暂不支持在线预览（支持 docx）" />;
+    case "office": {
+      const e = ext(item.name);
+      if (e === "docx") return <DocxView item={item} />;
+      if (e === "xlsx" || e === "xls" || e === "ods") {
+        return (
+          <Suspense fallback={<Loading kind="list" />}>
+            <SpreadsheetViewer item={item} />
+          </Suspense>
+        );
+      }
+      if (e === "pptx" || e === "ppt" || e === "doc" || e === "odt" || e === "odp") {
+        return (
+          <Suspense fallback={<Loading kind="page" />}>
+            <OfficePdfView item={item} />
+          </Suspense>
+        );
+      }
+      return <Fallback item={item} why="此 Office 格式暂不支持在线预览" />;
+    }
     case "app":
       return <Fallback item={item} why="安装包暂不支持在线预览，请下载后使用" />;
     default:

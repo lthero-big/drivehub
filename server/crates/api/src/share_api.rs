@@ -907,8 +907,8 @@ pub async fn open_share(
         AuditEvent::new(p, CH_SHARE, action, &first, allowed, d).share(s.id)
     };
     if let Err(e) = s.check_open() {
-        st.audit_ev(ev(false, &e.1));
-        return deny(e.0, json!({"error": e.1, "status": s.status()}));
+        st.audit_ev(ev(false, &e.message));
+        return deny(e.status, json!({"error": e.message, "status": s.status()}));
     }
     if s.require_login && p.user.is_none() {
         return deny(
@@ -1357,7 +1357,9 @@ pub async fn direct(
     };
     let s = load_by_id(&st, v["s"].as_i64().unwrap_or(0)).await?;
     if let Err(e) = s.check_use() {
-        st.audit_ev(AuditEvent::new(&p, CH_SHARE, "share_direct", "", false, &e.1).share(s.id));
+        st.audit_ev(
+            AuditEvent::new(&p, CH_SHARE, "share_direct", "", false, &e.message).share(s.id),
+        );
         return Err(e);
     }
     if perm_level(&s.perm) < 2 {

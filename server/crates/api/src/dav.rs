@@ -20,7 +20,7 @@ use std::sync::{Arc, OnceLock};
 type R<T> = Result<T, DavError>;
 
 fn map_api(e: ApiError) -> DavError {
-    match e.0 {
+    match e.status {
         StatusCode::NOT_FOUND => DavError::NotFound,
         StatusCode::FORBIDDEN | StatusCode::UNAUTHORIZED => DavError::Forbidden,
         StatusCode::CONFLICT => DavError::Exists,

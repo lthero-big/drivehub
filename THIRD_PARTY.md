@@ -19,3 +19,9 @@ OpenList 版权归 OpenList 贡献者（OpenListTeam）及其前身 AList 贡献
 Rust crate（见 `Cargo.lock`）、npm 包（见 `web/package-lock.json`）、Android 依赖（见 `android/app/build.gradle.kts`）
 各自按其许可证分发（MIT / Apache-2.0 / BSD 等，均与 AGPL-3.0 兼容）。
 可用 `cargo about` / `npx license-checker` 生成完整清单。
+
+### 非默认 npm 源前端依赖
+
+| 组件 | 来源 | 版本 | 许可证 | 用途 |
+|---|---|---|---|---|
+| SheetJS Community Edition (`xlsx`) | https://cdn.sheetjs.com/xlsx-0.20.3/xlsx-0.20.3.tgz | `0.20.3` | Apache-2.0 | Web Worker 内离线解析 `.xlsx` / `.xls` / `.ods` 表格（避开 npm 停更的 `0.18.5` 已知漏洞） |

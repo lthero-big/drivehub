@@ -129,6 +129,10 @@ pub struct ListQuery {
     pub refresh: Option<bool>,
 }
 
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+
 #[derive(Debug, Serialize, ToSchema)]
 pub struct ListResp {
     pub path: String,
@@ -136,6 +140,21 @@ pub struct ListResp {
     pub page: usize,
     pub per_page: usize,
     pub items: Vec<FsItem>,
+    /// True when served from stale directory cache (e.g. while mount is cooling down).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub stale: bool,
+    /// Optional user-facing notice banner when returning cached/degraded results.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warning: Option<String>,
+    /// Optional machine-readable warning code (e.g. `p115_rate_limited`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warning_code: Option<String>,
+    /// Remaining cooldown seconds before retrying upstream.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_after_secs: Option<u64>,
+    /// Storage driver kind of the active mount (omitted on virtual root `/`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mount_kind: Option<String>,
 }
 
 /// Lists a virtual directory ("/" lists visible mount points).
@@ -154,6 +173,11 @@ pub async fn list(
             st.audit(&p, CH_API, "list", &real, true, "");
         }
     }
+    let mut stale = false;
+    let mut warning = None;
+    let mut warning_code = None;
+    let mut retry_after_secs = None;
+    let mut mount_kind = None;
     let mut items: Vec<FsItem> = match st.vfs.resolve(&real)? {
         Resolved::Root => st
             .vfs
@@ -177,11 +201,17 @@ pub async fn list(
             })
             .collect(),
         Resolved::InMount { mount, rel } => {
-            let entries = st
+            mount_kind = Some(mount.cfg.kind.clone());
+            let outcome = st
                 .vfs
-                .list(&mount, &rel, q.refresh.unwrap_or(false))
+                .list_with_meta(&mount, &rel, q.refresh.unwrap_or(false))
                 .await?;
-            entries
+            stale = outcome.stale;
+            warning = outcome.warning;
+            warning_code = outcome.warning_code;
+            retry_after_secs = outcome.retry_after_secs;
+            outcome
+                .entries
                 .iter()
                 .map(|e| item(&mount.cfg.name, e))
                 .filter(|i| i.name != crate::share_api::ROOMS_DIR)
@@ -221,6 +251,11 @@ pub async fn list(
         page,
         per_page,
         items,
+        stale,
+        warning,
+        warning_code,
+        retry_after_secs,
+        mount_kind,
     }))
 }
 
@@ -823,6 +858,8 @@ pub async fn mounts(
                 c.health_error = h.error;
                 c.health_checked_at = h.checked_at;
                 c.health_latency_ms = h.latency_ms;
+                c.health_retry_at = h.retry_at;
+                c.health_retry_after_secs = h.retry_after_secs;
                 c.space = h.space;
                 c
             })
@@ -932,6 +969,9 @@ fn classify_mount_error(kind: &str, redacted_error: &str) -> (Option<String>, Op
             .filter(|u| u.starts_with("https://") || u.starts_with("http://"));
         return (Some("captcha_required".into()), url);
     }
+    if (kind == "p115" || kind == "115") && redacted_error.contains("访问过于频繁") {
+        return (Some("p115_rate_limited".into()), None);
+    }
     if (kind == "p115" || kind == "115")
         && (redacted_error.contains("Cookie 过期")
             || redacted_error.contains("登录已失效")
@@ -993,14 +1033,12 @@ pub async fn test_mount(
     };
     // Resolve one-time QR / OAuth tokens FIRST so newly authorized credentials (including
     // updated client_id/client_secret overrides) take precedence over saved mount secrets.
-    if let Err(ApiError(_, msg)) =
-        resolve_ephemeral_mount_tokens(&st, &p, &kind, &mut options, false)
-    {
+    if let Err(err) = resolve_ephemeral_mount_tokens(&st, &p, &kind, &mut options, false) {
         return Ok(Json(MountTestResp {
             ok: false,
             latency_ms: 0,
-            error: Some(msg),
-            error_code: None,
+            error: Some(err.message),
+            error_code: err.error_code,
             verification_url: None,
             space: None,
         }));

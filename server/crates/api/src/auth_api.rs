@@ -474,7 +474,7 @@ pub async fn forgot_password(
         )
         .await
         {
-            tracing::warn!(error = %e.1, "password reset mail failed");
+            tracing::warn!(error = %e.message, "password reset mail failed");
         }
     }
     Ok(Json(json!({"ok": true})))

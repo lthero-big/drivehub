@@ -23,6 +23,7 @@ export function BentoGallery({
   items,
   tagMap,
   cols,
+  mountKind,
   onOpen,
   onContext,
   itemProps,
@@ -30,6 +31,7 @@ export function BentoGallery({
   items: FsItem[];
   tagMap: Record<string, Tag[]>;
   cols: number;
+  mountKind?: string;
   onOpen: (item: FsItem) => void;
   onContext: (e: RMouseEvent, item: FsItem) => void;
   itemProps?: (item: FsItem) => object;
@@ -138,7 +140,16 @@ export function BentoGallery({
             }}
           >
             <div className={cx("dh-bento-layer", "home", layer !== "full" && "on")}>
-              <MediaCover path={i.path} name={i.name} tags={tags} alt={i.name} className="size-full" />
+              <MediaCover
+                path={i.path}
+                name={i.name}
+                size={i.size}
+                modifiedUnix={i.modified_unix}
+                mountKind={mountKind}
+                tags={tags}
+                alt={i.name}
+                className="size-full"
+              />
               {layer === "home" && <span className="dh-bento-name">{i.name}</span>}
             </div>
             {layer === "full" && (
@@ -148,7 +159,17 @@ export function BentoGallery({
                   {kind === "video" && !isBlurred(tags) ? (
                     <video src={fileUrl(i.path)} controls playsInline autoPlay className="size-full object-contain" />
                   ) : (
-                    <MediaCover path={i.path} name={i.name} tags={tags} alt={i.name} className="size-full" imgClass="object-contain" />
+                    <MediaCover
+                      path={i.path}
+                      name={i.name}
+                      size={i.size}
+                      modifiedUnix={i.modified_unix}
+                      mountKind={mountKind}
+                      tags={tags}
+                      alt={i.name}
+                      className="size-full"
+                      imgClass="object-contain"
+                    />
                   )}
                 </div>
                 <div className="dh-bento-meta">
