@@ -8,7 +8,7 @@ export function ServicePage() {
   const { status } = useApp();
 
   return (
-    <div className="max-w-4xl space-y-5" data-service-page="">
+    <div className="mx-auto max-w-4xl space-y-5" data-service-page="">
       <PageHeader title="服务状态" desc="查看当前服务端邮件发送通道与第三方登录启用状态" />
 
       <SectionPanel

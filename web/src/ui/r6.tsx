@@ -197,7 +197,14 @@ export function PageSkeleton({ kind }: { kind: SkKind }) {
     acl: <><SkHeader /><div className="flex gap-2"><Sk className="h-9 w-24 rounded-xl" /><Sk className="h-9 w-24 rounded-xl" /><Sk className="h-9 w-24 rounded-xl" /></div><div className="grid gap-4 lg:grid-cols-[18rem_1fr]"><div className="space-y-2 rounded-2xl border border-line bg-panel p-3">{Array.from({ length: 8 }, (_, i) => <Sk key={i} className="h-7 rounded-lg" style={{ marginLeft: (i % 3) * 14 }} />)}</div><SkTable cols={[3, 4, 2]} rows={5} /></div></>,
     account: <><SkHeader actions={0} /><div className="flex gap-2">{Array.from({ length: 4 }, (_, i) => <Sk key={i} className="h-9 w-20 rounded-xl" />)}</div><SkCards n={2} className="xl:grid-cols-2" /></>,
   }[kind];
-  return <div className="mx-auto max-w-6xl space-y-4 py-4" data-page-skeleton={kind}>{body}</div>;
+  return (
+    <div
+      className={cx("mx-auto space-y-4 py-4", kind === "form" ? "max-w-4xl" : "max-w-6xl")}
+      data-page-skeleton={kind}
+    >
+      {body}
+    </div>
+  );
 }
 
 /** Skeleton for a hash route (lazy page chunks / first data load). */
