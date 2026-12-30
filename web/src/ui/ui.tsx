@@ -564,8 +564,9 @@ export function Modal({ open, onClose, title, children, footer, wide, dataAttr }
     // pass an inline lambda, which would re-run this effect on every keystroke and
     // steal focus back to the first field (e.g. PikPak password → 名称).
     const t = setTimeout(() => {
-      const target = ref.current?.querySelector<HTMLElement>("input:not([type=checkbox]),textarea,button[data-autofocus]");
-      (target ?? ref.current)?.focus();
+      if (!ref.current || ref.current.contains(document.activeElement)) return;
+      const target = ref.current.querySelector<HTMLElement>("input:not([type=checkbox]),textarea,[data-autofocus]");
+      (target ?? ref.current).focus({ preventScroll: true });
     }, 0);
     return () => {
       const idx = modalStack.lastIndexOf(id);
