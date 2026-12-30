@@ -1,6 +1,8 @@
-import { lazy, Suspense, useCallback, useEffect, useMemo, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { call, client, CLIENT_HEADERS, ok, tokens, type AuthStatus, type VersionInfo } from "./lib/api";
 import { Ctx } from "./lib/app";
+import { mediaPool, shouldClearMediaPoolOnUserChange } from "./lib/mediaPool";
+import { tabs } from "./lib/tabs";
 import { linkNotice, oauthReturn } from "./lib/oauth";
 import { canAccessAdminRoute, go, legacyRouteRedirect, replaceRoute, useRoute } from "./lib/router";
 import { useSkin, useTheme } from "./lib/theme";
@@ -77,8 +79,17 @@ function DriveHubApp() {
   const [oauthTicket, setOauthTicket] = useState<string | null>(null);
   const [oauthErr, setOauthErr] = useState<string | null>(null);
   const [oauthBusy, setOauthBusy] = useState(!!oauthReturn);
+  const [filesVisited, setFilesVisited] = useState(() => route.name === "files");
+  const lastFilesPathRef = useRef(route.name === "files" ? "/" + route.rest : "/");
+  if (route.name === "files") {
+    lastFilesPathRef.current = "/" + route.rest;
+  }
   const live = useVersion();
   const legacyRedirect = !location.pathname.startsWith("/s/") ? legacyRouteRedirect(route) : null;
+
+  useEffect(() => {
+    if (route.name === "files") setFilesVisited(true);
+  }, [route.name]);
 
   useEffect(() => {
     if (legacyRedirect) replaceRoute(legacyRedirect);
@@ -121,6 +132,21 @@ function DriveHubApp() {
   }, []);
 
   const me = status?.me ?? null;
+  const prevUserIdRef = useRef<number | null>(null);
+  useEffect(() => {
+    const uid = me?.id ?? null;
+    if (shouldClearMediaPoolOnUserChange(prevUserIdRef.current, uid)) {
+      mediaPool.clearAll();
+      if (uid !== null) {
+        const cur = tabs.get();
+        mediaPool.syncTabs(cur.tabs, cur.active);
+      }
+    }
+    prevUserIdRef.current = uid;
+  }, [me?.id]);
+  useEffect(() => {
+    if (status && !me && !guest) mediaPool.clearAll();
+  }, [status, me, guest]);
   const ctx = useMemo(
     () =>
       status && {
@@ -217,7 +243,7 @@ function DriveHubApp() {
         );
       }
       default:
-        return <FilesArea path={"/" + route.rest} openParam={route.q.get("open")} />;
+        return null;
     }
   })();
 
@@ -228,7 +254,20 @@ function DriveHubApp() {
         <UpdateBanner />
         <div className="min-h-0 flex-1">
           <Layout route={route} theme={theme} setTheme={setTheme} serverVersion={live.current ?? ver?.server_version} updateAvailable={live.updateAvailable}>
-            <Suspense fallback={<PageSkeleton kind={routeSkeleton(route.name, route.rest)} />}><div key={route.name === "admin" ? `admin/${route.rest.replace(/\/+$/, "").split("/")[0] || "dashboard"}` : route.name} className="page-in h-full">{page}</div></Suspense>
+            {filesVisited && (
+              <FilesArea
+                path={lastFilesPathRef.current}
+                openParam={route.name === "files" ? route.q.get("open") : null}
+                activeRoute={route.name === "files"}
+              />
+            )}
+            {route.name !== "files" && (
+              <Suspense fallback={<PageSkeleton kind={routeSkeleton(route.name, route.rest)} />}>
+                <div key={route.name === "admin" ? `admin/${route.rest.replace(/\/+$/, "").split("/")[0] || "dashboard"}` : route.name} className="page-in h-full">
+                  {page}
+                </div>
+              </Suspense>
+            )}
           </Layout>
         </div>
       </div>

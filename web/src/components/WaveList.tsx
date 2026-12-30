@@ -5,6 +5,7 @@
 import { useEffect, useMemo, useRef, useSyncExternalStore } from "react";
 import { Pause, Play, X } from "lucide-react";
 import { fileUrl, rawFetch, type FsItem } from "../lib/api";
+import { mediaPool, releaseMediaElement } from "../lib/mediaPool";
 import { cx, fmtSize } from "../lib/util";
 
 type S = { item: FsItem | null; playing: boolean; cur: number; dur: number; queue: FsItem[] };
@@ -16,7 +17,10 @@ const audio = () => {
   if (el) return el;
   el = new Audio();
   el.preload = "metadata";
-  el.addEventListener("play", () => set({ playing: true }));
+  el.addEventListener("play", () => {
+    mediaPool.pauseAll({ exitPiP: true });
+    set({ playing: true });
+  });
   el.addEventListener("pause", () => set({ playing: false }));
   el.addEventListener("timeupdate", () => set({ cur: el!.currentTime }));
   el.addEventListener("durationchange", () => set({ dur: isFinite(el!.duration) ? el!.duration : 0 }));
@@ -32,21 +36,38 @@ export const inlineAudio = {
   subscribe: (f: () => void) => (subs.add(f), () => void subs.delete(f)),
   play(item: FsItem, queue: FsItem[] = st.queue) {
     const a = audio();
-    if (st.item?.path === item.path) return void (a.paused ? a.play().catch(() => {}) : a.pause());
+    if (st.item?.path === item.path) {
+      if (a.paused) {
+        mediaPool.pauseAll({ exitPiP: true });
+        void a.play().catch(() => {});
+      } else {
+        a.pause();
+      }
+      return;
+    }
+    mediaPool.pauseAll({ exitPiP: true });
     a.src = fileUrl(item.path);
     set({ item, queue, cur: 0, dur: 0 });
     a.play().catch(() => set({ playing: false }));
     void loadPeaks(item);
+  },
+  pause() {
+    el?.pause();
+    if (st.playing) set({ playing: false });
   },
   seek(frac: number) {
     const a = audio();
     if (isFinite(a.duration)) a.currentTime = Math.max(0, Math.min(a.duration, frac * a.duration));
   },
   stop() {
-    el?.pause();
+    releaseMediaElement(el);
     set({ item: null, playing: false, cur: 0, dur: 0 });
   },
 };
+mediaPool.registerExternalAudio({
+  pause: () => inlineAudio.pause(),
+  stop: () => inlineAudio.stop(),
+});
 export const useInlineAudio = () => useSyncExternalStore(inlineAudio.subscribe, inlineAudio.get);
 
 // ---- peaks: deterministic placeholder per name, replaced by decoded peaks once played (< 25 MB)

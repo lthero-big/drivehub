@@ -923,10 +923,29 @@ body.dh-dragging .dh-queue-stack { opacity: 0.3; }
 @keyframes mp-flash { from { opacity: 0.9; transform: scale(0.7); } to { opacity: 0; transform: scale(1.5); } }
 .mp-flash { width: 72px; height: 72px; border-radius: 99px; background: rgb(0 0 0 / 0.55); display: grid; place-items: center; animation: mp-flash 0.5s ease-out forwards; }
 .ap { background: linear-gradient(160deg, color-mix(in srgb, var(--ap-h, var(--brand)) 22%, var(--surface-1)), var(--surface-1) 60%); }
+/* Hidden background stage for retained media players (keeps playback & Chromium PiP alive in both Chromium and Firefox without reparenting) */
+.dh-media-bg { display: flex; flex-direction: column; flex: 0 0 0; height: 0; min-height: 0; overflow: hidden; visibility: hidden; pointer-events: none; padding: 0; margin: 0; }
+.mp-status-pill { background: rgb(18 17 16 / 0.78); border: 1px solid rgb(255 255 255 / 0.14); box-shadow: 0 12px 32px rgb(0 0 0 / 0.45); -webkit-backdrop-filter: blur(10px); backdrop-filter: blur(10px); }
+@media (prefers-reduced-transparency: reduce), (prefers-contrast: more) {
+  .mp-status-pill { background: #181715; -webkit-backdrop-filter: none; backdrop-filter: none; border-color: rgb(255 255 255 / 0.28); }
+}
+@keyframes mp-rot { to { transform: rotate(360deg); } }
+.mp-spin { animation: mp-rot 0.8s linear infinite; }
 @keyframes eq { 0%, 100% { transform: scaleY(0.25); } 50% { transform: scaleY(1); } }
 .eq i { display: inline-block; width: 3px; height: 14px; margin-right: 2px; background: currentColor; border-radius: 2px; transform-origin: 50% 100%; animation: eq 0.9s ease-in-out infinite; }
 .eq i:nth-child(2) { animation-delay: -0.3s; } .eq i:nth-child(3) { animation-delay: -0.6s; }
 .eq.paused i { animation-play-state: paused; transform: scaleY(0.3); }
+.tab-eq { display: inline-flex; align-items: flex-end; gap: 1.5px; height: 11px; }
+.tab-eq i { display: block; width: 2px; height: 100%; background: currentColor; border-radius: 1px; transform-origin: 50% 100%; animation: eq 0.9s ease-in-out infinite; }
+.tab-eq i:nth-child(2) { animation-delay: -0.3s; }
+.tab-eq i:nth-child(3) { animation-delay: -0.6s; }
+@media (prefers-reduced-motion: reduce) {
+  .mp-spin { animation-duration: 1.8s; }
+  .eq i, .tab-eq i { animation: none; }
+  .tab-eq i:nth-child(1) { transform: scaleY(0.6); }
+  .tab-eq i:nth-child(2) { transform: scaleY(1); }
+  .tab-eq i:nth-child(3) { transform: scaleY(0.45); }
+}
 @keyframes spin-slow { to { transform: rotate(360deg); } }
 .disc-spin { animation: spin-slow 14s linear infinite; }
 .disc-spin.paused { animation-play-state: paused; }

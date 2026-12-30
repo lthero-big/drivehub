@@ -45,6 +45,29 @@ export const tabs = {
     }
     set({ tabs: has ? state.tabs.map((x) => (x.path === i.path ? t : x)) : [...state.tabs, t].slice(-MAX), active: i.path });
   },
+  /**
+   * Replace a specific tab (`oldPath`) in-place without disturbing the user's currently active tab
+   * when `oldPath` is in the background (e.g. background audio playlist advancing to the next track).
+   * When `oldPath` is the active tab, keeps it active on the new file.
+   */
+  replaceTab(oldPath: string, i: FsItem) {
+    const idx = state.tabs.findIndex((x) => x.path === oldPath);
+    if (idx < 0) return;
+    const t: Tab = { path: i.path, name: i.name, size: i.size, modified_unix: i.modified_unix, is_dir: false };
+    const wasActive = state.active === oldPath;
+    if (oldPath === i.path) {
+      return set({ tabs: state.tabs.map((x) => (x.path === oldPath ? t : x)), active: state.active });
+    }
+    const existingIdx = state.tabs.findIndex((x) => x.path === i.path);
+    let nextTabs: Tab[];
+    if (existingIdx >= 0) {
+      // Target file already has a tab: update it and drop the replaced background tab to avoid duplicates.
+      nextTabs = state.tabs.filter((x) => x.path !== oldPath).map((x) => (x.path === i.path ? t : x));
+    } else {
+      nextTabs = state.tabs.map((x) => (x.path === oldPath ? t : x));
+    }
+    set({ tabs: nextTabs, active: wasActive ? t.path : state.active });
+  },
   activate(path: string | null) {
     if (state.active !== path) set({ ...state, active: path });
   },
