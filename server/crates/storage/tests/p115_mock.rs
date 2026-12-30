@@ -2,9 +2,9 @@
 use axum::{
     extract::{Form, Path, Query, State},
     http::{HeaderMap, StatusCode},
-    response::IntoResponse,
+    response::{IntoResponse, Response},
     routing::{get, post},
-    Json, Router,
+    Router,
 };
 use base64::Engine;
 use drivehub_storage::drivers::p115::{self, ec115, qr, UA_DEFAULT};
@@ -44,10 +44,24 @@ struct Mock {
     fail_part_once: bool,
     part_retries_seen: u32,
     qr_statuses: std::collections::VecDeque<(i64, i64, i64)>, // (state, code, data.status)
-    block_html_mode: Option<u16>, // Some(405) -> 405 HTML; Some(200) -> 200 HTML WAF
+    block_html_mode: Option<u16>, // Some(405) -> 405 HTML; Some(429) -> 429; Some(200) -> 200 HTML WAF
+    block_json_rate_limit: bool,  // 200 text/html + JSON errno 911 rate-limit error
+    block_initupload_html: bool,  // 200 text/html + HTML WAF on initupload.php
+    cdn_403_html_once: bool,      // 403 nginx HTML once on /dl/{id} to exercise downurl cache retry
+    cdn_403_retries_seen: u32,
     thumb_by_id: HashMap<String, String>,
 }
 type S = Arc<Mutex<Mock>>;
+
+/// Real 115 API endpoints return HTTP 200 with `Content-Type: text/html; charset=UTF-8` and JSON body.
+fn p115_json(v: Value) -> Response {
+    (
+        StatusCode::OK,
+        [("content-type", "text/html; charset=UTF-8")],
+        v.to_string(),
+    )
+        .into_response()
+}
 
 fn private_op(input: &[u8]) -> Vec<u8> {
     let n = BigUint::parse_bytes(TEST_N.as_bytes(), 16).unwrap();
@@ -106,8 +120,8 @@ fn ok_cookie(h: &HeaderMap) -> bool {
     h.get("cookie").map(|v| v == COOKIE).unwrap_or(false)
 }
 
-async fn sso(h: HeaderMap) -> Json<Value> {
-    Json(if ok_cookie(&h) {
+async fn sso(h: HeaderMap) -> Response {
+    p115_json(if ok_cookie(&h) {
         json!({"state": 0, "data": {"user_id": 1}})
     } else {
         json!({"state": 1, "code": 99})
@@ -118,11 +132,22 @@ async fn files(
     State(s): State<S>,
     h: HeaderMap,
     Query(q): Query<HashMap<String, String>>,
-) -> impl IntoResponse {
+) -> Response {
     assert!(ok_cookie(&h));
     let m = s.lock().unwrap();
     if let Some(code) = m.block_html_mode {
         let st = StatusCode::from_u16(code).unwrap_or(StatusCode::METHOD_NOT_ALLOWED);
+        if code == 429 {
+            return (
+                st,
+                [
+                    ("content-type", "application/json; charset=utf-8"),
+                    ("retry-after", "30"),
+                ],
+                r#"{"state":true,"cid":"0","count":0,"offset":0,"data":[]}"#,
+            )
+                .into_response();
+        }
         return (
             st,
             [
@@ -133,11 +158,27 @@ async fn files(
         )
             .into_response();
     }
+    if m.block_json_rate_limit {
+        return (
+            StatusCode::OK,
+            [
+                ("content-type", "text/html; charset=UTF-8"),
+                ("retry-after", "25"),
+            ],
+            json!({"state": false, "errno": 911, "error": "访问过于频繁，请稍后再试"}).to_string(),
+        )
+            .into_response();
+    }
     if let Some(mode) = m.expire_files_mode {
         if mode == 401 {
-            return (StatusCode::UNAUTHORIZED, Json(json!({"state": false}))).into_response();
+            return (
+                StatusCode::UNAUTHORIZED,
+                [("content-type", "text/html; charset=UTF-8")],
+                json!({"state": false}).to_string(),
+            )
+                .into_response();
         }
-        return Json(json!({"state": false, "errno": 99, "error": "请重新登录"})).into_response();
+        return p115_json(json!({"state": false, "errno": 99, "error": "请重新登录"}));
     }
     let cid = q["cid"].clone();
     let off: usize = q["offset"].parse().unwrap();
@@ -154,19 +195,18 @@ async fn files(
     }).collect();
     let known = cid == "0" || m.objs.iter().any(|o| o.id == cid && o.dir);
     let page: Vec<Value> = all.iter().skip(off).take(lim).cloned().collect();
-    Json(
+    p115_json(
         json!({"state": true, "cid": if known { cid.as_str() } else { "0" }, "count": all.len(), "offset": off, "data": page}),
     )
-    .into_response()
 }
 
-async fn index_info(State(s): State<S>, h: HeaderMap) -> impl IntoResponse {
+async fn index_info(State(s): State<S>, h: HeaderMap) -> Response {
     assert!(ok_cookie(&h));
     let m = s.lock().unwrap();
     if m.expire_files_mode == Some(99) {
-        return Json(json!({"state": false, "errno": 99, "error": "请重新登录"})).into_response();
+        return p115_json(json!({"state": false, "errno": 99, "error": "请重新登录"}));
     }
-    Json(json!({
+    p115_json(json!({
         "state": true,
         "data": {
             "space_info": {
@@ -176,11 +216,10 @@ async fn index_info(State(s): State<S>, h: HeaderMap) -> impl IntoResponse {
             }
         }
     }))
-    .into_response()
 }
 
-async fn qr_token() -> Json<Value> {
-    Json(json!({
+async fn qr_token() -> Response {
+    p115_json(json!({
         "state": 1,
         "code": 0,
         "message": "",
@@ -193,23 +232,20 @@ async fn qr_token() -> Json<Value> {
     }))
 }
 
-async fn qr_status(State(s): State<S>) -> Json<Value> {
+async fn qr_status(State(s): State<S>) -> Response {
     let mut m = s.lock().unwrap();
     let (state, code, status) = m.qr_statuses.pop_front().unwrap_or((1, 0, 0));
     if state == 0 {
-        Json(json!({"state": 0, "code": code, "message": "二维码已过期"}))
+        p115_json(json!({"state": 0, "code": code, "message": "二维码已过期"}))
     } else {
-        Json(json!({"state": 1, "code": 0, "data": {"status": status}}))
+        p115_json(json!({"state": 1, "code": 0, "data": {"status": status}}))
     }
 }
 
-async fn qr_login_app(
-    Path(app): Path<String>,
-    Form(f): Form<HashMap<String, String>>,
-) -> Json<Value> {
+async fn qr_login_app(Path(app): Path<String>, Form(f): Form<HashMap<String, String>>) -> Response {
     assert_eq!(f.get("account").map(String::as_str), Some("qr-uid-001"));
     assert_eq!(f.get("app").map(String::as_str), Some(app.as_str()));
-    Json(json!({
+    p115_json(json!({
         "state": 1,
         "code": 0,
         "data": {
@@ -238,7 +274,7 @@ async fn op(
     State(s): State<S>,
     Path(op): Path<String>,
     Form(f): Form<HashMap<String, String>>,
-) -> Json<Value> {
+) -> Response {
     let mut m = s.lock().unwrap();
     match op.as_str() {
         "add" => {
@@ -251,7 +287,7 @@ async fn op(
                 dir: true,
                 data: vec![],
             });
-            Json(json!({"state": true, "cid": id, "cname": f["cname"]}))
+            p115_json(json!({"state": true, "cid": id, "cname": f["cname"]}))
         }
         "move" => {
             let id = f["fid[0]"].clone();
@@ -259,7 +295,7 @@ async fn op(
                 .iter_mut()
                 .filter(|o| o.id == id)
                 .for_each(|o| o.parent = f["pid"].clone());
-            Json(json!({"state": true}))
+            p115_json(json!({"state": true}))
         }
         "batch_rename" => {
             let id = f["fid"].clone();
@@ -267,7 +303,7 @@ async fn op(
                 .iter_mut()
                 .filter(|o| o.id == id)
                 .for_each(|o| o.name = f[&format!("files_new_name[{id}]")].clone());
-            Json(json!({"state": true}))
+            p115_json(json!({"state": true}))
         }
         "copy" => {
             let src = m.objs.iter().find(|o| o.id == f["fid[0]"]).unwrap().clone();
@@ -289,27 +325,27 @@ async fn op(
                     ..o
                 });
             }
-            Json(json!({"state": true}))
+            p115_json(json!({"state": true}))
         }
-        _ => Json(json!({"state": false, "errno": 1, "error": "bad op"})),
+        _ => p115_json(json!({"state": false, "errno": 1, "error": "bad op"})),
     }
 }
 
-async fn rb_delete(State(s): State<S>, Form(f): Form<HashMap<String, String>>) -> Json<Value> {
+async fn rb_delete(State(s): State<S>, Form(f): Form<HashMap<String, String>>) -> Response {
     let mut m = s.lock().unwrap();
     let id = f["fid[0]"].clone();
     let doomed: Vec<String> = std::iter::once(id.clone())
         .chain(subtree(&m, &id).into_iter().map(|o| o.id))
         .collect();
     m.objs.retain(|o| !doomed.contains(&o.id));
-    Json(json!({"state": true}))
+    p115_json(json!({"state": true}))
 }
 
 async fn downurl(
     State(s): State<S>,
     h: HeaderMap,
     Form(f): Form<HashMap<String, String>>,
-) -> impl IntoResponse {
+) -> Response {
     assert_eq!(h["user-agent"], UA_DEFAULT);
     {
         let m = s.lock().unwrap();
@@ -330,16 +366,33 @@ async fn downurl(
     let o = m.objs.iter().find(|o| format!("pc{}", o.id) == pc).unwrap();
     let info = json!({ o.id.clone(): {"file_name": o.name, "file_size": o.data.len().to_string(), "pick_code": pc,
         "url": {"url": format!("{}/dl/{}", m.base, o.id), "client": 1, "oss_id": "x"}}});
-    Json(
+    p115_json(
         json!({"state": true, "msg": "", "data": server_encode(info.to_string().as_bytes(), &key)}),
     )
-    .into_response()
 }
 
-async fn dl(State(s): State<S>, h: HeaderMap, Path(id): Path<String>) -> impl IntoResponse {
+async fn dl(State(s): State<S>, h: HeaderMap, Path(id): Path<String>) -> Response {
     assert!(ok_cookie(&h));
-    let m = s.lock().unwrap();
-    let d = m.objs.iter().find(|o| o.id == id).unwrap().data.clone();
+    let (name, d) = {
+        let mut m = s.lock().unwrap();
+        if m.cdn_403_html_once {
+            m.cdn_403_html_once = false;
+            m.cdn_403_retries_seen += 1;
+            return (
+                StatusCode::FORBIDDEN,
+                [("content-type", "text/html; charset=utf-8")],
+                "<html><head><title>403 Forbidden</title></head><body>expired link</body></html>",
+            )
+                .into_response();
+        }
+        let o = m.objs.iter().find(|o| o.id == id).unwrap();
+        (o.name.clone(), o.data.clone())
+    };
+    let ct = if name.ends_with(".html") || name.ends_with(".htm") {
+        "text/html; charset=UTF-8"
+    } else {
+        "application/octet-stream"
+    };
     if let Some(r) = h.get("range").and_then(|v| v.to_str().ok()) {
         let (a, b) = r.trim_start_matches("bytes=").split_once('-').unwrap();
         let a: usize = a.parse().unwrap();
@@ -348,9 +401,14 @@ async fn dl(State(s): State<S>, h: HeaderMap, Path(id): Path<String>) -> impl In
         } else {
             b.parse().unwrap()
         };
-        return (StatusCode::PARTIAL_CONTENT, d[a..=b].to_vec());
+        return (
+            StatusCode::PARTIAL_CONTENT,
+            [("content-type", ct)],
+            d[a..=b].to_vec(),
+        )
+            .into_response();
     }
-    (StatusCode::OK, d)
+    (StatusCode::OK, [("content-type", ct)], d).into_response()
 }
 
 fn sha1u(b: &[u8]) -> String {
@@ -394,17 +452,25 @@ fn add_file(m: &mut Mock, dir: &str, name: &str, data: Vec<u8>) {
     });
 }
 
-async fn uploadinfo(h: HeaderMap) -> Json<Value> {
+async fn uploadinfo(h: HeaderMap) -> Response {
     assert!(ok_cookie(&h));
-    Json(json!({"state": true, "user_id": 42, "userkey": "UKEY", "size_limit": 123}))
+    p115_json(json!({"state": true, "user_id": 42, "userkey": "UKEY", "size_limit": 123}))
 }
 
 async fn initupload(
     State(s): State<S>,
     Query(q): Query<HashMap<String, String>>,
     body: axum::body::Bytes,
-) -> Vec<u8> {
+) -> Response {
     let mut m = s.lock().unwrap();
+    if m.block_initupload_html {
+        return (
+            StatusCode::OK,
+            [("content-type", "text/html; charset=UTF-8")],
+            "<!DOCTYPE html><html><head><title>安全验证</title></head><body>访问过于频繁</body></html>",
+        )
+            .into_response();
+    }
     let (cpub, _ts) = ec115::Cipher::decode_token(&q["k_ec"]).expect("k_ec");
     let ec = ec115::Cipher::server(&m.server_sk, &cpub).unwrap();
     let f = form_decode(&String::from_utf8(ec.decrypt_request(&body).expect("ec body")).unwrap());
@@ -448,11 +514,16 @@ async fn initupload(
         json!({"statuscode": 0, "status": 1, "bucket": "fhnfile", "object": obj,
             "callback": {"callback": "{\"callbackUrl\":\"https://uplb.115.com/3.0/rsacallback.php\"}", "callback_var": "{\"x:scene_id\":\"0\"}"}})
     };
-    ec.encrypt_reply(reply.to_string().as_bytes())
+    (
+        StatusCode::OK,
+        [("content-type", "text/html; charset=UTF-8")],
+        ec.encrypt_reply(reply.to_string().as_bytes()),
+    )
+        .into_response()
 }
 
-async fn gettoken() -> Json<Value> {
-    Json(
+async fn gettoken() -> Response {
+    p115_json(
         json!({"StatusCode": "200", "AccessKeyId": "AK", "AccessKeySecret": "SKEY", "SecurityToken": "STS"}),
     )
 }
@@ -995,7 +1066,22 @@ async fn p115_405_html_and_waf_are_rate_limited_never_cookie_expired_or_leaked()
         "expected RateLimited on 200 HTML, got {err200:?}"
     );
 
-    // 3. 405 HTML on downurl -> RateLimited.
+    // 3. 429 on /files -> RateLimited even when body looks like JSON.
+    s.lock().unwrap().block_html_mode = Some(429);
+    let err429 = drv.list("").await.unwrap_err();
+    match &err429 {
+        StorageError::RateLimited {
+            code,
+            retry_after_secs,
+            ..
+        } => {
+            assert_eq!(code, p115::RATE_LIMITED_CODE);
+            assert_eq!(*retry_after_secs, 30);
+        }
+        other => panic!("expected RateLimited on 429, got {other:?}"),
+    }
+
+    // 4. 405 HTML on downurl -> RateLimited.
     s.lock().unwrap().block_html_mode = Some(405);
     let err_dl = drv.read("hello.txt", None).await.err().unwrap();
     assert!(
@@ -1003,10 +1089,120 @@ async fn p115_405_html_and_waf_are_rate_limited_never_cookie_expired_or_leaked()
         "expected RateLimited on downurl 405 HTML, got {err_dl:?}"
     );
 
-    // 4. Recovery once 115 stops blocking (cookie was NOT invalidated!).
-    s.lock().unwrap().block_html_mode = None;
+    // 5. 200 text/html + JSON errno 911 -> RateLimited (retry-after preserved).
+    {
+        let mut m = s.lock().unwrap();
+        m.block_html_mode = None;
+        m.block_json_rate_limit = true;
+    }
+    let err911 = drv.list("").await.unwrap_err();
+    match &err911 {
+        StorageError::RateLimited {
+            retry_after_secs, ..
+        } => assert_eq!(*retry_after_secs, 25),
+        other => panic!("expected RateLimited on JSON errno 911, got {other:?}"),
+    }
+    s.lock().unwrap().block_json_rate_limit = false;
+
+    // 6. 200 HTML WAF page on initupload.php -> RateLimited.
+    s.lock().unwrap().block_initupload_html = true;
+    let err_up = drv
+        .write("blocked.bin", bytes::Bytes::from_static(b"blocked"))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err_up, StorageError::RateLimited { .. }),
+        "expected RateLimited on initupload 200 HTML WAF, got {err_up:?}"
+    );
+    s.lock().unwrap().block_initupload_html = false;
+
+    // 7. Recovery once 115 stops blocking (cookie was NOT invalidated!).
     let recovered = drv.list("").await.unwrap();
     assert_eq!(recovered.len(), 1);
+}
+
+#[tokio::test]
+async fn p115_text_html_json_keyword_filenames_and_html_download_succeed() {
+    let (s, base) = start().await;
+    let html_body =
+        b"<!DOCTYPE html><html><head><title>\xe5\xae\x89\xe5\x85\xa8\xe9\xaa\x8c\xe8\xaf\x81</title></head><body><h1>\xe8\xae\xbf\xe9\x97\xae\xe8\xbf\x87\xe4\xba\x8e\xe9\xa2\x91\xe7\xb9\x81</h1></body></html>"
+            .to_vec();
+    {
+        let mut m = s.lock().unwrap();
+        // Place keyword filenames first so they land inside the first 512 chars of the JSON body.
+        m.objs.insert(
+            0,
+            Obj {
+                id: "kw1".into(),
+                parent: "0".into(),
+                name: "安全验证指南.pdf".into(),
+                dir: false,
+                data: b"safe-doc".to_vec(),
+            },
+        );
+        m.objs.insert(
+            1,
+            Obj {
+                id: "kw2".into(),
+                parent: "0".into(),
+                name: "访问过于频繁排查.txt".into(),
+                dir: false,
+                data: b"freq-doc".to_vec(),
+            },
+        );
+        m.objs.push(Obj {
+            id: "html1".into(),
+            parent: "0".into(),
+            name: "index.html".into(),
+            dir: false,
+            data: html_body.clone(),
+        });
+    }
+
+    let drv = build_driver("p115", &opts(&base, COOKIE)).unwrap();
+
+    // 1. login_check + list with text/html JSON and keyword filenames in first 512 chars.
+    let entries = drv.list("").await.unwrap();
+    let names: Vec<String> = entries.into_iter().map(|e| e.name).collect();
+    assert!(names.contains(&"安全验证指南.pdf".to_string()), "{names:?}");
+    assert!(
+        names.contains(&"访问过于频繁排查.txt".to_string()),
+        "{names:?}"
+    );
+    assert!(names.contains(&"index.html".to_string()), "{names:?}");
+
+    // 2. Downloading an .html file served with text/html; charset=UTF-8 returns exact bytes.
+    let full = collect(drv.read("index.html", None).await.unwrap()).await;
+    assert_eq!(full, html_body);
+
+    // 3. Range download on an .html file also succeeds without triggering RateLimited.
+    let part = collect(
+        drv.read(
+            "index.html",
+            Some(ByteRange {
+                start: 0,
+                end: Some(15),
+            }),
+        )
+        .await
+        .unwrap(),
+    )
+    .await;
+    assert_eq!(part, &html_body[..15]);
+
+    // 4. Expired CDN link returning nginx 403 HTML evicts cached downurl and retries cleanly.
+    s.lock().unwrap().cdn_403_html_once = true;
+    let retried = collect(drv.read("index.html", None).await.unwrap()).await;
+    assert_eq!(retried, html_body);
+    assert_eq!(s.lock().unwrap().cdn_403_retries_seen, 1);
+
+    // 5. Space & upload (uploadinfo + initupload with text/html ec115 + gettoken) also succeed.
+    assert!(drv.space().await.unwrap().is_some());
+    drv.write("安全验证/page.html", bytes::Bytes::from(html_body.clone()))
+        .await
+        .unwrap();
+    let uploaded = collect(drv.read("安全验证/page.html", None).await.unwrap()).await;
+    assert_eq!(uploaded, html_body);
 }
 
 /// Live 115 test; runs only with DRIVEHUB_TEST_115_COOKIE.

@@ -801,6 +801,15 @@ fn serve_range_bytes(data: &[u8], h: &HeaderMap) -> impl IntoResponse {
 //    cross-mount isolation, and auto-recovery
 // ---------------------------------------------------------------------------
 
+fn p115_html_json(v: Value) -> axum::response::Response {
+    (
+        StatusCode::OK,
+        [("content-type", "text/html; charset=UTF-8")],
+        v.to_string(),
+    )
+        .into_response()
+}
+
 fn p115_private_op(input: &[u8]) -> Vec<u8> {
     m115::Rsa::with_exp(TEST_N, TEST_D).raw_pow(input)
 }
@@ -909,7 +918,7 @@ async fn p115_moov_at_end_concurrency_cap_405_cooldown_stale_cache_health_and_re
                     )
                         .into_response();
                 }
-                Json(json!({"state": 0, "data": {"user_id": 1}})).into_response()
+                p115_html_json(json!({"state": 0, "data": {"user_id": 1}}))
             }),
         )
         .route(
@@ -927,7 +936,7 @@ async fn p115_moov_at_end_concurrency_cap_405_cooldown_stale_cache_health_and_re
                     }
                     let cid = q.get("cid").map(String::as_str).unwrap_or("0");
                     if cid == "0" {
-                        return Json(json!({
+                        return p115_html_json(json!({
                             "state": true,
                             "cid": "0",
                             "count": 2,
@@ -936,8 +945,7 @@ async fn p115_moov_at_end_concurrency_cap_405_cooldown_stale_cache_health_and_re
                                 {"cid": "10", "pid": "0", "n": "movies", "t": "1763520000"},
                                 {"cid": "20", "pid": "0", "n": "uncached_dir", "t": "1763520000"}
                             ]
-                        }))
-                        .into_response();
+                        }));
                     }
                     if cid == "10" {
                         let data: Vec<Value> = (1..=100)
@@ -952,17 +960,17 @@ async fn p115_moov_at_end_concurrency_cap_405_cooldown_stale_cache_health_and_re
                                 })
                             })
                             .collect();
-                        return Json(json!({
+                        return p115_html_json(json!({
                             "state": true,
                             "cid": "10",
                             "count": 100,
                             "offset": 0,
                             "data": data
-                        }))
-                        .into_response();
+                        }));
                     }
-                    Json(json!({"state": true, "cid": cid, "count": 0, "offset": 0, "data": []}))
-                        .into_response()
+                    p115_html_json(
+                        json!({"state": true, "cid": cid, "count": 0, "offset": 0, "data": []}),
+                    )
                 },
             ),
         )
@@ -990,12 +998,11 @@ async fn p115_moov_at_end_concurrency_cap_405_cooldown_stale_cache_health_and_re
                         "pick_code": pc,
                         "url": {"url": format!("{}/dl/{id}", m.base)}
                     }});
-                    Json(json!({
+                    p115_html_json(json!({
                         "state": true,
                         "msg": "",
                         "data": p115_server_encode(info.to_string().as_bytes(), &key)
                     }))
-                    .into_response()
                 },
             ),
         )
@@ -2078,7 +2085,7 @@ async fn p115_inflight_cdn_download_and_cache_hit_never_clear_cooldown() {
                     )
                         .into_response();
                 }
-                Json(json!({"state": 0, "data": {"user_id": 1}})).into_response()
+                p115_html_json(json!({"state": 0, "data": {"user_id": 1}}))
             }),
         )
         .route(
@@ -2096,17 +2103,17 @@ async fn p115_inflight_cdn_download_and_cache_hit_never_clear_cooldown() {
                     }
                     let cid = q.get("cid").map(String::as_str).unwrap_or("0");
                     if cid == "0" {
-                        return Json(json!({
+                        return p115_html_json(json!({
                             "state": true, "cid": "0", "count": 2, "offset": 0,
                             "data": [
                                 {"fid": "f1", "cid": "0", "n": "v1.mp4", "s": m.video.len(), "pc": "pc1", "te": "1763520000"},
                                 {"cid": "99", "pid": "0", "n": "sub", "t": "1763520000"}
                             ]
-                        }))
-                        .into_response();
+                        }));
                     }
-                    Json(json!({"state": true, "cid": cid, "count": 0, "offset": 0, "data": []}))
-                        .into_response()
+                    p115_html_json(
+                        json!({"state": true, "cid": cid, "count": 0, "offset": 0, "data": []}),
+                    )
                 },
             ),
         )
@@ -2132,12 +2139,11 @@ async fn p115_inflight_cdn_download_and_cache_hit_never_clear_cooldown() {
                         "pick_code": pc,
                         "url": {"url": format!("{}/cdn/f1", m.base)}
                     }});
-                    Json(json!({
+                    p115_html_json(json!({
                         "state": true,
                         "msg": "",
                         "data": p115_server_encode(info.to_string().as_bytes(), &key)
                     }))
-                    .into_response()
                 },
             ),
         )
@@ -2478,7 +2484,7 @@ async fn p115_abandoned_queued_covers_do_not_call_upstream_or_delay_next_request
     let mock_app = Router::new()
         .route(
             "/app/1.0/web/1.0/check/sso",
-            get(|| async { Json(json!({"state": 0, "data": {"user_id": 1}})) }),
+            get(|| async { p115_html_json(json!({"state": 0, "data": {"user_id": 1}})) }),
         )
         .route(
             "/files",
@@ -2495,7 +2501,7 @@ async fn p115_abandoned_queued_covers_do_not_call_upstream_or_delay_next_request
                         })
                     })
                     .collect();
-                Json(json!({
+                p115_html_json(json!({
                     "state": true,
                     "cid": "0",
                     "count": 20,
@@ -2519,7 +2525,7 @@ async fn p115_abandoned_queued_covers_do_not_call_upstream_or_delay_next_request
                         "pick_code": pc,
                         "url": {"url": format!("{}/cdn/{id}", m.base)}
                     }});
-                    Json(json!({
+                    p115_html_json(json!({
                         "state": true,
                         "msg": "",
                         "data": p115_server_encode(info.to_string().as_bytes(), &key)
@@ -2712,7 +2718,7 @@ async fn abandoning_queued_cover_while_new_requester_joins_never_returns_503() {
     let mock_app = Router::new()
         .route(
             "/app/1.0/web/1.0/check/sso",
-            get(|| async { Json(json!({"state": 0, "data": {"user_id": 1}})) }),
+            get(|| async { p115_html_json(json!({"state": 0, "data": {"user_id": 1}})) }),
         )
         .route(
             "/files",
@@ -2729,7 +2735,7 @@ async fn abandoning_queued_cover_while_new_requester_joins_never_returns_503() {
                         })
                     })
                     .collect();
-                Json(json!({
+                p115_html_json(json!({
                     "state": true,
                     "cid": "0",
                     "count": 24,
@@ -2752,7 +2758,7 @@ async fn abandoning_queued_cover_while_new_requester_joins_never_returns_503() {
                         "pick_code": pc,
                         "url": {"url": format!("{}/cdn/{id}", m.base)}
                     }});
-                    Json(json!({
+                    p115_html_json(json!({
                         "state": true,
                         "msg": "",
                         "data": p115_server_encode(info.to_string().as_bytes(), &key)
@@ -2862,4 +2868,241 @@ async fn abandoning_queued_cover_while_new_requester_joins_never_returns_503() {
         assert_eq!(hb["content-type"], "image/webp");
         assert!(image::load_from_memory(&bb).is_ok());
     }
+}
+
+#[tokio::test]
+async fn p115_text_html_json_keyword_filenames_and_html_download_stay_ok() {
+    let html_bytes = Arc::new(
+        b"<!DOCTYPE html><html><head><title>\xe5\xae\x89\xe5\x85\xa8\xe9\xaa\x8c\xe8\xaf\x81</title></head><body><p>\xe8\xae\xbf\xe9\x97\xae\xe8\xbf\x87\xe4\xba\x8e\xe9\xa2\x91\xe7\xb9\x81</p></body></html>"
+            .to_vec(),
+    );
+    let block_429 = Arc::new(AtomicBool::new(false));
+
+    #[derive(Clone)]
+    struct HtmlMock {
+        base: String,
+        html: Arc<Vec<u8>>,
+        block_429: Arc<AtomicBool>,
+    }
+
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", l.local_addr().unwrap());
+    let mock = HtmlMock {
+        base: base.clone(),
+        html: html_bytes.clone(),
+        block_429: block_429.clone(),
+    };
+
+    let mock_app = Router::new()
+        .route(
+            "/app/1.0/web/1.0/check/sso",
+            get(|| async { p115_html_json(json!({"state": 0, "data": {"user_id": 1}})) }),
+        )
+        .route(
+            "/files",
+            get(|State(m): State<HtmlMock>, Query(q): Query<HashMap<String, String>>| async move {
+                if m.block_429.load(Ordering::SeqCst) {
+                    return (
+                        StatusCode::TOO_MANY_REQUESTS,
+                        [("content-type", "text/html; charset=UTF-8"), ("retry-after", "1")],
+                        "too many requests",
+                    )
+                        .into_response();
+                }
+                let cid = q.get("cid").map(String::as_str).unwrap_or("0");
+                if cid == "0" {
+                    return p115_html_json(json!({
+                        "state": true,
+                        "cid": "0",
+                        "count": 3,
+                        "offset": 0,
+                        "data": [
+                            {"fid": "f1", "cid": "0", "n": "安全验证.txt", "s": 5, "pc": "pc_f1", "te": "1763520000"},
+                            {"fid": "f2", "cid": "0", "n": "访问过于频繁.mp4", "s": 12, "pc": "pc_f2", "te": "1763520000"},
+                            {"fid": "f3", "cid": "0", "n": "report.html", "s": m.html.len(), "pc": "pc_f3", "te": "1763520000"}
+                        ]
+                    }));
+                }
+                p115_html_json(
+                    json!({"state": true, "cid": cid, "count": 0, "offset": 0, "data": []}),
+                )
+            }),
+        )
+        .route(
+            "/app/chrome/downurl",
+            post(
+                |State(m): State<HtmlMock>, Form(f): Form<HashMap<String, String>>| async move {
+                    let (key, body) = p115_server_decode(&f["data"]);
+                    let req: Value = serde_json::from_slice(&body).unwrap();
+                    let pc = req["pickcode"].as_str().unwrap().to_string();
+                    let info = json!({ "f3": {
+                        "file_name": "report.html",
+                        "file_size": m.html.len().to_string(),
+                        "pick_code": pc,
+                        "url": {"url": format!("{}/cdn/report.html", m.base)}
+                    }});
+                    p115_html_json(json!({
+                        "state": true,
+                        "msg": "",
+                        "data": p115_server_encode(info.to_string().as_bytes(), &key)
+                    }))
+                },
+            ),
+        )
+        .route(
+            "/cdn/report.html",
+            get(|State(m): State<HtmlMock>| async move {
+                (
+                    StatusCode::OK,
+                    [("content-type", "text/html; charset=UTF-8")],
+                    (*m.html).clone(),
+                )
+            }),
+        )
+        .with_state(mock);
+    tokio::spawn(async move { axum::serve(l, mock_app).await.unwrap() });
+
+    let db = connect("sqlite::memory:").await.unwrap();
+    let st = AppState::new(db, None).await.unwrap();
+    let app = router(st.clone(), None);
+    let admin = init_admin(&app).await;
+
+    let (sm, _, vm) = req_json(
+        &app,
+        "POST",
+        "/api/mounts",
+        Some(&admin),
+        Some(json!({
+            "name": "p115ok",
+            "kind": "p115",
+            "options": {
+                "cookie": P115_COOKIE,
+                "webapi_endpoint": base,
+                "proapi_endpoint": base,
+                "passport_endpoint": base,
+                "m115_n": TEST_N,
+                "cooldown_base_ms": "150",
+                "cooldown_max_ms": "500",
+                "probe_interval_ms": "100"
+            }
+        })),
+    )
+    .await;
+    assert_eq!(sm, StatusCode::OK, "{vm}");
+
+    // 1. Listing succeeds with text/html JSON and keyword filenames, and mount health stays ok.
+    let (sl, _, vl) = req_json(
+        &app,
+        "GET",
+        "/api/fs/list?path=/p115ok&refresh=true",
+        Some(&admin),
+        None,
+    )
+    .await;
+    assert_eq!(sl, StatusCode::OK, "{vl}");
+    assert!(vl["warning_code"].is_null(), "must not warn: {vl}");
+    let mut names: Vec<&str> = vl["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|e| e["name"].as_str())
+        .collect();
+    names.sort_unstable();
+    assert_eq!(
+        names,
+        vec!["report.html", "安全验证.txt", "访问过于频繁.mp4"]
+    );
+
+    st.vfs.check_all_enabled().await;
+    let (sh, _, vh) = req_json(&app, "GET", "/api/mounts/health", Some(&admin), None).await;
+    assert_eq!(sh, StatusCode::OK);
+    let m_ok = vh
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|x| x["name"] == "p115ok")
+        .unwrap();
+    assert_eq!(m_ok["health_status"], "ok", "{m_ok}");
+    assert!(m_ok["retry_at"].is_null(), "{m_ok}");
+
+    // 2. Downloading an .html file returns exact bytes and never triggers cooldown.
+    let (sd, _, bd) = send_req(
+        &app,
+        Request::builder()
+            .uri("/api/fs/download?path=/p115ok/report.html")
+            .header("authorization", format!("Bearer {admin}"))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(sd, StatusCode::OK);
+    assert_eq!(&bd[..], &html_bytes[..]);
+
+    let (_, _, vh2) = req_json(&app, "GET", "/api/mounts/health", Some(&admin), None).await;
+    let m_ok2 = vh2
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|x| x["name"] == "p115ok")
+        .unwrap();
+    assert_eq!(
+        m_ok2["health_status"], "ok",
+        "HTML download must not trigger cooldown: {m_ok2}"
+    );
+    assert!(m_ok2["retry_at"].is_null(), "{m_ok2}");
+
+    // 3. Real 429 still enters cooldown (stale fallback on cached dir, 429 on write/uncached, health=rate_limited) and recovers to ok.
+    block_429.store(true, Ordering::SeqCst);
+    let (s_stale, _, v_stale) = req_json(
+        &app,
+        "GET",
+        "/api/fs/list?path=/p115ok&refresh=true",
+        Some(&admin),
+        None,
+    )
+    .await;
+    assert_eq!(s_stale, StatusCode::OK, "{v_stale}");
+    assert_eq!(v_stale["stale"], true, "{v_stale}");
+    assert_eq!(v_stale["warning_code"], "p115_rate_limited", "{v_stale}");
+
+    let (s429, _, v429) = req_json(
+        &app,
+        "POST",
+        "/api/fs/mkdir",
+        Some(&admin),
+        Some(json!({"path": "/p115ok/newdir"})),
+    )
+    .await;
+    assert_eq!(s429, StatusCode::TOO_MANY_REQUESTS, "{v429}");
+    assert_eq!(v429["error_code"], "p115_rate_limited");
+
+    let (_, _, vh3) = req_json(&app, "GET", "/api/mounts/health", Some(&admin), None).await;
+    let m_lim = vh3
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|x| x["name"] == "p115ok")
+        .unwrap();
+    assert_eq!(m_lim["health_status"], "rate_limited", "{m_lim}");
+
+    block_429.store(false, Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let (srec, _, vrec) = req_json(
+        &app,
+        "GET",
+        "/api/fs/list?path=/p115ok&refresh=true",
+        Some(&admin),
+        None,
+    )
+    .await;
+    assert_eq!(srec, StatusCode::OK, "{vrec}");
+    assert!(!vrec.get("stale").and_then(|x| x.as_bool()).unwrap_or(false));
+    let (_, _, vh4) = req_json(&app, "GET", "/api/mounts/health", Some(&admin), None).await;
+    let m_rec = vh4
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|x| x["name"] == "p115ok")
+        .unwrap();
+    assert_eq!(m_rec["health_status"], "ok", "{m_rec}");
 }
