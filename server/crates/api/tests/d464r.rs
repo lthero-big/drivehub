@@ -491,3 +491,193 @@ async fn drop_room_caps_and_expiry() {
         .await;
     assert!(!t._dir.path().join(format!(".droprooms/{fname}")).exists());
 }
+
+/// RHEA-897: drop room at virtual mount-list root returns 400 without creating any folder,
+/// while preserving `no such mount` (404) on unknown mounts.
+#[tokio::test]
+async fn drop_room_rejects_virtual_root_without_creating_folders() {
+    let t = T::new().await;
+
+    for paths in [json!(["/"]), json!([]), json!([""]), json!(["///"])] {
+        let r = t
+            .call(
+                "POST",
+                "/api/shares",
+                Some(&t.admin),
+                Some(json!({"room": true, "paths": paths})),
+            )
+            .await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.text());
+        let body = r.json();
+        assert_eq!(body["error_code"], "room_parent_root");
+        assert!(
+            body["error"]
+                .as_str()
+                .unwrap_or("")
+                .contains("mount or folder"),
+            "{body}"
+        );
+    }
+
+    // No `.droprooms` folder or share record was created.
+    assert!(!t._dir.path().join(".droprooms").exists());
+    let shares = t.adm("GET", "/api/shares", None).await.json();
+    assert_eq!(shares.as_array().unwrap().len(), 0);
+
+    // Other unknown mount paths keep returning 404 `no such mount`.
+    let missing = t
+        .call(
+            "POST",
+            "/api/shares",
+            Some(&t.admin),
+            Some(json!({"room": true, "paths": ["/nope"]})),
+        )
+        .await;
+    assert_eq!(missing.status, StatusCode::NOT_FOUND, "{}", missing.text());
+    assert!(
+        missing.text().contains("no such mount: nope"),
+        "{}",
+        missing.text()
+    );
+}
+
+/// RHEA-897: an account with a configured `root_path` maps `/` to a real directory and can
+/// create a drop room at `/`, receive visitor uploads/downloads, and expire cleanly without
+/// touching sibling files.
+#[tokio::test]
+async fn drop_room_allows_jailed_user_root_and_cleans_up_only_room_folder() {
+    let t = T::new().await;
+
+    // Create a sibling file inside Alice's future root directory.
+    let seed = t
+        .raw(
+            Request::put("/api/fs/upload?path=/local/users/alice/keep.txt")
+                .header(header::AUTHORIZATION, format!("Bearer {}", t.admin))
+                .body(Body::from("keep-me"))
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(seed.status, StatusCode::OK, "{}", seed.text());
+
+    let alice = t
+        .adm(
+            "POST",
+            "/api/admin/users",
+            Some(json!({"username": "alice", "password": "alice-pass-12", "role": "user"})),
+        )
+        .await
+        .json();
+    let aid = uid_of(&alice);
+
+    // Set Alice's root_path to /local/users/alice and grant room creation permissions there.
+    t.adm(
+        "PATCH",
+        &format!("/api/admin/users/{aid}"),
+        Some(json!({"root_path": "/local/users/alice"})),
+    )
+    .await;
+    t.adm(
+        "POST",
+        "/api/acl/rules",
+        Some(json!({
+            "path": "/local/users/alice",
+            "subject": "user",
+            "subject_id": aid,
+            "allow": ["read", "download", "upload", "create", "share", "share_upload"]
+        })),
+    )
+    .await;
+
+    let alice_tok = t
+        .call(
+            "POST",
+            "/api/auth/login",
+            None,
+            Some(json!({"login": "alice", "password": "alice-pass-12"})),
+        )
+        .await
+        .json()["access_token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Alice creates a drop room at her default `/` location.
+    let r = t
+        .call(
+            "POST",
+            "/api/shares",
+            Some(&alice_tok),
+            Some(json!({"room": true, "paths": ["/"], "expires_in_secs": 3600})),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    let room = r.json();
+    let item_path = room["items"][0].as_str().unwrap().to_string();
+    assert!(
+        item_path.starts_with("/local/users/alice/.droprooms/"),
+        "{item_path}"
+    );
+    let fname = item_path.rsplit('/').next().unwrap().to_string();
+    assert!(t
+        ._dir
+        .path()
+        .join(format!("users/alice/.droprooms/{fname}"))
+        .exists());
+
+    // Visitor opens the room, uploads a file, and downloads it back.
+    let c = code(&room);
+    let vtok = room_tok(&t, &c).await;
+    let up = t
+        .raw(
+            Request::put(format!("/api/s/{c}/upload?path=hello.txt&t={vtok}"))
+                .body(Body::from("from-visitor"))
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(up.status, StatusCode::OK, "{}", up.text());
+    let dl = t
+        .anon(
+            &format!("/api/s/{c}/download?t={vtok}&path={fname}/hello.txt"),
+            "7.0.0.9",
+            &[],
+        )
+        .await;
+    assert_eq!(dl.status, StatusCode::OK, "{}", dl.text());
+    assert_eq!(dl.text(), "from-visitor");
+
+    // An expired room in Alice's root is swept without deleting Alice's sibling files or active room.
+    let exp = t
+        .call(
+            "POST",
+            "/api/shares",
+            Some(&alice_tok),
+            Some(json!({"room": true, "paths": ["/"], "expires_in_secs": -1})),
+        )
+        .await;
+    assert_eq!(exp.status, StatusCode::OK, "{}", exp.text());
+    let exp_name = exp.json()["items"][0]
+        .as_str()
+        .unwrap()
+        .rsplit('/')
+        .next()
+        .unwrap()
+        .to_string();
+    assert!(t
+        ._dir
+        .path()
+        .join(format!("users/alice/.droprooms/{exp_name}"))
+        .exists());
+
+    assert_eq!(drivehub_api::share_api::sweep_rooms(&t.st).await, 1);
+    assert!(!t
+        ._dir
+        .path()
+        .join(format!("users/alice/.droprooms/{exp_name}"))
+        .exists());
+    assert!(t
+        ._dir
+        .path()
+        .join(format!("users/alice/.droprooms/{fname}/hello.txt"))
+        .exists());
+    assert!(t._dir.path().join("users/alice/keep.txt").exists());
+}

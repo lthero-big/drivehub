@@ -8349,6 +8349,15 @@ export interface operations {
                 };
                 content?: never;
             };
+            /** @description invalid share or drop-room location */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
         };
     };
     share_get_one: {

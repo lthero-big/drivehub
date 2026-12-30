@@ -6365,6 +6365,16 @@
         "responses": {
           "200": {
             "description": "share"
+          },
+          "400": {
+            "description": "invalid share or drop-room location",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
           }
         }
       }
