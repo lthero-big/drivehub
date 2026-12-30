@@ -25,12 +25,17 @@ pub const SHARE_ACTIONS: &[&str] = &[
     "share_upload",
     "share_pin_fail",
 ];
-/// Direct file access actions (Web API / WebDAV).
-pub const FILE_ACTIONS: &[&str] = &["download", "preview"];
+/// Direct file access actions (Web API / WebDAV / public gallery playback & download).
+pub const FILE_ACTIONS: &[&str] = &["download", "preview", "gallery_play", "gallery_original"];
 const VISIT: &[&str] = &["share_visit", "share_claim"];
-const DOWNLOAD: &[&str] = &["share_download", "share_direct", "download"];
+const DOWNLOAD: &[&str] = &[
+    "share_download",
+    "share_direct",
+    "download",
+    "gallery_original",
+];
 const UPLOAD: &[&str] = &["share_upload"];
-const PREVIEW: &[&str] = &["share_preview", "preview"];
+const PREVIEW: &[&str] = &["share_preview", "preview", "gallery_play"];
 
 #[derive(Debug, Deserialize, IntoParams, Default)]
 pub struct StatsQuery {

@@ -54,6 +54,7 @@ export type GalleryAiJobsResp = Schemas["GalleryAiJobsResp"];
 export type GalleryViewMode = "wall" | "deck" | "corridor";
 export type GalleryThemeMode = "light" | "dark";
 export type GallerySearchMode = "hybrid" | "semantic" | "keyword";
+export type GalleryMediaKind = "image" | "video" | "audio";
 export type AiCaptionStyle = "editorial" | "diary" | "concise";
 
 export const AI_STYLE_LABELS: Record<AiCaptionStyle, string> = {

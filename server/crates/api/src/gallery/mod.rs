@@ -8,6 +8,7 @@ pub mod ai_catalog;
 pub mod ai_usage;
 pub mod api;
 pub mod media;
+pub mod playback;
 pub mod types;
 
 pub use ai::AiEngine;
@@ -172,7 +173,8 @@ async fn list_recursive_concurrent(
     if mount.cfg.kind == "s3" {
         return Ok(mount.driver.list_recursive(base_rel).await?);
     }
-    const SCAN_CONCURRENCY: usize = 8;
+    let is_p115 = crate::mount_guard::is_p115_kind(&mount.cfg.kind);
+    let scan_concurrency: usize = if is_p115 { 1 } else { 8 };
     const MAX_DEPTH: usize = 64;
 
     let root_entries = mount.driver.list(base_rel).await?;
@@ -193,15 +195,25 @@ async fn list_recursive_concurrent(
         depth += 1;
         let batch = std::mem::take(&mut frontier);
         let driver = mount.driver.clone();
+        let runtime = mount.runtime.clone();
         let results: Vec<(String, drivehub_storage::Result<Vec<Entry>>)> = stream::iter(batch)
             .map(|dir| {
                 let driver = driver.clone();
+                let runtime = runtime.clone();
                 async move {
+                    if is_p115 {
+                        if let Ok(wait) = runtime.cover_pacing_wait().await {
+                            if !wait.is_zero() {
+                                tokio::time::sleep(wait).await;
+                            }
+                        }
+                        let _ = runtime.try_commit_cover_start().await;
+                    }
                     let res = driver.list(&dir).await;
                     (dir, res)
                 }
             })
-            .buffer_unordered(SCAN_CONCURRENCY)
+            .buffer_unordered(scan_concurrency)
             .collect()
             .await;
 
@@ -225,12 +237,29 @@ async fn list_recursive_concurrent(
     Ok(out)
 }
 
-/// Scans all supported image entries under `g.root_path`, returning cached `(gallery_rel, Entry)`.
+/// Returns true if `name` is allowed by the gallery's media toggles (`include_videos`, `include_audio`).
+pub fn is_media_enabled_for_gallery(g: &GalleryRow, name: &str) -> Option<media::MediaKind> {
+    let kind = media::classify_media(name)?;
+    match kind {
+        media::MediaKind::Image => Some(kind),
+        media::MediaKind::Video if g.include_videos != 0 => Some(kind),
+        media::MediaKind::Audio if g.include_audio != 0 => Some(kind),
+        _ => None,
+    }
+}
+
+/// Scans all enabled media entries under `g.root_path`, returning cached `(gallery_rel, Entry)`.
 pub async fn scan_gallery_entries(
     st: &AppState,
     g: &GalleryRow,
 ) -> ApiResult<Arc<Vec<(String, Entry)>>> {
-    let cache_key = (g.id, g.root_path.clone(), g.recursive != 0);
+    let cache_key = (
+        g.id,
+        g.root_path.clone(),
+        g.recursive != 0,
+        g.include_videos != 0,
+        g.include_audio != 0,
+    );
     if let Some(cached) = st.gallery.get_cached_manifest(&cache_key) {
         return Ok(cached);
     }
@@ -248,7 +277,7 @@ pub async fn scan_gallery_entries(
     };
     let mut out = Vec::new();
     for e in raw_entries {
-        if e.is_dir || !media::is_supported_image(&e.name) {
+        if e.is_dir || is_media_enabled_for_gallery(g, &e.name).is_none() {
             continue;
         }
         let rel = if prefix.is_empty() {

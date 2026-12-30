@@ -17,6 +17,8 @@ pub struct GalleryRow {
     pub visibility: String,
     pub password_hash: Option<String>,
     pub allow_download: i64,
+    pub include_videos: i64,
+    pub include_audio: i64,
     pub strip_gps: i64,
     pub show_exif: i64,
     pub recursive: i64,
@@ -56,6 +58,9 @@ pub struct PhotoMetaRow {
     pub ai_updated_at: Option<i64>,
     pub hidden: i64,
     pub featured: i64,
+    pub duration_secs: Option<f64>,
+    pub media_probe_sig: Option<String>,
+    pub has_cover: Option<i64>,
     pub updated_at: i64,
 }
 
@@ -69,6 +74,8 @@ pub struct PublicGallerySummary {
     pub default_view: String,
     pub theme: String,
     pub visibility: String,
+    pub include_videos: bool,
+    pub include_audio: bool,
     pub photo_count: usize,
     pub cover_url: Option<String>,
     pub updated_at: i64,
@@ -126,9 +133,16 @@ pub struct PublicPhotoItem {
     pub rel: String,
     pub chapter: String,
     pub name: String,
+    /// `image` | `video` | `audio`
+    pub media_kind: String,
+    pub mime_type: String,
     pub size: u64,
     pub width: Option<i64>,
     pub height: Option<i64>,
+    pub duration_secs: Option<f64>,
+    pub playable: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub has_cover: Option<bool>,
     pub dominant_color: Option<String>,
     pub taken_at: Option<i64>,
     pub modified_unix: Option<i64>,
@@ -149,6 +163,8 @@ pub struct PublicPhotoItem {
     pub exif: Option<PublicExif>,
     pub thumb_sm_url: String,
     pub thumb_lg_url: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub play_url: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub original_url: Option<String>,
 }
@@ -176,6 +192,8 @@ pub struct PublicGalleryDetail {
     pub theme: String,
     pub visibility: String,
     pub allow_download: bool,
+    pub include_videos: bool,
+    pub include_audio: bool,
     pub strip_gps: bool,
     pub show_exif: bool,
     pub sort_order: String,
@@ -203,6 +221,8 @@ pub struct AdminGallery {
     pub visibility: String,
     pub has_password: bool,
     pub allow_download: bool,
+    pub include_videos: bool,
+    pub include_audio: bool,
     pub strip_gps: bool,
     pub show_exif: bool,
     pub recursive: bool,
@@ -236,6 +256,10 @@ pub struct CreateGalleryBody {
     /// Required when `visibility == "password"`.
     pub password: Option<String>,
     pub allow_download: Option<bool>,
+    /// Include video files in this gallery (default `false`).
+    pub include_videos: Option<bool>,
+    /// Include audio files in this gallery (default `false`).
+    pub include_audio: Option<bool>,
     pub strip_gps: Option<bool>,
     pub show_exif: Option<bool>,
     pub recursive: Option<bool>,
@@ -260,6 +284,8 @@ pub struct PatchGalleryBody {
     /// New password (invalidates previously issued guest tokens).
     pub password: Option<String>,
     pub allow_download: Option<bool>,
+    pub include_videos: Option<bool>,
+    pub include_audio: Option<bool>,
     pub strip_gps: Option<bool>,
     pub show_exif: Option<bool>,
     pub recursive: Option<bool>,

@@ -4035,6 +4035,96 @@
         }
       }
     },
+    "/api/g/{slug}/play/{rel}": {
+      "get": {
+        "tags": [
+          "gallery::api"
+        ],
+        "summary": "Streams a video or audio file inline with HTTP `Range` support for visitor playback.\nAvailable even when `allow_download = 0`; enforces gallery access checks, enabled media\ntoggles, concurrent playback limits (global/gallery/visitor), and deduplicated play auditing.",
+        "operationId": "gallery_public_play",
+        "parameters": [
+          {
+            "name": "slug",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "rel",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "t",
+            "in": "query",
+            "description": "Guest access token (for `password` visibility galleries, usable in `<video>` / `<audio>` src URLs).",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "inline media stream"
+          },
+          "206": {
+            "description": "partial inline media stream"
+          },
+          "400": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UnlockNeeded"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "416": {
+            "description": "Range Not Satisfiable"
+          },
+          "429": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/g/{slug}/search": {
       "get": {
         "tags": [
@@ -7352,6 +7442,8 @@
           "visibility",
           "has_password",
           "allow_download",
+          "include_videos",
+          "include_audio",
           "strip_gps",
           "show_exif",
           "recursive",
@@ -7397,6 +7489,12 @@
           "id": {
             "type": "integer",
             "format": "int64"
+          },
+          "include_audio": {
+            "type": "boolean"
+          },
+          "include_videos": {
+            "type": "boolean"
           },
           "owner_id": {
             "type": "integer",
@@ -9327,6 +9425,20 @@
               "null"
             ]
           },
+          "include_audio": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "Include audio files in this gallery (default `false`)."
+          },
+          "include_videos": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "Include video files in this gallery (default `false`)."
+          },
           "password": {
             "type": [
               "string",
@@ -10903,6 +11015,18 @@
               "null"
             ]
           },
+          "include_audio": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "include_videos": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
           "password": {
             "type": [
               "string",
@@ -11270,6 +11394,8 @@
           "theme",
           "visibility",
           "allow_download",
+          "include_videos",
+          "include_audio",
           "strip_gps",
           "show_exif",
           "sort_order",
@@ -11311,6 +11437,12 @@
             ],
             "format": "int64",
             "description": "Gallery numeric id, only included when `can_edit` is true (for inline admin edits)."
+          },
+          "include_audio": {
+            "type": "boolean"
+          },
+          "include_videos": {
+            "type": "boolean"
           },
           "items": {
             "type": "array",
@@ -11366,6 +11498,8 @@
           "default_view",
           "theme",
           "visibility",
+          "include_videos",
+          "include_audio",
           "photo_count",
           "updated_at"
         ],
@@ -11381,6 +11515,12 @@
           },
           "description": {
             "type": "string"
+          },
+          "include_audio": {
+            "type": "boolean"
+          },
+          "include_videos": {
+            "type": "boolean"
           },
           "photo_count": {
             "type": "integer",
@@ -11414,7 +11554,10 @@
           "rel",
           "chapter",
           "name",
+          "media_kind",
+          "mime_type",
           "size",
+          "playable",
           "caption_source",
           "ai_tags",
           "has_embedding",
@@ -11461,6 +11604,13 @@
               "null"
             ]
           },
+          "duration_secs": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double"
+          },
           "exif": {
             "oneOf": [
               {
@@ -11473,6 +11623,12 @@
           },
           "featured": {
             "type": "boolean"
+          },
+          "has_cover": {
+            "type": [
+              "boolean",
+              "null"
+            ]
           },
           "has_embedding": {
             "type": "boolean"
@@ -11493,6 +11649,13 @@
               "null"
             ]
           },
+          "media_kind": {
+            "type": "string",
+            "description": "`image` | `video` | `audio`"
+          },
+          "mime_type": {
+            "type": "string"
+          },
           "modified_unix": {
             "type": [
               "integer",
@@ -11508,6 +11671,15 @@
               "string",
               "null"
             ]
+          },
+          "play_url": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "playable": {
+            "type": "boolean"
           },
           "rel": {
             "type": "string"
