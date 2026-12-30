@@ -232,14 +232,11 @@ function DriveHubApp() {
           </Layout>
         </div>
       </div>
-      <div className="dh-queue-stack pointer-events-none fixed inset-x-3 bottom-3 z-40 flex flex-col gap-2 sm:inset-x-auto sm:top-3 sm:bottom-auto sm:left-1/2 sm:w-[calc(100vw-1.5rem)] sm:max-w-sm sm:-translate-x-1/2 xl:left-[calc(50%-130px)] xl:max-w-[320px]">
-        <MoveQueue />
-      </div>
       <div className="dh-queue-stack pointer-events-none fixed right-3 bottom-3 z-40 flex w-[calc(100vw-1.5rem)] max-w-sm flex-col gap-2">
         <UploadQueue />
       </div>
       <CommandPalette open={palette} onClose={() => setPalette(false)} setTheme={setTheme} />
-      <Overlays />
+      <Overlays topSlot={<MoveQueue />} />
     </Ctx.Provider>
   );
 }

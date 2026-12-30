@@ -27,6 +27,8 @@ export function BentoGallery({
   onOpen,
   onContext,
   itemProps,
+  itemClassName,
+  onSelectClick,
 }: {
   items: FsItem[];
   tagMap: Record<string, Tag[]>;
@@ -35,6 +37,8 @@ export function BentoGallery({
   onOpen: (item: FsItem) => void;
   onContext: (e: RMouseEvent, item: FsItem) => void;
   itemProps?: (item: FsItem) => object;
+  itemClassName?: (item: FsItem) => string;
+  onSelectClick?: (e: RMouseEvent, item: FsItem, idx: number) => boolean;
 }) {
   const narrow = useNarrow();
   const C = narrow ? 2 : Math.max(3, Math.min(5, cols));
@@ -106,7 +110,7 @@ export function BentoGallery({
       data-focus-col={fCol >= 0 ? String(fCol) : undefined}
       style={{ gridTemplateColumns: colTemplate, gridTemplateRows: rowTemplate, height }}
     >
-      {items.map((i) => {
+      {items.map((i, idx) => {
         const layer = focus === null ? "home" : i.path === focus ? "full" : "mini";
         const kind = kindOf(i.name);
         const tags = tagMap[i.path];
@@ -121,8 +125,11 @@ export function BentoGallery({
             data-layer={layer}
             aria-label={layer === "full" ? i.name + "（已展开）" : "展开 " + i.name}
             aria-expanded={layer === "full"}
-            className={cx("dh-bento-tile", layer === "full" && "focused")}
-            onClick={() => { if (i.path !== focus) setFocus(i.path); }}
+            className={cx("dh-bento-tile", layer === "full" && "focused", itemClassName?.(i))}
+            onClick={(e) => {
+              if (onSelectClick?.(e, i, idx)) return;
+              if (i.path !== focus) setFocus(i.path);
+            }}
             onDoubleClick={(e) => { e.preventDefault(); onOpen(i); }}
             onContextMenu={(e) => onContext(e, i)}
             onKeyDown={(e) => {

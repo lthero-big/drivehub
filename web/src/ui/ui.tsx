@@ -636,17 +636,17 @@ function UndoToastView({ t, done }: { t: UndoToast; done: (undo: boolean) => voi
     if (undo) t.onUndo();
     else t.onCommit();
     const el = ref.current;
-    if (el && !reduceMotion()) el.animate([{ opacity: 1, transform: "none" }, { opacity: 0, transform: "translateY(12px) scale(.96)" }], { duration: 180, easing: "ease-in", fill: "forwards" }).onfinish = () => done(undo);
+    if (el && !reduceMotion()) el.animate([{ opacity: 1, transform: "none" }, { opacity: 0, transform: "translateY(-10px) scale(.96)" }], { duration: 180, easing: "ease-in", fill: "forwards" }).onfinish = () => done(undo);
     else done(undo);
   };
   useLayoutEffect(() => {
     const el = ref.current;
     if (!el || reduceMotion()) return;
     const to = el.getBoundingClientRect();
-    const from = t.from ?? new DOMRect(to.left, to.top + 24, to.width, to.height);
+    const from = t.from ?? new DOMRect(to.left, to.top - 16, to.width, to.height);
     const dx = from.left + from.width / 2 - (to.left + to.width / 2);
     const dy = from.top + from.height / 2 - (to.top + to.height / 2);
-    // FLIP: start at the dialog's box, glide + shrink into the toast slot (520ms, ease-out-expo like the reference)
+    // FLIP: start at the dialog's box, glide + shrink into the top-center notice slot (520ms, ease-out-expo)
     el.animate(
       [
         { transform: `translate(${dx}px, ${dy}px) scale(${from.width / to.width}, ${from.height / to.height})`, borderRadius: "24px", opacity: t.from ? 1 : 0 },
@@ -657,7 +657,7 @@ function UndoToastView({ t, done }: { t: UndoToast; done: (undo: boolean) => voi
     el.querySelector(".toast-body")?.animate([{ opacity: 0 }, { opacity: 0, offset: 0.45 }, { opacity: 1 }], { duration: t.from ? 520 : 200 });
   }, []); // eslint-disable-line react-hooks/exhaustive-deps
   return (
-    <div ref={ref} role="status" className="toast-undo pop-surface pointer-events-auto relative w-[340px] max-w-[calc(100vw-1.5rem)] overflow-hidden rounded-2xl">
+    <div ref={ref} role="status" data-testid="undo-toast" className="toast-undo pop-surface pointer-events-auto relative w-[340px] max-w-full overflow-hidden rounded-2xl">
       <div className="toast-body flex min-h-16 items-center gap-3 px-4 py-3">
         <span className="flex size-8 shrink-0 items-center justify-center rounded-full bg-ok/12 text-ok"><Check className="size-4 stroke-[2.5]" /></span>
         <span className="min-w-0 flex-1 truncate text-sm">{t.text}</span>
@@ -669,7 +669,7 @@ function UndoToastView({ t, done }: { t: UndoToast; done: (undo: boolean) => voi
   );
 }
 
-export function Overlays() {
+export function Overlays({ topSlot }: { topSlot?: ReactNode } = {}) {
   const [toasts, setToasts] = useState<Toast[]>([]);
   const [undos, setUndos] = useState<UndoToast[]>([]);
   const [a, setA] = useState<Ask | null>(null);
@@ -700,17 +700,34 @@ export function Overlays() {
   };
   return (
     <>
-      <div aria-live="polite" className="pointer-events-none fixed inset-x-0 top-3 z-[70] flex flex-col items-center gap-2 px-3">
+      <div
+        aria-live="polite"
+        data-testid="notice-stack"
+        className="dh-notice-stack pointer-events-none fixed z-[70] flex flex-col items-center gap-2"
+        style={{
+          top: "var(--dh-overlay-top, 12px)",
+          left: "var(--dh-overlay-center-x, 50%)",
+          width: "var(--dh-overlay-max-w, calc(100vw - 1.5rem))",
+          transform: "translateX(-50%)",
+        }}
+      >
         {toasts.map((t) => (
-          <div key={t.id} className={cx("anim-in pop-surface pointer-events-auto max-w-md rounded-xl px-3 py-2 text-sm", t.tone === "danger" ? "text-danger" : t.tone === "ok" ? "text-ok" : "")}>
+          <div
+            key={t.id}
+            data-testid="toast"
+            className={cx("anim-in pop-surface pointer-events-auto max-w-full rounded-xl px-3 py-2 text-sm sm:max-w-md", t.tone === "danger" ? "text-danger" : t.tone === "ok" ? "text-ok" : "")}
+          >
             {t.text}
           </div>
         ))}
-      </div>
-      <div aria-live="polite" className="pointer-events-none fixed inset-x-0 bottom-4 z-[70] flex flex-col items-center gap-2 px-3 sm:right-5 sm:left-auto sm:items-end">
         {undos.map((t) => (
           <UndoToastView key={t.id} t={t} done={() => setUndos((x) => x.filter((y) => y.id !== t.id))} />
         ))}
+        {topSlot && (
+          <div className="dh-queue-stack pointer-events-none flex w-full max-w-[340px] flex-col items-center gap-2">
+            {topSlot}
+          </div>
+        )}
       </div>
       <Modal
         open={!!a}

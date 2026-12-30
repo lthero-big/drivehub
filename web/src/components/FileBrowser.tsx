@@ -266,7 +266,6 @@ export function FileBrowser({ path, hidden }: { path: string; hidden?: boolean }
   const [picker, setPicker] = useState<null | "move" | "copy">(null);
   const [pw, setPw] = useState("");
   const [dragPaths, setDragPaths] = useState<string[] | null>(null);
-  const [dragSrc, setDragSrc] = useState<string | null>(null);
   const [trashSpot, setTrashSpot] = useState<{ x: number; y: number } | null>(null);
   const [trashHot, setTrashHot] = useState(false);
   const [trashGulp, setTrashGulp] = useState<{ x: number; y: number; n: number } | null>(null);
@@ -556,7 +555,6 @@ export function FileBrowser({ path, hidden }: { path: string; hidden?: boolean }
     const ts = tagMap[i.path];
     return ts?.length ? <TagRow tags={ts} className={grid ? "mt-1 w-full" : "max-w-[45%] min-w-12"} /> : null;
   };
-  const selected = useMemo(() => list.filter((i) => sel.has(i.path)), [list, sel]);
   const audios = useMemo(() => list.filter((i) => !i.is_dir && kindOf(i.name) === "audio"), [list]);
   const isMedia = (i: FsItem) => !i.is_dir && (kindOf(i.name) === "image" || kindOf(i.name) === "video");
   const isPdf = (i: FsItem) => !i.is_dir && kindOf(i.name) === "pdf";
@@ -583,6 +581,10 @@ export function FileBrowser({ path, hidden }: { path: string; hidden?: boolean }
     }
     return l;
   }, [galleryAll, all, gone, moveState.hiddenPaths, q, tagFilter, tagMode, tagMap]);
+  const selected = useMemo(
+    () => (view === "gallery" ? galleryItems : list).filter((i) => sel.has(i.path)),
+    [view, galleryItems, list, sel],
+  );
   const galleryImages = galleryItems.filter((i) => kindOf(i.name) === "image");
   const galleryVideos = galleryItems.filter((i) => kindOf(i.name) === "video");
   const pageMedia = useMemo(() => list.filter(isMedia).slice(0, 3), [list]);
@@ -754,7 +756,7 @@ export function FileBrowser({ path, hidden }: { path: string; hidden?: boolean }
       if (hidden || t.closest("input,textarea,select,[role=dialog],[role=menu]")) return;
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "a") {
         e.preventDefault();
-        setSel(new Set(list.map((i) => i.path)));
+        setSel(new Set((view === "gallery" ? galleryItems : list).map((i) => i.path)));
       } else if (e.key === "Escape") {
         if (!document.querySelector("[role=dialog],[role=menu]")) setSel(new Set());
       }
@@ -796,6 +798,10 @@ export function FileBrowser({ path, hidden }: { path: string; hidden?: boolean }
   itemsRef.current = items;
   const allRef = useRef(all);
   allRef.current = all;
+  const listRef = useRef(list);
+  listRef.current = list;
+  const galleryItemsRef = useRef(galleryItems);
+  galleryItemsRef.current = galleryItems;
   const selRef = useRef(sel);
   selRef.current = sel;
   const selectedRef = useRef(selected);
@@ -1076,10 +1082,8 @@ export function FileBrowser({ path, hidden }: { path: string; hidden?: boolean }
     };
     dragSessionRef.current = session;
 
-    const resetVisualState = () => {
+    const clearDragChrome = () => {
       document.body.classList.remove("dh-dragging");
-      setDragPaths(null);
-      setDragSrc(null);
       setTrashSpot(null);
       setTrashHot(false);
       setDropFolder(null);
@@ -1088,6 +1092,10 @@ export function FileBrowser({ path, hidden }: { path: string; hidden?: boolean }
       setDropCurrentDir(false);
       setHoverPageKey(null);
       setDragBanner(null);
+    };
+
+    const clearDragSlots = () => {
+      if (!dragSessionRef.current?.active) setDragPaths(null);
     };
 
     const detachListeners = () => {
@@ -1122,7 +1130,8 @@ export function FileBrowser({ path, hidden }: { path: string; hidden?: boolean }
       detachListeners();
       if (wasActive) {
         ghostAbort();
-        resetVisualState();
+        clearDragChrome();
+        clearDragSlots();
       }
     };
     dragCleanupRef.current = abortAll;
@@ -1185,7 +1194,8 @@ export function FileBrowser({ path, hidden }: { path: string; hidden?: boolean }
 
     const activateDrag = (ev: PointerEvent) => {
       session.active = true;
-      const dragItems = selRef.current.has(i.path) ? selectedRef.current : [i];
+      const pool = viewRef.current === "gallery" ? galleryItemsRef.current : listRef.current;
+      const dragItems = selRef.current.has(i.path) ? pool.filter((x) => selRef.current.has(x.path)) : [i];
       const safeItems = dragItems.length ? dragItems : [i];
       if (!selRef.current.has(i.path)) setSel(new Set([i.path]));
       session.items = safeItems;
@@ -1195,20 +1205,20 @@ export function FileBrowser({ path, hidden }: { path: string; hidden?: boolean }
       session.scrollEl = findScrollContainer(areaRef.current);
 
       document.body.classList.add("dh-dragging");
+      hover.hide();
       (document.activeElement as HTMLElement | null)?.blur?.();
 
-      const iconEl = srcEl.querySelector("[data-drag-icon]");
       ghostStart({
         x: ev.clientX,
         y: ev.clientY,
-        name: safeItems[0].name,
+        downX: session.x0,
+        downY: session.y0,
+        sourceEl: srcEl,
+        view: viewRef.current,
         count: safeItems.length,
-        isDir: safeItems[0].is_dir,
-        iconEl,
       });
 
       setDragPaths(session.paths);
-      setDragSrc(i.path);
       setTrashSpot(session.trashSpot);
 
       evaluateDragHit(session);
@@ -1257,10 +1267,11 @@ export function FileBrowser({ path, hidden }: { path: string; hidden?: boolean }
 
       session.active = false;
       detachListeners();
-      resetVisualState();
+      clearDragChrome();
       suppressNextClick();
 
       if (finalTarget.kind === "trash") {
+        clearDragSlots();
         ghostEnd("delete");
         if (spot) {
           setTrashGulp({ x: spot.x, y: spot.y, n: finalItems.length });
@@ -1273,13 +1284,14 @@ export function FileBrowser({ path, hidden }: { path: string; hidden?: boolean }
         finalTarget.kind === "crumb" ||
         finalTarget.kind === "current-dir"
       ) {
+        clearDragSlots();
         ghostEnd("drop");
         moveIntoRef.current(finalPaths, finalTarget.path);
       } else if (finalTarget.kind === "invalid" && finalTarget.reason === "read_only") {
-        ghostEnd("cancel");
+        ghostEnd("cancel", { onDone: clearDragSlots });
         toast.err(invalidDropMessage("read_only", finalTarget.label));
       } else {
-        ghostEnd("cancel");
+        ghostEnd("cancel", { onDone: clearDragSlots });
       }
     };
 
@@ -1290,13 +1302,18 @@ export function FileBrowser({ path, hidden }: { path: string; hidden?: boolean }
       session.active = false;
       detachListeners();
       if (!wasActive) return;
-      ghostEnd("cancel");
-      resetVisualState();
+      clearDragChrome();
       if (pathRef.current !== originPath) {
+        clearDragSlots();
+        ghostAbort();
         pendingPageRef.current = originPage;
         go(filesHref(originPath));
       } else if (pageRef.current !== originPage) {
+        clearDragSlots();
+        ghostAbort();
         loadRef.current(false, originPage);
+      } else {
+        ghostEnd("cancel", { onDone: clearDragSlots });
       }
     };
 
@@ -1322,6 +1339,7 @@ export function FileBrowser({ path, hidden }: { path: string; hidden?: boolean }
 
   const dragProps = (i: FsItem) => ({
     "data-sel-path": i.path,
+    "data-drag-slot": dragPaths?.includes(i.path) ? "true" : undefined,
     draggable: false as const,
     onDragStart: (e: DragEvent) => e.preventDefault(),
     onPointerDown: (e: RPointerEvent<HTMLElement>) => onItemPointerDown(e, i),
@@ -1337,7 +1355,7 @@ export function FileBrowser({ path, hidden }: { path: string; hidden?: boolean }
   });
   const dragCls = (i: FsItem) =>
     cx(
-      dragSrc === i.path ? "drag-slot" : dragPaths?.includes(i.path) && "drag-ghost-src",
+      dragPaths?.includes(i.path) && "drag-slot",
       dropFolder === i.path && "drop-folder",
     );
 
@@ -1454,6 +1472,7 @@ export function FileBrowser({ path, hidden }: { path: string; hidden?: boolean }
   const onItemContext = (e: RMouseEvent, i: FsItem) => {
     e.preventDefault();
     e.stopPropagation();
+    hover.hide();
     if (!sel.has(i.path)) setSel(new Set([i.path]));
     setCtxMenu({ x: e.clientX, y: e.clientY, item: i });
   };
@@ -1809,6 +1828,26 @@ export function FileBrowser({ path, hidden }: { path: string; hidden?: boolean }
                 onOpen={(i) => tabs.open(i)}
                 onContext={onItemContext}
                 itemProps={(i) => dragProps(i)}
+                itemClassName={(i) => cx(sel.has(i.path) && "dh-bento-selected", dragCls(i))}
+                onSelectClick={(e, i, idx) => {
+                  if (!(e.metaKey || e.ctrlKey || e.shiftKey || sel.size > 0)) return false;
+                  const res = computeRowClickSelection({
+                    sel,
+                    anchor: anchor.current,
+                    listPaths: galleryItems.map((x) => x.path),
+                    clickedPath: i.path,
+                    clickedIdx: idx,
+                    shiftKey: e.shiftKey,
+                    metaOrCtrlKey: e.metaKey || e.ctrlKey,
+                    isCoarsePointer: window.matchMedia("(pointer: coarse)").matches,
+                  });
+                  if (res.action === "select") {
+                    setSel(res.sel);
+                    anchor.current = res.anchor;
+                    return true;
+                  }
+                  return false;
+                }}
               />
             )}
           </>
@@ -1845,7 +1884,7 @@ export function FileBrowser({ path, hidden }: { path: string; hidden?: boolean }
           aria-live="polite"
           data-testid="drag-banner"
           data-tone={dragBanner.tone}
-          className="dh-glass-capsule pointer-events-none fixed bottom-4 left-1/2 z-50 flex max-w-[calc(100vw-2rem)] -translate-x-1/2 items-center gap-2.5 rounded-full px-4 py-2 text-[13px]"
+          className="dh-glass-capsule pointer-events-none fixed bottom-4 left-[var(--dh-overlay-center-x,50%)] z-50 flex max-w-[var(--dh-overlay-max-w,calc(100vw-2rem))] -translate-x-1/2 items-center gap-2.5 rounded-full px-4 py-2 text-[13px]"
         >
           <span
             className={cx(
@@ -1915,7 +1954,7 @@ export function FileBrowser({ path, hidden }: { path: string; hidden?: boolean }
       <WavePlayerBar />
       <DetailsDialog item={details} onClose={() => setDetails(null)} />
       {tagging && <TagDialog items={tagging} current={tagMap} onClose={() => setTagging(null)} onChanged={(m) => setTagMap((t) => ({ ...t, ...m }))} />}
-      {hover.node && createPortal(hover.node, document.body)}
+      {!dragPaths && hover.node && createPortal(hover.node, document.body)}
     </div>
   );
 }
