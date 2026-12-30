@@ -6,6 +6,7 @@
 use axum::body::Body;
 use axum::extract::{Path, State};
 use axum::http::{header, HeaderMap, Request, StatusCode};
+use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Form, Json, Router};
 use drivehub_api::mount_auth_api::MountAuthEndpoints;
@@ -51,6 +52,15 @@ struct UpstreamMock {
     onedrive_refreshes: u32,
 }
 
+fn p115_html_json(v: Value) -> Response {
+    (
+        StatusCode::OK,
+        [("content-type", "text/html; charset=UTF-8")],
+        v.to_string(),
+    )
+        .into_response()
+}
+
 async fn spawn_upstream_mock() -> (Arc<Mutex<UpstreamMock>>, String) {
     let st = Arc::new(Mutex::new(UpstreamMock {
         p115_qr_queue: VecDeque::from([0, 1, 2]),
@@ -58,11 +68,11 @@ async fn spawn_upstream_mock() -> (Arc<Mutex<UpstreamMock>>, String) {
     }));
 
     let app = Router::new()
-        // 115 QR + SSO + files + space
+        // 115 QR + SSO + files + space (real 115 returns text/html; charset=UTF-8 with JSON body)
         .route(
             "/api/1.0/web/1.0/token/",
             get(|| async {
-                Json(json!({
+                p115_html_json(json!({
                     "state": 1,
                     "code": 0,
                     "data": {
@@ -78,13 +88,13 @@ async fn spawn_upstream_mock() -> (Arc<Mutex<UpstreamMock>>, String) {
             "/get/status/",
             get(|State(s): State<Arc<Mutex<UpstreamMock>>>| async move {
                 let st_code = s.lock().unwrap().p115_qr_queue.pop_front().unwrap_or(2);
-                Json(json!({"state": 1, "code": 0, "data": {"status": st_code}}))
+                p115_html_json(json!({"state": 1, "code": 0, "data": {"status": st_code}}))
             }),
         )
         .route(
             "/app/1.0/{app}/1.0/login/qrcode",
             post(|Path(_app): Path<String>| async {
-                Json(json!({
+                p115_html_json(json!({
                     "state": 1,
                     "code": 0,
                     "data": {
@@ -105,22 +115,24 @@ async fn spawn_upstream_mock() -> (Arc<Mutex<UpstreamMock>>, String) {
             get(|h: HeaderMap| async move {
                 let c = h.get("cookie").and_then(|v| v.to_str().ok()).unwrap_or("");
                 if c.contains("secret_seid_115") {
-                    Json(json!({"state": 0, "data": {"user_id": 7777}}))
+                    p115_html_json(json!({"state": 0, "data": {"user_id": 7777}}))
                 } else {
-                    Json(json!({"state": 1, "code": 99}))
+                    p115_html_json(json!({"state": 1, "code": 99}))
                 }
             }),
         )
         .route(
             "/files",
             get(|| async {
-                Json(json!({"state": true, "cid": "0", "count": 0, "offset": 0, "data": []}))
+                p115_html_json(
+                    json!({"state": true, "cid": "0", "count": 0, "offset": 0, "data": []}),
+                )
             }),
         )
         .route(
             "/files/index_info",
             get(|| async {
-                Json(json!({
+                p115_html_json(json!({
                     "state": true,
                     "data": {
                         "space_info": {
