@@ -520,13 +520,13 @@ export function AiSettingsPanel({
                 ）不一致
               </p>
               <p className="mt-0.5 text-[12px] text-fg-3">
-                语义搜索会自动跳过不匹配的旧向量。请前往公开相册重新运行「建立文搜图索引」以完成重建。
+                语义搜索会自动跳过不匹配的旧向量。请前往公开展厅重新运行「建立文搜图索引」以完成重建。
               </p>
             </div>
           </div>
           <Button size="sm" variant="outline" type="button" onClick={() => go("#/galleries")}>
             <ExternalLink className="size-3.5" />
-            前往相册重建索引
+            前往公开展厅重建索引
           </Button>
         </div>
       )}
@@ -534,7 +534,7 @@ export function AiSettingsPanel({
       {/* Vision Channel Section */}
       <SectionPanel
         title="Vision 视觉解读通道"
-        description="负责生成相册照片标题、策展画面说明与检索关键词标签，支持任意多模态服务商。"
+        description="负责生成展厅照片标题、策展画面说明与检索关键词标签，支持任意多模态服务商。"
         icon={<AiProviderIcon provider={visionProvider} size={18} />}
         badge={
           <StatusPill tone={view.vision_configured ? "ok" : "warn"}>

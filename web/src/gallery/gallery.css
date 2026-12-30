@@ -37,6 +37,20 @@
   --gal-btn-dark-bg: #181715;
   --gal-btn-dark-fg: #f8f5ef;
 
+  /* Theme bridge tokens for reused DriveHub MediaPlayer inside /g/ */
+  --brand: var(--gal-accent);
+  --accent: var(--gal-accent);
+  --accent-fg: #ffffff;
+  --fg: var(--gal-ink);
+  --muted: var(--gal-ink-2);
+  --line: var(--gal-border-strong);
+  --line-2: var(--gal-border-strong);
+  --surface-1: var(--gal-surface);
+  --surface-2: var(--gal-surface-2);
+  --hover: rgba(27, 25, 22, 0.06);
+  --danger: #b91c1c;
+  --danger-soft: rgba(185, 28, 28, 0.10);
+
   background: var(--gal-bg);
   color: var(--gal-ink);
   font-family: var(--gal-sans);
@@ -73,6 +87,10 @@
   --gal-btn-light-fg: #f2ede5;
   --gal-btn-dark-bg: #f2ede5;
   --gal-btn-dark-fg: #141311;
+
+  --hover: rgba(244, 238, 228, 0.08);
+  --danger: #f87171;
+  --danger-soft: rgba(248, 113, 113, 0.16);
 
   color-scheme: dark;
 }

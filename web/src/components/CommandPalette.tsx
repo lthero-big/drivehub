@@ -67,7 +67,7 @@ export function CommandPalette({ open, onClose, setTheme }: { open: boolean; onC
       ...(me
         ? [
             { id: "shares", group: "跳转", label: "我的分享", kw: "shares wdfx", icon: <Share2 />, run: () => (mediaPool.prepareSwitch(null), go("#/shares")) },
-            { id: "galleries", group: "跳转", label: "公开相册", kw: "galleries gallery gkxc photo", icon: <Images />, run: () => (mediaPool.prepareSwitch(null), go("#/galleries")) },
+            { id: "galleries", group: "跳转", label: "公开展厅", kw: "galleries gallery gkzt gkxc 相册 公开相册 photo", icon: <Images />, run: () => (mediaPool.prepareSwitch(null), go("#/galleries")) },
             { id: "stats", group: "跳转", label: "访问统计", kw: "stats fwtj", icon: <BarChart3 />, run: () => (mediaPool.prepareSwitch(null), go("#/stats")) },
             { id: "account", group: "跳转", label: "账户与安全", kw: "account security zhyaq", icon: <User />, run: () => (mediaPool.prepareSwitch(null), go("#/account")) },
             { id: "prefs", group: "跳转", label: "界面偏好（原地打开文件等）", kw: "prefs settings jmph", icon: <SlidersHorizontal />, run: () => (mediaPool.prepareSwitch(null), go("#/account/prefs")) },

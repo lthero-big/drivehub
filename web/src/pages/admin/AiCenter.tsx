@@ -422,7 +422,7 @@ export function AiCenterPage({ tab }: { tab?: string }) {
                 onClick={() => go("#/galleries")}
                 className="ml-1 font-medium text-accent underline underline-offset-2"
               >
-                前往公开相册重建索引
+                前往公开展厅重建索引
               </button>
               。
             </InlineNote>

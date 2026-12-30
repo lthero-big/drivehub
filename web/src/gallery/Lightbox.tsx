@@ -18,6 +18,14 @@ import {
   type PublicPhotoItem,
 } from "../lib/gallery";
 import {
+  formatDuration,
+  galleryPlayback,
+  getMediaKind,
+  isImageItem,
+  shouldPlayerOwnArrowKeys,
+} from "../lib/galleryMedia";
+import { GalleryPublicPlayer } from "./GalleryPublicPlayer";
+import {
   getWatermarkFrameMetrics,
   PhotoWatermarkFrame,
   renderFramedPhotoBlob,
@@ -38,6 +46,7 @@ export function GalleryLightbox({
   allowDownload,
   showExif,
   galleryTitle,
+  onAuthRequired,
 }: {
   items: PublicPhotoItem[];
   index: number;
@@ -48,6 +57,7 @@ export function GalleryLightbox({
   allowDownload: boolean;
   showExif: boolean;
   galleryTitle?: string;
+  onAuthRequired?: () => void;
 }) {
   const [showInfo, setShowInfo] = useState(true);
   const [watermarkStyle, , cycleWatermarkStyle] = useWatermarkStyle();
@@ -55,16 +65,28 @@ export function GalleryLightbox({
   const [exportErr, setExportErr] = useState<string | null>(null);
   const [stageBox, setStageBox] = useState<{ w: number; h: number }>({ w: 0, h: 0 });
   const [measuredRatio, setMeasuredRatio] = useState<number | null>(null);
+  const [mediaPlaying, setMediaPlaying] = useState(false);
   const stageRef = useRef<HTMLDivElement>(null);
   const exportTimerRef = useRef<number>(0);
+  const touchSwipeRef = useRef<{ x: number; y: number; active: boolean } | null>(null);
 
   const item = items[index];
+  const mediaKind = getMediaKind(item);
+  const isImage = isImageItem(item);
 
-  // Reset per-photo export feedback & measured aspect when navigating
+  // Stop playback when lightbox unmounts
+  useEffect(() => {
+    return () => {
+      galleryPlayback.stopAll();
+    };
+  }, []);
+
+  // Reset per-item export feedback, measured aspect & playing state when navigating
   useEffect(() => {
     setMeasuredRatio(null);
     setExportStatus("idle");
     setExportErr(null);
+    setMediaPlaying(false);
   }, [item?.rel]);
 
   useEffect(() => {
@@ -95,20 +117,26 @@ export function GalleryLightbox({
     if (!item) return;
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
+        if (document.fullscreenElement) return;
         e.preventDefault();
         e.stopPropagation();
+        galleryPlayback.stopAll();
         onClose();
       } else if (e.key === "ArrowLeft") {
+        if (!isImage && (mediaPlaying || shouldPlayerOwnArrowKeys(e.target))) return;
         e.preventDefault();
+        galleryPlayback.stopAll();
         onIndexChange((index - 1 + items.length) % items.length);
       } else if (e.key === "ArrowRight") {
+        if (!isImage && (mediaPlaying || shouldPlayerOwnArrowKeys(e.target))) return;
         e.preventDefault();
+        galleryPlayback.stopAll();
         onIndexChange((index + 1) % items.length);
       }
     };
     window.addEventListener("keydown", onKey, true);
     return () => window.removeEventListener("keydown", onKey, true);
-  }, [item, index, items.length, onClose, onIndexChange]);
+  }, [item, isImage, mediaPlaying, index, items.length, onClose, onIndexChange]);
 
   const smSrc = item ? withGalleryImgAuth(item.thumb_sm_url, { guestToken, needsAdminAuth }) : "";
   const lgSrc = item ? withGalleryImgAuth(item.thumb_lg_url, { guestToken, needsAdminAuth }) : "";
@@ -116,13 +144,13 @@ export function GalleryLightbox({
     ? withGalleryImgAuth(item.original_url, { guestToken, needsAdminAuth })
     : null;
 
-  // Quietly preload previous & next high-res frames so arrow navigation is zero-flash
+  // Quietly preload previous & next high-res image frames (only for images; never preload media streams!)
   useEffect(() => {
     if (items.length <= 1) return;
     const prev = items[(index - 1 + items.length) % items.length];
     const next = items[(index + 1) % items.length];
-    if (prev) void preloadGalleryImage(withGalleryImgAuth(prev.thumb_lg_url, { guestToken, needsAdminAuth }));
-    if (next) void preloadGalleryImage(withGalleryImgAuth(next.thumb_lg_url, { guestToken, needsAdminAuth }));
+    if (prev && isImageItem(prev)) void preloadGalleryImage(withGalleryImgAuth(prev.thumb_lg_url, { guestToken, needsAdminAuth }));
+    if (next && isImageItem(next)) void preloadGalleryImage(withGalleryImgAuth(next.thumb_lg_url, { guestToken, needsAdminAuth }));
   }, [items, index, guestToken, needsAdminAuth]);
 
   const handleExportFramed = useCallback(async () => {
@@ -202,7 +230,50 @@ export function GalleryLightbox({
 
   const title = photoDisplayTitle(item);
   const dateStr = formatTakenDate(item.taken_at ?? item.modified_unix);
-  const exifTokens = showExif ? formatExifTokens(item.exif) : [];
+  const durationStr = !isImage ? formatDuration(item.duration_secs) : "";
+  const exifTokens = isImage && showExif ? formatExifTokens(item.exif) : [];
+
+  const videoStageStyle = (() => {
+    if (mediaKind !== "video") return undefined;
+    const ratio =
+      item.width && item.height && item.width > 0 && item.height > 0
+        ? Math.max(0.45, Math.min(2.4, item.width / item.height))
+        : 16 / 9;
+    if (stageBox.w > 0 && stageBox.h > 0) {
+      const hPad = stageBox.w < 640 ? 20 : items.length > 1 ? 124 : 48;
+      const vPad = stageBox.w < 640 ? 16 : 24;
+      const maxW = Math.max(240, Math.min(1120, stageBox.w - hPad));
+      const maxH = Math.max(200, stageBox.h - vPad);
+      let w = maxW;
+      let h = w / ratio;
+      if (h > maxH) {
+        h = maxH;
+        w = h * ratio;
+      }
+      return { width: `${Math.round(w)}px`, height: `${Math.round(h)}px` };
+    }
+    return { width: "min(92vw, 960px)", aspectRatio: String(ratio) };
+  })();
+
+  const handleTouchStart = (e: React.TouchEvent<HTMLDivElement>) => {
+    if (items.length <= 1 || e.touches.length !== 1) return;
+    const t = e.target as HTMLElement | null;
+    if (t?.closest('.mp-bar, .mp-seek, [data-testid="waveform"], input[type="range"], button, a')) return;
+    touchSwipeRef.current = { x: e.touches[0].clientX, y: e.touches[0].clientY, active: true };
+  };
+
+  const handleTouchEnd = (e: React.TouchEvent<HTMLDivElement>) => {
+    const sw = touchSwipeRef.current;
+    touchSwipeRef.current = null;
+    if (!sw || !sw.active || e.changedTouches.length === 0) return;
+    const dx = e.changedTouches[0].clientX - sw.x;
+    const dy = e.changedTouches[0].clientY - sw.y;
+    if (Math.abs(dx) > 54 && Math.abs(dx) > Math.abs(dy) * 1.35) {
+      galleryPlayback.stopAll();
+      if (dx < 0) onIndexChange((index + 1) % items.length);
+      else onIndexChange((index - 1 + items.length) % items.length);
+    }
+  };
 
   return (
     <div
@@ -210,8 +281,12 @@ export function GalleryLightbox({
       aria-modal="true"
       aria-label={`大图查看：${title}`}
       data-gallery-lightbox
+      data-lightbox-media-kind={mediaKind}
       className="fixed inset-0 z-[90] flex flex-col bg-[#0d0c0b]/95 text-[#f2ede5] backdrop-blur-xl"
-      onClick={onClose}
+      onClick={() => {
+        galleryPlayback.stopAll();
+        onClose();
+      }}
     >
       {/* Top bar */}
       <header
@@ -225,23 +300,25 @@ export function GalleryLightbox({
           <h2 className="dh-gal-serif truncate text-base font-medium text-white">{title}</h2>
         </div>
         <div className="flex shrink-0 items-center gap-1.5">
-          {/* Watermark frame style switcher */}
-          <button
-            type="button"
-            data-lightbox-frame-toggle
-            data-frame-style={watermarkStyle}
-            onClick={cycleWatermarkStyle}
-            title={`切换相机相框风格（当前：${WATERMARK_STYLE_LABELS[watermarkStyle]}）`}
-            aria-label={`相框风格：${WATERMARK_STYLE_LABELS[watermarkStyle]}`}
-            className="inline-flex h-9 items-center gap-1.5 rounded-full border border-white/15 bg-white/10 px-3 text-xs font-medium text-white transition hover:bg-white/20"
-          >
-            <Frame className="size-3.5 shrink-0" />
-            <span className="hidden sm:inline">{WATERMARK_STYLE_LABELS[watermarkStyle]}</span>
-            <span className="sm:hidden">{WATERMARK_STYLE_SHORT[watermarkStyle]}</span>
-          </button>
+          {/* Watermark frame style switcher (image-only) */}
+          {isImage && (
+            <button
+              type="button"
+              data-lightbox-frame-toggle
+              data-frame-style={watermarkStyle}
+              onClick={cycleWatermarkStyle}
+              title={`切换相机相框风格（当前：${WATERMARK_STYLE_LABELS[watermarkStyle]}）`}
+              aria-label={`相框风格：${WATERMARK_STYLE_LABELS[watermarkStyle]}`}
+              className="inline-flex h-9 items-center gap-1.5 rounded-full border border-white/15 bg-white/10 px-3 text-xs font-medium text-white transition hover:bg-white/20"
+            >
+              <Frame className="size-3.5 shrink-0" />
+              <span className="hidden sm:inline">{WATERMARK_STYLE_LABELS[watermarkStyle]}</span>
+              <span className="sm:hidden">{WATERMARK_STYLE_SHORT[watermarkStyle]}</span>
+            </button>
+          )}
 
-          {/* Client-side Canvas framed watermark export (zero server CPU) */}
-          {allowDownload && (
+          {/* Client-side Canvas framed watermark export (image-only & download enabled) */}
+          {isImage && allowDownload && (
             <button
               type="button"
               data-lightbox-export-frame
@@ -273,10 +350,11 @@ export function GalleryLightbox({
               href={origSrc}
               download={item.name}
               data-lightbox-download-original
+              data-download-original
               className="inline-flex h-9 items-center gap-1.5 rounded-full border border-white/15 bg-white/10 px-3 text-xs font-medium text-white transition hover:bg-white/20"
             >
               <Download className="size-3.5" />
-              <span className="hidden lg:inline">下载原图</span>
+              <span className="hidden lg:inline">{isImage ? "下载原图" : "下载原文件"}</span>
             </a>
           )}
 
@@ -291,7 +369,10 @@ export function GalleryLightbox({
           </button>
           <button
             type="button"
-            onClick={onClose}
+            onClick={() => {
+              galleryPlayback.stopAll();
+              onClose();
+            }}
             aria-label="关闭大图"
             data-lightbox-close
             className="inline-flex size-9 items-center justify-center rounded-full border border-white/15 bg-white/10 text-white transition hover:bg-white/20"
@@ -311,17 +392,21 @@ export function GalleryLightbox({
         </div>
       )}
 
-      {/* Main image stage wrapped in PhotoWatermarkFrame */}
+      {/* Main stage: image wrapped in PhotoWatermarkFrame OR shared VideoPlayer/AudioPlayer */}
       <div
         ref={stageRef}
+        onTouchStart={handleTouchStart}
+        onTouchEnd={handleTouchEnd}
         className="relative flex min-h-0 flex-1 items-center justify-center px-2.5 py-2 sm:px-14"
       >
         {items.length > 1 && (
           <button
             type="button"
-            aria-label="上一张"
+            aria-label="上一项"
+            data-lightbox-prev
             onClick={(e) => {
               e.stopPropagation();
+              galleryPlayback.stopAll();
               onIndexChange((index - 1 + items.length) % items.length);
             }}
             className="absolute left-3 z-10 inline-flex size-10 items-center justify-center rounded-full border border-white/15 bg-black/45 text-white transition hover:bg-black/75 sm:left-5"
@@ -330,34 +415,66 @@ export function GalleryLightbox({
           </button>
         )}
 
-        <div onClick={(e) => e.stopPropagation()} className="flex items-center justify-center">
-          <PhotoWatermarkFrame
-            item={item}
-            src={lgSrc}
-            placeholderSrc={smSrc}
-            alt={title}
-            styleMode={watermarkStyle}
-            showExif={showExif}
-            galleryTitle={galleryTitle}
-            compact={fit?.compact ?? false}
-            imgWidth={fit?.imgW}
-            imgHeight={fit?.imgH}
-            className="dh-lb-frame"
-            onImageLoad={(e) => {
-              const img = e.currentTarget;
-              if (img.naturalWidth > 0 && img.naturalHeight > 0) {
-                setMeasuredRatio(img.naturalWidth / img.naturalHeight);
-              }
-            }}
-          />
+        <div
+          onClick={(e) => e.stopPropagation()}
+          className="flex max-h-full max-w-full items-center justify-center"
+          style={videoStageStyle}
+        >
+          {isImage ? (
+            <PhotoWatermarkFrame
+              item={item}
+              src={lgSrc}
+              placeholderSrc={smSrc}
+              alt={title}
+              styleMode={watermarkStyle}
+              showExif={showExif}
+              galleryTitle={galleryTitle}
+              compact={fit?.compact ?? false}
+              imgWidth={fit?.imgW}
+              imgHeight={fit?.imgH}
+              className="dh-lb-frame"
+              onImageLoad={(e) => {
+                const img = e.currentTarget;
+                if (img.naturalWidth > 0 && img.naturalHeight > 0) {
+                  setMeasuredRatio(img.naturalWidth / img.naturalHeight);
+                }
+              }}
+            />
+          ) : mediaKind === "video" ? (
+            <div className="size-full overflow-hidden rounded-xl shadow-2xl">
+              <GalleryPublicPlayer
+                item={item}
+                guestToken={guestToken}
+                needsAdminAuth={needsAdminAuth}
+                allowDownload={allowDownload}
+                autoPlay
+                onPlayingChange={setMediaPlaying}
+                onAuthRequired={onAuthRequired}
+              />
+            </div>
+          ) : (
+            <div className="w-[min(90vw,440px)]">
+              <GalleryPublicPlayer
+                item={item}
+                guestToken={guestToken}
+                needsAdminAuth={needsAdminAuth}
+                allowDownload={allowDownload}
+                autoPlay
+                onPlayingChange={setMediaPlaying}
+                onAuthRequired={onAuthRequired}
+              />
+            </div>
+          )}
         </div>
 
         {items.length > 1 && (
           <button
             type="button"
-            aria-label="下一张"
+            aria-label="下一项"
+            data-lightbox-next
             onClick={(e) => {
               e.stopPropagation();
+              galleryPlayback.stopAll();
               onIndexChange((index + 1) % items.length);
             }}
             className="absolute right-3 z-10 inline-flex size-10 items-center justify-center rounded-full border border-white/15 bg-black/45 text-white transition hover:bg-black/75 sm:right-5"
@@ -376,19 +493,20 @@ export function GalleryLightbox({
           <div className="mx-auto flex max-w-3xl flex-col gap-1.5">
             <div className="flex flex-wrap items-center gap-2 text-xs text-white/65">
               {dateStr && <span className="dh-gal-mono">{dateStr}</span>}
+              {durationStr && <span className="dh-gal-mono">· {durationStr}</span>}
               {item.location_label && <span>· {item.location_label}</span>}
               {item.chapter && <span>· {item.chapter}</span>}
               {item.caption_source === "user" && (
                 <span className="rounded-full border border-white/15 px-2 py-0.5 text-[10px] text-white/80">手写</span>
               )}
-              {item.caption_source === "ai" && (
+              {isImage && item.caption_source === "ai" && (
                 <span className="rounded-full border border-white/15 px-2 py-0.5 text-[10px] text-white/80">AI</span>
               )}
             </div>
             {item.caption && (
               <p className="dh-wall-selectable text-[13.5px] leading-relaxed text-white/90">{item.caption}</p>
             )}
-            {watermarkStyle === "none" && exifTokens.length > 0 && (
+            {isImage && watermarkStyle === "none" && exifTokens.length > 0 && (
               <p className="dh-gal-mono text-[11px] text-white/55">{exifTokens.join(" · ")}</p>
             )}
           </div>

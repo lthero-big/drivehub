@@ -6,6 +6,8 @@ import {
   withGalleryImgAuth,
   type PublicPhotoItem,
 } from "../lib/gallery";
+import { isImageItem } from "../lib/galleryMedia";
+import { GalleryMediaVisual } from "./GalleryMediaTile";
 import { preloadGalleryImage } from "./ProgressivePhotoImg";
 
 export interface GalleryResultEntry {
@@ -123,6 +125,7 @@ export function GalleryResultFilmstrip({
   const handleCardHover = (idx: number, item: PublicPhotoItem, pointerType: string) => {
     if (pointerType === "touch") return;
     setHoveredIdx(idx);
+    if (!isImageItem(item)) return;
     const lgUrl = withGalleryImgAuth(item.thumb_lg_url, {
       guestToken,
       needsAdminAuth: needsAdminAuth || item.hidden,
@@ -266,7 +269,16 @@ export function GalleryResultFilmstrip({
                     className={`dh-filmstrip-thumb${thumpRel === entry.item.rel ? " dh-filmstrip-thump" : ""}`}
                     style={styleVars}
                   >
-                    <img src={thumb} alt={title} loading="lazy" decoding="async" />
+                    {isImageItem(entry.item) ? (
+                      <img src={thumb} alt={title} loading="lazy" decoding="async" />
+                    ) : (
+                      <GalleryMediaVisual
+                        item={entry.item}
+                        guestToken={guestToken}
+                        needsAdminAuth={needsAdminAuth}
+                        compact
+                      />
+                    )}
                     <span className="dh-filmstrip-badge">
                       {isSource ? "原图" : entry.score > 0 ? formatMatchScore(entry.score) : `#${idx + 1}`}
                     </span>

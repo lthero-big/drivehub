@@ -38,6 +38,13 @@ import {
   type PublicPhotoItem,
   type UnlockNeeded,
 } from "../lib/gallery";
+import {
+  filterGalleryItems,
+  galleryPlayback,
+  getAvailableMediaFilterOptions,
+  isImageItem,
+  type GalleryMediaFilter,
+} from "../lib/galleryMedia";
 import { CorridorGallery } from "../gallery/CorridorGallery";
 import { GallerySearchPopover } from "../gallery/GallerySearchBar";
 import { GalleryLightbox } from "../gallery/Lightbox";
@@ -192,7 +199,7 @@ function GalleryOverview({
   const [isAdminHint, setIsAdminHint] = useState(false);
 
   useEffect(() => {
-    document.title = "摄影展厅 · Gallery";
+    document.title = "公开展厅 · Gallery";
     fetchPublicGalleries()
       .then((list) => {
         setGalleries(list);
@@ -210,10 +217,10 @@ function GalleryOverview({
       <header className="mx-auto flex max-w-6xl items-center justify-between gap-4 px-5 pt-7 pb-4 sm:px-10 sm:pt-10">
         <div className="min-w-0">
           <p className="dh-gal-mono text-xs tracking-[0.04em]" style={{ color: "var(--gal-accent)" }}>
-            Curated Photographic Exhibits
+            Curated Public Exhibits
           </p>
           <h1 className="dh-gal-serif mt-1.5 text-[28px] leading-tight font-medium tracking-tight sm:text-[38px]">
-            公开摄影展厅
+            公开展厅
           </h1>
         </div>
 
@@ -290,7 +297,7 @@ function GalleryOverview({
             style={{ borderColor: "var(--gal-border)", background: "var(--gal-surface)" }}
           >
             <Compass className="mx-auto mb-3 size-9 opacity-35" />
-            <h2 className="dh-gal-serif text-xl font-medium">暂无公开中的摄影展厅</h2>
+            <h2 className="dh-gal-serif text-xl font-medium">暂无公开中的展厅</h2>
             <p className="mt-2 text-sm" style={{ color: "var(--gal-ink-3)" }}>
               展厅策展完成后将自动呈现在这里。
             </p>
@@ -430,6 +437,9 @@ function GalleryExhibit({
   const applyDefaultThemeRef = useRef(onApplyDefaultTheme);
   applyDefaultThemeRef.current = onApplyDefaultTheme;
   const [deckInitialRel, setDeckInitialRel] = useState<string | null>(null);
+  const [corridorInitialRel, setCorridorInitialRel] = useState<string | null>(null);
+  const [mediaFilter, setMediaFilter] = useState<GalleryMediaFilter>("all");
+  const currentRelRef = useRef<string | null>(null);
 
   const [editMode, setEditMode] = useState(false);
   const [includeHidden, setIncludeHidden] = useState(false);
@@ -462,7 +472,11 @@ function GalleryExhibit({
   const [focusRequest, setFocusRequest] = useState<{ rel: string; seq: number } | null>(null);
 
   useEffect(() => {
+    const stopOnLeave = () => galleryPlayback.stopAll();
+    window.addEventListener("pagehide", stopOnLeave);
     return () => {
+      window.removeEventListener("pagehide", stopOnLeave);
+      galleryPlayback.stopAll();
       searchAbortRef.current?.abort();
       similarAbortRef.current?.abort();
     };
@@ -478,7 +492,7 @@ function GalleryExhibit({
         setDetail(res.data);
         setGuestToken(res.guestToken);
         setStatus("ready");
-        document.title = `${res.data.title} · 摄影展厅`;
+        document.title = `${res.data.title} · 公开展厅`;
         applyDefaultThemeRef.current(res.data.theme);
         if (!viewInitializedRef.current) {
           const dv: GalleryViewMode =
@@ -509,12 +523,27 @@ function GalleryExhibit({
     void load();
   }, [load]);
 
+  const handleActiveRelChange = useCallback((rel: string | null) => {
+    if (rel) currentRelRef.current = rel;
+  }, []);
+
   const switchView = useCallback((next: GalleryViewMode, focusRel?: string) => {
+    galleryPlayback.stopAll();
+    const anchorRel = focusRel ?? currentRelRef.current;
     setView(next);
-    setDeckInitialRel(next === "deck" ? (focusRel ?? null) : null);
+    setDeckInitialRel(next === "deck" ? anchorRel : null);
+    setCorridorInitialRel(next === "corridor" ? anchorRel : null);
+    if (next === "wall" && anchorRel) {
+      setFocusRequest((prev) => ({ rel: anchorRel, seq: (prev?.seq ?? 0) + 1 }));
+    }
     const u = new URL(window.location.href);
     u.searchParams.set("view", next);
     window.history.replaceState(null, "", u.pathname + u.search);
+  }, []);
+
+  const handleSelectMediaFilter = useCallback((next: GalleryMediaFilter) => {
+    galleryPlayback.stopAll();
+    setMediaFilter(next);
   }, []);
 
   const toggleEditMode = useCallback(() => {
@@ -687,6 +716,7 @@ function GalleryExhibit({
 
   const openSimilar = useCallback(
     (item: PublicPhotoItem) => {
+      if (!isImageItem(item)) return;
       void fetchSimilarWithLimit(item, SIMILAR_INITIAL_LIMIT, false);
     },
     [fetchSimilarWithLimit],
@@ -782,20 +812,42 @@ function GalleryExhibit({
     searchError,
   ]);
 
+  // Available media type filters (empty for image-only galleries so UI stays identical)
+  const mediaFilterOptions = useMemo(
+    () => (detail ? getAvailableMediaFilterOptions(detail.items) : []),
+    [detail],
+  );
+
+  useEffect(() => {
+    if (mediaFilter !== "all" && !mediaFilterOptions.some((o) => o.value === mediaFilter)) {
+      setMediaFilter("all");
+    }
+  }, [mediaFilter, mediaFilterOptions]);
+
+  const mediaFilteredDetail = useMemo<PublicGalleryDetail | null>(() => {
+    if (!detail) return null;
+    if (mediaFilter === "all") return detail;
+    return {
+      ...detail,
+      items: filterGalleryItems(detail.items, mediaFilter),
+    };
+  }, [detail, mediaFilter]);
+
   // Effective gallery passed to each view:
-  // - SpatialWall keeps the FULL wall intact by default while showing results in the persistent middle seam
+  // - SpatialWall keeps the FULL (type-filtered) wall intact by default while showing results in the persistent middle seam
   //   (unless the user explicitly toggles "仅看命中").
   // - PhotoDeck & 3D Corridor slice to the result items when searching or viewing similar memories.
   const displayGallery = useMemo<PublicGalleryDetail | null>(() => {
-    if (!detail) return null;
-    if (!activeResultSession) return detail;
-    if (view === "wall" && !wallFilterOnlyHits) return detail;
-    if (activeResultSession.loading && activeResultSession.items.length <= 1) return detail;
+    if (!mediaFilteredDetail) return null;
+    if (!activeResultSession) return mediaFilteredDetail;
+    if (view === "wall" && !wallFilterOnlyHits) return mediaFilteredDetail;
+    if (activeResultSession.loading && activeResultSession.items.length <= 1) return mediaFilteredDetail;
+    const rawItems = activeResultSession.items.map((e) => e.item);
     return {
-      ...detail,
-      items: activeResultSession.items.map((e) => e.item),
+      ...mediaFilteredDetail,
+      items: mediaFilter === "all" ? rawItems : filterGalleryItems(rawItems, mediaFilter),
     };
-  }, [detail, activeResultSession, view, wallFilterOnlyHits]);
+  }, [mediaFilteredDetail, activeResultSession, view, wallFilterOnlyHits, mediaFilter]);
 
   // ---- Password Gate Screen ----
   if (status === "locked" && unlockInfo) {
@@ -852,14 +904,20 @@ function GalleryExhibit({
     );
   }
 
-  const activeGallery = displayGallery ?? detail;
+  const activeGallery = displayGallery ?? mediaFilteredDetail ?? detail;
   const lightboxIdx = lightboxRel ? activeGallery.items.findIndex((i) => i.rel === lightboxRel) : -1;
   const needsAdminAuth = detail.can_edit && (detail.visibility !== "public" || detail.items.some((i) => i.hidden));
   const semanticReady = Boolean(detail.search_capabilities?.semantic);
   const isSearchEmpty = Boolean(searchResult && searchResult.hits.length === 0 && !similarSource && view !== "wall");
+  const hasMediaFilterBar = mediaFilterOptions.length > 0;
 
   return (
-    <div data-gallery-exhibit={detail.slug} data-active-view={view} className="relative min-h-dvh">
+    <div
+      data-gallery-exhibit={detail.slug}
+      data-active-view={view}
+      data-media-filter={mediaFilter}
+      className="relative min-h-dvh"
+    >
       {/* Floating Minimal Gallery Top Bar */}
       <header className="pointer-events-none fixed inset-x-0 top-3.5 z-40 flex justify-center px-2.5 sm:px-5">
         <div className="dh-gal-topbar pointer-events-auto flex w-full max-w-5xl items-center justify-between gap-1.5 rounded-full px-2 py-1.5 sm:gap-2 sm:px-3">
@@ -1024,6 +1082,37 @@ function GalleryExhibit({
         </div>
       </header>
 
+      {/* Media Type Filter Bar (ONLY shown when gallery actually contains video or audio) */}
+      {hasMediaFilterBar && (
+        <div className="pointer-events-none fixed inset-x-0 top-[62px] z-35 flex justify-center px-2.5 sm:px-5">
+          <div
+            role="tablist"
+            aria-label="按媒体类型筛选"
+            data-gallery-media-filter-bar
+            className="dh-gal-topbar pointer-events-auto flex max-w-full items-center gap-0.5 overflow-x-auto rounded-full px-1.5 py-1"
+          >
+            {mediaFilterOptions.map((opt) => {
+              const active = mediaFilter === opt.value;
+              return (
+                <button
+                  key={opt.value}
+                  type="button"
+                  role="tab"
+                  aria-selected={active}
+                  data-media-filter-btn={opt.value}
+                  data-active={active ? "true" : "false"}
+                  onClick={() => handleSelectMediaFilter(opt.value)}
+                  className="dh-gal-pill-btn inline-flex h-7 shrink-0 items-center gap-1.5 rounded-full px-2.5 text-xs font-medium sm:px-3"
+                >
+                  <span>{opt.label}</span>
+                  <span className="dh-gal-mono text-[10.5px] opacity-70">{opt.count}</span>
+                </button>
+              );
+            })}
+          </div>
+        </div>
+      )}
+
       {/* Centered Spotlight Command Search Modal (with blurred backdrop) */}
       <GallerySearchPopover
         open={searchOpen}
@@ -1042,9 +1131,9 @@ function GalleryExhibit({
       {/* Main Exhibition Stage */}
       {detail.items.length === 0 ? (
         <div className="flex min-h-dvh flex-col items-center justify-center px-6 text-center">
-          <h2 className="dh-gal-serif text-2xl font-medium">展厅暂无可见照片</h2>
+          <h2 className="dh-gal-serif text-2xl font-medium">展厅暂无可见内容</h2>
           <p className="mt-2 max-w-md text-sm" style={{ color: "var(--gal-ink-2)" }}>
-            该目录中尚未发现受支持的图片，或所有照片已被设为隐藏。
+            该目录中尚未发现受支持的媒体，或所有内容已被设为隐藏。
           </p>
         </div>
       ) : isSearchEmpty && searchResult ? (
@@ -1099,18 +1188,26 @@ function GalleryExhibit({
           themeMode={themeMode}
           guestToken={guestToken}
           editMode={editMode}
+          initialRel={corridorInitialRel}
+          hasMediaFilterBar={hasMediaFilterBar}
+          lightboxOpen={lightboxIdx >= 0}
           focusRequest={focusRequest}
           clearMonthSeq={clearMonthSeq}
           activeResultSession={activeResultSession}
+          onActiveRelChange={handleActiveRelChange}
           onSelectResultPhoto={handleFocusResultHit}
           onLoadMoreResults={activeResultSession?.kind === "similar" ? handleLoadMoreSimilar : undefined}
           onOpenSearch={() => setSearchOpen(true)}
           onClearResults={clearAllResults}
           onSwitchView={switchView}
-          onOpenLightbox={(rel) => setLightboxRel(rel)}
+          onOpenLightbox={(rel) => {
+            galleryPlayback.stopAll();
+            setLightboxRel(rel);
+          }}
           onPhotoUpdated={handlePhotoUpdated}
           onFindSimilar={(it) => openSimilar(it)}
           onSearchTag={handleSearchTag}
+          onAuthRequired={() => void load({ tok: null })}
         />
       ) : view === "deck" ? (
         <PhotoDeck
@@ -1119,37 +1216,51 @@ function GalleryExhibit({
           guestToken={guestToken}
           editMode={editMode}
           initialRel={deckInitialRel}
+          hasMediaFilterBar={hasMediaFilterBar}
+          lightboxOpen={lightboxIdx >= 0}
           focusRequest={focusRequest}
           activeResultSession={activeResultSession}
+          onActiveRelChange={handleActiveRelChange}
           onSelectResultPhoto={handleFocusResultHit}
           onLoadMoreResults={activeResultSession?.kind === "similar" ? handleLoadMoreSimilar : undefined}
           onOpenSearch={() => setSearchOpen(true)}
           onClearResults={clearAllResults}
-          onOpenLightbox={(rel) => setLightboxRel(rel)}
+          onOpenLightbox={(rel) => {
+            galleryPlayback.stopAll();
+            setLightboxRel(rel);
+          }}
           onPhotoUpdated={handlePhotoUpdated}
           onFindSimilar={(it) => openSimilar(it)}
           onSearchTag={handleSearchTag}
+          onAuthRequired={() => void load({ tok: null })}
         />
       ) : (
         <SpatialWall
           gallery={activeGallery}
           guestToken={guestToken}
           editMode={editMode}
-          isSearchFiltered={Boolean(activeResultSession && wallFilterOnlyHits)}
+          hasMediaFilterBar={hasMediaFilterBar}
+          lightboxOpen={lightboxIdx >= 0}
+          isSearchFiltered={Boolean(activeResultSession && wallFilterOnlyHits) || mediaFilter !== "all"}
           focusRequest={focusRequest}
           clearMonthSeq={clearMonthSeq}
           activeResultSession={activeResultSession}
           resultSessionSeq={resultSessionSeq}
           wallFilterOnlyHits={wallFilterOnlyHits}
+          onActiveRelChange={handleActiveRelChange}
           onToggleWallFilterOnlyHits={() => setWallFilterOnlyHits((v) => !v)}
           onLoadMoreResults={activeResultSession?.kind === "similar" ? handleLoadMoreSimilar : undefined}
           onOpenSearch={() => setSearchOpen(true)}
           onClearResults={clearAllResults}
           onOpenInDeck={(rel) => switchView("deck", rel)}
-          onOpenLightbox={(rel) => setLightboxRel(rel)}
+          onOpenLightbox={(rel) => {
+            galleryPlayback.stopAll();
+            setLightboxRel(rel);
+          }}
           onPhotoUpdated={handlePhotoUpdated}
           onFindSimilar={(it) => openSimilar(it)}
           onSearchTag={handleSearchTag}
+          onAuthRequired={() => void load({ tok: null })}
         />
       )}
 
@@ -1160,14 +1271,21 @@ function GalleryExhibit({
           index={lightboxIdx}
           onIndexChange={(next) => {
             const it = activeGallery.items[next];
-            if (it) setLightboxRel(it.rel);
+            if (it) {
+              setLightboxRel(it.rel);
+              currentRelRef.current = it.rel;
+            }
           }}
-          onClose={() => setLightboxRel(null)}
+          onClose={() => {
+            galleryPlayback.stopAll();
+            setLightboxRel(null);
+          }}
           guestToken={guestToken}
           needsAdminAuth={needsAdminAuth}
-          allowDownload={detail.allow_download || detail.can_edit}
+          allowDownload={detail.allow_download}
           showExif={detail.show_exif}
           galleryTitle={detail.title}
+          onAuthRequired={() => void load({ tok: null })}
         />
       )}
     </div>

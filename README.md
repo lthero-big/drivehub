@@ -2,7 +2,7 @@
 
 # DriveHub
 
-**自托管多网盘统一管理 · 公开创意相册 · 多模态 AI 图像检索**
+**自托管多网盘统一管理 · 公开展厅 · 多模态 AI 图像检索**
 
 [![Release](https://img.shields.io/github/v/release/lthero-big/drivehub?style=flat-square&color=c83e1c)](https://github.com/lthero-big/drivehub/releases)
 [![License: AGPL-3.0](https://img.shields.io/badge/license-AGPL--3.0--only-blue?style=flat-square)](LICENSE)
@@ -13,7 +13,7 @@ Rust 单二进制后端 · React + TypeScript 暖纸设计系统 · Android 原�
 
 <br />
 
-<img src="docs/images/gallery-wall-exif.webp" alt="DriveHub 公开创意相册 — 无限漫游拼接墙与相机 EXIF 水印相框" width="100%" />
+<img src="docs/images/gallery-wall-exif.webp" alt="DriveHub 公开展厅 — 无限漫游拼接墙与相机 EXIF 水印相框" width="100%" />
 
 </div>
 
@@ -27,8 +27,8 @@ Rust 单二进制后端 · React + TypeScript 暖纸设计系统 · Android 原�
 - **内置全文检索**：基于 `tantivy` + `jieba` 中文分词，支持 `ext: size: mount:` 筛选语法与目录前缀范围限定（`GET /api/search?prefix=`）。
 - **标准 WebDAV 服务**：`/dav/` 挂载入口，与 Web/API、搜索共享同一套权限引擎，支持应用专用密码与个人 API Token。
 
-### 2. 公开创意相册（`/g/`）
-- **零登录独立展厅**：将任意网盘照片目录一键发布为公开/密码/私密画廊（`/g/` 总览与 `/g/{slug}` 展厅），支持暖纸白 / 暗房黑双主题与移动端适配。
+### 2. 公开展厅（`/g/`）
+- **零登录独立展厅**：将任意网盘目录一键发布为公开/密码/私密展厅（`/g/` 总览与 `/g/{slug}` 展厅），支持暖纸白 / 暗房黑双主题与移动端适配；可按需开启「包含视频」「包含音频」（默认关闭，访客仅在线播放，下载由「允许下载」控制）。
 - **三大沉浸展示视图**：
   - **无限漫游拼接墙（默认）**：`12×8` Bravais 无缝拼贴 + 360° 惯性漫游 + 中间裂隙导览柱 + `0° / -10°` 倾斜视角 + 按时间/月份/章节切换 + 底部按月时间轴。
   - **Photo Deck 相纸叠卡**：微倾白边物理相纸叠卡、弹簧甩飞翻页、双位里程表与照片主色动态氛围底色。
@@ -51,7 +51,7 @@ Rust 单二进制后端 · React + TypeScript 暖纸设计系统 · Android 原�
 
 ## 界面预览（暖纸浅色）
 
-### 公开创意相册 · 三大展示视图
+### 公开展厅 · 三大展示视图
 
 <table>
   <tr>
@@ -76,7 +76,7 @@ Rust 单二进制后端 · React + TypeScript 暖纸设计系统 · Android 原�
   </tr>
 </table>
 
-### 多网盘文件管理 & 公开相册 AI 后台
+### 多网盘文件管理 & 公开展厅 AI 后台
 
 <table>
   <tr>
@@ -85,8 +85,8 @@ Rust 单二进制后端 · React + TypeScript 暖纸设计系统 · Android 原�
       <p align="center"><b>多网盘文件管理</b> — 暖纸 Paper 皮肤、多挂载聚合与侧栏导航</p>
     </td>
     <td width="50%">
-      <img src="docs/images/galleries-admin.webp" alt="公开相册与 AI 索引管理" />
-      <p align="center"><b>公开相册与 AI 批量管理</b> — 缩略图预热、AI 解读与向量索引覆盖度</p>
+      <img src="docs/images/galleries-admin.webp" alt="公开展厅与 AI 索引管理" />
+      <p align="center"><b>公开展厅与 AI 批量管理</b> — 缩略图预热、AI 解读与向量索引覆盖度</p>
     </td>
   </tr>
 </table>
@@ -164,11 +164,11 @@ DRIVEHUB_BIND=0.0.0.0:8470 DRIVEHUB_WEB_DIR=web/dist cargo run --bin drivehub
 
 ---
 
-## 开启创意相册与 AI 文搜图
+## 开启公开展厅与 AI 文搜图
 
 1. **配置 AI 模型**：进入「管理后台 → AI 中心 → 模型与通道」，填入 Gemini API Key（或通过环境变量 `DRIVEHUB_GEMINI_API_KEY` 注入；如需中转可填写 `Gemini Base URL`，视觉说明也支持切换为任意 OpenAI-compatible 模型），点击 **测试连通性** 确认视觉与 768 维向量接口均正常。
-2. **发布公开相册**：在文件浏览中对任意照片文件夹选择 **发布为公开相册**，或在左侧「公开相册」新建展厅，选择默认视图（拼接墙 / 相纸叠卡 / 3D 环廊）、可见性（公开 / 密码 / 私密）与默认主题。
-3. **预热与建索引**：在「公开相册」卡片中依次点击 **预热缩略图** → **批量 AI 解读** → **建立文搜图索引**。完成后访问 `/g/<slug>` 即可体验免登录漫游、按 `/` 自然语言文搜图以及三视图秒级「找相似」。
+2. **发布公开展厅**：在文件浏览中对任意目录选择 **发布为公开展厅**，或在左侧「公开展厅」新建展厅，选择默认视图（拼接墙 / 相纸叠卡 / 3D 环廊）、可见性（公开 / 密码 / 私密）与默认主题；如需混排展示音视频，可按需开启「包含视频」「包含音频」开关。
+3. **预热与建索引**：在「公开展厅」卡片中依次点击 **预热缩略图** → **批量 AI 解读** → **建立文搜图索引**。完成后访问 `/g/<slug>` 即可体验免登录漫游、按 `/` 自然语言文搜图以及三视图秒级「找相似」。
 
 > 所有 API 密钥仅保存在服务端 SQLite 或环境变量中，管理界面与日志严格掩码且绝不回显明文；公开匿名接口 `/api/g/*` 严格白名单隔离，默认剥离精确 GPS 坐标。
 
@@ -185,7 +185,7 @@ DRIVEHUB_BIND=0.0.0.0:8470 DRIVEHUB_WEB_DIR=web/dist cargo run --bin drivehub
 | `DRIVEHUB_WEB_DIR` | `./web` | 前端静态产物目录 |
 | `DRIVEHUB_PUBLIC_URL` | 请求 Host | 对外完整 URL（用于 OAuth 回调、邮件与分享链接） |
 | `DRIVEHUB_JWT_SECRET` | 自动生成并持久化 | JWT 签名密钥（可选） |
-| `DRIVEHUB_GEMINI_API_KEY` | – | 创意相册 AI 视觉与多模态向量默认密钥（兼容 `GEMINI_API_KEY`，后台配置优先） |
+| `DRIVEHUB_GEMINI_API_KEY` | – | 公开展厅 AI 视觉与多模态向量默认密钥（兼容 `GEMINI_API_KEY`，后台配置优先） |
 | `DRIVEHUB_GEMINI_BASE_URL` | Google 官方端点 | 可选 Gemini API 代理/中转地址 |
 | `DRIVEHUB_OPENAI_API_KEY` | – | 可选 OpenAI-compatible 视觉说明密钥（兼容 `OPENAI_API_KEY`） |
 | `DRIVEHUB_SMTP_HOST` / `_PORT` / `_USERNAME` / `_PASSWORD` / `_FROM` | log 通道 | SMTP 邮件发信配置（未配置时写入服务端日志） |
@@ -201,14 +201,14 @@ DRIVEHUB_BIND=0.0.0.0:8470 DRIVEHUB_WEB_DIR=web/dist cargo run --bin drivehub
 | `DRIVEHUB_PREVIEW_MAX_QUEUE` | `8` | 超出并发上限后允许排队等待的转换请求数（超出返回 `429 preview_busy`） |
 | `DRIVEHUB_PREVIEW_CACHE_MAX_BYTES` | `536870912`（512 MiB） | `<data_dir>/preview_cache/` PDF 转换缓存总容量上限（超出按最近访问时间自动淘汰） |
 | `DRIVEHUB_FFMPEG_BIN` | `ffmpeg` | 视频封面截帧与音频内嵌封面提取使用的 `ffmpeg` 可执行路径（未安装时其余功能正常，视频显示默认图标） |
-| `DRIVEHUB_FFPROBE_BIN` | 与 `ffmpeg` 同目录或 `ffprobe` | 公开相册后台探测视频/音频时长与分辨率使用的 `ffprobe` 路径（未安装时跳过时长探测，不影响列表与播放） |
-| `DRIVEHUB_GALLERY_PLAY_MAX_GLOBAL` | `16` | 公开相册访客在线播放全站最大并发流数（范围 `1–1024`，超限返回 `429` 与 `Retry-After`） |
-| `DRIVEHUB_GALLERY_PLAY_MAX_PER_GALLERY` | `8` | 单个公开相册最大同时播放流数（范围 `1–512`） |
+| `DRIVEHUB_FFPROBE_BIN` | 与 `ffmpeg` 同目录或 `ffprobe` | 公开展厅后台探测视频/音频时长与分辨率使用的 `ffprobe` 路径（未安装时跳过时长探测，不影响列表与播放） |
+| `DRIVEHUB_GALLERY_PLAY_MAX_GLOBAL` | `16` | 公开展厅访客在线播放全站最大并发流数（范围 `1–1024`，超限返回 `429` 与 `Retry-After`） |
+| `DRIVEHUB_GALLERY_PLAY_MAX_PER_GALLERY` | `8` | 单个公开展厅最大同时播放流数（范围 `1–512`） |
 | `DRIVEHUB_GALLERY_PLAY_MAX_PER_VISITOR` | `2` | 单个访客 IP 最大同时播放流数（范围 `1–64`，允许浏览器拖动进度时短时双连接） |
-| `DRIVEHUB_GALLERY_PLAY_RETRY_AFTER_SECS` | `5` | 公开相册播放触发并发上限时响应头 `Retry-After` 建议重试秒数（范围 `1–300`） |
+| `DRIVEHUB_GALLERY_PLAY_RETRY_AFTER_SECS` | `5` | 公开展厅播放触发并发上限时响应头 `Retry-After` 建议重试秒数（范围 `1–300`） |
 | `DRIVEHUB_GALLERY_PLAY_DEDUP_SECS` | `300` | 同一访客同一媒体自最后一次播放/拖动活动起的滑动去重窗口（秒，`0` 关闭去重；窗口内续期不重复计次） |
-| `DRIVEHUB_GALLERY_PROBE_CONCURRENCY` | `2` | 公开相册后台媒体元信息（时长/宽高）探测并发上限（范围 `1–8`） |
-| `DRIVEHUB_GALLERY_PROBE_TIMEOUT_SECS` | `10` | 公开相册单个媒体后台探测超时秒数（范围 `2–60`） |
+| `DRIVEHUB_GALLERY_PROBE_CONCURRENCY` | `2` | 公开展厅后台媒体元信息（时长/宽高）探测并发上限（范围 `1–8`） |
+| `DRIVEHUB_GALLERY_PROBE_TIMEOUT_SECS` | `10` | 公开展厅单个媒体后台探测超时秒数（范围 `2–60`） |
 | `DRIVEHUB_GALLERY_PROBE_MAX_READ_BYTES` | `4194304`（4 MiB） | 远端网盘单次后台媒体探测最大读取字节上限（115 挂载不自动批量探测） |
 | `DRIVEHUB_GALLERY_PROBE_BACKOFF_SECS` | `60` | 后台媒体探测遇到临时上游故障时的初始退避秒数（指数退避至 `1800` 秒，避免密集重试） |
 | `DRIVEHUB_VIDEO_COVER_CONCURRENCY` | `4` | 服务端视频封面全局最大并发数（范围 `1–16`） |
@@ -230,12 +230,12 @@ DRIVEHUB_BIND=0.0.0.0:8470 DRIVEHUB_WEB_DIR=web/dist cargo run --bin drivehub
 
 | 路径 | 说明 |
 |---|---|
-| `server/crates/api` | Axum HTTP 服务（二进制 `drivehub`）、SQLite 迁移、公开相册与 AI 引擎、OpenAPI（`utoipa`） |
+| `server/crates/api` | Axum HTTP 服务（二进制 `drivehub`）、SQLite 迁移、公开展厅与 AI 引擎、OpenAPI（`utoipa`） |
 | `server/crates/core` | 配置加载（TOML + `DRIVEHUB_*`）、版本协商、子树 ACL 引擎 |
 | `server/crates/storage` | `StorageDriver` 抽象、OpenDAL（fs / S3 / WebDAV）及原生 PikPak / 115 驱动 |
 | `server/crates/search` | `tantivy` + `jieba` 中文全文搜索与筛选语法 |
 | `server/crates/webdav` | 基于 `dav-server` 的权限受控 WebDAV 服务端 |
-| `web/` | React + TypeScript + Vite + Tailwind 前端与创意相册三视图引擎 |
+| `web/` | React + TypeScript + Vite + Tailwind 前端与公开展厅三视图引擎 |
 | `android/` | Kotlin + Jetpack Compose 原生 Android 客户端 |
 | `deploy/` | 分层 `base` / `runtime` Dockerfile、`docker-compose.yml` 与 CI 模板 |
 | `api/openapi.json` | 完整 OpenAPI 契约（由 CI 自动校验） |
@@ -259,7 +259,7 @@ DRIVEHUB_BIND=0.0.0.0:8470 DRIVEHUB_WEB_DIR=web/dist cargo run --bin drivehub
 - **挂载与文件**：`/api/mounts`、`/api/fs/{list,stat,download,upload,uploads,mkdir,rename,copy,move,delete}`、`/api/tasks`、`/api/search`、`/api/tags/*`
 - **认证与权限**：`/api/auth/{status,init,register,login,refresh,logout,sessions,totp/*,tokens,app-passwords,oauth/*}`、`/api/admin/{users,groups,roles,settings,oauth/providers,audit}`、`/api/acl/{rules,gates,effective}`、`/dav/`
 - **分享与统计**：`/api/shares`、`/api/s/{code}`、`/api/stats/*`
-- **公开相册与 AI**：`/api/g/{slug}`、`/api/g/{slug}/{thumb,photo,search,similar}`、`/api/galleries/*`、`/api/admin/ai/{settings,test}`
+- **公开展厅与 AI**：`/api/g/{slug}`、`/api/g/{slug}/{thumb,photo,play,search,similar}`、`/api/galleries/*`、`/api/admin/ai/{settings,test}`
 - **自动更新**：`/api/admin/update/{status,check,apply,settings}`（基于 Ed25519 签名清单 `release-manifest.json` + `.sig`，升级前 `VACUUM INTO` 自动快照并在健康检查失败时自动回滚）
 
 完整接口定义请参阅 [api/openapi.json](api/openapi.json)。

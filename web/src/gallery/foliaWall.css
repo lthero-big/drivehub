@@ -1896,6 +1896,102 @@ body.dh-folia-wall-active [contenteditable="true"],
   padding: 74px 0 48px;
 }
 
+.fw-has-media-filter .fw-mobile-wrap {
+  padding-top: 112px;
+}
+
+/* Mixed media wall cards: video badge, dark video fallback & deterministic audio color card */
+.fw-media-badge {
+  position: absolute;
+  right: 8px;
+  bottom: 8px;
+  z-index: 3;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 8px;
+  border-radius: 999px;
+  background: rgba(14, 13, 12, 0.74);
+  color: #faf7f2;
+  font: 600 11px/1.15 var(--fw-mono);
+  font-variant-numeric: tabular-nums;
+  pointer-events: none;
+}
+
+.fw-media-badge-ico {
+  width: 10px;
+  height: 10px;
+  flex: none;
+}
+
+.fw-audio-card {
+  position: absolute;
+  inset: 0;
+  z-index: 0;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  padding: 12px;
+  box-sizing: border-box;
+  pointer-events: none;
+}
+
+.fw-audio-pill {
+  align-self: flex-start;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 8px;
+  border-radius: 999px;
+  font: 600 11px/1.15 var(--fw-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+.fw-audio-title {
+  font: 600 14px/1.35 var(--fw-font-d);
+  display: -webkit-box;
+  -webkit-line-clamp: 3;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  word-break: break-word;
+}
+
+.fw-video-fallback {
+  position: absolute;
+  inset: 0;
+  z-index: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding: 12px;
+  text-align: center;
+  color: rgba(250, 247, 242, 0.85);
+  background: linear-gradient(160deg, #242220, #141311);
+  pointer-events: none;
+}
+
+.fw-video-fallback-icon {
+  display: grid;
+  place-items: center;
+  width: 34px;
+  height: 34px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.14);
+  font-size: 13px;
+  padding-left: 2px;
+}
+
+.fw-video-fallback-title {
+  font-size: 11.5px;
+  line-height: 1.3;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
 .fw-mobile-wrap[hidden] {
   display: none !important;
 }

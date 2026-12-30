@@ -7,8 +7,11 @@ import {
   MapPin,
   Maximize2,
   Pencil,
+  Play,
   Sparkles,
   Star,
+  Volume2,
+  X,
 } from "lucide-react";
 import {
   formatExifTokens,
@@ -21,11 +24,22 @@ import {
   type PublicGalleryDetail,
   type PublicPhotoItem,
 } from "../lib/gallery";
+import {
+  formatDuration,
+  galleryPlayback,
+  getMediaKind,
+  isAudioItem,
+  isImageItem,
+  isVideoItem,
+  shouldPlayerOwnArrowKeys,
+} from "../lib/galleryMedia";
+import { GalleryMediaVisual } from "./GalleryMediaTile";
+import { GalleryPublicPlayer } from "./GalleryPublicPlayer";
 import { PhotoEditPanel } from "./PhotoEditPanel";
 import { CameraBrandMark, detectCameraBrand } from "./cameraBrands";
 import { MonthTimelineBar, type TimelineBucket } from "./MonthTimelineBar";
 import { GalleryResultFilmstrip, type ActiveResultSession } from "./GalleryResultFilmstrip";
-import { preloadGalleryImage, ProgressivePhotoImg } from "./ProgressivePhotoImg";
+import { preloadGalleryImage } from "./ProgressivePhotoImg";
 
 // Exact ui-21st-photo-deck resting stack angles & spring constants
 const CARD_TILTS = [-2.5, 3, -4, 2] as const;
@@ -70,7 +84,15 @@ function OdometerNumber({ value, minDigits = 2 }: { value: number; minDigits?: n
 function printDimensions(item: PublicPhotoItem, stageW: number, stageH: number): { w: number; h: number } {
   const maxW = Math.max(230, Math.min(460, stageW - 44));
   const maxH = Math.max(260, Math.min(500, stageH - 52));
-  const rawRatio = item.width && item.height && item.height > 0 ? item.width / item.height : 4 / 3;
+  const kind = getMediaKind(item);
+  const rawRatio =
+    item.width && item.height && item.height > 0
+      ? item.width / item.height
+      : kind === "video"
+        ? 16 / 9
+        : kind === "audio"
+          ? 1
+          : 4 / 3;
   // Clamp extreme panoramas/strips so every card still looks like a tactile printed photograph
   const ratio = Math.max(0.68, Math.min(1.52, rawRatio));
   let w = maxW;
@@ -88,8 +110,11 @@ export function PhotoDeck({
   guestToken,
   editMode,
   initialRel,
+  hasMediaFilterBar,
+  lightboxOpen,
   focusRequest,
   activeResultSession,
+  onActiveRelChange,
   onSelectResultPhoto,
   onLoadMoreResults,
   onOpenSearch,
@@ -98,14 +123,18 @@ export function PhotoDeck({
   onPhotoUpdated,
   onFindSimilar,
   onSearchTag,
+  onAuthRequired,
 }: {
   gallery: PublicGalleryDetail;
   themeMode: GalleryThemeMode;
   guestToken: string | null;
   editMode: boolean;
   initialRel?: string | null;
+  hasMediaFilterBar?: boolean;
+  lightboxOpen?: boolean;
   focusRequest?: { rel: string; seq: number } | null;
   activeResultSession?: ActiveResultSession | null;
+  onActiveRelChange?: (rel: string | null) => void;
   onSelectResultPhoto?: (rel: string) => void;
   onLoadMoreResults?: () => void;
   onOpenSearch?: () => void;
@@ -114,6 +143,7 @@ export function PhotoDeck({
   onPhotoUpdated: (updated: PublicPhotoItem, setAsCover?: boolean) => void;
   onFindSimilar?: (item: PublicPhotoItem) => void;
   onSearchTag?: (tag: string) => void;
+  onAuthRequired?: () => void;
 }) {
   const reducedMotion = useReducedMotion();
   const needsAdminAuth = gallery.can_edit && (gallery.visibility !== "public" || gallery.items.some((i) => i.hidden));
@@ -174,19 +204,40 @@ export function PhotoDeck({
     }
   }, [focusRequest, gallery.items]);
 
-  // Keep activeIndex strictly in bounds when filtering or hiding photos
+  // Keep activeIndex strictly in bounds when filtering or hiding items
   useEffect(() => {
     if (deckItems.length === 0) setActiveIndex(0);
     else if (activeIndex >= deckItems.length) setActiveIndex(deckItems.length - 1);
   }, [deckItems.length, activeIndex]);
 
-  // Preload high-res images for top + upcoming 2 cards so card promotion & Lightbox open are zero-flash
+  // In-place audio playback state on Deck (stops & disconnects when switching cards or unmounting)
+  const [inlineAudioRel, setInlineAudioRel] = useState<string | null>(null);
+  const activeRel = deckItems[activeIndex]?.rel ?? null;
+
+  useEffect(() => {
+    onActiveRelChange?.(activeRel);
+  }, [activeRel, onActiveRelChange]);
+
+  useEffect(() => {
+    if ((inlineAudioRel && inlineAudioRel !== activeRel) || (inlineAudioRel && lightboxOpen)) {
+      galleryPlayback.stopAll();
+      setInlineAudioRel(null);
+    }
+  }, [activeRel, inlineAudioRel, lightboxOpen]);
+
+  useEffect(() => {
+    return () => {
+      galleryPlayback.stopAll();
+    };
+  }, []);
+
+  // Preload high-res images for top + upcoming 2 cards (only for images; never preload media streams!)
   useEffect(() => {
     if (deckItems.length === 0) return;
     const lookahead = Math.min(3, deckItems.length);
     for (let offset = 0; offset < lookahead; offset++) {
       const nextItem = deckItems[(activeIndex + offset) % deckItems.length];
-      if (!nextItem) continue;
+      if (!nextItem || !isImageItem(nextItem)) continue;
       const lgUrl = withGalleryImgAuth(nextItem.thumb_lg_url, {
         guestToken,
         needsAdminAuth: needsAdminAuth || nextItem.hidden,
@@ -441,12 +492,19 @@ export function PhotoDeck({
     });
   }, [isReducedNow, stopRaf, applyCardTransforms, startPhysicsLoop]);
 
-  // Keyboard Left/Right navigation
+  // Keyboard Left/Right navigation (yields to playing in-place audio player!)
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (document.querySelector("[data-gallery-lightbox], [data-similar-panel], [data-gallery-search-panel]")) return;
       const target = e.target as HTMLElement | null;
       if (target?.closest("input, textarea, select, [contenteditable='true']")) return;
+      if (e.key === "Escape" && inlineAudioRel) {
+        e.preventDefault();
+        galleryPlayback.stopAll();
+        setInlineAudioRel(null);
+        return;
+      }
+      if (shouldPlayerOwnArrowKeys(e.target)) return;
       if (e.key === "ArrowRight") {
         e.preventDefault();
         triggerNext(1);
@@ -457,7 +515,7 @@ export function PhotoDeck({
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [triggerNext, triggerPrev]);
+  }, [triggerNext, triggerPrev, inlineAudioRel]);
 
   // Pointer drag handlers on the top print card
   const onTopPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
@@ -504,14 +562,26 @@ export function PhotoDeck({
     const dx = p.x;
     const totalMove = Math.hypot(e.clientX - p.startClientX, e.clientY - p.startClientY);
 
-    // Clean tap/click without drag -> open distraction-free fullscreen Lightbox
+    // Clean tap/click without drag -> audio plays in-place; image & video open Lightbox
     if (!cancelled && totalMove < 6) {
       p.mode = "idle";
       p.x = 0;
       p.y = 0;
       applyCardTransforms();
       const current = deckItems[activeIndex];
-      if (current) onOpenLightbox(current.rel);
+      if (current) {
+        if (isAudioItem(current)) {
+          setInlineAudioRel((cur) => {
+            if (cur === current.rel) {
+              galleryPlayback.stopAll();
+              return null;
+            }
+            return current.rel;
+          });
+        } else {
+          onOpenLightbox(current.rel);
+        }
+      }
       return;
     }
 
@@ -567,12 +637,17 @@ export function PhotoDeck({
       : `radial-gradient(ellipse 68% 64% at 68% 46%, rgba(${rgb[0]}, ${rgb[1]}, ${rgb[2]}, 0.14), transparent 72%), radial-gradient(ellipse 50% 50% at 22% 76%, rgba(${rgb[0]}, ${rgb[1]}, ${rgb[2]}, 0.08), transparent 70%)`
     : "none";
 
+  const isImage = isImageItem(current);
+  const isVideo = isVideoItem(current);
+  const isAudio = isAudioItem(current);
+  const isAudioPlayingInline = isAudio && inlineAudioRel === current.rel;
   const title = photoDisplayTitle(current);
   const dateStr = formatTakenDate(current.taken_at ?? current.modified_unix);
-  const kickerParts = [dateStr, current.location_label || current.chapter].filter(Boolean);
-  const exifTokens = gallery.show_exif ? formatExifTokens(current.exif) : [];
+  const durationStr = !isImage ? formatDuration(current.duration_secs) : "";
+  const kickerParts = [dateStr, durationStr, current.location_label || current.chapter].filter(Boolean);
+  const exifTokens = isImage && gallery.show_exif ? formatExifTokens(current.exif) : [];
   const origSrc =
-    (gallery.allow_download || gallery.can_edit) && current.original_url
+    gallery.allow_download && current.original_url
       ? withGalleryImgAuth(current.original_url, {
           guestToken,
           needsAdminAuth: needsAdminAuth || current.hidden,
@@ -599,7 +674,7 @@ export function PhotoDeck({
       {showChapterFilter && (
         <div
           data-deck-chapter-bar
-          className="relative z-20 mx-auto w-full max-w-6xl px-5 pt-22 pb-1 sm:px-10"
+          className={`relative z-20 mx-auto w-full max-w-6xl px-5 pb-1 sm:px-10 ${hasMediaFilterBar ? "pt-32" : "pt-22"}`}
         >
           <MonthTimelineBar
             buckets={timelineBuckets}
@@ -620,7 +695,7 @@ export function PhotoDeck({
 
       {/* Main Two-Column Editorial Album Stage */}
       <div
-        className={`relative z-10 mx-auto grid w-full max-w-6xl flex-1 grid-cols-1 items-center gap-8 px-5 sm:px-10 lg:grid-cols-[minmax(0,1fr)_minmax(0,1.12fr)] lg:gap-14 ${showChapterFilter ? "pt-5" : "pt-24 sm:pt-28"} ${activeResultSession ? "pb-42 sm:pb-48" : "pb-12"}`}
+        className={`relative z-10 mx-auto grid w-full max-w-6xl flex-1 grid-cols-1 items-center gap-8 px-5 sm:px-10 lg:grid-cols-[minmax(0,1fr)_minmax(0,1.12fr)] lg:gap-14 ${showChapterFilter ? "pt-5" : hasMediaFilterBar ? "pt-32 sm:pt-36" : "pt-24 sm:pt-28"} ${activeResultSession ? "pb-42 sm:pb-48" : "pb-12"}`}
       >
         {/* Left Narrative Column */}
         <div className="order-2 flex min-w-0 flex-col justify-between gap-6 lg:order-1 lg:min-h-[460px] lg:py-4">
@@ -688,9 +763,45 @@ export function PhotoDeck({
               ) : (
                 <p className="text-sm" style={{ color: "var(--gal-ink-3)" }}>
                   {gallery.can_edit
-                    ? "尚未写下这张照片的记忆。开启编辑即可原地记录标题、地点与说明。"
-                    : "静默画帧 · 轻点右侧相纸查看大图"}
+                    ? "尚未写下这件作品的说明。开启编辑即可原地记录标题、地点与说明。"
+                    : isVideo
+                      ? "点击右侧视频封面开始播放"
+                      : isAudio
+                        ? "点击右侧音频卡片原位播放"
+                        : "静默画帧 · 轻点右侧相纸查看大图"}
                 </p>
+              )}
+
+              {/* In-place Audio Player inside Deck when audio is clicked */}
+              {isAudioPlayingInline && (
+                <div className="pt-2" data-deck-inline-audio>
+                  <div className="mb-1.5 flex items-center justify-between">
+                    <span className="dh-gal-mono text-[11px]" style={{ color: "var(--gal-accent)" }}>
+                      正在原位播放
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        galleryPlayback.stopAll();
+                        setInlineAudioRel(null);
+                      }}
+                      className="inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[11px]"
+                      style={{ borderColor: "var(--gal-border-strong)", color: "var(--gal-ink-2)" }}
+                    >
+                      <X className="size-3" />
+                      停止
+                    </button>
+                  </div>
+                  <GalleryPublicPlayer
+                    item={current}
+                    guestToken={guestToken}
+                    needsAdminAuth={needsAdminAuth}
+                    allowDownload={gallery.allow_download}
+                    autoPlay
+                    compact
+                    onAuthRequired={onAuthRequired}
+                  />
+                </div>
               )}
 
               {/* Clickable AI Tags */}
@@ -791,9 +902,9 @@ export function PhotoDeck({
               </div>
             </div>
 
-            {/* Secondary subtle actions: Find Similar, Lightbox, Original Download, Inline Edit */}
+            {/* Secondary subtle actions: Find Similar (image-only), Lightbox/Play, Original Download, Inline Edit */}
             <div className="flex flex-wrap items-center gap-1.5">
-              {onFindSimilar && (
+              {isImage && onFindSimilar && (
                 <button
                   type="button"
                   data-deck-similar-btn
@@ -812,18 +923,44 @@ export function PhotoDeck({
                 </button>
               )}
 
-              <button
-                type="button"
-                data-deck-lightbox-btn
-                onClick={() => onOpenLightbox(current.rel)}
-                aria-label="全屏查看大图"
-                title="全屏查看大图"
-                className="inline-flex h-9 items-center gap-1.5 rounded-full border px-3 text-xs font-medium transition hover:opacity-80"
-                style={{ borderColor: "var(--gal-border-strong)", color: "var(--gal-ink-2)" }}
-              >
-                <Maximize2 className="size-3.5" />
-                <span className="hidden sm:inline">查看大图</span>
-              </button>
+              {isAudio ? (
+                <button
+                  type="button"
+                  data-deck-audio-toggle
+                  onClick={() =>
+                    setInlineAudioRel((cur) => {
+                      if (cur === current.rel) {
+                        galleryPlayback.stopAll();
+                        return null;
+                      }
+                      return current.rel;
+                    })
+                  }
+                  aria-label={isAudioPlayingInline ? "停止播放" : "原位播放"}
+                  className="inline-flex h-9 items-center gap-1.5 rounded-full border px-3 text-xs font-medium transition hover:opacity-80"
+                  style={{
+                    borderColor: isAudioPlayingInline ? "var(--gal-accent)" : "var(--gal-border-strong)",
+                    color: isAudioPlayingInline ? "var(--gal-accent)" : "var(--gal-ink-2)",
+                    background: isAudioPlayingInline ? "var(--gal-accent-soft)" : "transparent",
+                  }}
+                >
+                  <Volume2 className="size-3.5" />
+                  <span>{isAudioPlayingInline ? "收起播放" : "原位播放"}</span>
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  data-deck-lightbox-btn
+                  onClick={() => onOpenLightbox(current.rel)}
+                  aria-label={isVideo ? "播放视频" : "全屏查看大图"}
+                  title={isVideo ? "在大图位置播放视频" : "全屏查看大图"}
+                  className="inline-flex h-9 items-center gap-1.5 rounded-full border px-3 text-xs font-medium transition hover:opacity-80"
+                  style={{ borderColor: "var(--gal-border-strong)", color: "var(--gal-ink-2)" }}
+                >
+                  {isVideo ? <Play className="size-3.5" /> : <Maximize2 className="size-3.5" />}
+                  <span className="hidden sm:inline">{isVideo ? "播放视频" : "查看大图"}</span>
+                </button>
+              )}
 
               {origSrc && (
                 <a
@@ -834,7 +971,7 @@ export function PhotoDeck({
                   style={{ borderColor: "var(--gal-border-strong)", color: "var(--gal-ink-2)" }}
                 >
                   <Download className="size-3.5" />
-                  <span className="hidden sm:inline">原图</span>
+                  <span className="hidden sm:inline">{isImage ? "原图" : "下载"}</span>
                 </a>
               )}
 
@@ -873,14 +1010,6 @@ export function PhotoDeck({
               const baseTilt = CARD_TILTS[itemIndex % CARD_TILTS.length];
               const initScale = 1 - d * LAYER_SCALE_STEP;
               const initY = -d * LAYER_Y_STEP;
-              const smSrc = withGalleryImgAuth(item.thumb_sm_url, {
-                guestToken,
-                needsAdminAuth: needsAdminAuth || item.hidden,
-              });
-              const lgSrc = withGalleryImgAuth(item.thumb_lg_url, {
-                guestToken,
-                needsAdminAuth: needsAdminAuth || item.hidden,
-              });
 
               return (
                 <div
@@ -891,6 +1020,7 @@ export function PhotoDeck({
                   }}
                   data-deck-card={item.rel}
                   data-deck-depth={d}
+                  data-media-kind={getMediaKind(item)}
                   onPointerDown={isTop ? onTopPointerDown : undefined}
                   onPointerMove={isTop ? onTopPointerMove : undefined}
                   onPointerUp={isTop ? (e) => finishDrag(e, false) : undefined}
@@ -911,10 +1041,11 @@ export function PhotoDeck({
                       background: item.dominant_color ?? "#e7e2d9",
                     }}
                   >
-                    <ProgressivePhotoImg
-                      src={isTop ? lgSrc : smSrc}
-                      placeholderSrc={smSrc}
-                      alt={photoDisplayTitle(item)}
+                    <GalleryMediaVisual
+                      item={item}
+                      guestToken={guestToken}
+                      needsAdminAuth={needsAdminAuth}
+                      preferLarge={isTop}
                       draggable={false}
                       className="size-full object-cover"
                     />

@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
-import { Check, Copy, ExternalLink, FolderOpen } from "lucide-react";
+import { AlertTriangle, Check, Copy, ExternalLink, FolderOpen } from "lucide-react";
+import { client, ok } from "../lib/api";
 import {
   galleryAdmin,
   galleryPublicUrl,
@@ -10,9 +11,15 @@ import {
   VISIBILITY_LABELS,
   type AdminGallery,
 } from "../lib/gallery";
+import {
+  DEFAULT_GALLERY_FORM_VALUES,
+  isP115RootPath,
+  type MountPathHint,
+} from "../lib/galleryMedia";
 import { copy } from "../lib/shares";
 import { errMsg } from "../lib/util";
 import { LoadingButton } from "../ui/motion";
+import { InlineNote } from "../ui/settings-ui";
 import { Button, Field, Input, Modal, Select, Switch, toast } from "../ui/ui";
 import { DirPicker } from "./DirPicker";
 
@@ -37,20 +44,43 @@ export function GalleryFormModal({
   const [subtitle, setSubtitle] = useState("");
   const [description, setDescription] = useState("");
   const [rootPath, setRootPath] = useState("");
-  const [defaultView, setDefaultView] = useState("wall");
-  const [theme, setTheme] = useState("auto");
-  const [visibility, setVisibility] = useState("public");
+  const [defaultView, setDefaultView] = useState<string>(DEFAULT_GALLERY_FORM_VALUES.default_view);
+  const [theme, setTheme] = useState<string>(DEFAULT_GALLERY_FORM_VALUES.theme);
+  const [visibility, setVisibility] = useState<string>(DEFAULT_GALLERY_FORM_VALUES.visibility);
   const [password, setPassword] = useState("");
-  const [sortOrder, setSortOrder] = useState("taken_desc");
-  const [allowDownload, setAllowDownload] = useState(false);
-  const [stripGps, setStripGps] = useState(true);
-  const [showExif, setShowExif] = useState(true);
-  const [recursive, setRecursive] = useState(true);
-  const [enabled, setEnabled] = useState(true);
+  const [sortOrder, setSortOrder] = useState<string>(DEFAULT_GALLERY_FORM_VALUES.sort_order);
+  const [allowDownload, setAllowDownload] = useState<boolean>(DEFAULT_GALLERY_FORM_VALUES.allow_download);
+  const [includeVideos, setIncludeVideos] = useState<boolean>(DEFAULT_GALLERY_FORM_VALUES.include_videos);
+  const [includeAudio, setIncludeAudio] = useState<boolean>(DEFAULT_GALLERY_FORM_VALUES.include_audio);
+  const [stripGps, setStripGps] = useState<boolean>(DEFAULT_GALLERY_FORM_VALUES.strip_gps);
+  const [showExif, setShowExif] = useState<boolean>(DEFAULT_GALLERY_FORM_VALUES.show_exif);
+  const [recursive, setRecursive] = useState<boolean>(DEFAULT_GALLERY_FORM_VALUES.recursive);
+  const [enabled, setEnabled] = useState<boolean>(DEFAULT_GALLERY_FORM_VALUES.enabled);
+  const [mounts, setMounts] = useState<MountPathHint[]>([]);
 
   const [pickDir, setPickDir] = useState(false);
   const [created, setCreated] = useState<AdminGallery | null>(null);
   const [copied, setCopied] = useState(false);
+
+  useEffect(() => {
+    if (!open) return;
+    let live = true;
+    ok(client.GET("/api/fs/list", { params: { query: { path: "/" } } }))
+      .then((r) => {
+        if (!live) return;
+        setMounts(
+          r.items.map((m) => ({
+            name: m.name,
+            path: m.path,
+            mount_kind: m.mount_kind,
+          })),
+        );
+      })
+      .catch(() => {});
+    return () => {
+      live = false;
+    };
+  }, [open]);
 
   useEffect(() => {
     if (!open) return;
@@ -69,6 +99,8 @@ export function GalleryFormModal({
       setPassword("");
       setSortOrder(editing.sort_order);
       setAllowDownload(editing.allow_download);
+      setIncludeVideos(Boolean(editing.include_videos));
+      setIncludeAudio(Boolean(editing.include_audio));
       setStripGps(editing.strip_gps);
       setShowExif(editing.show_exif);
       setRecursive(editing.recursive);
@@ -82,16 +114,18 @@ export function GalleryFormModal({
       setSubtitle("");
       setDescription("");
       setRootPath(rp);
-      setDefaultView("wall");
-      setTheme("auto");
-      setVisibility("public");
+      setDefaultView(DEFAULT_GALLERY_FORM_VALUES.default_view);
+      setTheme(DEFAULT_GALLERY_FORM_VALUES.theme);
+      setVisibility(DEFAULT_GALLERY_FORM_VALUES.visibility);
       setPassword("");
-      setSortOrder("taken_desc");
-      setAllowDownload(false);
-      setStripGps(true);
-      setShowExif(true);
-      setRecursive(true);
-      setEnabled(true);
+      setSortOrder(DEFAULT_GALLERY_FORM_VALUES.sort_order);
+      setAllowDownload(DEFAULT_GALLERY_FORM_VALUES.allow_download);
+      setIncludeVideos(DEFAULT_GALLERY_FORM_VALUES.include_videos);
+      setIncludeAudio(DEFAULT_GALLERY_FORM_VALUES.include_audio);
+      setStripGps(DEFAULT_GALLERY_FORM_VALUES.strip_gps);
+      setShowExif(DEFAULT_GALLERY_FORM_VALUES.show_exif);
+      setRecursive(DEFAULT_GALLERY_FORM_VALUES.recursive);
+      setEnabled(DEFAULT_GALLERY_FORM_VALUES.enabled);
     }
   }, [open, editing, initialRootPath]);
 
@@ -99,6 +133,8 @@ export function GalleryFormModal({
   const slugOk = isValidSlug(cleanSlug);
   const needPassword = visibility === "password" && (!isEdit || !editing?.has_password) && !password.trim();
   const canSubmit = title.trim().length > 0 && rootPath.trim().length > 0 && slugOk && !needPassword;
+  const mediaEnabled = includeVideos || includeAudio;
+  const isP115Source = isP115RootPath(rootPath, mounts);
 
   const submit = async () => {
     if (!canSubmit) {
@@ -120,6 +156,8 @@ export function GalleryFormModal({
           ...(password.trim() ? { password: password.trim() } : {}),
           sort_order: sortOrder,
           allow_download: allowDownload,
+          include_videos: includeVideos,
+          include_audio: includeAudio,
           strip_gps: stripGps,
           show_exif: showExif,
           recursive,
@@ -141,12 +179,14 @@ export function GalleryFormModal({
           ...(password.trim() ? { password: password.trim() } : {}),
           sort_order: sortOrder,
           allow_download: allowDownload,
+          include_videos: includeVideos,
+          include_audio: includeAudio,
           strip_gps: stripGps,
           show_exif: showExif,
           recursive,
           enabled,
         });
-        toast.ok("公开相册展厅已发布");
+        toast.ok("公开展厅已发布");
         onSaved(res);
         setCreated(res);
       }
@@ -164,7 +204,7 @@ export function GalleryFormModal({
         open={open}
         onClose={onClose}
         wide
-        title={created ? "公开相册已发布" : isEdit ? `编辑展厅 · ${editing?.title}` : "发布为公开相册"}
+        title={created ? "公开展厅已发布" : isEdit ? `编辑展厅 · ${editing?.title}` : "发布为公开展厅"}
         footer={
           created ? (
             <>
@@ -193,7 +233,7 @@ export function GalleryFormModal({
         {created ? (
           <div className="space-y-4 text-sm" data-gallery-created>
             <p className="text-muted">
-              匿名访客无需登录即可通过下方链接访问纯净的摄影展厅（包含无限漫游拼接墙、相纸叠卡与 3D 弯曲版画廊三视图）：
+              匿名访客无需登录即可通过下方链接访问纯净的公开展厅（包含无限漫游拼接墙、相纸叠卡与 3D 弯曲版画廊三视图）：
             </p>
             <div className="flex gap-2">
               <Input readOnly value={publicHref} className="min-w-0 flex-1 font-mono text-xs" onFocus={(e) => e.currentTarget.select()} />
@@ -217,7 +257,7 @@ export function GalleryFormModal({
             <div className="flex flex-wrap gap-2 text-xs text-muted">
               <span>目录：{created.root_path}</span>
               <span>·</span>
-              <span>共 {created.photo_count} 张照片</span>
+              <span>共 {created.photo_count} 项</span>
               <span>·</span>
               <span>{VISIBILITY_LABELS[created.visibility] ?? created.visibility}</span>
             </div>
@@ -256,7 +296,7 @@ export function GalleryFormModal({
               </Field>
             </div>
 
-            <Field label="源照片目录" hint="仅开放此目录内的受支持图片，严密隔离网盘其余路径">
+            <Field label="源目录" hint="仅开放此目录内已启用类型的媒体文件，严密隔离网盘其余路径">
               <div className="flex gap-2">
                 <Input
                   value={rootPath}
@@ -284,7 +324,7 @@ export function GalleryFormModal({
                   data-gallery-subtitle-input
                 />
               </Field>
-              <Field label="照片排序">
+              <Field label="排序方式">
                 <Select value={sortOrder} onChange={(e) => setSortOrder(e.target.value)}>
                   {Object.entries(SORT_ORDER_LABELS).map(([k, v]) => (
                     <option key={k} value={k}>
@@ -348,12 +388,39 @@ export function GalleryFormModal({
               </Field>
             )}
 
-            <div className="grid grid-cols-1 gap-2.5 rounded-xl border border-line bg-panel-2/60 p-3 sm:grid-cols-2">
+            <div className="grid grid-cols-1 gap-2 rounded-xl border border-line bg-panel-2/60 p-3 sm:grid-cols-2">
               <Switch checked={enabled} onChange={setEnabled} label="启用该展厅" />
               <Switch checked={recursive} onChange={setRecursive} label="递归子目录（子目录作为章节地块）" />
+              <div data-gallery-include-videos>
+                <Switch checked={includeVideos} onChange={setIncludeVideos} label="包含视频" />
+              </div>
+              <div data-gallery-include-audio>
+                <Switch checked={includeAudio} onChange={setIncludeAudio} label="包含音频" />
+              </div>
+              {mediaEnabled && (
+                <div className="space-y-2 sm:col-span-2" data-gallery-media-warning>
+                  <InlineNote tone="warn">
+                    开启后，目录内的视频和音频会公开给所有能打开该展厅的人，在线播放将占用服务器和网盘流量（默认仅在线播放，不提供下载）。
+                  </InlineNote>
+                  {isP115Source && (
+                    <div data-gallery-p115-warning>
+                      <InlineNote tone="danger">
+                        <span className="inline-flex items-start gap-1.5">
+                          <AlertTriangle className="mt-0.5 size-3.5 shrink-0" />
+                          <span>
+                            当前源目录位于 115 网盘，大范围公开音视频播放容易触发 115 限流或风控，不建议大范围公开。
+                          </span>
+                        </span>
+                      </InlineNote>
+                    </div>
+                  )}
+                </div>
+              )}
               <Switch checked={stripGps} onChange={setStripGps} label="剥离 GPS 经纬度（保护拍摄隐私）" />
               <Switch checked={showExif} onChange={setShowExif} label="展示相机 EXIF 拍摄参数" />
-              <Switch checked={allowDownload} onChange={setAllowDownload} label="允许匿名访客下载原图" />
+              <div data-gallery-allow-download>
+                <Switch checked={allowDownload} onChange={setAllowDownload} label="允许下载" />
+              </div>
             </div>
           </div>
         )}
@@ -361,7 +428,7 @@ export function GalleryFormModal({
 
       <DirPicker
         open={pickDir}
-        title="选择照片目录"
+        title="选择展厅目录"
         start={rootPath || "/"}
         onClose={() => setPickDir(false)}
         onPick={(dir) => {
