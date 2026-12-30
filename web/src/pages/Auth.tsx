@@ -1,6 +1,6 @@
 import { OtpField, type OtpStatus } from "../ui/r5";
 import { useEffect, useRef, useState, type FormEvent } from "react";
-import { HardDrive } from "lucide-react";
+import { BrandMark } from "../components/BrandMark";
 import { OAuthIcon } from "../components/OAuthIcon";
 import { ApiError, call, tokens, type AuthStatus } from "../lib/api";
 import { oauthLabel } from "../lib/oauth";
@@ -20,9 +20,7 @@ function Shell({ title, sub, children }: { title: string; sub?: string; children
     <main className="auth-bg flex min-h-full items-center justify-center p-4">
       <div className="anim-in w-full max-w-sm">
         <div className="mb-6 flex items-center gap-2.5">
-          <span className="flex size-9 items-center justify-center rounded-xl bg-accent text-accent-fg shadow-elev-1">
-            <HardDrive className="size-[18px]" />
-          </span>
+          <BrandMark />
           <span className="text-base font-semibold tracking-tight text-fg">DriveHub</span>
         </div>
         <div className="dh-auth-card dh-glass-dialog rounded-[20px] p-6 sm:p-7">

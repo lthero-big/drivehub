@@ -1,10 +1,15 @@
 package com.drivehub.app
 
+import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.LinearGradient
 import android.graphics.Paint
+import android.graphics.Path
 import android.graphics.Shader
+import android.graphics.drawable.AdaptiveIconDrawable
+import android.graphics.drawable.ColorDrawable
+import android.graphics.drawable.Drawable
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.Composable
@@ -38,6 +43,7 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
+import java.io.File
 
 /**
  * Layout screenshots rendered on the JVM (Robolectric native graphics + Roborazzi).
@@ -145,6 +151,45 @@ class ScreenshotTest {
     }
     @Test @Config(qualifiers = "w400dp-h1100dp-xxhdpi") fun oauthAccountsLight() = accounts("20_oauth_accounts_light", L)
     @Test @Config(qualifiers = "w400dp-h1100dp-xxhdpi") fun oauthAccountsDark() = accounts("21_oauth_accounts_dark", D)
+    // Brand mark and launcher icon (RHEA-903)
+    @Test fun loginDark() { val v = loginVm(Stage.Login(both)); shot("22_login_dark", D) { AppRoot(v) } }
+    @Test fun setupLight() { val v = vm(FilesState()).apply { stage.value = Stage.Setup() }; shot("23_setup_light", L) { AppRoot(v) } }
+    @Test fun setupDark() { val v = vm(FilesState()).apply { stage.value = Stage.Setup() }; shot("24_setup_dark", D) { AppRoot(v) } }
+
+    /** Launcher masks over the real adaptive icon: circle, squircle, rounded square, teardrop; then themed light / dark. */
+    @Test fun launcherIcon() {
+        val icon = ApplicationProvider.getApplicationContext<Context>().getDrawable(R.mipmap.ic_launcher) as AdaptiveIconDrawable
+        val s = 288f // visible 72dp at 4x; layers are 108dp
+        val squircle = Path().apply {
+            for (i in 0 until 360) {
+                val t = Math.toRadians(i.toDouble())
+                fun p(v: Double) = (s / 2 + s / 2 * Math.signum(v) * Math.pow(Math.abs(v), 0.5)).toFloat()
+                if (i == 0) moveTo(p(Math.cos(t)), p(Math.sin(t))) else lineTo(p(Math.cos(t)), p(Math.sin(t)))
+            }
+            close()
+        }
+        val r = s / 2
+        val circle = Path().apply { addCircle(r, r, r, Path.Direction.CW) }
+        val rounded = Path().apply { addRoundRect(0f, 0f, s, s, s * .22f, s * .22f, Path.Direction.CW) }
+        val teardrop = Path().apply { addRoundRect(0f, 0f, s, s, floatArrayOf(r, r, r, r, s * .1f, s * .1f, r, r), Path.Direction.CW) }
+        val gap = 48f
+        val bmp = Bitmap.createBitmap((gap + 6 * (s + gap)).toInt(), (s + 2 * gap).toInt(), Bitmap.Config.ARGB_8888)
+        val cv = Canvas(bmp).apply { drawColor(0xFFDAD6CF.toInt()) }
+        fun draw(i: Int, mask: Path, bg: Drawable, fg: Drawable) {
+            cv.save()
+            cv.translate(gap + i * (s + gap), gap)
+            cv.clipPath(mask)
+            for (d in listOf(bg, fg)) { d.setBounds((-s / 4).toInt(), (-s / 4).toInt(), (s * 1.25f).toInt(), (s * 1.25f).toInt()); d.draw(cv) }
+            cv.restore()
+        }
+        listOf(circle, squircle, rounded, teardrop).forEachIndexed { i, m -> draw(i, m, icon.background, icon.foreground) }
+        listOf(0xFFD9E7CB.toInt() to 0xFF2C4A1E.toInt(), 0xFF2C3A26.toInt() to 0xFFC3DDB0.toInt()).forEachIndexed { i, (bg, fg) ->
+            draw(4 + i, circle, ColorDrawable(bg), icon.monochrome!!.mutate().apply { setTint(fg) })
+        }
+        File("build/screenshots").mkdirs()
+        File("build/screenshots/25_launcher_masks.png").outputStream().use { bmp.compress(Bitmap.CompressFormat.PNG, 100, it) }
+    }
+
     @Test fun shareCreatedDark() {
         val s = Share(1, "Ab3dE", perm = "download", pickupCode = "K7Q2M9", url = "https://drive.example.com/s/Ab3dE")
         shot("16_share_created_dark", D, screen = true) { ShareCreatedDialog(s) {} }

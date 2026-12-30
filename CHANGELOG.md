@@ -5,6 +5,10 @@
 
 ## [Unreleased]
 
+### 品牌图标更换（RHEA-903）
+- **网页**：浏览器标签、登录页与侧栏换成新的硬盘标志（墨黑底、米白图形、橙红点），颜色固定，不随主题或皮肤变化；新增 180×180 的 `apple-touch-icon.png`。
+- **Android**：桌面图标改为自适应图标，支持 Android 13 主题图标；登录页与服务器设置页的 `BrandMark` 同步更换。
+
 ### 管理后台入口扁平化（RHEA-889）
 - **取消「后台设置」层级**：侧栏「管理后台」移除「后台设置」入口，在原位置拆分为独立的「注册与登录」（`#/admin/access`）与「服务状态」（`#/admin/service`），与「系统更新」（`#/admin/update`）和「AI 中心」（`#/admin/ai`）并列，消除重复入口并移除 `SettingsPage` 外壳及 `UpdatePage` 的 `embedded` 参数。
 - **旧地址兼容跳转与路由权限守卫**：`#/admin/settings`、`#/admin/settings/access` → `#/admin/access`，`#/admin/settings/service` → `#/admin/service`，`#/admin/settings/ai` → `#/admin/ai/models`，`#/admin/settings/update` → `#/admin/update`，使用 `location.replace` 避免浏览器后退键陷入循环；各管理路由均按与侧栏一致的权限条件拦截无权访问，避免渲染内容或触发管理接口请求。

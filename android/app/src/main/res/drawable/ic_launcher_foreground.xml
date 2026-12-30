@@ -1,0 +1,26 @@
+<!-- The 512px artwork fills the visible 72dp of the 108dp layer; its farthest point is 28.5dp from the center (safe zone: 33dp). -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="768"
+    android:viewportHeight="768">
+    <group
+        android:translateX="128"
+        android:translateY="128">
+        <path
+            android:fillColor="#A29B91"
+            android:pathData="M172,138H340L396,226H116Z"
+            android:strokeWidth="28"
+            android:strokeColor="#A29B91"
+            android:strokeLineJoin="round" />
+        <path
+            android:fillColor="#FAF9F7"
+            android:pathData="M116,258h280a28,28 0,0 1,28 28v76a28,28 0,0 1,-28 28h-280a28,28 0,0 1,-28 -28v-76a28,28 0,0 1,28 -28z" />
+        <path
+            android:fillColor="#171513"
+            android:pathData="M144,312h108a12,12 0,0 1,12 12v0a12,12 0,0 1,-12 12h-108a12,12 0,0 1,-12 -12v-0a12,12 0,0 1,12 -12z" />
+        <path
+            android:fillColor="#F0522B"
+            android:pathData="M338,324a26,26 0,1 1,52 0a26,26 0,1 1,-52 0z" />
+    </group>
+</vector>

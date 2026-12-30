@@ -1,0 +1,19 @@
+<!-- Single-color layer for Android 13 themed icons: slot and light are cut out. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="768"
+    android:viewportHeight="768">
+    <group
+        android:translateX="128"
+        android:translateY="128">
+        <path
+            android:fillColor="#FFFFFF"
+            android:fillAlpha="0.6"
+            android:pathData="M172,124H340A14,14 0,0 1,351.81 130.48L407.81,218.48A14,14 0,0 1,396 240H116A14,14 0,0 1,104.19 218.48L160.19,130.48A14,14 0,0 1,172 124Z" />
+        <path
+            android:fillColor="#FFFFFF"
+            android:fillType="evenOdd"
+            android:pathData="M116,258h280a28,28 0,0 1,28 28v76a28,28 0,0 1,-28 28h-280a28,28 0,0 1,-28 -28v-76a28,28 0,0 1,28 -28zM144,312h108a12,12 0,0 1,12 12v0a12,12 0,0 1,-12 12h-108a12,12 0,0 1,-12 -12v-0a12,12 0,0 1,12 -12zM338,324a26,26 0,1 1,52 0a26,26 0,1 1,-52 0z" />
+    </group>
+</vector>

@@ -3,6 +3,7 @@ package com.drivehub.app.ui.components
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -32,11 +33,13 @@ import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import com.drivehub.app.R
 import com.drivehub.app.data.FsItem
 import com.drivehub.app.ui.fmtSize
 import com.drivehub.app.ui.kindOf
@@ -57,12 +60,10 @@ fun copyText(ctx: Context, text: String) {
 internal fun <T> produceLoad(key: Any, block: suspend () -> T): State<Result<T>?> =
     produceState<Result<T>?>(null, key) { value = runCatching { block() } }
 
-/** App mark: a flat brand-red tile with a white cloud — no gradient, no glow. */
+/** App mark: the DriveHub drive tile. Colors are fixed and do not follow the theme. */
 @Composable
 fun BrandMark(modifier: Modifier = Modifier, size: Dp = 64.dp) {
-    Box(modifier.size(size).clip(RoundedCornerShape(size * 0.25f)).background(Dh.c.accent), Alignment.Center) {
-        Icon(Icons.Default.CloudQueue, null, Modifier.size(size * 0.5f), Color.White)
-    }
+    Image(painterResource(R.drawable.ic_brand), null, modifier.size(size))
 }
 
 /** Small icon slot: a quiet wash with the glyph on top (file kinds, storage drivers, settings rows). */
