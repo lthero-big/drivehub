@@ -1,6 +1,6 @@
 // VS Code–style file area: unified two-row header (Row 1 breadcrumb in topbar,
-// Row 2 open tabs + context actions sticky right below it), folder view + open file tabs.
-import { lazy, Suspense, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+// Row 2 open tabs + context actions + expandable drawers sticky right below it).
+import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { ChevronDown, Download, ExternalLink, Info, Minus, MoreHorizontal, Share2, X } from "lucide-react";
 import { client, fileUrl, ok, type FsItem } from "../lib/api";
@@ -21,16 +21,57 @@ import { Sk, SkPreview, SkWrap } from "../ui/r6";
 
 const FileBody = lazy(() => import("./Preview"));
 
+function ensureActiveTabVisible(strip: HTMLElement | null) {
+  if (!strip) return;
+  const activeEl = strip.querySelector<HTMLElement>("[data-tab-active]");
+  if (!activeEl) return;
+  const stripRect = strip.getBoundingClientRect();
+  const tabRect = activeEl.getBoundingClientRect();
+  if (stripRect.width <= 0 || tabRect.width <= 0) return;
+  const pad = 4;
+  if (tabRect.right > stripRect.right - pad) {
+    strip.scrollLeft += Math.ceil(tabRect.right - stripRect.right + pad);
+  } else if (tabRect.left < stripRect.left + pad) {
+    strip.scrollLeft -= Math.ceil(stripRect.left - tabRect.left + pad);
+  }
+}
+
 function TabStrip({ path, list, active }: { path: string; list: Tab[]; active: string | null }) {
   const [menu, setMenu] = useState<{ x: number; y: number; tab: Tab } | null>(null);
   const stripRef = useRef<HTMLDivElement>(null);
+  const lastDimsRef = useRef<{ clientW: number; scrollW: number }>({ clientW: 0, scrollW: 0 });
   const activate = (t: Tab) => {
     tabs.activate(t.path);
     if (parentOf(t.path) !== path) go(filesHref(parentOf(t.path)));
   };
-  useEffect(() => {
-    stripRef.current?.querySelector<HTMLElement>("[data-tab-active]")?.scrollIntoView({ block: "nearest", inline: "nearest" });
-  }, [active]);
+
+  const syncScroll = useCallback(() => {
+    ensureActiveTabVisible(stripRef.current);
+  }, []);
+
+  // Keep active tab fully visible on mount, tab change, reload, tools portal render, viewport resize, and sidebar toggle.
+  useLayoutEffect(() => {
+    syncScroll();
+    const raf = requestAnimationFrame(syncScroll);
+    return () => cancelAnimationFrame(raf);
+  }, [active, list.length, syncScroll]);
+
+  useLayoutEffect(() => {
+    const el = stripRef.current;
+    if (!el || typeof ResizeObserver === "undefined") return;
+    lastDimsRef.current = { clientW: el.clientWidth, scrollW: el.scrollWidth };
+    const ro = new ResizeObserver(() => {
+      const cw = el.clientWidth;
+      const sw = el.scrollWidth;
+      if (Math.abs(cw - lastDimsRef.current.clientW) >= 1 || Math.abs(sw - lastDimsRef.current.scrollW) >= 1) {
+        lastDimsRef.current = { clientW: cw, scrollW: sw };
+        ensureActiveTabVisible(el);
+      }
+    });
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
+
   return (
     <div
       ref={stripRef}
@@ -169,13 +210,12 @@ function FileView({
 
   const actionsTier = chooseFileActionsTier(subbarWidth);
   const metaText = `${fmtSize(item.size)} · ${fmtTime(item.modified_unix)}`;
-  const reservedRightWidth = Math.min(340, Math.max(180, tab.name.length * 9 + 170));
 
   const fileSwitcher = (
     <Menu
       align="left"
       label="切换同目录文件"
-      className="min-w-0 max-w-[14rem] sm:max-w-[18rem] lg:max-w-[22rem]"
+      className="min-w-0 max-w-full overflow-hidden"
       trigger={(t, { open, menuId }) => (
         <button
           type="button"
@@ -189,7 +229,7 @@ function FileView({
           className="flex min-w-0 max-w-full items-center gap-1 rounded-md px-1.5 py-1 text-sm font-semibold text-fg transition-colors hover:bg-hover"
         >
           <FileIcon name={tab.name} isDir={false} className="size-4 shrink-0" />
-          <span className="truncate">{tab.name}</span>
+          <span className="min-w-0 truncate">{tab.name}</span>
           <ChevronDown className="size-3.5 shrink-0 text-faint" />
         </button>
       )}
@@ -308,12 +348,11 @@ function FileView({
             fileMode
             fileName={tab.name}
             fileTrailing={fileSwitcher}
-            reservedRightWidth={reservedRightWidth}
             meta={
               <span
                 data-file-meta=""
                 title={metaText}
-                className="ml-1.5 hidden shrink-0 text-xs text-faint tabular-nums lg:inline"
+                className="hidden shrink-0 whitespace-nowrap text-xs text-faint tabular-nums md:inline"
               >
                 {metaText}
               </span>
@@ -337,13 +376,15 @@ function FileView({
 export function FilesArea({ path, openParam }: { path: string; openParam: string | null }) {
   const { tabs: list, active } = useTabs();
   const { topbarSlotEl, setSubbarHeight, scrolled } = useFilesShell();
-  const subbarRef = useRef<HTMLDivElement>(null);
+  const stickyRef = useRef<HTMLDivElement>(null);
   const [actionsSlotEl, setActionsSlotEl] = useState<HTMLDivElement | null>(null);
+  const [drawerSlotEl, setDrawerSlotEl] = useState<HTMLDivElement | null>(null);
   const [subbarWidth, setSubbarWidth] = useState(0);
 
-  // Measure Row 2 width (for responsive tool folding) and height (for overlay/MoveQueue top offset).
+  // Measure sticky subbar + open drawer height (for overlay/MoveQueue top offset, auto-scroll, marquee)
+  // and Row 2 width (for responsive tool folding).
   useLayoutEffect(() => {
-    const el = subbarRef.current;
+    const el = stickyRef.current;
     if (!el) return;
     const sync = () => {
       const rect = el.getBoundingClientRect();
@@ -383,27 +424,35 @@ export function FilesArea({ path, openParam }: { path: string; openParam: string
   return (
     <div className={cx("flex flex-col", tab ? "h-full" : "min-h-full")}>
       <div
-        ref={subbarRef}
-        data-files-subbar=""
-        data-file-toolbar=""
-        data-scrolled={scrolled ? "true" : undefined}
-        className="dh-glass-bar sticky top-0 z-20 -mx-4 flex h-11 shrink-0 items-center gap-2 px-4 sm:-mx-8 sm:px-8"
+        ref={stickyRef}
+        data-files-sticky=""
+        className="sticky top-0 z-20 -mx-4 shrink-0 sm:-mx-8"
       >
-        {list.length > 0 && <TabStrip path={path} list={list} active={tab?.path ?? null} />}
         <div
-          ref={setActionsSlotEl}
-          data-subbar-tools=""
-          className={cx("flex shrink-0 items-center gap-1", list.length === 0 && "min-w-0 flex-1 justify-end")}
-        />
+          data-files-subbar=""
+          data-file-toolbar=""
+          data-scrolled={scrolled ? "true" : undefined}
+          className="dh-glass-bar flex h-11 items-center gap-2 px-4 sm:px-8"
+        >
+          {list.length > 0 && <TabStrip path={path} list={list} active={tab?.path ?? null} />}
+          <div
+            ref={setActionsSlotEl}
+            data-subbar-tools=""
+            className={cx("flex shrink-0 items-center gap-1", list.length === 0 && "min-w-0 flex-1 justify-end")}
+          />
+        </div>
+        <div ref={setDrawerSlotEl} data-files-drawer-slot="" />
       </div>
       <FileBrowser
         path={path}
         hidden={!!tab}
-        subbarRef={subbarRef}
+        subbarRef={stickyRef}
         subbarWidth={subbarWidth}
         hasTabs={list.length > 0}
+        scrolled={scrolled}
         topbarSlotEl={!tab ? topbarSlotEl : null}
         actionsSlotEl={!tab ? actionsSlotEl : null}
+        drawerSlotEl={!tab ? drawerSlotEl : null}
       />
       {tab && (
         <FileView

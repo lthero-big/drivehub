@@ -1,12 +1,14 @@
 // Shared single-source breadcrumb for both folder view and open-file view (RHEA-932).
 // Lives in Row 1 (the top bar), supports full-path click navigation, drag-to-crumb drop
-// targets, keyboard-accessible middle-segment "…" folding, and compact mobile back-to-parent.
-import { useEffect, useLayoutEffect, useMemo, useRef, useState, type MouseEvent as RMouseEvent, type ReactNode } from "react";
+// targets, width-only keyboard-accessible "…" folding, zero-overlap flat flex layout,
+// and compact mobile back-to-parent.
+import { Fragment, useEffect, useLayoutEffect, useMemo, useRef, useState, type MouseEvent as RMouseEvent, type ReactNode } from "react";
 import { ChevronLeft, ChevronRight } from "lucide-react";
 import {
   buildBreadcrumbSegments,
   chooseBreadcrumbMaxVisible,
   DEFAULT_MAX_SEGMENT_WIDTH,
+  DEFAULT_SEPARATOR_WIDTH,
   estimateSegmentWidth,
   foldBreadcrumbSegments,
   getMobileBreadcrumbInfo,
@@ -31,7 +33,7 @@ function measureSegmentWidth(label: string, bold = false): number {
   if (!measureCanvasCtx) return estimateSegmentWidth(label);
   measureCanvasCtx.font = `${bold ? 600 : 400} 14px system-ui, -apple-system, BlinkMacSystemFont, "PingFang SC", "Noto Sans SC", sans-serif`;
   const textW = measureCanvasCtx.measureText(label).width;
-  return Math.min(DEFAULT_MAX_SEGMENT_WIDTH, Math.ceil(textW) + 18);
+  return Math.min(DEFAULT_MAX_SEGMENT_WIDTH, Math.ceil(textW) + 22);
 }
 
 function isPlainLeftClick(e: RMouseEvent): boolean {
@@ -63,7 +65,6 @@ export function FileBreadcrumb({
   fileTrailing,
   meta,
   mobileMeta,
-  reservedRightWidth = 0,
   onNavigateFolder,
 }: {
   dirPath: string;
@@ -72,17 +73,17 @@ export function FileBreadcrumb({
   fileName?: string | null;
   /** File switcher menu rendered at the end of the breadcrumb when viewing an open file. */
   fileTrailing?: ReactNode;
-  /** Trailing metadata on desktop (e.g. item count "128 项" or file size & modified time). */
+  /** Trailing metadata on desktop/tablet (e.g. item count "128 项" or file size & modified time). */
   meta?: ReactNode;
   /** Optional metadata on mobile root ("全部文件"). */
   mobileMeta?: ReactNode;
-  /** Estimated width (px) of non-folder trailing content (file switcher + metadata) for folding budget. */
-  reservedRightWidth?: number;
   /** Called on plain click / keyboard selection of any folder crumb (e.g. to deactivate active file tab). */
   onNavigateFolder?: (targetPath: string) => void;
 }) {
   const wrapRef = useRef<HTMLDivElement>(null);
+  const metaRef = useRef<HTMLDivElement>(null);
   const [containerWidth, setContainerWidth] = useState(0);
+  const [metaWidth, setMetaWidth] = useState(0);
   const isMobile = useIsMobileViewport();
 
   useLayoutEffect(() => {
@@ -91,13 +92,16 @@ export function FileBreadcrumb({
     const sync = () => {
       const w = el.clientWidth;
       setContainerWidth((prev) => (Math.abs(prev - w) >= 2 ? w : prev));
+      const mw = metaRef.current ? Math.ceil(metaRef.current.getBoundingClientRect().width) : 0;
+      setMetaWidth((prev) => (Math.abs(prev - mw) >= 2 ? mw : prev));
     };
     sync();
     if (typeof ResizeObserver === "undefined") return;
     const ro = new ResizeObserver(sync);
     ro.observe(el);
+    if (metaRef.current) ro.observe(metaRef.current);
     return () => ro.disconnect();
-  }, []);
+  }, [isMobile, !!meta]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const segments = useMemo(
     () => buildBreadcrumbSegments(dirPath, { fileMode }),
@@ -109,15 +113,25 @@ export function FileBreadcrumb({
     [segments],
   );
 
+  const reservedRightWidth = useMemo(() => {
+    let reserved = metaWidth > 0 ? metaWidth + 10 : 0;
+    if (fileMode && fileName) {
+      const fileCap = containerWidth > 0 && containerWidth < 560 ? 180 : 256;
+      const fileLabelW = measureSegmentWidth(fileName, true);
+      const fileBtnW = Math.min(fileCap, fileLabelW + 46);
+      reserved += fileBtnW + DEFAULT_SEPARATOR_WIDTH;
+    }
+    return reserved;
+  }, [metaWidth, fileMode, fileName, containerWidth]);
+
   const maxVisible = useMemo(
     () =>
       chooseBreadcrumbMaxVisible({
         containerWidth,
         segmentWidths,
         reservedRightWidth,
-        fileMode,
       }),
-    [containerWidth, segmentWidths, reservedRightWidth, fileMode],
+    [containerWidth, segmentWidths, reservedRightWidth],
   );
 
   const folded = useMemo(
@@ -130,25 +144,21 @@ export function FileBreadcrumb({
     [dirPath, fileMode, fileName],
   );
 
-  // Close-safe navigation handler for native <a> links (preserves browser history & Ctrl/Cmd+Click).
   const handleAnchorClick = (e: RMouseEvent, seg: BreadcrumbSegment) => {
     if (!isPlainLeftClick(e)) return;
     onNavigateFolder?.(seg.path);
   };
 
-  // Close-safe navigation handler for collapsed "…" menu items.
   const handleCollapsedSelect = (seg: BreadcrumbSegment) => {
     onNavigateFolder?.(seg.path);
     go(seg.href);
   };
 
-  // Keep mobile back link consistent with desktop clicks.
   const handleMobileBackClick = (e: RMouseEvent, targetPath: string) => {
     if (!isPlainLeftClick(e)) return;
     onNavigateFolder?.(targetPath);
   };
 
-  // Trigger a re-measure after fonts settle so initial CJK/Latin widths are exact.
   useEffect(() => {
     const fonts = document.fonts;
     if (!fonts?.ready) return;
@@ -156,12 +166,14 @@ export function FileBreadcrumb({
     fonts.ready.then(() => {
       if (!alive || !wrapRef.current) return;
       setContainerWidth(wrapRef.current.clientWidth);
+      if (metaRef.current) setMetaWidth(Math.ceil(metaRef.current.getBoundingClientRect().width));
     });
     return () => {
       alive = false;
     };
   }, []);
 
+  // Flat flex children with `min-w-0 truncate` guarantee zero overlap between any crumb and adjacent chevron.
   const renderLink = (seg: BreadcrumbSegment) => {
     const activeDrop = dropCrumb === seg.path;
     return (
@@ -174,14 +186,14 @@ export function FileBreadcrumb({
         data-drop-active={activeDrop ? "true" : undefined}
         onClick={(e) => handleAnchorClick(e, seg)}
         className={cx(
-          "rounded-md px-1.5 py-1 leading-normal transition-colors hover:bg-hover",
+          "block rounded-md px-1.5 py-1 leading-normal transition-colors hover:bg-hover",
           seg.isVirtualRoot
-            ? "shrink-0"
-            : seg.isCurrent
-              ? "min-w-12 max-w-[14rem] shrink truncate lg:max-w-[18rem]"
-              : seg.isMount
-                ? "min-w-10 max-w-[10rem] shrink truncate lg:max-w-[14rem]"
-                : "min-w-10 max-w-[11rem] shrink truncate lg:max-w-[14rem]",
+            ? "shrink-0 whitespace-nowrap"
+            : seg.isMount
+              ? "min-w-0 max-w-[10rem] shrink-[0.5] truncate lg:max-w-[14rem]"
+              : seg.isCurrent
+                ? "min-w-0 max-w-[14rem] shrink truncate lg:max-w-[18rem]"
+                : "min-w-0 max-w-[11rem] shrink truncate lg:max-w-[14rem]",
           seg.isCurrent ? "font-semibold text-fg" : "text-muted hover:text-fg",
           activeDrop && "drop-crumb",
         )}
@@ -214,12 +226,13 @@ export function FileBreadcrumb({
                 <ChevronLeft className="size-4" />
               </a>
               {fileMode && fileTrailing ? (
-                <span className="min-w-0 flex-1 overflow-hidden">{fileTrailing}</span>
+                <div className="min-w-0 flex-1 overflow-hidden">{fileTrailing}</div>
               ) : (
                 <span
                   title={mobileInfo.currentLabel}
                   aria-current="page"
                   data-drop-crumb={dirPath}
+                  data-mobile-current-name=""
                   className="min-w-0 flex-1 truncate text-[15px] font-semibold tracking-tight text-fg"
                 >
                   {mobileInfo.currentLabel}
@@ -241,22 +254,23 @@ export function FileBreadcrumb({
           )}
         </nav>
       ) : (
-        /* Desktop & tablet full / folded path */
-        <div className="flex min-w-0 flex-1 items-center gap-1 overflow-hidden">
-          <nav aria-label={fileMode ? "文件路径" : "路径"} data-files-breadcrumb="" className="flex min-w-0 items-center gap-0.5 overflow-hidden text-sm">
+        /* Desktop & tablet full / width-folded path */
+        <div className="flex min-w-0 flex-1 items-center gap-1.5 overflow-hidden">
+          <nav aria-label={fileMode ? "文件路径" : "路径"} data-files-breadcrumb="" className="flex min-w-0 shrink items-center gap-0.5 overflow-hidden text-sm">
             {folded.head.map((seg, idx) => (
-              <span key={seg.path} className={cx("flex items-center gap-0.5", seg.isVirtualRoot ? "shrink-0" : "min-w-0")}>
+              <Fragment key={seg.path}>
                 {idx > 0 && <ChevronRight className="size-3.5 shrink-0 text-faint" aria-hidden="true" />}
                 {renderLink(seg)}
-              </span>
+              </Fragment>
             ))}
 
             {folded.collapsed.length > 0 && (
-              <span className="flex shrink-0 items-center gap-0.5">
+              <>
                 <ChevronRight className="size-3.5 shrink-0 text-faint" aria-hidden="true" />
                 <Menu
                   align="left"
                   label="中间路径"
+                  className="relative shrink-0"
                   trigger={(toggle, { open, menuId }) => (
                     <button
                       type="button"
@@ -295,25 +309,31 @@ export function FileBreadcrumb({
                     </div>
                   )}
                 </Menu>
-              </span>
+              </>
             )}
 
             {folded.tail.map((seg) => (
-              <span key={seg.path} className="flex min-w-0 items-center gap-0.5">
+              <Fragment key={seg.path}>
                 <ChevronRight className="size-3.5 shrink-0 text-faint" aria-hidden="true" />
                 {renderLink(seg)}
-              </span>
+              </Fragment>
             ))}
 
             {fileMode && fileTrailing && (
-              <span className="flex min-w-0 items-center gap-0.5">
+              <>
                 <ChevronRight className="size-3.5 shrink-0 text-faint" aria-hidden="true" />
-                {fileTrailing}
-              </span>
+                <div className="min-w-0 max-w-[16rem] shrink-[0.5] overflow-hidden lg:max-w-[22rem]">
+                  {fileTrailing}
+                </div>
+              </>
             )}
           </nav>
 
-          {meta}
+          {meta && (
+            <div ref={metaRef} className="shrink-0">
+              {meta}
+            </div>
+          )}
         </div>
       )}
     </div>

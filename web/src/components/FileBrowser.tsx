@@ -189,16 +189,20 @@ export function FileBrowser({
   subbarRef,
   subbarWidth = 0,
   hasTabs = false,
+  scrolled = false,
   topbarSlotEl = null,
   actionsSlotEl = null,
+  drawerSlotEl = null,
 }: {
   path: string;
   hidden?: boolean;
   subbarRef?: RefObject<HTMLDivElement | null>;
   subbarWidth?: number;
   hasTabs?: boolean;
+  scrolled?: boolean;
   topbarSlotEl?: HTMLDivElement | null;
   actionsSlotEl?: HTMLDivElement | null;
+  drawerSlotEl?: HTMLDivElement | null;
 }) {
   const { fsVersion, bumpFs, isAdmin, me } = useApp();
   const pf = usePrefs();
@@ -1467,7 +1471,6 @@ export function FileBrowser({
         ? `${list.length}/${total} 项`
         : `${total} 项`
       : null;
-  const countReservedWidth = countText ? Math.min(120, countText.length * 9 + 24) : 0;
   const openCompactFilter = () => {
     setFilterBar(true);
     window.setTimeout(() => filterInputRef.current?.focus(), 0);
@@ -1677,23 +1680,72 @@ export function FileBrowser({
   const showCompactFilterRow = toolbarTier !== "full" && (filterBar || q.trim().length > 0);
   const showSubDrawer = showCompactFilterRow || (tagBar && !!me);
 
+  const subDrawerContent = showSubDrawer && (
+    <div
+      data-scrolled={scrolled ? "true" : undefined}
+      className="dh-glass-bar space-y-2 px-4 py-2 sm:px-8"
+      data-subbar-drawer=""
+    >
+      {showCompactFilterRow && (
+        <div className="anim-in flex items-center gap-2" data-compact-filter="">
+          <Input
+            ref={filterInputRef}
+            ctl="sm"
+            className="flex-1"
+            placeholder="筛选本页…"
+            aria-label="筛选文件"
+            value={q}
+            onChange={(e) => setQ(e.target.value)}
+          />
+          {q && (
+            <IconButton size="sm" label="清空筛选" onClick={() => setQ("")}>
+              <X className="size-4" />
+            </IconButton>
+          )}
+          {!q && (
+            <IconButton size="sm" label="收起筛选" onClick={() => setFilterBar(false)}>
+              <X className="size-4" />
+            </IconButton>
+          )}
+        </div>
+      )}
+      {tagBar && me && (
+        <div className="anim-in space-y-2" data-tag-filter>
+          {myTags.length === 0 ? <p className="text-[13px] text-faint">还没有标签：右键文件 →「标签…」创建第一个标签</p> : (
+            <>
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="text-xs font-medium text-muted">按标签筛选</span>
+                <span className="ml-auto inline-flex rounded-lg border border-line p-0.5 text-xs" role="radiogroup" aria-label="匹配方式">
+                  {(["any", "all"] as const).map((m) => <button key={m} type="button" role="radio" aria-checked={tagMode === m} onClick={() => setTagMode(m)} className={cx("rounded-md px-2 py-0.5", tagMode === m ? "bg-hover text-fg" : "text-muted")}>{m === "any" ? "任一" : "全部"}</button>)}
+                </span>
+              </div>
+              <ChipGroup label="标签" options={myTags.map((t) => ({ value: String(t.id), label: `${t.name}${t.count ? ` ${t.count}` : ""}`, color: t.color }))} value={tagFilter} onChange={setTagFilter} maxVisible={6} />
+              {tagElsewhere.length > 0 && (
+                <p className="text-[12px] text-muted" data-tag-elsewhere>其他目录还有 {tagElsewhere.length} 项：{tagElsewhere.slice(0, 6).map((x) => <a key={x.path} className="mr-2 text-accent hover:underline" href={filesHref(x.path.slice(0, x.path.lastIndexOf("/")) || "/")} title={x.path}>{x.name}</a>)}{tagElsewhere.length > 6 && "…"}</p>
+              )}
+            </>
+          )}
+        </div>
+      )}
+    </div>
+  );
+
   return (
     <div data-has-dock={selected.length > 0 || !!dragPaths ? "true" : undefined} className={cx("dh-file-browser relative flex flex-1 flex-col", hidden && "hidden", (selected.length > 0 || !!dragPaths) && "pb-20")} onContextMenu={onBlankContext} onDragOver={(e) => hasExternalFiles(e.dataTransfer) && (e.preventDefault(), !isRoot && setDragging(true))} onDragLeave={(e) => e.currentTarget === e.target && setDragging(false)} onDrop={onDrop}>
       {!hidden && topbarSlotEl && createPortal(
         <FileBreadcrumb
           dirPath={path}
           dropCrumb={dropCrumb}
-          reservedRightWidth={countReservedWidth}
           meta={
             countText && (
-              <span data-folder-count="" className="ml-1 shrink-0 text-xs text-fg-4 tabular-nums">
+              <span data-folder-count="" className="shrink-0 whitespace-nowrap text-xs text-fg-4 tabular-nums">
                 {countText}
               </span>
             )
           }
           mobileMeta={
             countText && (
-              <span className="shrink-0 text-xs text-fg-4 tabular-nums">
+              <span data-folder-count="" className="shrink-0 whitespace-nowrap text-xs text-fg-4 tabular-nums">
                 {countText}
               </span>
             )
@@ -1703,57 +1755,17 @@ export function FileBrowser({
         topbarSlotEl,
       )}
       {!hidden && actionsSlotEl && createPortal(folderTools, actionsSlotEl)}
+      {!hidden && drawerSlotEl && subDrawerContent && createPortal(subDrawerContent, drawerSlotEl)}
       <input ref={fileInput} type="file" multiple hidden onChange={(e) => (e.target.files && addFiles(fromFileList(e.target.files, path)), (e.target.value = ""))} />
       <input ref={dirInput} type="file" hidden {...({ webkitdirectory: "" } as object)} onChange={(e) => (e.target.files && addFiles(fromFileList(e.target.files, path)), (e.target.value = ""))} />
 
-      {showSubDrawer && (
-        <div className="-mx-4 space-y-2 border-b border-line bg-surface-0/80 px-4 py-2 sm:-mx-8 sm:px-8" data-subbar-drawer="">
-          {showCompactFilterRow && (
-            <div className="anim-in flex items-center gap-2" data-compact-filter="">
-              <Input
-                ref={filterInputRef}
-                ctl="sm"
-                className="flex-1"
-                placeholder="筛选本页…"
-                aria-label="筛选文件"
-                value={q}
-                onChange={(e) => setQ(e.target.value)}
-              />
-              {q && (
-                <IconButton size="sm" label="清空筛选" onClick={() => setQ("")}>
-                  <X className="size-4" />
-                </IconButton>
-              )}
-              {!q && (
-                <IconButton size="sm" label="收起筛选" onClick={() => setFilterBar(false)}>
-                  <X className="size-4" />
-                </IconButton>
-              )}
-            </div>
-          )}
-          {tagBar && me && (
-            <div className="anim-in space-y-2" data-tag-filter>
-              {myTags.length === 0 ? <p className="text-[13px] text-faint">还没有标签：右键文件 →「标签…」创建第一个标签</p> : (
-                <>
-                  <div className="flex flex-wrap items-center gap-2">
-                    <span className="text-xs font-medium text-muted">按标签筛选</span>
-                    <span className="ml-auto inline-flex rounded-lg border border-line p-0.5 text-xs" role="radiogroup" aria-label="匹配方式">
-                      {(["any", "all"] as const).map((m) => <button key={m} type="button" role="radio" aria-checked={tagMode === m} onClick={() => setTagMode(m)} className={cx("rounded-md px-2 py-0.5", tagMode === m ? "bg-hover text-fg" : "text-muted")}>{m === "any" ? "任一" : "全部"}</button>)}
-                    </span>
-                  </div>
-                  <ChipGroup label="标签" options={myTags.map((t) => ({ value: String(t.id), label: `${t.name}${t.count ? ` ${t.count}` : ""}`, color: t.color }))} value={tagFilter} onChange={setTagFilter} maxVisible={6} />
-                  {tagElsewhere.length > 0 && (
-                    <p className="text-[12px] text-muted" data-tag-elsewhere>其他目录还有 {tagElsewhere.length} 项：{tagElsewhere.slice(0, 6).map((x) => <a key={x.path} className="mr-2 text-accent hover:underline" href={filesHref(x.path.slice(0, x.path.lastIndexOf("/")) || "/")} title={x.path}>{x.name}</a>)}{tagElsewhere.length > 6 && "…"}</p>
-                  )}
-                </>
-              )}
-            </div>
-          )}
-        </div>
-      )}
-
       <div ref={areaRef} onMouseDown={onAreaDown} data-testid="file-area" data-drop-current-dir={dropCurrentDir ? "true" : undefined} className={cx("min-h-[55vh] flex-1 pt-2.5 pb-3", band && "sel-none", dropCurrentDir && "drop-area-active")}>
         {!hidden && <h1 className="sr-only">{isRoot ? "全部文件" : baseName(path)}</h1>}
+        {!isRoot && countText && (
+          <p data-mobile-folder-count="" className="mb-1.5 text-xs text-fg-4 tabular-nums sm:hidden">
+            {countText}
+          </p>
+        )}
         {listMeta.stale && listMeta.warning && !err && (
           <div
             role="status"

@@ -114,37 +114,95 @@ function NavLink({
 }
 
 /** Light / dark / system segmented switch with a sliding thumb (lives in the top bar). */
-function ThemeSwitch({ theme, setTheme }: { theme: ThemePref; setTheme: (t: ThemePref) => void }) {
+function ThemeSwitch({
+  theme,
+  setTheme,
+  compactMobile = false,
+}: {
+  theme: ThemePref;
+  setTheme: (t: ThemePref) => void;
+  /** On files page mobile (< 640px), collapse the 3-segment switch into a single button + menu to give the filename/folder name room. */
+  compactMobile?: boolean;
+}) {
   const opts = [
     ["light", Sun, "浅色"],
     ["dark", Moon, "深色"],
     ["system", Monitor, "跟随系统"],
   ] as const;
   const i = opts.findIndex((o) => o[0] === theme);
+  const current = opts[i] ?? opts[0];
+  const CurrentIcon = current[1];
   return (
-    <div role="radiogroup" aria-label="主题" className="dh-glass-capsule-sm relative flex h-9 shrink-0 items-center rounded-xl p-0.5">
-      <span
-        aria-hidden
-        className="theme-seg-ind absolute top-0.5 left-0.5 size-[30px] rounded-lg border border-line-1 bg-surface-1 shadow-elev-1"
-        style={{ transform: `translateX(${i * 30}px)` }}
-      />
-      {opts.map(([v, I, l]) => (
-        <button
-          key={v}
-          role="radio"
-          aria-checked={theme === v}
-          aria-label={l}
-          title={l}
-          onClick={() => setTheme(v)}
-          className={cx(
-            "relative z-[1] flex size-[30px] items-center justify-center rounded-lg transition-colors",
-            theme === v ? "text-fg" : "text-fg-4 hover:text-fg",
+    <>
+      {compactMobile && (
+        <Menu
+          align="right"
+          label="主题"
+          className="relative shrink-0 sm:hidden"
+          trigger={(toggle, { open, menuId }) => (
+            <IconButton
+              label={`主题：${current[2]}`}
+              aria-haspopup="menu"
+              aria-expanded={open}
+              aria-controls={open ? menuId : undefined}
+              data-theme-menu-trigger=""
+              className="dh-glass-capsule-sm"
+              onClick={toggle}
+            >
+              <CurrentIcon className="size-4" />
+            </IconButton>
           )}
         >
-          <I className="size-4" />
-        </button>
-      ))}
-    </div>
+          {(close) => (
+            <div data-theme-menu="">
+              {opts.map(([v, Icon, label]) => (
+                <MenuItem
+                  key={v}
+                  icon={<Icon />}
+                  active={theme === v}
+                  onClick={() => {
+                    close();
+                    setTheme(v);
+                  }}
+                >
+                  {label}
+                </MenuItem>
+              ))}
+            </div>
+          )}
+        </Menu>
+      )}
+      <div
+        role="radiogroup"
+        aria-label="主题"
+        className={cx(
+          "dh-glass-capsule-sm relative h-9 shrink-0 items-center rounded-xl p-0.5",
+          compactMobile ? "hidden sm:flex" : "flex",
+        )}
+      >
+        <span
+          aria-hidden
+          className="theme-seg-ind absolute top-0.5 left-0.5 size-[30px] rounded-lg border border-line-1 bg-surface-1 shadow-elev-1"
+          style={{ transform: `translateX(${i * 30}px)` }}
+        />
+        {opts.map(([v, I, l]) => (
+          <button
+            key={v}
+            role="radio"
+            aria-checked={theme === v}
+            aria-label={l}
+            title={l}
+            onClick={() => setTheme(v)}
+            className={cx(
+              "relative z-[1] flex size-[30px] items-center justify-center rounded-lg transition-colors",
+              theme === v ? "text-fg" : "text-fg-4 hover:text-fg",
+            )}
+          >
+            <I className="size-4" />
+          </button>
+        ))}
+      </div>
+    </>
   );
 }
 
@@ -820,7 +878,10 @@ export function Layout({
         <div className="dh-app-shell flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
           <header
             data-scrolled={scrolled ? "true" : undefined}
-            className="dh-topbar dh-glass-bar sticky top-0 z-30 flex h-14 shrink-0 items-center gap-2 px-3 lg:px-5"
+            className={cx(
+              "dh-topbar dh-glass-bar sticky top-0 z-30 flex h-14 shrink-0 items-center lg:px-5",
+              route.name === "files" ? "gap-1 px-2 sm:gap-2 sm:px-3" : "gap-2 px-3",
+            )}
           >
             <IconButton label="打开菜单" className="lg:hidden" onClick={() => setDrawer(true)}>
               <MenuIcon className="size-5" />
@@ -841,7 +902,7 @@ export function Layout({
               <Search className="size-[18px]" />
             </IconButton>
             <SkinMenu />
-            <ThemeSwitch theme={theme} setTheme={setTheme} />
+            <ThemeSwitch theme={theme} setTheme={setTheme} compactMobile={route.name === "files"} />
           </header>
           <main
             ref={mainRef}

@@ -1,4 +1,4 @@
-// Pure breadcrumb segmentation, URL generation, and width-aware middle-segment
+// Pure breadcrumb segmentation, URL generation, and width-only middle-segment
 // folding shared by folder view and open-file view (RHEA-932).
 // Zero DOM/React/relative-module dependencies so Node native test runner & Vite both work directly.
 
@@ -16,11 +16,9 @@ function parentDirOf(path: string): string {
   return idx <= 0 ? "/" : p.slice(0, idx);
 }
 
-export const DEFAULT_MAX_UNFOLDED_FOLDER = 5;
-export const DEFAULT_MAX_UNFOLDED_FILE = 4;
 export const DEFAULT_SEPARATOR_WIDTH = 18;
-export const DEFAULT_ELLIPSIS_WIDTH = 34;
-export const DEFAULT_MAX_SEGMENT_WIDTH = 220;
+export const DEFAULT_ELLIPSIS_WIDTH = 32;
+export const DEFAULT_MAX_SEGMENT_WIDTH = 224;
 
 export type BreadcrumbSegment = {
   label: string;
@@ -124,7 +122,7 @@ export function estimateSegmentWidth(
   label: string,
   maxSegmentWidth = DEFAULT_MAX_SEGMENT_WIDTH,
 ): number {
-  let px = 18; // horizontal padding + breathing room
+  let px = 20; // horizontal padding + subpixel safety margin
   for (const ch of label) {
     const cp = ch.codePointAt(0) ?? 0;
     const isWide =
@@ -132,7 +130,7 @@ export function estimateSegmentWidth(
       (cp >= 0xac00 && cp <= 0xd7af) ||
       (cp >= 0xf900 && cp <= 0xfaff) ||
       (cp >= 0xff00 && cp <= 0xff60);
-    px += isWide ? 14 : 8.2;
+    px += isWide ? 14.5 : 8.5;
   }
   return Math.min(maxSegmentWidth, Math.ceil(px));
 }
@@ -141,45 +139,35 @@ export type ChooseMaxVisibleInput = {
   containerWidth: number;
   segmentWidths: readonly number[];
   reservedRightWidth?: number;
-  fileMode?: boolean;
-  maxUnfolded?: number;
   separatorWidth?: number;
   ellipsisWidth?: number;
 };
 
 /**
- * Picks the largest `maxVisible` (>= 3) that fits within `containerWidth - reservedRightWidth`.
- * Deep paths beyond `maxUnfolded` always start folded (putting middle levels into the "…" menu),
- * and shrink further down to 3 (`[全部, mount, …, current]`) whenever available width is tight.
+ * Picks the largest `maxVisible` (>= 3) purely from available horizontal width.
+ * - Whenever all segments fit within `containerWidth - reservedRightWidth`, shows every level unfolded.
+ * - Only folds intermediate levels into "…" when the full path cannot fit, keeping as many
+ *   trailing levels visible as available width permits (down to minimum 3: `[全部, mount, …, current]`).
  */
 export function chooseBreadcrumbMaxVisible(input: ChooseMaxVisibleInput): number {
   const count = input.segmentWidths.length;
-  if (count <= 3) return count;
+  if (count <= 3 || input.containerWidth <= 0) return count;
 
   const sepW = input.separatorWidth ?? DEFAULT_SEPARATOR_WIDTH;
   const ellW = input.ellipsisWidth ?? DEFAULT_ELLIPSIS_WIDTH;
   const reserved = Math.max(0, input.reservedRightWidth ?? 0);
   const avail = Math.max(0, input.containerWidth - reserved);
-  const maxUnfolded =
-    input.maxUnfolded ??
-    (input.fileMode ? DEFAULT_MAX_UNFOLDED_FILE : DEFAULT_MAX_UNFOLDED_FOLDER);
 
-  // If shallow enough to stay unfolded, check whether all segments fit without "…".
-  if (count <= maxUnfolded) {
-    const fullW =
-      input.segmentWidths.reduce((sum, w) => sum + w, 0) + sepW * Math.max(0, count - 1);
-    if (avail <= 0 || fullW <= avail) return count;
-  }
+  const fullW =
+    input.segmentWidths.reduce((sum, w) => sum + w, 0) + sepW * Math.max(0, count - 1);
+  if (fullW <= avail) return count;
 
-  // Otherwise try folded counts from high to low, keeping head(2) + "…" + tail(k - 2).
-  const upper = Math.min(count - 1, Math.max(3, maxUnfolded));
-  for (let vis = upper; vis >= 3; vis--) {
+  for (let vis = count - 1; vis >= 3; vis--) {
     const tailCount = Math.max(1, vis - 2);
     const tailStart = Math.max(2, count - tailCount);
     const headW = input.segmentWidths[0] + input.segmentWidths[1];
     let tailW = 0;
     for (let i = tailStart; i < count; i++) tailW += input.segmentWidths[i];
-    // Visible tokens = head(2) + ellipsis(1) + tail(count - tailStart)
     const tokenCount = 3 + (count - tailStart);
     const totalW = headW + ellW + tailW + sepW * Math.max(0, tokenCount - 1);
     if (totalW <= avail) return vis;

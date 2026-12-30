@@ -4,6 +4,8 @@ import { describe, test } from "node:test";
 import {
   buildBreadcrumbSegments,
   chooseBreadcrumbMaxVisible,
+  DEFAULT_ELLIPSIS_WIDTH,
+  DEFAULT_SEPARATOR_WIDTH,
   encodeFilesHref,
   estimateSegmentWidth,
   foldBreadcrumbSegments,
@@ -56,7 +58,7 @@ describe("breadcrumb segmentation and links (RHEA-932)", () => {
   });
 });
 
-describe("breadcrumb middle-segment folding rules (RHEA-932)", () => {
+describe("breadcrumb width-only middle-segment folding rules (RHEA-932)", () => {
   test("never folds paths with 3 or fewer segments", () => {
     for (const p of ["/", "/115", "/115/Videos"]) {
       const segs = buildBreadcrumbSegments(p);
@@ -107,48 +109,69 @@ describe("breadcrumb middle-segment folding rules (RHEA-932)", () => {
     );
   });
 
-  test("keeps 4-level path unfolded on wide desktop and folds deep or narrow paths dynamically", () => {
-    const fourLevel = buildBreadcrumbSegments("/115/Videos/MMD/Croove");
-    const fourWidths = fourLevel.map((s) => estimateSegmentWidth(s.displayLabel));
-
-    // Wide 1440px topbar (~860px available): 4-level path stays unfolded (5 segments visible)
+  test("never folds deep paths (6–7 levels) or file-mode paths when available width is sufficient (Item 6)", () => {
+    // 7-level short path on 1440px (~860px available): fits unfolded with room to spare!
+    const sevenLevel = buildBreadcrumbSegments("/115/Videos/MMD/Croove/S1/EP01/Cut");
+    const sevenWidths = sevenLevel.map((s) => estimateSegmentWidth(s.displayLabel));
     const wideMax = chooseBreadcrumbMaxVisible({
       containerWidth: 860,
-      segmentWidths: fourWidths,
+      segmentWidths: sevenWidths,
       reservedRightWidth: 64,
     });
-    assert.equal(wideMax, 5);
-    assert.equal(foldBreadcrumbSegments(fourLevel, wideMax).collapsed.length, 0);
+    assert.equal(wideMax, sevenLevel.length);
+    assert.equal(foldBreadcrumbSegments(sevenLevel, wideMax).collapsed.length, 0);
 
-    // Narrow 768px or tight width (~320px available): folds middle levels into "…"
-    const tightMax = chooseBreadcrumbMaxVisible({
-      containerWidth: 320,
-      segmentWidths: fourWidths,
-      reservedRightWidth: 64,
+    // Mockup path in file mode at 1440px: 全部 › 115 › Videos › MMD › Croove + file switcher + meta fits unfolded!
+    const mockupFileSegs = buildBreadcrumbSegments("/115/Videos/MMD/Croove", { fileMode: true });
+    const mockupWidths = mockupFileSegs.map((s) => estimateSegmentWidth(s.displayLabel));
+    const fileWideMax = chooseBreadcrumbMaxVisible({
+      containerWidth: 860,
+      segmentWidths: mockupWidths,
+      reservedRightWidth: 320,
     });
-    assert.ok(tightMax <= 4);
-    const tightFolded = foldBreadcrumbSegments(fourLevel, tightMax);
-    assert.ok(tightFolded.collapsed.length >= 1);
-    assert.equal(tightFolded.head[1].label, "115");
-    assert.equal(tightFolded.tail.at(-1)?.label, "Croove");
-
-    // 5-level path (6 segments, > 4 levels): always folds middle into "…" even on wide desktop
-    const fiveLevel = buildBreadcrumbSegments("/115/Videos/MMD/Croove/Season1");
-    const fiveWidths = fiveLevel.map((s) => estimateSegmentWidth(s.displayLabel));
-    const deepMax = chooseBreadcrumbMaxVisible({
-      containerWidth: 900,
-      segmentWidths: fiveWidths,
-      reservedRightWidth: 64,
-    });
-    assert.ok(deepMax <= 5);
-    const deepFolded = foldBreadcrumbSegments(fiveLevel, deepMax);
-    assert.ok(deepFolded.collapsed.length >= 1);
-    assert.equal(deepFolded.head[0].path, "/");
-    assert.equal(deepFolded.head[1].path, "/115");
-    assert.equal(deepFolded.tail.at(-1)?.path, "/115/Videos/MMD/Croove/Season1");
+    assert.equal(fileWideMax, mockupFileSegs.length);
+    assert.equal(foldBreadcrumbSegments(mockupFileSegs, fileWideMax).collapsed.length, 0);
   });
 
-  test("folds super-long CJK and Latin mixed names down to minimum 3 visible segments", () => {
+  test("folds only when total width exceeds available space, keeping as many trailing segments as fit", () => {
+    const segs = buildBreadcrumbSegments("/115/Videos/MMD/Croove/Season1/EP01");
+    const widths = segs.map((s) => estimateSegmentWidth(s.displayLabel));
+    const fullW =
+      widths.reduce((a, b) => a + b, 0) + DEFAULT_SEPARATOR_WIDTH * (widths.length - 1);
+
+    // Exact fit: stays unfolded
+    assert.equal(
+      chooseBreadcrumbMaxVisible({ containerWidth: fullW, segmentWidths: widths }),
+      segs.length,
+    );
+
+    // 1px too narrow: folds the minimum number of intermediate segments needed
+    const justNarrow = chooseBreadcrumbMaxVisible({
+      containerWidth: fullW - 1,
+      segmentWidths: widths,
+    });
+    assert.ok(justNarrow < segs.length && justNarrow >= 3);
+    const folded = foldBreadcrumbSegments(segs, justNarrow);
+    assert.ok(folded.collapsed.length >= 1);
+    assert.equal(folded.head[0].path, "/");
+    assert.equal(folded.head[1].path, "/115");
+    assert.equal(folded.tail.at(-1)?.path, "/115/Videos/MMD/Croove/Season1/EP01");
+
+    // Verify chosen folded configuration actually fits inside the available budget whenever vis > 3
+    if (justNarrow > 3) {
+      const visWidths = [
+        widths[0],
+        widths[1],
+        DEFAULT_ELLIPSIS_WIDTH,
+        ...widths.slice(segs.length - (justNarrow - 2)),
+      ];
+      const usedW =
+        visWidths.reduce((a, b) => a + b, 0) + DEFAULT_SEPARATOR_WIDTH * (visWidths.length - 1);
+      assert.ok(usedW <= fullW - 1, `Folded width ${usedW} must fit within ${fullW - 1}`);
+    }
+  });
+
+  test("folds super-long CJK and Latin mixed names down to minimum 3 visible segments under tight width", () => {
     const segs = buildBreadcrumbSegments(
       "/115/2026_超长中英文混排归档目录_ProjectAlpha/第二级超长子目录名称_Archive_Beta/当前超长目标文件夹_Gamma",
     );
@@ -165,24 +188,26 @@ describe("breadcrumb middle-segment folding rules (RHEA-932)", () => {
     assert.equal(folded.tail[0].label, "当前超长目标文件夹_Gamma");
   });
 
-  test("accounts for file switcher width in file mode", () => {
+  test("folds file-mode breadcrumb when container + file switcher + meta exceed budget (768px / 1024px)", () => {
     const segs = buildBreadcrumbSegments("/115/Videos/MMD/Croove", { fileMode: true });
     const widths = segs.map((s) => estimateSegmentWidth(s.displayLabel));
     const maxVis = chooseBreadcrumbMaxVisible({
-      containerWidth: 600,
+      containerWidth: 520,
       segmentWidths: widths,
-      reservedRightWidth: 280,
-      fileMode: true,
+      reservedRightWidth: 320,
     });
-    assert.ok(maxVis <= 4);
+    assert.equal(maxVis, 3);
     const folded = foldBreadcrumbSegments(segs, maxVis);
-    assert.ok(folded.collapsed.length >= 1);
     assert.equal(folded.head[1].label, "115");
-    assert.equal(folded.tail.at(-1)?.label, "Croove");
+    assert.deepEqual(
+      folded.collapsed.map((s) => s.label),
+      ["Videos", "MMD"],
+    );
+    assert.equal(folded.tail[0].label, "Croove");
   });
 });
 
-describe("mobile breadcrumb and responsive Row 2 toolbar tiers (RHEA-932)", () => {
+describe("mobile breadcrumb, zero-overlap layout guards, and toolbar tiers (RHEA-932)", () => {
   test("computes mobile parent link for root, subfolder, and open-file modes", () => {
     assert.equal(getMobileBreadcrumbInfo("/"), null);
 
@@ -220,7 +245,18 @@ describe("mobile breadcrumb and responsive Row 2 toolbar tiers (RHEA-932)", () =
     assert.equal(chooseFileActionsTier(342), "narrow");
   });
 
-  test("removes dead folder hero mosaic and keeps motion rules clean", () => {
+  test("FileBreadcrumb uses min-w-0 flat flex links so crumbs can never overflow onto adjacent chevrons (Item 4)", () => {
+    const src = readFileSync(new URL("../src/components/FileBreadcrumb.tsx", import.meta.url), "utf8");
+    assert.ok(!src.includes("min-w-10"), "FileBreadcrumb links must not set min-w-10 that overflows narrow flex parents");
+    assert.ok(!src.includes("min-w-12"), "FileBreadcrumb links must not set min-w-12 that overflows narrow flex parents");
+    assert.ok(src.includes("min-w-0"), "FileBreadcrumb must use min-w-0 for safe truncation");
+  });
+
+  test("keeps a single breadcrumb implementation (getCrumbSegments removed from dragLogic.ts) and clean motion rules", () => {
+    const dragSrc = readFileSync(new URL("../src/lib/dragLogic.ts", import.meta.url), "utf8");
+    assert.ok(!dragSrc.includes("getCrumbSegments"), "dragLogic.ts must not keep duplicate getCrumbSegments");
+    assert.ok(!dragSrc.includes("CrumbSegment"), "dragLogic.ts must not keep duplicate CrumbSegment");
+
     for (const rel of [
       "../src/lib/breadcrumb.ts",
       "../src/lib/toolbarLayout.ts",
