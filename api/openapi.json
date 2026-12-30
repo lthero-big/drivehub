@@ -6245,6 +6245,18 @@
                 "null"
               ]
             }
+          },
+          {
+            "name": "check",
+            "in": "query",
+            "description": "When true, validate access, files, and size/count limits without counting a download or streaming zip bytes",
+            "required": false,
+            "schema": {
+              "type": [
+                "boolean",
+                "null"
+              ]
+            }
           }
         ],
         "responses": {

@@ -1239,6 +1239,8 @@ pub struct VisitZipQuery {
     pub t: Option<String>,
     /// Optional archive filename (defaults to the share name)
     pub name: Option<String>,
+    /// When true, validate access, files, and size/count limits without counting a download or streaming zip bytes
+    pub check: Option<bool>,
 }
 
 /// Streams all files in a share (or a folder inside it) as an uncompressed zip archive.
@@ -1350,12 +1352,16 @@ pub async fn visit_zip(
 
     let mut items: Vec<crate::transfer_api::ZipItem> = Vec::new();
     let mut total: u64 = 0;
+    let mut missing: usize = 0;
     for real in &roots {
         let (mount, rel) = st.vfs.resolve_in(real, false)?;
         let e = match mount.driver.stat(&rel).await {
             Ok(e) => e,
-            Err(e) if explicit_subpath => return Err(e.into()),
-            Err(_) => continue,
+            Err(drivehub_storage::StorageError::NotFound(_)) if !explicit_subpath => {
+                missing += 1;
+                continue;
+            }
+            Err(e) => return Err(e.into()),
         };
         let base = if rel.is_empty() {
             mount.cfg.name.clone()
@@ -1410,28 +1416,38 @@ pub async fn visit_zip(
         }
     }
     crate::transfer_api::check_zip_limits(items.len(), total)?;
+    if q.check.unwrap_or(false) {
+        return Ok(Json(json!({
+            "ok": true,
+            "files": items.len(),
+            "total_bytes": total,
+            "missing": missing,
+        }))
+        .into_response());
+    }
     count_download(&st, &s, total as i64).await?;
     let audit_target = roots.first().map(String::as_str).unwrap_or("");
+    let detail = if missing > 0 {
+        format!("{} files, {total} bytes, missing={missing}", items.len())
+    } else {
+        format!("{} files, {total} bytes", items.len())
+    };
     st.audit_ev(
-        AuditEvent::new(
-            &p,
-            CH_SHARE,
-            "share_zip",
-            audit_target,
-            true,
-            &format!("{} files, {total} bytes", items.len()),
-        )
-        .bytes(total as i64)
-        .share(s.id),
+        AuditEvent::new(&p, CH_SHARE, "share_zip", audit_target, true, &detail)
+            .bytes(total as i64)
+            .share(s.id),
     );
     let archive_name = q
         .name
         .filter(|n| !n.trim().is_empty())
         .unwrap_or_else(|| s.name.clone());
-    Ok(crate::transfer_api::stream_zip_response(
-        items,
-        archive_name,
-    ))
+    let mut resp = crate::transfer_api::stream_zip_response(items, archive_name);
+    if missing > 0 {
+        if let Ok(v) = header::HeaderValue::from_str(&missing.to_string()) {
+            resp.headers_mut().insert("x-drivehub-zip-missing", v);
+        }
+    }
+    Ok(resp)
 }
 
 /// Signed direct link for one file of a share: `{"url": "/d/<token>/<name>"}`.

@@ -517,7 +517,173 @@ async fn list_reports_can_share_and_openapi_includes_visitor_zip() {
     assert_eq!(user_list.status, StatusCode::OK, "{}", user_list.text());
     assert_eq!(user_list.json()["can_share"], false);
 
-    // OpenAPI contains `/api/s/{code}/zip`
+    // OpenAPI contains `/api/s/{code}/zip` with `check` query parameter
     let doc = t.call("GET", "/api/openapi.json", None, None).await.json();
     assert!(doc["paths"]["/api/s/{code}/zip"]["get"].is_object());
+    let params = doc["paths"]["/api/s/{code}/zip"]["get"]["parameters"]
+        .as_array()
+        .unwrap();
+    assert!(params.iter().any(|p| p["name"] == "check"));
+}
+
+#[tokio::test]
+async fn visitor_zip_check_does_not_count_and_reports_oversize_in_chinese() {
+    let t = T::new().await;
+
+    // 1. Normal share: check=true returns 200 without incrementing downloads
+    let s = t
+        .share(json!({
+            "paths": ["/local/folderA", "/local/folderB/photo.bin"],
+            "max_downloads": 1
+        }))
+        .await;
+    let c = s["code"].as_str().unwrap();
+    let tok = t.anon(&format!("/api/s/{c}"), "10.0.1.1").await.json()["token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    for _ in 0..3 {
+        let chk = t
+            .anon(&format!("/api/s/{c}/zip?t={tok}&check=true"), "10.0.1.1")
+            .await;
+        assert_eq!(chk.status, StatusCode::OK, "{}", chk.text());
+        let body = chk.json();
+        assert_eq!(body["ok"], true);
+        assert_eq!(body["files"], 3);
+        assert_eq!(body["missing"], 0);
+    }
+    let info = t
+        .adm("GET", &format!("/api/shares/{}", s["id"]), None)
+        .await
+        .json();
+    assert_eq!(info["downloads"], 0);
+
+    // Actual download still succeeds and consumes the 1 allowed download
+    let dl = t.anon(&format!("/api/s/{c}/zip?t={tok}"), "10.0.1.1").await;
+    assert_eq!(dl.status, StatusCode::OK, "{}", dl.text());
+    let info2 = t
+        .adm("GET", &format!("/api/shares/{}", s["id"]), None)
+        .await
+        .json();
+    assert_eq!(info2["downloads"], 1);
+
+    // Subsequent check=true reports 410 download limit reached
+    let chk_after = t
+        .anon(&format!("/api/s/{c}/zip?t={tok}&check=true"), "10.0.1.1")
+        .await;
+    assert_eq!(chk_after.status, StatusCode::GONE);
+
+    // 2. Oversize (> 4 GiB sparse file): check=true and zip both return 400 with Chinese message and do not count
+    let huge_dir = t._dir.path().join("huge");
+    std::fs::create_dir_all(&huge_dir).unwrap();
+    let huge_file = std::fs::File::create(huge_dir.join("5gib.bin")).unwrap();
+    huge_file.set_len(5 * 1024 * 1024 * 1024).unwrap();
+    let s_big = t
+        .share(json!({
+            "paths": ["/local/huge"],
+            "max_downloads": 3
+        }))
+        .await;
+    let c_big = s_big["code"].as_str().unwrap();
+    let tok_big = t.anon(&format!("/api/s/{c_big}"), "10.0.1.2").await.json()["token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let chk_big = t
+        .anon(
+            &format!("/api/s/{c_big}/zip?t={tok_big}&check=true"),
+            "10.0.1.2",
+        )
+        .await;
+    assert_eq!(chk_big.status, StatusCode::BAD_REQUEST);
+    let err = chk_big.json()["error"].as_str().unwrap().to_string();
+    assert!(err.contains("4 GiB") && err.contains("65000"), "err={err}");
+
+    let info_big = t
+        .adm("GET", &format!("/api/shares/{}", s_big["id"]), None)
+        .await
+        .json();
+    assert_eq!(info_big["downloads"], 0);
+}
+
+#[tokio::test]
+async fn visitor_zip_skips_only_not_found_and_fails_on_storage_errors() {
+    let t = T::new().await;
+
+    // 1. Delete 1 of 2 shared files -> skips NotFound, reports missing=1, packs remaining file
+    let s = t
+        .share(json!({
+            "paths": ["/local/folderA/报告.txt", "/local/folderB/photo.bin"],
+            "max_downloads": 2
+        }))
+        .await;
+    let c = s["code"].as_str().unwrap();
+    let tok = t.anon(&format!("/api/s/{c}"), "10.0.2.1").await.json()["token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    std::fs::remove_file(t._dir.path().join("folderB/photo.bin")).unwrap();
+
+    let chk = t
+        .anon(&format!("/api/s/{c}/zip?t={tok}&check=true"), "10.0.2.1")
+        .await;
+    assert_eq!(chk.status, StatusCode::OK, "{}", chk.text());
+    assert_eq!(chk.json()["files"], 1);
+    assert_eq!(chk.json()["missing"], 1);
+
+    let dl = t.anon(&format!("/api/s/{c}/zip?t={tok}"), "10.0.2.1").await;
+    assert_eq!(dl.status, StatusCode::OK, "{}", dl.text());
+    assert_eq!(
+        dl.headers
+            .get("x-drivehub-zip-missing")
+            .and_then(|v| v.to_str().ok()),
+        Some("1")
+    );
+    let files = unzip(&dl.body);
+    assert_eq!(files.len(), 1);
+    assert_eq!(files[0].0, "报告.txt");
+
+    // 2. Non-NotFound storage error (replace parent directory `folderA` with a regular file -> ENOTDIR / Backend error)
+    let s_err = t
+        .share(json!({
+            "paths": ["/local/folderA/报告.txt", "/local/folderB/empty.txt"],
+            "max_downloads": 2
+        }))
+        .await;
+    let c_err = s_err["code"].as_str().unwrap();
+    let tok_err = t.anon(&format!("/api/s/{c_err}"), "10.0.2.2").await.json()["token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    std::fs::remove_dir_all(t._dir.path().join("folderA")).unwrap();
+    std::fs::write(t._dir.path().join("folderA"), b"not-a-directory").unwrap();
+
+    let chk_err = t
+        .anon(
+            &format!("/api/s/{c_err}/zip?t={tok_err}&check=true"),
+            "10.0.2.2",
+        )
+        .await;
+    assert!(
+        !chk_err.status.is_success(),
+        "expected storage error, got {} {}",
+        chk_err.status,
+        chk_err.text()
+    );
+    let dl_err = t
+        .anon(&format!("/api/s/{c_err}/zip?t={tok_err}"), "10.0.2.2")
+        .await;
+    assert!(
+        !dl_err.status.is_success(),
+        "expected storage error on download, got {} {}",
+        dl_err.status,
+        dl_err.text()
+    );
+    let info_err = t
+        .adm("GET", &format!("/api/shares/{}", s_err["id"]), None)
+        .await
+        .json();
+    assert_eq!(info_err["downloads"], 0);
 }

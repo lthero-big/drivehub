@@ -898,8 +898,10 @@ body.dh-dragging .dh-queue-stack { opacity: 0.3; }
 .dh-share-dock { transition: opacity var(--dur-fast) ease; }
 body.dh-dragging .dh-share-dock { opacity: 0 !important; pointer-events: none !important; }
 body:has([data-wave-bar]) .dh-queue-stack { bottom: 5.25rem; }
+body:has([data-wave-bar]):has([data-selection-dock]) .dh-queue-stack { bottom: 12.25rem; }
 @media (max-width: 1120px) {
   body:has([data-selection-dock]) .dh-queue-stack { bottom: 5.25rem; }
+  body:has([data-wave-bar]):has([data-selection-dock]) .dh-queue-stack { bottom: 12.25rem; }
 }
 @media (prefers-reduced-motion: reduce) {
   .dh-sf-drag, .dh-sf-drag-inner, .dh-sf-sheet, .dh-sf-lid, .dh-sf-label, .dh-share-dock { transition: none; }

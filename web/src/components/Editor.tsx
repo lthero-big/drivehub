@@ -6,6 +6,7 @@ import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRe
 import { createPortal } from "react-dom";
 import { ChevronDown, Download, ExternalLink, Info, Minus, MoreHorizontal, Share2, X } from "lucide-react";
 import { client, fileUrl, ok, type FsItem } from "../lib/api";
+import { useApp } from "../lib/app";
 import { useFilesShell } from "../lib/filesShell";
 import { appLink, copyText } from "../lib/links";
 import { mediaKindForName, mediaPool, useMediaPool, type MediaEntry } from "../lib/mediaPool";
@@ -193,17 +194,18 @@ function TabStrip({
 }
 
 function useSiblings(dir: string) {
-  const [s, set] = useState<FsItem[]>([]);
+  const [state, setState] = useState<{ items: FsItem[]; canShare: boolean }>({ items: [], canShare: false });
   useEffect(() => {
     let live = true;
+    setState((prev) => ({ items: prev.items, canShare: false }));
     ok(client.GET("/api/fs/list", { params: { query: { path: dir, page: 1, per_page: 500, sort: "name", order: "asc" } } }))
-      .then((r) => live && set(r.items))
-      .catch(() => live && set([]));
+      .then((r) => live && setState({ items: r.items, canShare: Boolean(r.can_share) }))
+      .catch(() => live && setState({ items: [], canShare: false }));
     return () => {
       live = false;
     };
   }, [dir]);
-  return s;
+  return state;
 }
 
 function FileTabChrome({
@@ -211,6 +213,7 @@ function FileTabChrome({
   dir,
   item,
   files,
+  dirCanShare,
   topbarSlotEl,
   actionsSlotEl,
   subbarWidth,
@@ -220,11 +223,14 @@ function FileTabChrome({
   dir: string;
   item: FsItem;
   files: FsItem[];
+  dirCanShare: boolean;
   topbarSlotEl: HTMLDivElement | null;
   actionsSlotEl: HTMLDivElement | null;
   subbarWidth: number;
   onMinimize: () => void;
 }) {
+  const { me, isAdmin } = useApp();
+  const canShare = !!me && (isAdmin || dirCanShare);
   const [share, setShare] = useState<FsItem | null>(null);
   const [details, setDetails] = useState<FsItem | null>(null);
   const actionsTier = chooseFileActionsTier(subbarWidth);
@@ -312,9 +318,11 @@ function FileTabChrome({
               <MenuItem icon={<ExternalLink />} onClick={() => (close(), window.open(appLink(item), "_blank", "noopener"))}>
                 在新标签页打开
               </MenuItem>
-              <MenuItem icon={<Share2 />} onClick={() => (close(), setShare(item))}>
-                分享
-              </MenuItem>
+              {canShare && (
+                <MenuItem icon={<Share2 />} onClick={() => (close(), setShare(item))}>
+                  分享
+                </MenuItem>
+              )}
               <MenuItem icon={<Info />} onClick={() => (close(), setDetails(item))}>
                 属性
               </MenuItem>
@@ -342,9 +350,11 @@ function FileTabChrome({
         <IconButton size="sm" label="在新标签页打开" onClick={() => window.open(appLink(item), "_blank", "noopener")}>
           <ExternalLink className="size-4" />
         </IconButton>
-        <IconButton size="sm" label="分享" onClick={() => setShare(item)}>
-          <Share2 className="size-4" />
-        </IconButton>
+        {canShare && (
+          <IconButton size="sm" label="分享" onClick={() => setShare(item)}>
+            <Share2 className="size-4" />
+          </IconButton>
+        )}
         <IconButton size="sm" label="属性" onClick={() => setDetails(item)}>
           <Info className="size-4" />
         </IconButton>
@@ -399,7 +409,7 @@ function FileView({
   subbarWidth: number;
 }) {
   const dir = parentOf(tab.path);
-  const siblings = useSiblings(dir);
+  const { items: siblings, canShare: dirCanShare } = useSiblings(dir);
   const files = useMemo(() => siblings.filter((s) => !s.is_dir), [siblings]);
   const item: FsItem = useMemo(() => siblings.find((s) => s.path === tab.path) ?? { ...tab }, [siblings, tab]);
   const panel = useRef<HTMLDivElement>(null);
@@ -422,6 +432,7 @@ function FileView({
         dir={dir}
         item={item}
         files={files}
+        dirCanShare={dirCanShare}
         topbarSlotEl={topbarSlotEl}
         actionsSlotEl={actionsSlotEl}
         subbarWidth={subbarWidth}
@@ -451,7 +462,7 @@ function MediaTabView({
   subbarWidth: number;
 }) {
   const dir = parentOf(entry.path);
-  const siblings = useSiblings(dir);
+  const { items: siblings, canShare: dirCanShare } = useSiblings(dir);
   const files = useMemo(() => siblings.filter((s) => !s.is_dir), [siblings]);
   const item: FsItem = useMemo(
     () =>
@@ -510,6 +521,7 @@ function MediaTabView({
           dir={dir}
           item={item}
           files={files}
+          dirCanShare={dirCanShare}
           topbarSlotEl={topbarSlotEl}
           actionsSlotEl={actionsSlotEl}
           subbarWidth={subbarWidth}

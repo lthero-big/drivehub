@@ -21,6 +21,32 @@ async function getJson(url: string, init: RequestInit = {}) {
   return { status: r.status, ok: r.ok, body };
 }
 
+function zipErrorText(status: number, body: Record<string, unknown>): string {
+  const raw = typeof body?.error === "string" ? body.error : "";
+  const lower = raw.toLowerCase();
+  if (status === 410) {
+    if (lower.includes("download limit")) return "剩余下载次数已用尽";
+    if (lower.includes("revoked")) return "分享已被撤销，链接已失效";
+    if (lower.includes("expired")) return "分享已过期";
+    return "分享已过期或已失效";
+  }
+  if (status === 401) {
+    if (lower.includes("login")) return "该分享需要登录后下载";
+    return "访问令牌已失效，请刷新页面重新打开分享";
+  }
+  if (status === 403) {
+    if (lower.includes("preview")) return "该分享仅支持预览，不允许下载";
+    return "该分享不允许下载";
+  }
+  if (status === 429) return "请求过于频繁，请稍后再试";
+  if (status === 400) {
+    if (raw && /[\u4e00-\u9fff]/.test(raw)) return raw;
+    return "无法打包下载";
+  }
+  if (status === 404) return "分享或文件不存在";
+  return "部分文件读取失败，暂时无法打包下载，请稍后重试";
+}
+
 /** Pickup-code box (home page / login page): `<code>` or `<code>-<pin>`. */
 export function PickupBox({ compact }: { compact?: boolean }) {
   const [v, setV] = useState("");
@@ -50,6 +76,7 @@ export function SharePublicPage() {
   const [share, setShare] = useState<Opened | null>(null);
   const [dir, setDir] = useState("/");
   const [list, setList] = useState<Item[] | null>(null);
+  const [zipping, setZipping] = useState(false);
   const fileInput = useRef<HTMLInputElement>(null);
 
   const open = async (p?: string) => {
@@ -102,26 +129,50 @@ export function SharePublicPage() {
   };
   const url = (i: Item, inline: boolean) =>
     `/api/s/${code}/download?${new URLSearchParams({ path: i.path, t: share!.token, ...authParam(), ...(inline ? { inline: "true" } : {}) })}`;
-  const zipAllUrl = () =>
-    `/api/s/${code}/zip?${new URLSearchParams({ t: share!.token, name: share!.name, ...authParam() })}`;
-  const downloadAll = () => {
-    if (!share) return;
+  const zipAllUrl = (check = false) =>
+    `/api/s/${code}/zip?${new URLSearchParams({
+      t: share!.token,
+      name: share!.name,
+      ...(check ? { check: "true" } : {}),
+      ...authParam(),
+    })}`;
+  const downloadAll = async () => {
+    if (!share || zipping) return;
     if (share.downloads_left === 0) {
       toast.err("剩余下载次数已用尽");
       return;
     }
-    const a = document.createElement("a");
-    a.href = zipAllUrl();
-    a.download = "";
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
-    if (share.downloads_left !== null) {
-      setShare((prev) =>
-        prev && prev.downloads_left !== null
-          ? { ...prev, downloads_left: Math.max(0, prev.downloads_left - 1) }
-          : prev,
-      );
+    setZipping(true);
+    try {
+      const chk = await getJson(zipAllUrl(true));
+      if (!chk.ok) {
+        toast.err(zipErrorText(chk.status, chk.body));
+        if (chk.status === 410 && String(chk.body?.error ?? "").toLowerCase().includes("download limit")) {
+          setShare((prev) => (prev ? { ...prev, downloads_left: 0 } : prev));
+        }
+        return;
+      }
+      const missing = typeof chk.body?.missing === "number" ? chk.body.missing : 0;
+      if (missing > 0) {
+        toast.info(`有 ${missing} 项文件已不存在，已跳过并打包其余文件`);
+      }
+      const a = document.createElement("a");
+      a.href = zipAllUrl(false);
+      a.download = "";
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      if (share.downloads_left !== null) {
+        setShare((prev) =>
+          prev && prev.downloads_left !== null
+            ? { ...prev, downloads_left: Math.max(0, prev.downloads_left - 1) }
+            : prev,
+        );
+      }
+    } catch {
+      toast.err("网络异常，暂时无法打包下载");
+    } finally {
+      setZipping(false);
     }
   };
   const direct = async (i: Item) => {
@@ -178,10 +229,10 @@ export function SharePublicPage() {
                     size="sm"
                     variant="primary"
                     data-share-download-all=""
-                    disabled={share.downloads_left === 0}
-                    onClick={downloadAll}
+                    disabled={zipping || share.downloads_left === 0}
+                    onClick={() => void downloadAll()}
                   >
-                    <FileArchive className="size-4" aria-hidden="true" /> 全部下载
+                    <FileArchive className="size-4" aria-hidden="true" /> {zipping ? "检查中…" : "全部下载"}
                   </Button>
                 )}
                 {share.perm === "upload" && (

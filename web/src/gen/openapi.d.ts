@@ -8282,6 +8282,8 @@ export interface operations {
                 t?: string | null;
                 /** @description Optional archive filename (defaults to the share name) */
                 name?: string | null;
+                /** @description When true, validate access, files, and size/count limits without counting a download or streaming zip bytes */
+                check?: boolean | null;
             };
             header?: never;
             path: {
