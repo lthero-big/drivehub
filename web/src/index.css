@@ -380,6 +380,35 @@ table, time, [data-tabular] {
   scrollbar-width: thin;
   scrollbar-color: color-mix(in oklab, var(--fg) 18%, transparent) transparent;
 }
+.scroll-none {
+  scrollbar-width: none;
+  -ms-overflow-style: none;
+}
+.scroll-none::-webkit-scrollbar {
+  display: none;
+  width: 0;
+  height: 0;
+}
+.mini-scroll-fade {
+  position: absolute;
+  inset-inline: 0;
+  z-index: 1;
+  height: 22px;
+  pointer-events: none;
+  opacity: 0;
+  transition: opacity var(--dur-fast) var(--ease-enter);
+}
+.mini-scroll-fade[data-visible="true"] {
+  opacity: 1;
+}
+.mini-scroll-fade-top {
+  top: 0;
+  background: linear-gradient(to bottom, var(--bg), transparent);
+}
+.mini-scroll-fade-bottom {
+  bottom: 0;
+  background: linear-gradient(to top, var(--bg), transparent);
+}
 
 @media (min-width: 1024px) {
   #main:has([data-update-page], [data-access-page], [data-service-page], [data-page-skeleton="form"]) {
@@ -790,7 +819,7 @@ table, time, [data-tabular] {
 
 @media (prefers-reduced-motion: reduce) {
   .anim-in, .pop-in, .page-in, .backdrop-in, .dock, .tab-in, .fi-open, .tick-pop, .upd-pulse-ring, .upd-pop-in, .upd-bar-indet, .up-done { animation: none; }
-  .btn-key, .card-lift, .fi-paper, .fi-front, .dock-btn, .stack-card, .sidebar, .confirm-morph, .theme-seg-ind, .dh-unfold, .dh-switch-native, .dh-switch-native::after, .dh-glass-bar, .dh-topbar { transition: none !important; }
+  .btn-key, .card-lift, .fi-paper, .fi-front, .dock-btn, .stack-card, .sidebar, .mini-scroll-fade, .confirm-morph, .theme-seg-ind, .dh-unfold, .dh-switch-native, .dh-switch-native::after, .dh-glass-bar, .dh-topbar { transition: none !important; }
   .group:hover .fi .fi-paper, .group:hover .fi .fi-front { transform: none; }
 }
 
