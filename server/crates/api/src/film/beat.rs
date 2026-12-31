@@ -38,6 +38,11 @@ pub struct BeatAnalysis {
     /// Detected climax/drop start timestamp in seconds, if a clear lift exists.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub climax_secs: Option<f64>,
+    /// All distinct significant energy lift timestamps (seconds, 0.1s resolution) across the
+    /// track, so tracks with both an initial drop and a post-bridge return can align to whichever
+    /// lift matches the template's Hero/Climax slot after start trimming.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub climax_candidates_secs: Vec<f64>,
     /// True when the audio exhibits a genuine energy lift/drop (>= 2.0 dB), as opposed to
     /// flat steady-loudness audio (e.g. uniform test loops).
     #[serde(default)]
@@ -148,6 +153,7 @@ pub fn analyze_pcm_samples(
             beats: Vec::new(),
             sections: Vec::new(),
             climax_secs: None,
+            climax_candidates_secs: Vec::new(),
             has_clear_climax: false,
             beat_confidence: 0.0,
             is_silent: true,
@@ -371,9 +377,10 @@ pub fn analyze_pcm_samples(
         k += 1;
     }
 
-    // 6. Segment energy sections and locate genuine climax / quiet bridge.
-    let (sections, climax_secs, has_clear_climax) =
-        detect_energy_sections(&rms_half, duration_secs);
+    // 6. Segment energy sections and locate ALL genuine climax / lift points at 0.1s resolution.
+    let rms_fine = compute_rms_db(samples, sample_rate, 0.1);
+    let (sections, climax_secs, climax_candidates_secs, has_clear_climax) =
+        detect_energy_sections(&rms_fine, duration_secs);
 
     Ok(BeatAnalysis {
         bpm,
@@ -382,6 +389,7 @@ pub fn analyze_pcm_samples(
         beats,
         sections,
         climax_secs,
+        climax_candidates_secs,
         has_clear_climax,
         beat_confidence: (beat_confidence * 1000.0).round() / 1000.0,
         is_silent: false,
@@ -454,6 +462,14 @@ pub fn align_analysis_to_template(
         beat_acc += shot.beats;
     }
 
+    // Collect all detected climax/lift candidates (supports tracks with multiple drops such as
+    // initial climax + post-calm return).
+    let climax_candidates: Vec<f64> = if !analysis.climax_candidates_secs.is_empty() {
+        analysis.climax_candidates_secs.clone()
+    } else {
+        analysis.climax_secs.into_iter().collect()
+    };
+
     let max_start_secs = (analysis.duration_secs - est_dur).max(0.0);
     let mut best_start_idx = 0usize;
     let mut best_cost = f64::INFINITY;
@@ -463,9 +479,14 @@ pub fn align_analysis_to_template(
             break;
         }
         let mut cost = t0 * 0.05;
-        if let (Some(climax), Some(want_hero)) = (analysis.climax_secs, target_hero_secs) {
-            let shifted_climax = climax - t0;
-            cost += (shifted_climax - want_hero).abs();
+        if let Some(want_hero) = target_hero_secs {
+            if !climax_candidates.is_empty() {
+                let min_err = climax_candidates
+                    .iter()
+                    .map(|&c| ((c - t0) - want_hero).abs())
+                    .fold(f64::INFINITY, f64::min);
+                cost += min_err;
+            }
         }
         if cost < best_cost {
             best_cost = cost;
@@ -476,22 +497,31 @@ pub fn align_analysis_to_template(
     let mut aligned_beats: Vec<f64> = analysis.beats[best_start_idx..].to_vec();
     let trim_start_secs = aligned_beats.first().copied().unwrap_or(0.0);
 
-    // Enforce climax alignment tolerance (`<= 1.0 beat`) whenever the track has a clear climax!
+    // Enforce climax alignment tolerance (`<= 1.0s`) against the closest detected energy lift
+    // whenever the track has clear climax lift(s).
+    const MAX_CLIMAX_ERR_SECS: f64 = 1.0;
     let period = 60.0 / analysis.bpm;
     if analysis.has_clear_climax {
-        if let (Some(climax), Some(want_hero)) = (analysis.climax_secs, target_hero_secs) {
-            let shifted_climax = climax - trim_start_secs;
-            let climax_err = (shifted_climax - want_hero).abs();
-            if climax_err > period {
-                return TemplateAlignment {
-                    aligned: false,
-                    beats: Vec::new(),
-                    trim_start_secs,
-                    reason: Some(format!(
-                        "实测高潮位置（裁剪后 {:.1}s）与模板高潮点（{:.1}s）偏差 {:.1}s（超过 1 拍 {:.2}s）",
-                        shifted_climax, want_hero, climax_err, period
-                    )),
-                };
+        if let Some(want_hero) = target_hero_secs {
+            if let Some((closest_shifted, climax_err)) = climax_candidates
+                .iter()
+                .map(|&c| {
+                    let s = c - trim_start_secs;
+                    (s, (s - want_hero).abs())
+                })
+                .min_by(|a, b| a.1.total_cmp(&b.1))
+            {
+                if climax_err > MAX_CLIMAX_ERR_SECS {
+                    return TemplateAlignment {
+                        aligned: false,
+                        beats: Vec::new(),
+                        trim_start_secs,
+                        reason: Some(format!(
+                            "实测高潮位置（裁剪后 {:.1}s）与模板高潮点（{:.1}s）偏差 {:.1}s（超过 {:.1}s 上限）",
+                            closest_shifted, want_hero, climax_err, MAX_CLIMAX_ERR_SECS
+                        )),
+                    };
+                }
             }
         }
     }
@@ -683,11 +713,14 @@ fn compute_rms_db(samples: &[f32], sample_rate: usize, step_secs: f64) -> Vec<f6
     out
 }
 
+/// Detects energy sections and ALL significant energy lift points (`>= +2.0 dB` across 2.5s
+/// windows) using a fine `0.1s` RMS dB curve, refining each lift onset to `0.1s` accuracy.
 fn detect_energy_sections(
-    rms_half: &[f64],
+    rms_fine: &[f64],
     duration_secs: f64,
-) -> (Vec<MusicSection>, Option<f64>, bool) {
-    if rms_half.len() < 16 {
+) -> (Vec<MusicSection>, Option<f64>, Vec<f64>, bool) {
+    const STEP_SECS: f64 = 0.1;
+    if rms_fine.len() < 80 {
         return (
             vec![MusicSection {
                 name: "main".into(),
@@ -695,63 +728,121 @@ fn detect_energy_sections(
                 end_secs: duration_secs,
             }],
             None,
+            Vec::new(),
             false,
         );
     }
 
-    let n = rms_half.len();
-    let win = 6usize; // 3.0s window
+    let n = rms_fine.len();
+    let win = 25usize; // 2.5s window at 0.1s/frame
     let avg_window = |start: usize, len: usize| -> f64 {
         let hi = (start + len).min(n);
         if hi <= start {
             return -60.0;
         }
-        rms_half[start..hi].iter().sum::<f64>() / (hi - start) as f64
+        rms_fine[start..hi].iter().sum::<f64>() / (hi - start) as f64
     };
 
-    // Locate strongest energy lift (drop/climax) between 15% and 88% of track duration
-    // (covers late climaxes such as 25s in a 33s track so alignment can properly reject them!).
-    let lo = (n as f64 * 0.15) as usize;
-    let hi = ((n as f64 * 0.88) as usize).min(n.saturating_sub(win));
-    let mut best_climax_idx = None;
-    let mut best_lift = 2.0f64; // genuine drop requires >= +2.0 dB energy jump
-    for i in lo.max(win)..hi {
+    // Compute energy lift curve `lift[i] = avg(i..i+win) - avg(i-win..i)` over [12%..90%].
+    let lo = ((n as f64 * 0.12) as usize).max(win);
+    let hi = ((n as f64 * 0.90) as usize).min(n.saturating_sub(win));
+    let mut lifts = vec![0.0f64; n];
+    for (i, slot) in lifts.iter_mut().enumerate().take(hi).skip(lo) {
         let before = avg_window(i - win, win);
         let after = avg_window(i, win);
-        let lift = after - before;
-        if lift > best_lift {
-            best_lift = lift;
-            best_climax_idx = Some(i);
+        *slot = after - before;
+    }
+
+    // Collect ALL local maxima >= 2.0 dB with non-maximum suppression radius of 3.0s (30 frames).
+    let nms_radius = 30usize;
+    let mut raw_peaks: Vec<(usize, f64)> = Vec::new();
+    for i in lo..hi {
+        let val = lifts[i];
+        if val < 2.0 {
+            continue;
+        }
+        let p_lo = i.saturating_sub(nms_radius).max(lo);
+        let p_hi = (i + nms_radius + 1).min(hi);
+        let is_local_max = (p_lo..p_hi).all(|j| lifts[j] <= val + 1e-9);
+        if is_local_max
+            && raw_peaks
+                .last()
+                .is_none_or(|&(prev_i, _)| i >= prev_i + nms_radius)
+        {
+            raw_peaks.push((i, val));
         }
     }
 
-    let has_clear_climax = best_climax_idx.is_some();
-    let climax_idx = best_climax_idx.unwrap_or_else(|| {
-        let mut best_i = (n as f64 * 0.40) as usize;
-        let mut best_db = f64::NEG_INFINITY;
-        for i in lo..hi.max(lo + 1) {
-            let db = avg_window(i, 8);
-            if db > best_db {
-                best_db = db;
-                best_i = i;
+    // Refine each detected lift peak within ±0.8s to the exact 0.1s frame with the sharpest
+    // local upward energy jump (`rms[j] - rms[j-3]` / midpoint crossing).
+    let mut refined_peaks: Vec<(f64, f64)> = Vec::with_capacity(raw_peaks.len());
+    for (peak_i, lift_db) in raw_peaks {
+        let before_db = avg_window(peak_i.saturating_sub(win), win);
+        let after_db = avg_window(peak_i, win);
+        let mid_db = (before_db + after_db) * 0.5;
+
+        let r_lo = peak_i.saturating_sub(8).max(3);
+        let r_hi = (peak_i + 9).min(n.saturating_sub(2));
+        let mut best_j = peak_i;
+        let mut best_score = f64::NEG_INFINITY;
+        for j in r_lo..r_hi {
+            let short_before = (rms_fine[j - 3] + rms_fine[j - 2] + rms_fine[j - 1]) / 3.0;
+            let short_after = (rms_fine[j] + rms_fine[j + 1] + rms_fine[j + 2]) / 3.0;
+            let jump = short_after - short_before;
+            let cross_bonus = if rms_fine[j - 1] < mid_db && rms_fine[j] >= mid_db {
+                1.5
+            } else {
+                0.0
+            };
+            let sc = jump + cross_bonus;
+            if sc > best_score {
+                best_score = sc;
+                best_j = j;
             }
         }
-        best_i
-    });
-    let climax_secs = climax_idx as f64 * 0.5;
+        let refined_secs = ((best_j as f64 * STEP_SECS) * 10.0).round() / 10.0;
+        if refined_peaks
+            .last()
+            .is_none_or(|&(prev_s, _)| (refined_secs - prev_s).abs() >= 2.5)
+        {
+            refined_peaks.push((refined_secs, lift_db));
+        }
+    }
+
+    let has_clear_climax = !refined_peaks.is_empty();
+    let climax_candidates_secs: Vec<f64> = refined_peaks.iter().map(|&(s, _)| s).collect();
+
+    // Primary climax for section labeling: strongest lift (or highest energy window if flat).
+    let climax_secs = refined_peaks
+        .iter()
+        .max_by(|a, b| a.1.total_cmp(&b.1))
+        .map(|&(s, _)| s)
+        .unwrap_or_else(|| {
+            let mut best_i = (n as f64 * 0.40) as usize;
+            let mut best_db = f64::NEG_INFINITY;
+            for i in lo..hi.max(lo + 1) {
+                let db = avg_window(i, 40);
+                if db > best_db {
+                    best_db = db;
+                    best_i = i;
+                }
+            }
+            ((best_i as f64 * STEP_SECS) * 10.0).round() / 10.0
+        });
+    let climax_idx = ((climax_secs / STEP_SECS).round() as usize).min(n.saturating_sub(1));
 
     // Look for a quiet calm/bridge section after climax + 4s.
-    let calm_lo = (climax_idx + 8).min(n.saturating_sub(6));
-    let calm_hi = ((n as f64 * 0.88) as usize).min(n.saturating_sub(4));
+    let calm_lo = (climax_idx + 40).min(n.saturating_sub(30));
+    let calm_hi = ((n as f64 * 0.88) as usize).min(n.saturating_sub(20));
     let mut calm_secs = None;
     if calm_lo < calm_hi {
-        let climax_db = avg_window(climax_idx, 6);
+        let climax_db = avg_window(climax_idx, 30);
         let mut min_db = climax_db - 2.5;
-        for i in calm_lo..calm_hi {
-            let db = avg_window(i, 6);
+        for i in (calm_lo..calm_hi).step_by(5) {
+            let db = avg_window(i, 30);
             if db < min_db {
                 min_db = db;
-                calm_secs = Some(i as f64 * 0.5);
+                calm_secs = Some(((i as f64 * STEP_SECS) * 10.0).round() / 10.0);
             }
         }
     }
@@ -800,7 +891,12 @@ fn detect_energy_sections(
         });
     }
 
-    (sections, Some(climax_secs), has_clear_climax)
+    (
+        sections,
+        Some(climax_secs),
+        climax_candidates_secs,
+        has_clear_climax,
+    )
 }
 
 /// In-place iterative Cooley-Tukey radix-2 FFT (`re.len() == im.len()`, power of two).

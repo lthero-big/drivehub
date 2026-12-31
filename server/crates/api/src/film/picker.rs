@@ -7,7 +7,61 @@ use crate::film::schema::{
 use image::{imageops::FilterType, RgbImage};
 use rand::{rngs::StdRng, Rng, SeedableRng};
 
+/// Returns the configured local wall-clock timezone offset in seconds (default UTC+8 = +28800s,
+/// overridable via `DRIVEHUB_FILM_TZ_OFFSET_MINS`) for converting UTC timestamps such as
+/// filesystem `modified_unix` into shooting-location wall-clock seconds.
+pub fn local_tz_offset_secs() -> i64 {
+    std::env::var("DRIVEHUB_FILM_TZ_OFFSET_MINS")
+        .ok()
+        .and_then(|v| v.trim().parse::<i64>().ok())
+        .map(|mins| mins.clamp(-12 * 60, 14 * 60) * 60)
+        .unwrap_or(8 * 3600)
+}
+
+/// Converts a UTC Unix timestamp (e.g. file mtime) into local wall-clock seconds.
+pub fn utc_to_local_wall_clock(utc_ts: i64) -> i64 {
+    utc_ts.saturating_add(local_tz_offset_secs())
+}
+
+/// Converts civil date `(year, month 1..=12, day 1..=31)` to Unix midnight seconds.
+pub fn ymd_to_unix(y: i32, m: u32, d: u32) -> i64 {
+    let y = y as i64 - i64::from(m <= 2);
+    let era = y.div_euclid(400);
+    let yoe = (y - era * 400) as u64;
+    let m = m as u64;
+    let d = d as u64;
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    (era * 146_097 + doe as i64 - 719_468) * 86_400
+}
+
+/// Daylight/dusk/nighttime bucket derived from shooting-location wall-clock time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DayNightPhase {
+    Day,
+    Dusk,
+    Night,
+    Unknown,
+}
+
+/// Classifies a wall-clock timestamp into `Day` (05:00–17:00), `Dusk` (17:00–19:30),
+/// `Night` (19:30–05:00), or `Unknown` (missing/invalid timestamp).
+pub fn classify_day_night(wall_clock_ts: Option<i64>) -> DayNightPhase {
+    let Some(t) = wall_clock_ts.filter(|&x| x > 946_684_800) else {
+        return DayNightPhase::Unknown;
+    };
+    let sec = t.rem_euclid(86_400);
+    if (5 * 3600..17 * 3600).contains(&sec) {
+        DayNightPhase::Day
+    } else if (17 * 3600..(19 * 3600 + 1800)).contains(&sec) {
+        DayNightPhase::Dusk
+    } else {
+        DayNightPhase::Night
+    }
+}
+
 /// Analyzed candidate photo ready for rule-based selection.
+/// Both `taken_at` and `modified_unix` are stored in shooting-location wall-clock seconds.
 #[derive(Debug, Clone)]
 pub struct AnalyzedPhoto {
     pub path: String,
@@ -351,9 +405,11 @@ pub fn build_rule_plan(
     }
 
     // 4b. Prefer placing photos whose protected subject/text cannot fit in Duo/Stack3 cells
-    // into Single/Frame slots (where Polaroid frame renders them intact).
+    // into Single/Frame slots (where Polaroid frame renders them intact), and ensure no collage
+    // shot (`Duo` / `Stack3`) mixes Day and Night photos.
     if !explicit_order {
         swap_unfit_multi_cell_photos(template, &plan_photos, &mut base_sequence);
+        avoid_mixed_day_night_collages(template, &plan_photos, &mut base_sequence);
     }
 
     // Track which photo index has already been assigned to a non-rewind shot so we accurately
@@ -609,6 +665,67 @@ fn swap_unfit_multi_cell_photos(
             if fits_layout(seq[j], lay) && seq[j] != seq[i] {
                 seq.swap(i, j);
                 break;
+            }
+        }
+    }
+}
+
+/// Ensures no non-rewind `Duo` or `Stack3` collage mixes `Day` and `Night` photos by swapping
+/// any minority-period photo out of the collage with a nearby single-slot photo while preserving
+/// overall Day -> Dusk -> Night progression.
+fn avoid_mixed_day_night_collages(
+    template: &FilmTemplate,
+    plan_photos: &[PlanPhoto],
+    seq: &mut [usize],
+) {
+    let mut cursor = 0usize;
+    let mut shot_ranges: Vec<(usize, usize, usize)> = Vec::new();
+    for s in &template.shots {
+        if s.rewind {
+            continue;
+        }
+        let start = cursor;
+        let end = (cursor + s.photos).min(seq.len());
+        shot_ranges.push((start, end, s.photos));
+        cursor = end;
+    }
+
+    for &(start, end, count) in &shot_ranges {
+        if count < 2 || end <= start {
+            continue;
+        }
+        let phases: Vec<DayNightPhase> = (start..end)
+            .map(|k| classify_day_night(plan_photos[seq[k]].taken_at))
+            .collect();
+        let day_cnt = phases.iter().filter(|&&p| p == DayNightPhase::Day).count();
+        let night_cnt = phases
+            .iter()
+            .filter(|&&p| p == DayNightPhase::Night)
+            .count();
+        if day_cnt == 0 || night_cnt == 0 {
+            continue;
+        }
+        // Swap minority period items out of the collage into neighboring single slots:
+        // if more Day than Night, move Night items later; otherwise move Day items earlier.
+        if day_cnt >= night_cnt {
+            for k in start..end {
+                if classify_day_night(plan_photos[seq[k]].taken_at) == DayNightPhase::Night {
+                    if let Some(swap_idx) = (end..seq.len()).find(|&j| {
+                        classify_day_night(plan_photos[seq[j]].taken_at) != DayNightPhase::Night
+                    }) {
+                        seq.swap(k, swap_idx);
+                    }
+                }
+            }
+        } else {
+            for k in start..end {
+                if classify_day_night(plan_photos[seq[k]].taken_at) == DayNightPhase::Day {
+                    if let Some(swap_idx) = (0..start).rev().find(|&j| {
+                        classify_day_night(plan_photos[seq[j]].taken_at) != DayNightPhase::Day
+                    }) {
+                        seq.swap(k, swap_idx);
+                    }
+                }
             }
         }
     }

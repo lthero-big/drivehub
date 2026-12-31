@@ -556,13 +556,14 @@ impl RenderContext {
             let photo = &self.photos[pi];
             let (sw, sh) = photo.rgb.dimensions();
             let mut half = vec![0u8; W * ph * 3];
+            let strict_subj = crop_subject_box(&photo.boxes);
             if protected_fits_cover(
                 sw,
                 sh,
                 W as u32,
                 ph as u32,
                 1.0,
-                photo.boxes.subject,
+                strict_subj,
                 photo.boxes.text,
             ) {
                 draw_cover_affine(&mut half, W, ph, photo, z, px, py, 0.0);
@@ -1595,17 +1596,17 @@ fn mapped_boxes_for_shot_at(
             };
             let (sw, sh) = photo.rgb.dimensions();
             if s.framed || s.layout == LayoutKind::Frame {
+                // Push Polaroid cream frame border strips FIRST so their indices stay fixed across
+                // motion samples and captions NEVER straddle from outside to inside the white border.
+                let (border_avoid, outer_empties) = frame_border_zones_at(sw, sh, u);
+                texts.extend(border_avoid);
+                empties.extend(outer_empties);
                 if let Some(b) = photo.boxes.subject {
                     subjects.push(map_box_in_frame_at(b, sw, sh, u));
                 }
                 if let Some(b) = photo.boxes.text {
                     texts.push(map_box_in_frame_at(b, sw, sh, u));
                 }
-                // Treat the Polaroid cream frame border strips as hard avoidance zones so
-                // captions NEVER straddle half on the white border and half on the photo.
-                let (border_avoid, outer_empties) = frame_border_zones_at(sw, sh, u);
-                texts.extend(border_avoid);
-                empties.extend(outer_empties);
                 if let Some(b) = photo.boxes.empty {
                     empties.push(map_box_in_frame_at(b, sw, sh, u));
                 }
@@ -1647,6 +1648,9 @@ fn mapped_boxes_for_shot_at(
             }
         }
         LayoutKind::Duo => {
+            // Treat the horizontal split line between cell 0 and cell 1 as a hard avoidance zone
+            // so captions stay cleanly inside a single cell.
+            texts.extend(duo_divider_zones());
             let gap = 10usize;
             let ph = (H - gap) / 2;
             for (n, &pi) in s.photo_indices.iter().take(2).enumerate() {
@@ -1704,10 +1708,16 @@ fn mapped_boxes_for_shot_at(
                     if let Some(b) = photo.boxes.text {
                         texts.push(map_box_in_contain_cell(b, sw, sh, W, ph, 12, oy));
                     }
+                    if let Some(b) = photo.boxes.empty {
+                        empties.push(map_box_in_contain_cell(b, sw, sh, W, ph, 12, oy));
+                    }
                 }
             }
         }
         LayoutKind::Stack3 => {
+            // Treat BOTH horizontal split lines between the 3 stacked cells as hard avoidance zones
+            // so captions stay completely within one cell and never straddle a divider.
+            texts.extend(stack3_divider_zones());
             let gap = 8usize;
             let ph = (H - 2 * gap) / 3;
             let elapsed = (t - s.start_secs).max(0.0);
@@ -1775,6 +1785,9 @@ fn mapped_boxes_for_shot_at(
                     }
                     if let Some(b) = photo.boxes.text {
                         texts.push(map_box_in_contain_cell(b, sw, sh, W, ph + 2, 10, oy));
+                    }
+                    if let Some(b) = photo.boxes.empty {
+                        empties.push(map_box_in_contain_cell(b, sw, sh, W, ph + 2, 10, oy));
                     }
                 }
             }
@@ -1850,6 +1863,40 @@ fn shots_mapped_boxes_in_window(
     }
 
     (subjects, texts, empties)
+}
+
+/// Returns the horizontal cell-divider avoidance strip for `LayoutKind::Duo`.
+pub fn duo_divider_zones() -> Vec<PixelRect> {
+    let gap = 10usize;
+    let ph = (H - gap) / 2;
+    vec![PixelRect::new(
+        0.0,
+        (ph as f32 - 14.0).max(0.0),
+        W as f32,
+        ((ph + gap) as f32 + 14.0).min(H as f32),
+    )]
+}
+
+/// Returns both horizontal cell-divider avoidance strips for `LayoutKind::Stack3`.
+pub fn stack3_divider_zones() -> Vec<PixelRect> {
+    let gap = 8usize;
+    let ph = (H - 2 * gap) / 3;
+    let d1_y0 = ph as f32;
+    let d2_y0 = (2 * ph + gap) as f32;
+    vec![
+        PixelRect::new(
+            0.0,
+            (d1_y0 - 14.0).max(0.0),
+            W as f32,
+            d1_y0 + gap as f32 + 14.0,
+        ),
+        PixelRect::new(
+            0.0,
+            (d2_y0 - 14.0).max(0.0),
+            W as f32,
+            d2_y0 + gap as f32 + 14.0,
+        ),
+    ]
 }
 
 /// Computes the 4 Polaroid cream frame-border avoidance strips (`border_avoid`) and

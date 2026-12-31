@@ -655,14 +655,17 @@ pub fn place_caption_and_deco(
     }
 
     // Dense vertical + horizontal scan across safe area so single, multi-cell (`duo`/`stack3`),
-    // and multi-shot captions/bubbles always find any clean gap without overlapping obstacles.
+    // and multi-shot captions/bubbles always find any clean gap (including left/right side pockets
+    // beside a centered subject!) without overlapping obstacles.
     let xs = [
         clamp_cx(pref_cx),
         clamp_cx(540.0),
-        clamp_cx(240.0),
-        clamp_cx(360.0),
-        clamp_cx(720.0),
-        clamp_cx(840.0),
+        clamp_cx(SAFE_X0 + half_w),
+        clamp_cx(200.0),
+        clamp_cx(320.0),
+        clamp_cx(760.0),
+        clamp_cx(880.0),
+        clamp_cx(SAFE_X1 - half_w),
     ];
     let mut y = SAFE_Y0 + half_h;
     while y <= SAFE_Y1 - half_h + 1.0 {
@@ -729,11 +732,12 @@ pub fn place_caption_and_deco(
             }
         }
 
-        // High penalty: overlapping ANY intact photo text box.
+        // Strict high penalty: overlapping ANY intact photo text box, Polaroid white border,
+        // or Duo/Stack3 cell divider strip.
         for tr in text_rects {
             let ov = rect.expanded(6.0).intersection_area(*tr);
             if ov > 0.0 {
-                cost += 500.0 + (ov / area) * 1000.0;
+                cost += 1200.0 + (ov / area) * 2400.0;
             }
         }
 

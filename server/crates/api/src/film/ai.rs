@@ -9,7 +9,9 @@
 //!   2. `run_ai_vision`: subject/text/empty box + `subject_type` detection on selected photos only
 //!   3. `run_ai_copy`: full caption & fancy-style copywriting + 1 repair round (never truncates mid-sentence)
 //!   4. `run_ai_design_template`: one-sentence template design validated strictly by Stage 1 schema
-use crate::film::picker::{photo_similarity, unix_to_ymd, AnalyzedPhoto};
+use crate::film::picker::{
+    classify_day_night, photo_similarity, unix_to_ymd, AnalyzedPhoto, DayNightPhase,
+};
 use crate::film::schema::{
     parse_and_validate_template, validate_template, DecoKind, FilmTemplate, LayoutKind, MusicTrack,
     NormBox, PhotoBoxes, PlanPhoto, PlanShot, SectionKind, SubjectKind, TemplateValidationSummary,
@@ -807,6 +809,211 @@ fn format_hhmm(ts: Option<i64>) -> String {
     format!("{h:02}:{m:02}拍 ")
 }
 
+/// Checks that non-rewind shots obey strict day -> night chronological consistency:
+/// 1. Once a `Night` photo appears, no subsequent non-rewind shot may contain a `Day` photo.
+/// 2. No non-rewind collage (`Duo` / `Stack3`, `photos >= 2`) may mix `Day` and `Night` photos.
+///
+/// Intentional `rewind` shots are explicitly exempt.
+pub fn check_director_day_night_order(
+    flat: &[usize],
+    candidates: &[AnalyzedPhoto],
+    template: &FilmTemplate,
+) -> Vec<String> {
+    let mut errs = Vec::new();
+    let mut cursor = 0usize;
+    let mut entered_night = false;
+
+    for (shot_idx, shot) in template.shots.iter().enumerate() {
+        if shot.rewind {
+            continue;
+        }
+        let end = (cursor + shot.photos).min(flat.len());
+        if cursor >= end {
+            break;
+        }
+        let slice = &flat[cursor..end];
+        cursor = end;
+
+        let mut day_ids = Vec::new();
+        let mut night_ids = Vec::new();
+        for &cid in slice {
+            let phase = candidates
+                .get(cid)
+                .map(|c| classify_day_night(c.taken_at.or(c.modified_unix)))
+                .unwrap_or(DayNightPhase::Unknown);
+            match phase {
+                DayNightPhase::Day => day_ids.push(cid),
+                DayNightPhase::Night => night_ids.push(cid),
+                DayNightPhase::Dusk | DayNightPhase::Unknown => {}
+            }
+        }
+
+        if slice.len() >= 2 && !day_ids.is_empty() && !night_ids.is_empty() {
+            errs.push(format!(
+                "拼图镜头 shots[{shot_idx}]（{:?}）同时混入了白天照片 {:?} 与夜景照片 {:?}，拼图内不能混放白天与夜景",
+                shot.layout, day_ids, night_ids
+            ));
+        }
+        if entered_night && !day_ids.is_empty() {
+            errs.push(format!(
+                "镜头 shots[{shot_idx}] 的白天照片 {:?} 出现在夜景之后，进入夜景后不能再插入白天照片",
+                day_ids
+            ));
+        }
+        if !night_ids.is_empty() {
+            entered_night = true;
+        }
+    }
+    errs
+}
+
+/// Programmatically repairs a structurally valid director selection when the model still violates
+/// day -> night order or mixes Day & Night inside a collage after one repair round:
+/// 1. Stable-partitions known-time photos in `flat` by `Day -> Dusk -> Night` while keeping
+///    `Unknown` photos at their original positions (preserving the director's relative order
+///    within each period).
+/// 2. If a collage (`Duo`/`Stack3`) still straddles the Day/Night boundary, resolves the collage
+///    by swapping a nearby `Dusk`/`Unknown` photo in, or replacing the minority-period photo with
+///    an unused matching-period candidate (or non-adjacent majority-period photo if none spare).
+pub fn enforce_day_night_order(
+    flat: &mut [usize],
+    candidates: &[AnalyzedPhoto],
+    template: &FilmTemplate,
+    dup_pairs: &[(usize, usize)],
+) {
+    let phase_of = |cid: usize| -> DayNightPhase {
+        candidates
+            .get(cid)
+            .map(|c| classify_day_night(c.taken_at.or(c.modified_unix)))
+            .unwrap_or(DayNightPhase::Unknown)
+    };
+
+    // 1. Stable partition of known-time slots: Day (0) -> Dusk (1) -> Night (2).
+    let mut known_positions = Vec::new();
+    let mut known_items = Vec::new();
+    for (pos, &cid) in flat.iter().enumerate() {
+        let ph = phase_of(cid);
+        if ph != DayNightPhase::Unknown {
+            known_positions.push(pos);
+            known_items.push((
+                match ph {
+                    DayNightPhase::Day => 0u8,
+                    DayNightPhase::Dusk => 1u8,
+                    DayNightPhase::Night => 2u8,
+                    DayNightPhase::Unknown => 1u8,
+                },
+                pos,
+                cid,
+            ));
+        }
+    }
+    known_items.sort_by_key(|&(rank, orig_pos, _)| (rank, orig_pos));
+    for (slot_pos, (_, _, cid)) in known_positions.into_iter().zip(known_items) {
+        flat[slot_pos] = cid;
+    }
+
+    // 2. Resolve any collage (`photos >= 2`) straddling the Day / Night boundary.
+    let mut cursor = 0usize;
+    let mut collages: Vec<(usize, usize)> = Vec::new();
+    for shot in &template.shots {
+        if shot.rewind {
+            continue;
+        }
+        let start = cursor;
+        let end = (cursor + shot.photos).min(flat.len());
+        if shot.photos >= 2 && end > start {
+            collages.push((start, end));
+        }
+        cursor = end;
+    }
+
+    let dup_set: HashSet<(usize, usize)> = dup_pairs
+        .iter()
+        .flat_map(|&(a, b)| [(a, b), (b, a)])
+        .collect();
+
+    for (start, end) in collages {
+        let day_cnt = (start..end)
+            .filter(|&k| phase_of(flat[k]) == DayNightPhase::Day)
+            .count();
+        let night_cnt = (start..end)
+            .filter(|&k| phase_of(flat[k]) == DayNightPhase::Night)
+            .count();
+        if day_cnt == 0 || night_cnt == 0 {
+            continue;
+        }
+
+        let want_phase = if day_cnt >= night_cnt {
+            DayNightPhase::Day
+        } else {
+            DayNightPhase::Night
+        };
+        let bad_phase = if want_phase == DayNightPhase::Day {
+            DayNightPhase::Night
+        } else {
+            DayNightPhase::Day
+        };
+
+        let mut used_set: HashSet<usize> = flat.iter().copied().collect();
+        for k in start..end {
+            if phase_of(flat[k]) != bad_phase {
+                continue;
+            }
+            // Prefer swapping with an unused candidate of `want_phase` (or Dusk) that isn't a near-dup.
+            let spare = (0..candidates.len())
+                .filter(|cid| !used_set.contains(cid))
+                .filter(|&cid| {
+                    let ph = phase_of(cid);
+                    ph == want_phase || ph == DayNightPhase::Dusk
+                })
+                .filter(|&cid| !flat.iter().any(|&ex| dup_set.contains(&(ex, cid))))
+                .max_by(|&a, &b| {
+                    let pa = u8::from(phase_of(a) == want_phase);
+                    let pb = u8::from(phase_of(b) == want_phase);
+                    pa.cmp(&pb).then_with(|| {
+                        candidates[a]
+                            .quality_score
+                            .total_cmp(&candidates[b].quality_score)
+                    })
+                });
+            if let Some(new_cid) = spare {
+                used_set.remove(&flat[k]);
+                flat[k] = new_cid;
+                used_set.insert(new_cid);
+                continue;
+            }
+            // Otherwise swap with a nearby Unknown/Dusk slot outside this collage.
+            let neutral_pos = (0..flat.len())
+                .filter(|&p| p < start || p >= end)
+                .filter(|&p| {
+                    matches!(
+                        phase_of(flat[p]),
+                        DayNightPhase::Dusk | DayNightPhase::Unknown
+                    )
+                })
+                .min_by_key(|&p| p.abs_diff(k));
+            if let Some(np) = neutral_pos {
+                flat.swap(k, np);
+                continue;
+            }
+            // Last resort (tiny pool with no spares): reuse highest-quality majority-phase photo
+            // not already inside this collage.
+            let fallback_cid = (0..flat.len())
+                .filter(|&p| p < start || p >= end)
+                .map(|p| flat[p])
+                .filter(|&cid| phase_of(cid) == want_phase && !flat[start..end].contains(&cid))
+                .max_by(|&a, &b| {
+                    candidates[a]
+                        .quality_score
+                        .total_cmp(&candidates[b].quality_score)
+                });
+            if let Some(cid) = fallback_cid {
+                flat[k] = cid;
+            }
+        }
+    }
+}
+
 fn summarize_director_failure(errors: &[String]) -> String {
     let has_json = errors.iter().any(|e| e.contains("JSON"));
     let has_oob = errors
@@ -820,6 +1027,7 @@ fn summarize_director_failure(errors: &[String]) -> String {
     let has_tr = errors
         .iter()
         .any(|e| e.contains("转场") || e.contains("transitions"));
+    let has_time = errors.iter().any(|e| e.contains("夜景"));
     let reason = if has_json {
         "模型返回的 JSON 格式损坏"
     } else if has_oob || has_dup_id {
@@ -830,6 +1038,8 @@ fn summarize_director_failure(errors: &[String]) -> String {
         "模型返回的镜头数量或字段不完整"
     } else if has_tr {
         "模型返回的转场规则不合规"
+    } else if has_time {
+        "模型选片的白天与夜景顺序不合规"
     } else {
         "模型返回的编排方案未通过校验"
     };
@@ -1049,8 +1259,44 @@ pub async fn run_ai_director(
 
         match check_res {
             Ok(mut ok) => {
-                ok.stats = stats;
-                return Ok(ok);
+                let order_errs = check_director_day_night_order(
+                    &ok.ordered_candidate_indices,
+                    candidates,
+                    &ok.template,
+                );
+                if order_errs.is_empty() {
+                    ok.stats = stats;
+                    return Ok(ok);
+                }
+                if attempt == 0 {
+                    last_errors = order_errs;
+                    messages.push(ChatMessage {
+                        role: "model",
+                        parts: vec![ChatPart::Text(outcome.raw_text)],
+                    });
+                    messages.push(ChatMessage {
+                        role: "user",
+                        parts: vec![ChatPart::Text(format!(
+                            "以下白天/夜景时间顺序问题请修正后重新输出完整 JSON（进入夜景后不能再插白天照片，拼图内也不能混放白天与夜景，不要附加解释）：{}",
+                            last_errors.join("；")
+                        ))],
+                    });
+                } else {
+                    // Round 2 passed all structural/ID/transition checks but still violated day/night
+                    // order: enforce day -> night order programmatically instead of discarding AI picks!
+                    tracing::warn!(
+                        details = %order_errs.join("；"),
+                        "AI director still violated day/night order after repair round; applying programmatic order fix"
+                    );
+                    enforce_day_night_order(
+                        &mut ok.ordered_candidate_indices,
+                        candidates,
+                        &ok.template,
+                        &dup_pairs,
+                    );
+                    ok.stats = stats;
+                    return Ok(ok);
+                }
             }
             Err(errs) => {
                 last_errors = errs;
@@ -1762,6 +2008,7 @@ pub async fn run_ai_copy(
          - 用第一人称口气，像爱拍照的普通人剪给朋友看的，自然带点小情绪或小幽默，长短句穿插，别每句工整。\n\
          - 要具体，只写照片里看得见的东西；上下文自然呼应；一眼看懂，不要为了压字数写拗口。\n\
          - 严格禁止编造照片里看不出的地名、人名、人物关系、对话、吃喝、购物等事；说到时间必须与拍摄时间一致。\n\
+         - 拍摄时间仅用于判断先后顺序和光线氛围，禁止反复报时：全片最多只能有 1 条字幕直接写出具体钟点（例如“七点”“7:30”“晚上八点多”），其余字幕请用画面细节、光线或心情表达。\n\
          - 不用“光影、交织、静谧、诗意、治愈、岁月、温柔、浪漫、邂逅”这类词；不要排比；感叹号全片最多 2 个。\n\
          - 标点计入字数，句末不加句号，严格不超过每条最大字数上限。\n\
          只输出严格 JSON 对象，键：{}。\n\
@@ -1869,10 +2116,12 @@ pub async fn run_ai_copy(
         ));
     };
 
-    // Extract every valid slot; any slot STILL over-length or malformed after repair falls back
-    // to template default (NEVER chopped into a half-sentence!).
+    // Extract every valid slot; any slot STILL over-length, malformed, or exceeding the
+    // max-1 direct clock-time mention cap after repair falls back to template default
+    // (NEVER chopped into a half-sentence!).
     let mut captions = HashMap::new();
     let mut fallback_slots = Vec::new();
+    let mut clock_mentions_kept = 0usize;
 
     for key in &expected_keys {
         let max_c = slot_limits[key];
@@ -1898,6 +2147,7 @@ pub async fn run_ai_copy(
             let arr = entry.get("t").and_then(|v| v.as_array());
             let mut ok_all = arr.is_some_and(|a| a.len() == 4);
             let mut words = Vec::with_capacity(4);
+            let mut has_clock = false;
             if let Some(a) = arr {
                 for item in a {
                     let w = item
@@ -1908,11 +2158,20 @@ pub async fn run_ai_copy(
                     if len == 0 || len > max_c || w.chars().any(|c| c.is_control()) {
                         ok_all = false;
                     } else {
+                        if contains_clock_time_mention(w) {
+                            has_clock = true;
+                        }
                         words.push(w.to_string());
                     }
                 }
             }
+            if has_clock && clock_mentions_kept >= 1 {
+                ok_all = false;
+            }
             if let (true, Some(st), Some(co)) = (ok_all && words.len() == 4, style, color) {
+                if has_clock {
+                    clock_mentions_kept += 1;
+                }
                 for (i, w) in words.into_iter().enumerate() {
                     captions.insert(
                         format!("q{i}"),
@@ -1934,11 +2193,16 @@ pub async fn run_ai_copy(
                 .map(|s| s.trim().trim_end_matches(['。', '.']))
                 .unwrap_or("");
             let len = raw_t.chars().count();
+            let has_clock = contains_clock_time_mention(raw_t);
+            let clock_ok = !has_clock || clock_mentions_kept < 1;
             if let (true, Some(st), Some(co)) = (
-                len > 0 && len <= max_c && !raw_t.chars().any(|c| c.is_control()),
+                len > 0 && len <= max_c && !raw_t.chars().any(|c| c.is_control()) && clock_ok,
                 style,
                 color,
             ) {
+                if has_clock {
+                    clock_mentions_kept += 1;
+                }
                 captions.insert(
                     key.clone(),
                     GeneratedCaption {
@@ -1961,6 +2225,108 @@ pub async fn run_ai_copy(
     })
 }
 
+/// Detects direct clock-time mentions in Chinese or numeric captions (e.g. `"七点"`, `"7:30"`,
+/// `"晚上八点多"`, `"20点"`, `"18：05"`, `"十二点半"`, `"下午一点"`), while avoiding false
+/// positives on ordinary phrases like `"慢一点也挺好"` or `"快门卡点"`.
+pub fn contains_clock_time_mention(text: &str) -> bool {
+    let chars: Vec<char> = text.chars().collect();
+    let n = chars.len();
+    if n < 2 {
+        return false;
+    }
+
+    // 1. Numeric `H:MM` / `HH:MM` / `H：MM` / `HH：MM` (0..=23 : 00..=59).
+    for i in 0..n {
+        if matches!(chars[i], ':' | '：')
+            && i >= 1
+            && i + 2 < n
+            && chars[i + 1].is_ascii_digit()
+            && chars[i + 2].is_ascii_digit()
+        {
+            let min_v =
+                (chars[i + 1] as u32 - '0' as u32) * 10 + (chars[i + 2] as u32 - '0' as u32);
+            if min_v < 60 && chars[i - 1].is_ascii_digit() {
+                let h_start = if i >= 2 && chars[i - 2].is_ascii_digit() {
+                    i - 2
+                } else {
+                    i - 1
+                };
+                let hr_str: String = chars[h_start..i].iter().collect();
+                if hr_str.parse::<u32>().is_ok_and(|h| h <= 24) {
+                    return true;
+                }
+            }
+        }
+    }
+
+    // 2. Numeric or Chinese numeral hour followed by `点` or `时`.
+    let is_zh_hour_digit = |c: char| {
+        matches!(
+            c,
+            '零' | '两' | '二' | '三' | '四' | '五' | '六' | '七' | '八' | '九' | '十'
+        )
+    };
+    let is_time_prefix_before = |pos: usize| -> bool {
+        if pos == 0 {
+            return false;
+        }
+        let prefix: String = chars[pos.saturating_sub(2)..pos].iter().collect();
+        [
+            "凌晨", "清晨", "早上", "早晨", "上午", "中午", "午后", "下午", "傍晚", "晚上", "夜里",
+            "夜晚", "半夜", "深夜", "明早", "今晚", "昨晚", "今早",
+        ]
+        .iter()
+        .any(|p| prefix.ends_with(p))
+            || matches!(chars[pos - 1], '早' | '晚' | '夜')
+    };
+
+    for i in 1..n {
+        if chars[i] == '点' {
+            let prev = chars[i - 1];
+            if prev.is_ascii_digit() {
+                let d_start = if i >= 2 && chars[i - 2].is_ascii_digit() {
+                    i - 2
+                } else {
+                    i - 1
+                };
+                let hr_str: String = chars[d_start..i].iter().collect();
+                if hr_str.parse::<u32>().is_ok_and(|h| h <= 24) {
+                    return true;
+                }
+            } else if is_zh_hour_digit(prev) {
+                return true;
+            } else if prev == '一' {
+                // Distinguish `"下午一点"` / `"一点半"` / `"一点多"` / `"一点钟"` from `"慢一点"` / `"有一点"`.
+                let next_is_clock_suffix = i + 1 < n
+                    && matches!(chars[i + 1], '钟' | '半' | '整' | '零' | '多' | '几' | '分');
+                let prev_is_ten = i >= 2 && chars[i - 2] == '十'; // `十一点`
+                if prev_is_ten || next_is_clock_suffix || is_time_prefix_before(i - 1) {
+                    return true;
+                }
+            }
+        } else if chars[i] == '时' {
+            let prev = chars[i - 1];
+            if prev.is_ascii_digit() {
+                let d_start = if i >= 2 && chars[i - 2].is_ascii_digit() {
+                    i - 2
+                } else {
+                    i - 1
+                };
+                let hr_str: String = chars[d_start..i].iter().collect();
+                if hr_str.parse::<u32>().is_ok_and(|h| h <= 24) {
+                    // Exclude "1小时" / "2小时" duration vs "8时" clock time.
+                    let is_xiaoshi = d_start >= 1 && chars[d_start - 1] == '小';
+                    if !is_xiaoshi {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+
+    false
+}
+
 fn validate_copy_json(
     val: &Value,
     expected_keys: &[String],
@@ -1968,6 +2334,7 @@ fn validate_copy_json(
     has_q_burst: bool,
 ) -> Vec<String> {
     let mut errs = Vec::new();
+    let mut clock_keys: Vec<String> = Vec::new();
     for key in expected_keys {
         let max_c = slot_limits[key];
         let Some(entry) = val.get(key) else {
@@ -2002,12 +2369,18 @@ fn validate_copy_json(
         if key == "q" && has_q_burst {
             match entry.get("t").and_then(|v| v.as_array()) {
                 Some(arr) if arr.len() == 4 => {
+                    let mut q_clock = false;
                     for (i, item) in arr.iter().enumerate() {
                         let w = item.as_str().map(str::trim).unwrap_or("");
                         let len = w.chars().count();
                         if len == 0 || len > max_c {
                             errs.push(format!("q[{i}] 长度 {len} 超出 1–{max_c} 字"));
+                        } else if contains_clock_time_mention(w) {
+                            q_clock = true;
                         }
+                    }
+                    if q_clock {
+                        clock_keys.push("q".into());
                     }
                 }
                 _ => errs.push("q.t 必须是 4 个短词的数组".into()),
@@ -2025,8 +2398,17 @@ fn validate_copy_json(
                 errs.push(format!("{key}.t 长度 {len} 字超过上限 {max_c} 字"));
             } else if t.chars().any(|c| c.is_control()) {
                 errs.push(format!("{key}.t 不能包含换行或控制字符"));
+            } else if contains_clock_time_mention(t) {
+                clock_keys.push(key.clone());
             }
         }
+    }
+    if clock_keys.len() > 1 {
+        errs.push(format!(
+            "直接写具体钟点的字幕过多（共 {} 条：{}），全片最多只能有 1 条字幕写钟点，请改写其余字幕",
+            clock_keys.len(),
+            clock_keys.join("、")
+        ));
     }
     errs
 }

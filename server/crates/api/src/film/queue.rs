@@ -11,7 +11,7 @@ use crate::film::layout::{fill_missing_boxes, needs_frame_for_photo_boxes};
 use crate::film::music::{resolve_track_for_user, ResolvedTrack};
 use crate::film::picker::{
     analyze_image_features, build_rule_plan, cap_fast_template_frames, decode_embedding_blob,
-    AnalyzedPhoto,
+    utc_to_local_wall_clock, ymd_to_unix, AnalyzedPhoto,
 };
 use crate::film::render::{render_plan_to_mp4, LoadedPhoto, RenderContext};
 use crate::film::schema::{
@@ -29,7 +29,7 @@ use crate::video_cover::fetch_trusted_thumbnail;
 use crate::AppState;
 use axum::http::StatusCode;
 use drivehub_core::acl::{DOWNLOAD, READ};
-use drivehub_storage::StorageError;
+use drivehub_storage::{ByteRange, StorageError};
 use futures::{stream, StreamExt, TryStreamExt};
 use image::metadata::Orientation;
 use serde::{Deserialize, Serialize};
@@ -1754,6 +1754,40 @@ struct RawPhotoFetch {
     bytes: Vec<u8>,
     modified_unix: Option<i64>,
     downloaded_from_remote: bool,
+    from_gallery_cache: bool,
+}
+
+/// Peeks at most the first 64 KiB of the original photo file to extract its EXIF shooting-location
+/// wall-clock timestamp (`DateTimeOriginal` / `DateTimeDigitized` / `DateTime` without applying
+/// `OffsetTimeOriginal`). Used when a gallery WebP cache hit stripped EXIF or when checking
+/// boundary files during month filtering.
+async fn peek_exif_wall_clock_ts(st: &AppState, real_path: &str) -> Option<i64> {
+    let real_no_slash = real_path.trim_start_matches('/');
+    let (mount, rel) = st.vfs.resolve_in(real_no_slash, false).ok()?;
+    if mount.runtime.is_in_cooldown() {
+        return None;
+    }
+    let mut stream = with_op_kind(
+        OpKind::Background,
+        mount.driver.read(
+            &rel,
+            Some(ByteRange {
+                start: 0,
+                end: Some(65_536),
+            }),
+        ),
+    )
+    .await
+    .ok()?;
+    let mut buf = Vec::with_capacity(16 * 1024);
+    while let Some(Ok(chunk)) = stream.next().await {
+        let take = (65_536usize.saturating_sub(buf.len())).min(chunk.len());
+        buf.extend_from_slice(&chunk[..take]);
+        if buf.len() >= 65_536 {
+            break;
+        }
+    }
+    parse_exif_wall_clock_ts(&buf)
 }
 
 async fn read_photo_raw_bytes(
@@ -1818,6 +1852,7 @@ async fn read_photo_raw_bytes(
             bytes: cached,
             modified_unix: entry.modified_unix,
             downloaded_from_remote: false,
+            from_gallery_cache: true,
         });
     }
 
@@ -1835,6 +1870,7 @@ async fn read_photo_raw_bytes(
                                     bytes: tbytes,
                                     modified_unix: entry.modified_unix,
                                     downloaded_from_remote: true,
+                                    from_gallery_cache: false,
                                 });
                             }
                         }
@@ -1894,6 +1930,7 @@ async fn read_photo_raw_bytes(
         bytes: buf,
         modified_unix: entry.modified_unix,
         downloaded_from_remote: is_remote,
+        from_gallery_cache: false,
     })
 }
 
@@ -1939,6 +1976,15 @@ async fn analyze_one_candidate(
     let db_taken_at = cached_meta.and_then(|m| m.0);
     let real_path_owned = real_path.to_string();
 
+    // If bytes came from the gallery WebP cache (which strips EXIF), peek the original file's
+    // EXIF header so photos with `OffsetTimeOriginal` still recover true shooting-location
+    // wall-clock time instead of using ambiguous `photo_meta.taken_at`.
+    let pre_exif_wall_ts = if fetched.from_gallery_cache {
+        peek_exif_wall_clock_ts(st, real_path).await
+    } else {
+        None
+    };
+
     // Acquire strict 1-at-a-time decode semaphore BEFORE decoding huge images!
     let _decode_permit = decode_sem
         .acquire()
@@ -1946,8 +1992,8 @@ async fn analyze_one_candidate(
         .map_err(|_| PhotoFetchErr::Other("解码队列不可用".into()))?;
 
     let ap = tokio::task::spawn_blocking(move || {
-        let (orientation, exif_meta) = parse_exif_and_orientation(&bytes);
-        let exif_wall_ts = parse_exif_wall_clock_ts(&bytes);
+        let (orientation, _exif_meta) = parse_exif_and_orientation(&bytes);
+        let exif_wall_ts = pre_exif_wall_ts.or_else(|| parse_exif_wall_clock_ts(&bytes));
         let mut dyn_img = image::load_from_memory(&bytes)
             .map_err(|_| PhotoFetchErr::Corrupt("图片文件已损坏或格式不支持".into()))?;
         drop(bytes);
@@ -1978,14 +2024,17 @@ async fn analyze_one_candidate(
         let (quality_score, dhash, color_hist) =
             analyze_image_features(&tiny, featured, &text_hint);
         let boxes = fill_missing_boxes(&tiny, &provided_boxes);
-        // Prefer shooting-location EXIF wall-clock timestamp directly (both with and without
-        // OffsetTimeOriginal) so timestamps never drift by +8 hours.
-        let taken_at = exif_wall_ts.or(db_taken_at).or(exif_meta.taken_at);
+        // Timestamp resolution rules (shooting-location wall-clock seconds):
+        // 1. EXIF DateTimeOriginal/Digitized/DateTime -> use wall-clock directly (NO +8h shift).
+        // 2. Fallback `photo_meta.taken_at` ONLY when EXIF header wasn't available.
+        // 3. No EXIF (screenshots / chat saves) -> convert UTC `modified_unix` to local wall-clock (+8h default).
+        let taken_at = exif_wall_ts.or(db_taken_at);
+        let wall_modified_unix = mod_unix.map(utc_to_local_wall_clock);
 
         Ok(AnalyzedPhoto {
             path: real_path_owned,
             taken_at,
-            modified_unix: mod_unix,
+            modified_unix: wall_modified_unix,
             width: w,
             height: h,
             quality_score,
@@ -2286,7 +2335,15 @@ pub async fn collect_dir_photos(
         })
         .transpose()?;
 
-    // Collect all readable image paths with their best-available timestamp.
+    // Precompute exact month bounds `[month_start, month_end)` in wall-clock seconds when filtering.
+    let month_bounds = target_ym.map(|(ty, tm)| {
+        let start = ymd_to_unix(ty, tm, 1);
+        let (ny, nm) = if tm == 12 { (ty + 1, 1) } else { (ty, tm + 1) };
+        let end = ymd_to_unix(ny, nm, 1);
+        (start, end)
+    });
+
+    // Collect all readable image paths with their best-available wall-clock timestamp.
     let mut timed: Vec<(i64, String)> = Vec::new();
     for e in entries {
         if e.is_dir || !is_supported_image(&e.name) {
@@ -2302,15 +2359,34 @@ pub async fn collect_dir_photos(
                 .bind(&full)
                 .fetch_optional(&st.db)
                 .await?;
-        let ts = db_ts.flatten().or(e.modified_unix);
-        if let Some((ty, tm)) = target_ym {
-            let Some(t) = ts else { continue };
-            let (y, m, _) = crate::film::picker::unix_to_ymd(t);
-            if (y, m) != (ty, tm) {
+        let db_taken = db_ts.flatten();
+        let mod_wall = e.modified_unix.map(utc_to_local_wall_clock);
+
+        if let Some((m_start, m_end)) = month_bounds {
+            // 1. Coarse pre-filter widened by ±1 day to accommodate UTC/local/offset differences
+            //    (e.g. Beijing 2026-06-01 03:00 has UTC mtime 2026-05-31 19:00).
+            let coarse_ts = db_taken.or(mod_wall);
+            let Some(ct) = coarse_ts else { continue };
+            if ct < m_start - 86_400 || ct >= m_end + 86_400 {
                 continue;
             }
+            // 2. For files within ±1 day of either month boundary (or with ambiguous `photo_meta.taken_at`),
+            //    peek EXIF wall-clock directly and filter strictly by the final wall-clock month!
+            let near_boundary = ct < m_start + 86_400 || ct >= m_end - 86_400;
+            let final_ts = if near_boundary || db_taken.is_some() {
+                let exif_wall = peek_exif_wall_clock_ts(st, &full).await;
+                exif_wall.or(db_taken).or(mod_wall).unwrap_or(ct)
+            } else {
+                ct
+            };
+            if final_ts < m_start || final_ts >= m_end {
+                continue;
+            }
+            timed.push((final_ts, full));
+        } else {
+            let ts = db_taken.or(mod_wall);
+            timed.push((ts.unwrap_or(i64::MAX), full));
         }
-        timed.push((ts.unwrap_or(i64::MAX), full));
     }
 
     // Sort chronologically (tie-break deterministically by path).

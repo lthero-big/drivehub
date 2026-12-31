@@ -15,7 +15,7 @@ use crate::film::music::{
     composed_dir_for_user, resolve_track_for_user, select_default_music, ExternalTrackSidecar,
 };
 use crate::film::queue::FilmConfig;
-use crate::film::schema::{FilmTemplate, MusicTrack};
+use crate::film::schema::{FilmTemplate, MusicTrack, SectionKind};
 use crate::gallery::ai::ResolvedAiConfig;
 use crate::gallery::ai_catalog::find_provider;
 use crate::gallery::ai_usage::{
@@ -233,28 +233,88 @@ pub async fn estimate_music_compose(
     })
 }
 
-/// Builds a pure-instrumental prompt specifying exact BPM and timestamped sections for `template`.
+/// Builds a pure-instrumental prompt specifying exact BPM, per-section instrumentation & drum
+/// entry/exit, a deliberate +1.5s late climax drop, and extra duration headroom so start-trimming
+/// reliably aligns the generated climax onto the template's Hero/Climax beat.
 pub fn build_music_compose_prompt(template: &FilmTemplate, user_hint: Option<&str>) -> String {
-    let mut section_lines = Vec::new();
-    let mut beat_acc = 0.0f64;
     let sec_per_beat = 60.0 / template.bpm.max(40.0);
+    // Shift requested section timestamps later by 1.5s so the track naturally starts with a
+    // short atmospheric intro and hits the main drop 1–2s after the template's raw Hero time,
+    // allowing exact downbeat alignment via start trimming.
+    const LEAD_IN_SECS: f64 = 1.5;
 
+    let section_cue = |kind: SectionKind| -> &'static str {
+        match kind {
+            SectionKind::Intro => {
+                "Intro: soft atmospheric pads, piano or acoustic guitar only, NO full drum kit yet"
+            }
+            SectionKind::Verse | SectionKind::Day => {
+                "Verse: light melodic groove and gentle bass pulse, soft rim/shaker only, hold back full drums"
+            }
+            SectionKind::Build | SectionKind::Quick => {
+                "Build-up: rising synth/strings and snare roll tension building directly into the climax drop, still no heavy full kit until the drop"
+            }
+            SectionKind::Hero | SectionKind::Climax => {
+                "CLIMAX DROP: full punchy drum kit (kick, crisp snare, hats) and full energetic lead instrumentation burst in loudly with a clear dynamic lift"
+            }
+            SectionKind::Tri | SectionKind::City => {
+                "High-energy chorus: keep full driving drums, punchy bassline, and bright melody"
+            }
+            SectionKind::Calm => {
+                "Calm bridge: drop out heavy drums completely to warm stripped-back piano, strings, or soft pads"
+            }
+            SectionKind::Again | SectionKind::Rewind => {
+                "Energetic return: drums and main rhythm kick back in crisply"
+            }
+            SectionKind::Ending => {
+                "Outro: gently release drums and resolve warmly with a smooth fade-out tail"
+            }
+        }
+    };
+
+    // Merge consecutive shots with the same SectionKind when `template.sections` is empty.
+    let mut merged: Vec<(SectionKind, f64)> = Vec::new();
     if !template.sections.is_empty() {
         for sec in &template.sections {
-            let s0 = beat_acc * sec_per_beat;
-            beat_acc += sec.beats;
-            let s1 = beat_acc * sec_per_beat;
-            section_lines.push(format!("{s0:.1}-{s1:.1}s: {:?}", sec.name));
+            merged.push((sec.name, sec.beats));
         }
     } else {
         for shot in &template.shots {
-            let s0 = beat_acc * sec_per_beat;
-            beat_acc += shot.beats;
-            let s1 = beat_acc * sec_per_beat;
-            section_lines.push(format!("{s0:.1}-{s1:.1}s: {:?}", shot.section));
+            if let Some(last) = merged.last_mut() {
+                if last.0 == shot.section {
+                    last.1 += shot.beats;
+                    continue;
+                }
+            }
+            merged.push((shot.section, shot.beats));
         }
     }
+
+    let mut section_lines = Vec::new();
+    let mut beat_acc = 0.0f64;
+    let mut hero_target_secs: Option<f64> = None;
+    section_lines.push(format!(
+        "0.0-{LEAD_IN_SECS:.1}s: Quiet clean rhythmic lead-in (soft pulse, no heavy drums)"
+    ));
+    for (kind, beats) in merged {
+        let s0 = LEAD_IN_SECS + beat_acc * sec_per_beat;
+        if hero_target_secs.is_none() && matches!(kind, SectionKind::Hero | SectionKind::Climax) {
+            hero_target_secs = Some(s0);
+        }
+        beat_acc += beats;
+        let s1 = LEAD_IN_SECS + beat_acc * sec_per_beat;
+        section_lines.push(format!("{s0:.1}-{s1:.1}s: {}", section_cue(kind)));
+    }
     let total_secs = beat_acc * sec_per_beat;
+    let target_len = (total_secs + 5.0).clamp(34.0, 40.0);
+    let hero_note = hero_target_secs
+        .map(|h| {
+            format!(
+                " Place the primary dynamic climax drop right around {h:.1}s (about 1.5s after the raw template hero so trimming the start aligns cleanly); keep volume noticeably lower before {h:.1}s without full drums, then bring the full drum kit and full energy in decisively at {h:.1}s."
+            )
+        })
+        .unwrap_or_default();
+
     let base_style = template
         .music_prompt
         .as_deref()
@@ -274,11 +334,11 @@ pub fn build_music_compose_prompt(template: &FilmTemplate, user_hint: Option<&st
 
     format!(
         "Instrumental only, strictly no vocals, no singing, no spoken words. \
-         Steady {:.0} BPM, total length around {:.0} seconds with clear rhythmic downbeats. \
-         Style: {base_style}.{extra} \
-         Timed structure: {}.",
+         Steady {:.0} BPM, total length around {:.0} seconds (leaving 4–6 seconds extra headroom at the end for beat trimming) with clear, crisp rhythmic downbeats. \
+         Style: {base_style}.{extra}{hero_note} \
+         Detailed timed arrangement with instrumentation and drum entry/exit: {}.",
         template.bpm,
-        (total_secs + 3.0).clamp(32.0, 38.0),
+        target_len,
         section_lines.join("; ")
     )
 }
@@ -657,8 +717,7 @@ async fn execute_compose_background(
     }
     let body = json!({
         "model": model,
-        "input": prompt,
-        "response_modalities": ["audio", "text"]
+        "input": prompt
     });
 
     let t0 = Instant::now();
@@ -809,21 +868,23 @@ async fn execute_compose_background(
         Err(e) => {
             let saved_raw =
                 preserve_raw_paid_response(film_cfg, owner_id, track_id, &resp_text, secret);
-            let reason = match saved_raw {
-                Some(ref f) => format!("返回非 JSON 数据（原始返回已保留至 {f}）：{e}"),
-                None => format!("返回非 JSON 数据：{e}"),
-            };
+            tracing::warn!(
+                owner_id,
+                track_id,
+                raw_file = ?saved_raw,
+                error = %e,
+                "music compose returned non-JSON HTTP 200 payload; raw response preserved"
+            );
             fallback_after_charge_bg(
                 db,
                 film_cfg,
                 owner_id,
                 key,
-                track_id,
                 template,
                 price_usd,
                 None,
-                saved_raw.as_deref(),
-                &reason,
+                None,
+                ComposeFallbackKind::InvalidResponse,
             )
             .await;
             return;
@@ -833,24 +894,26 @@ async fn execute_compose_background(
     let (audio_bytes, mime) = match extract_audio_from_interactions_response(&resp_json) {
         Ok(pair) => pair,
         Err(e) => {
-            // Preserve the raw paid response so audio is NEVER lost!
+            // Preserve the raw paid response on disk (log filename only; never expose to user).
             let saved_raw =
                 preserve_raw_paid_response(film_cfg, owner_id, track_id, &resp_text, secret);
-            let reason = match saved_raw {
-                Some(ref f) => format!("{e}（已保存原始返回 {f}，避免丢失已付费内容）"),
-                None => e,
-            };
+            tracing::warn!(
+                owner_id,
+                track_id,
+                raw_file = ?saved_raw,
+                error = %e,
+                "music compose HTTP 200 payload contained no usable audio; raw response preserved"
+            );
             fallback_after_charge_bg(
                 db,
                 film_cfg,
                 owner_id,
                 key,
-                track_id,
                 template,
                 price_usd,
                 None,
-                saved_raw.as_deref(),
-                &reason,
+                None,
+                ComposeFallbackKind::InvalidResponse,
             )
             .await;
             return;
@@ -880,17 +943,23 @@ async fn execute_compose_background(
     let analysis = match analysis_res {
         Ok(a) => a,
         Err(e) => {
+            tracing::warn!(
+                owner_id,
+                track_id,
+                audio_file = %audio_filename,
+                error = %e,
+                "music compose audio beat analysis failed"
+            );
             fallback_after_charge_bg(
                 db,
                 film_cfg,
                 owner_id,
                 key,
-                track_id,
                 template,
                 price_usd,
                 None,
                 Some(&audio_filename),
-                &e,
+                ComposeFallbackKind::AudioUnreadable(e),
             )
             .await;
             return;
@@ -902,17 +971,62 @@ async fn execute_compose_background(
         let reason = alignment
             .reason
             .unwrap_or_else(|| "实测节拍或高潮段落与模板无法对齐".into());
+
+        // Still persist a playable sidecar in the user's personal music library whenever the
+        // audio has valid detected beats so the paid track is NOT wasted and can be manually
+        // previewed or selected by the user!
+        let mut retained_title: Option<String> = None;
+        if !analysis.is_silent && analysis.beats.len() >= 4 && analysis.duration_secs >= 10.0 {
+            let source_label = format!("AI 作曲（{model}）");
+            let unaligned_title = format!("AI 专属配乐 · {}（未自动对齐）", template.name);
+            let sidecar = ExternalTrackSidecar {
+                id: track_id.to_string(),
+                title: unaligned_title.clone(),
+                description: format!(
+                    "{source_label} · 实测 {:.1} BPM（与模板未自动对齐，可手动试听或选用）",
+                    analysis.bpm
+                ),
+                suggested_template: Some(template.id.clone()),
+                bpm: Some(analysis.bpm),
+                bpm_measured: Some(analysis.bpm),
+                bpm_requested: Some(template.bpm),
+                duration_secs: Some(analysis.duration_secs),
+                is_test: false,
+                source: Some(source_label),
+                is_ai_generated: Some(true),
+                has_c2pa: Some(has_c2pa),
+                synthid_watermarked: Some(true),
+                sha256: None,
+                beats: analysis.beats.clone(),
+                sections: analysis.sections.clone(),
+                audio_file: audio_filename.clone(),
+            };
+            let sidecar_path = user_dir.join(format!("{track_id}.json"));
+            if let Ok(sidecar_json) = serde_json::to_string_pretty(&sidecar) {
+                if std::fs::write(&sidecar_path, sidecar_json).is_ok() {
+                    retained_title = Some(unaligned_title);
+                }
+            }
+        }
+
+        let kind = if let Some(title) = retained_title {
+            ComposeFallbackKind::MisalignedRetained {
+                reason,
+                generated_title: title,
+            }
+        } else {
+            ComposeFallbackKind::AudioUnreadable(reason)
+        };
         fallback_after_charge_bg(
             db,
             film_cfg,
             owner_id,
             key,
-            track_id,
             template,
             price_usd,
             Some(analysis.bpm),
             Some(&audio_filename),
-            &reason,
+            kind,
         )
         .await;
         return;
@@ -965,18 +1079,26 @@ async fn execute_compose_background(
     .await;
 }
 
+enum ComposeFallbackKind {
+    InvalidResponse,
+    AudioUnreadable(String),
+    MisalignedRetained {
+        reason: String,
+        generated_title: String,
+    },
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn fallback_after_charge_bg(
     db: &SqlitePool,
     film_cfg: &FilmConfig,
     owner_id: i64,
     key: &str,
-    _track_id: &str,
     template: &FilmTemplate,
     price_usd: f64,
     detected_bpm: Option<f64>,
     saved_file: Option<&str>,
-    reason: &str,
+    kind: ComposeFallbackKind,
 ) {
     let fallback_id = select_default_music(
         &film_cfg.music_dir(),
@@ -997,9 +1119,20 @@ async fn fallback_after_charge_bg(
     .map(|r| r.meta.title)
     .unwrap_or_else(|_| fallback_id.clone());
 
-    let notice = format!(
-        "AI 作曲已完成并已产生本次费用（约 ${price_usd:.2}），但生成音频与模板无法对齐（{reason}），已自动改用曲库配乐「{fallback_title}」"
-    );
+    let notice = match kind {
+        ComposeFallbackKind::InvalidResponse => format!(
+            "AI 作曲请求已产生本次费用（约 ${price_usd:.2}），但服务商返回内容异常、未能提取到有效音频，已自动改用曲库配乐「{fallback_title}」（原始响应已留存服务端供排查）。"
+        ),
+        ComposeFallbackKind::AudioUnreadable(reason) => format!(
+            "AI 作曲请求已产生本次费用（约 ${price_usd:.2}），但生成的音频无法解析有效节拍（{reason}），已自动改用曲库配乐「{fallback_title}」。"
+        ),
+        ComposeFallbackKind::MisalignedRetained {
+            reason,
+            generated_title,
+        } => format!(
+            "AI 作曲已完成并已产生本次费用（约 ${price_usd:.2}），但生成音频与模板节奏或高潮未能对齐（{reason}），已默认改用曲库配乐「{fallback_title}」。生成的音频「{generated_title}」已保留在您的个人曲目中，仍可手动试听和选用。"
+        ),
+    };
 
     let _ = sqlx::query(
         "UPDATE film_music_compositions
@@ -1100,9 +1233,14 @@ async fn load_existing_composition(
                 false,
             )
             .map_err(FilmAiError::Upstream)?;
+            // Only advertise `generated_track_id` when a playable sidecar was retained in the
+            // user's personal composed library (e.g. misaligned audio, NOT invalid/empty payload).
+            let sidecar_exists = composed_dir_for_user(&film_cfg.music_dir(), owner_id)
+                .join(format!("{}.json", row.track_id))
+                .is_file();
             Ok(ComposeMusicResponse {
                 track: resolved.meta,
-                generated_track_id: Some(row.track_id),
+                generated_track_id: sidecar_exists.then_some(row.track_id),
                 idempotency_key: row.idempotency_key,
                 reused_idempotency,
                 alignment_ok: false,
