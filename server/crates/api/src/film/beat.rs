@@ -90,8 +90,8 @@ pub fn decode_audio_mono_22k(ffmpeg_bin: &str, path: &Path) -> Result<Vec<f32>, 
     }
     let sample_count = raw.len() / 4;
     let mut samples = Vec::with_capacity(sample_count);
-    for chunk in raw.chunks_exact(4) {
-        let v = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+    for &chunk in raw.as_chunks::<4>().0 {
+        let v = f32::from_le_bytes(chunk);
         samples.push(if v.is_finite() { v } else { 0.0 });
     }
     Ok(samples)
