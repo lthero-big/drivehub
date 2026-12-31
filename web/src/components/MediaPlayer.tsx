@@ -1551,7 +1551,7 @@ export function VideoPlayer({
               </button>
               <input
                 type="range"
-                className="mp-vol"
+                className="mp-vol hidden sm:block"
                 min={0}
                 max={1}
                 step={0.01}
@@ -1560,7 +1560,7 @@ export function VideoPlayer({
                 onChange={(e) => (setMuted(false), setVol(Number(e.target.value)))}
               />
             </div>
-            <span className="ml-2 text-xs tabular-nums text-white/85">
+            <span className="ml-2 whitespace-nowrap text-xs tabular-nums text-white/85">
               {clock(cur)} / {clock(dur)}
             </span>
             <span className="flex-1" />

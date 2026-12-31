@@ -292,6 +292,9 @@ pub struct FilmEngine {
     decode_sem: Arc<Semaphore>,
     /// Single-flight idempotency coordinator for on-demand AI music composition.
     compose_coord: Arc<ComposeCoordinator>,
+    /// Short-TTL create-film idempotency map `(owner_id, key) -> (job_id, created_at)` so
+    /// duplicate rapid clicks never enqueue duplicate render tasks.
+    create_idempotency: Mutex<HashMap<(i64, String), (i64, i64)>>,
     /// Optional test hook pausing right after a job enters `running` (used for deterministic concurrency/cancel tests).
     test_hold_before_fetch: Mutex<Option<Duration>>,
 }
@@ -308,8 +311,25 @@ impl FilmEngine {
             active_cancels: Mutex::new(HashMap::new()),
             decode_sem: Arc::new(Semaphore::new(1)),
             compose_coord: Arc::new(ComposeCoordinator::default()),
+            create_idempotency: Mutex::new(HashMap::new()),
             test_hold_before_fetch: Mutex::new(None),
         })
+    }
+
+    /// Looks up a recent create-film job by `(owner_id, idempotency_key)` within a 10-minute TTL.
+    pub fn lookup_create_idempotency(&self, owner_id: i64, key: &str) -> Option<i64> {
+        let now_ts = now();
+        let mut map = self.create_idempotency.lock().unwrap();
+        map.retain(|_, (_, ts)| now_ts - *ts <= 600);
+        map.get(&(owner_id, key.to_string())).map(|(id, _)| *id)
+    }
+
+    /// Records a created film job for `(owner_id, idempotency_key)`.
+    pub fn record_create_idempotency(&self, owner_id: i64, key: &str, job_id: i64) {
+        let now_ts = now();
+        let mut map = self.create_idempotency.lock().unwrap();
+        map.retain(|_, (_, ts)| now_ts - *ts <= 600);
+        map.insert((owner_id, key.to_string()), (job_id, now_ts));
     }
 
     pub fn compose_coord(&self) -> &Arc<ComposeCoordinator> {

@@ -8,6 +8,7 @@ use crate::film::compose::{
     MusicComposeEstimateResponse,
 };
 use crate::film::music::{list_tracks_with_cache, resolve_track_for_user, select_default_music};
+use crate::film::picker::{unix_to_ymd, utc_to_local_wall_clock};
 use crate::film::queue::{
     apply_rerender_patches, collect_dir_photos, validate_caption_overrides, CaptionOverride,
     FilmJobRow, StoredJobPlan,
@@ -24,6 +25,7 @@ use crate::film::templates::{
 };
 use crate::gallery::ai::ResolvedAiConfig;
 use crate::gallery::ai_usage::compute_budget_status;
+use crate::gallery::media::is_supported_image;
 use crate::gallery::types::AiBudgetStatus;
 use crate::AppState;
 use axum::{
@@ -33,9 +35,10 @@ use axum::{
     response::Response,
     Extension, Json,
 };
-use drivehub_core::acl::{DOWNLOAD, READ};
+use drivehub_core::acl::{DOWNLOAD, EDIT, READ, UPLOAD};
+use futures::TryStreamExt;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio_util::io::ReaderStream;
 use utoipa::{IntoParams, ToSchema};
@@ -196,6 +199,61 @@ pub struct CreateFilmRequest {
     /// Marks inline template as AI-designed for provenance display.
     #[serde(default)]
     pub template_is_ai: Option<bool>,
+    /// Optional client-generated idempotency key preventing duplicate jobs on rapid double-clicks.
+    #[serde(default)]
+    pub idempotency_key: Option<String>,
+}
+
+#[derive(Debug, Deserialize, IntoParams)]
+pub struct FilmMonthsQuery {
+    /// User-visible directory path to inspect (e.g. `"/local/Photos"`).
+    pub path: String,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct FilmMonthBucket {
+    /// `"YYYY-MM"` wall-clock month bucket.
+    pub month: String,
+    pub count: usize,
+    /// Number of photos in this month whose timestamp came from gallery EXIF index (`photo_meta.taken_at`).
+    pub indexed_count: usize,
+    pub sufficient: bool,
+    pub missing: usize,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct FilmMonthsResponse {
+    pub path: String,
+    pub total_photos: usize,
+    pub indexed_photos: usize,
+    /// True when at least one photo had no EXIF index entry and fell back to file modification time.
+    pub uses_mtime_fallback: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gallery_id: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gallery_title: Option<String>,
+    pub months: Vec<FilmMonthBucket>,
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SaveFilmRequest {
+    /// Target directory in the user's VFS (e.g. `"/local/Films"`).
+    pub dir: String,
+    /// Optional target filename (defaults to `<title>_<id>.mp4`; `.mp4` is ensured).
+    #[serde(default)]
+    pub filename: Option<String>,
+    /// Whether to overwrite an existing file with the same name (defaults to `false`; auto-suffixes when default name collides).
+    #[serde(default)]
+    pub overwrite: Option<bool>,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct SaveFilmResponse {
+    /// User-visible VFS path of the saved MP4 file.
+    pub path: String,
+    pub name: String,
+    pub size: u64,
 }
 
 #[derive(Debug, Deserialize, ToSchema)]
@@ -910,6 +968,28 @@ pub async fn create_film(
     let uid = require_film_actor(&p)?;
     let cfg = st.films.config();
 
+    let clean_idem = req
+        .idempotency_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && s.len() <= 128)
+        .map(String::from);
+    if let Some(ref key) = clean_idem {
+        if let Some(existing_id) = st.films.lookup_create_idempotency(uid, key) {
+            if let Some(existing_row) =
+                sqlx::query_as::<_, FilmJobRow>("SELECT * FROM film_jobs WHERE id = ?")
+                    .bind(existing_id)
+                    .fetch_optional(&st.db)
+                    .await?
+            {
+                if can_access_job(&p, existing_row.owner_id) {
+                    let summary = to_summary(&st, &existing_row).await;
+                    return Ok((StatusCode::OK, Json(summary)));
+                }
+            }
+        }
+    }
+
     // 1. Check user film count & total disk cap WITHOUT auto-deleting user films.
     st.films.check_retention_limits(&st.db, uid).await?;
 
@@ -1100,6 +1180,10 @@ pub async fn create_film(
     .bind(ts)
     .fetch_one(&st.db)
     .await?;
+
+    if let Some(ref key) = clean_idem {
+        st.films.record_create_idempotency(uid, key, row.id);
+    }
 
     st.films.wake_worker();
     let summary = to_summary(&st, &row).await;
@@ -1624,6 +1708,356 @@ pub async fn rerender_film(
     .bind(&final_template_id)
     .bind(&final_music_id)
     .bind(plan_json)
+    .bind(ts)
+    .bind(ts)
+    .fetch_one(&st.db)
+    .await?;
+
+    st.films.wake_worker();
+    let summary = to_summary(&st, &new_row).await;
+    Ok((StatusCode::CREATED, Json(summary)))
+}
+
+/// Lists monthly photo counts inside a directory (zero photo-byte reads; uses gallery EXIF index
+/// when available and falls back to file modification time with an explicit flag).
+#[utoipa::path(
+    get,
+    path = "/api/films/months",
+    params(FilmMonthsQuery),
+    responses(
+        (status = 200, body = FilmMonthsResponse),
+        (status = 400, body = ErrorBody),
+        (status = 401, body = ErrorBody),
+        (status = 403, body = ErrorBody)
+    )
+)]
+pub async fn list_film_months(
+    State(st): State<AppState>,
+    Extension(p): Extension<Principal>,
+    Query(q): Query<FilmMonthsQuery>,
+) -> ApiResult<Json<FilmMonthsResponse>> {
+    let _ = require_film_actor(&p)?;
+    let real_dir = p.map_in(&q.path)?;
+    st.authorize(&p, &real_dir, READ | DOWNLOAD, CH_API, "film_months")?;
+    let (mount, rel) = st.vfs.resolve_in(&real_dir, false)?;
+    let entries = mount.driver.list(&rel).await?;
+
+    let full_dir = format!("/{}", real_dir.trim_start_matches('/'));
+    let prefix = if full_dir == "/" {
+        "/".to_string()
+    } else {
+        format!("{}/", full_dir.trim_end_matches('/'))
+    };
+    let pref_len = prefix.chars().count() as i64;
+
+    // Preload `photo_meta.taken_at` for this directory in one indexed query.
+    let meta_rows: Vec<(String, Option<i64>)> = sqlx::query_as(
+        "SELECT path, taken_at FROM photo_meta WHERE substr(path, 1, ?) = ? AND taken_at IS NOT NULL",
+    )
+    .bind(pref_len)
+    .bind(&prefix)
+    .fetch_all(&st.db)
+    .await?;
+    let taken_map: HashMap<String, i64> = meta_rows
+        .into_iter()
+        .filter_map(|(path, ts)| ts.map(|t| (path, t)))
+        .collect();
+
+    // Check whether this directory or an ancestor is already registered as a gallery (for indexing).
+    let galleries: Vec<(i64, String, String)> = sqlx::query_as(
+        "SELECT id, title, root_path FROM galleries WHERE enabled = 1 ORDER BY length(root_path) DESC",
+    )
+    .fetch_all(&st.db)
+    .await?;
+    let gallery_match = galleries.into_iter().find(|(_, _, root)| {
+        let nr = root.trim_end_matches('/');
+        let nf = full_dir.trim_end_matches('/');
+        nf == nr || nf.starts_with(&format!("{nr}/"))
+    });
+
+    let mut buckets: BTreeMap<String, (usize, usize)> = BTreeMap::new();
+    let mut total_photos = 0usize;
+    let mut indexed_photos = 0usize;
+
+    for e in entries {
+        if e.is_dir || !is_supported_image(&e.name) {
+            continue;
+        }
+        let real = format!("{}/{}", mount.cfg.name, e.path);
+        if !st.perms(&p, &real).has(READ | DOWNLOAD) {
+            continue;
+        }
+        total_photos += 1;
+        let full = format!("/{real}");
+        let (ts_opt, from_index) = if let Some(&taken) = taken_map.get(&full) {
+            indexed_photos += 1;
+            (Some(taken), true)
+        } else {
+            (e.modified_unix.map(utc_to_local_wall_clock), false)
+        };
+        let Some(ts) = ts_opt.filter(|&x| x > 946_684_800) else {
+            continue;
+        };
+        let (y, m, _) = unix_to_ymd(ts);
+        let key = format!("{y:04}-{m:02}");
+        let slot = buckets.entry(key).or_insert((0, 0));
+        slot.0 += 1;
+        if from_index {
+            slot.1 += 1;
+        }
+    }
+
+    let months: Vec<FilmMonthBucket> = buckets
+        .into_iter()
+        .rev()
+        .map(|(month, (count, idx_cnt))| FilmMonthBucket {
+            month,
+            count,
+            indexed_count: idx_cnt,
+            sufficient: count >= MIN_PHOTOS_REQUIRED,
+            missing: MIN_PHOTOS_REQUIRED.saturating_sub(count),
+        })
+        .collect();
+
+    Ok(Json(FilmMonthsResponse {
+        path: q.path,
+        total_photos,
+        indexed_photos,
+        uses_mtime_fallback: total_photos > indexed_photos,
+        gallery_id: gallery_match.as_ref().map(|g| g.0),
+        gallery_title: gallery_match.map(|g| g.1),
+        months,
+    }))
+}
+
+fn sanitize_film_filename(raw: &str, job_id: i64) -> String {
+    let base: String = raw
+        .trim()
+        .chars()
+        .filter(|&c| {
+            !c.is_control() && !matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|')
+        })
+        .take(80)
+        .collect();
+    let trimmed = base.trim_matches('.').trim();
+    let stem = if trimmed.is_empty() {
+        format!("film_{job_id}")
+    } else {
+        trimmed.to_string()
+    };
+    if stem.to_ascii_lowercase().ends_with(".mp4") {
+        stem
+    } else {
+        format!("{stem}.mp4")
+    }
+}
+
+/// Saves a completed film MP4 into a user-selected DriveHub directory (with ACL, quota, audit & index updates).
+#[utoipa::path(
+    post,
+    path = "/api/films/{id}/save",
+    params(("id" = i64, Path, description = "Film job ID")),
+    request_body = SaveFilmRequest,
+    responses(
+        (status = 200, body = SaveFilmResponse),
+        (status = 400, body = ErrorBody),
+        (status = 401, body = ErrorBody),
+        (status = 403, body = ErrorBody),
+        (status = 404, body = ErrorBody),
+        (status = 409, body = ErrorBody),
+        (status = 507, body = ErrorBody)
+    )
+)]
+pub async fn save_film_to_drive(
+    State(st): State<AppState>,
+    Extension(p): Extension<Principal>,
+    AxumPath(id): AxumPath<i64>,
+    Json(req): Json<SaveFilmRequest>,
+) -> ApiResult<Json<SaveFilmResponse>> {
+    let _ = require_film_actor(&p)?;
+    let row: FilmJobRow = sqlx::query_as("SELECT * FROM film_jobs WHERE id = ?")
+        .bind(id)
+        .fetch_optional(&st.db)
+        .await?
+        .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, "未找到该成片任务".into()))?;
+
+    if !can_access_job(&p, row.owner_id) {
+        return Err(ApiError::forbidden("无权保存其他用户的成片"));
+    }
+    if row.status != "done" {
+        return Err(ApiError::bad("成片尚未生成完成，无法保存到网盘"));
+    }
+    let rel_out = row
+        .output_path
+        .as_deref()
+        .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, "成片文件不存在".into()))?;
+    let abs_mp4 = st
+        .films
+        .output_abs_path(rel_out)
+        .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, "成片路径无效".into()))?;
+    let meta = tokio::fs::metadata(&abs_mp4)
+        .await
+        .map_err(|_| ApiError(StatusCode::NOT_FOUND, "成片文件已丢失".into()))?;
+    let file_size = meta.len();
+
+    let dir_clean = req.dir.trim();
+    if dir_clean.is_empty() || dir_clean == "/" {
+        return Err(ApiError::bad("请选择具体的挂载点目录保存成片"));
+    }
+    let default_raw = format!("{}_{}", row.title, row.id);
+    let custom_name = req
+        .filename
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let mut fname = sanitize_film_filename(custom_name.unwrap_or(&default_raw), row.id);
+
+    let dir_trimmed = dir_clean.trim_end_matches('/');
+    let mut visible_path = format!("{dir_trimmed}/{fname}");
+    let mut real = p.map_in(&visible_path)?;
+    let (mount, mut rel) = st.vfs.resolve_in(&real, true)?;
+
+    let mut exists = mount.driver.stat(&rel).await.ok();
+    if exists.is_some() && !req.overwrite.unwrap_or(false) {
+        if custom_name.is_some() {
+            return Err(ApiError(
+                StatusCode::CONFLICT,
+                format!("目标目录已存在同名文件：{fname}"),
+            ));
+        }
+        // Auto-disambiguate default filename to avoid silently overwriting previous saves.
+        let stem = fname.strip_suffix(".mp4").unwrap_or(&fname).to_string();
+        for n in 2..=99 {
+            let cand = format!("{stem}_{n}.mp4");
+            let cand_vis = format!("{dir_trimmed}/{cand}");
+            let cand_real = p.map_in(&cand_vis)?;
+            let (_, cand_rel) = st.vfs.resolve_in(&cand_real, true)?;
+            if mount.driver.stat(&cand_rel).await.is_err() {
+                fname = cand;
+                visible_path = cand_vis;
+                real = cand_real;
+                rel = cand_rel;
+                exists = None;
+                break;
+            }
+        }
+    }
+    if exists.as_ref().is_some_and(|e| e.is_dir) {
+        return Err(ApiError(StatusCode::CONFLICT, "目标路径是文件夹".into()));
+    }
+
+    let need = if exists.is_some() {
+        UPLOAD | EDIT
+    } else {
+        UPLOAD
+    };
+    st.authorize(&p, &real, need, CH_API, "film_save")?;
+    st.check_quota(&p, file_size).await?;
+
+    let file = tokio::fs::File::open(&abs_mp4)
+        .await
+        .map_err(|_| ApiError(StatusCode::NOT_FOUND, "无法读取成片文件".into()))?;
+    let stream = ReaderStream::new(file).map_err(std::io::Error::other);
+    let written = mount
+        .driver
+        .write_stream(&rel, Box::pin(stream), &|_| {})
+        .await?;
+
+    st.vfs.invalidate(&mount.cfg.name);
+    st.gallery.invalidate_manifest_for_path(&real);
+    st.add_usage(
+        &p,
+        written as i64 - exists.map(|e| e.size as i64).unwrap_or(0),
+    )
+    .await;
+    st.audit_ev(
+        crate::audit::AuditEvent::new(&p, CH_API, "film_save", &real, true, "")
+            .bytes(written as i64),
+    );
+    if let Ok(entry) = mount.driver.stat(&rel).await {
+        st.index_upsert(&mount.cfg.name, &entry).await;
+    }
+
+    Ok(Json(SaveFilmResponse {
+        path: visible_path,
+        name: fname,
+        size: written,
+    }))
+}
+
+/// Retries a failed or cancelled film job by creating a new queued job with the same saved plan.
+#[utoipa::path(
+    post,
+    path = "/api/films/{id}/retry",
+    params(("id" = i64, Path, description = "Failed or cancelled film job ID")),
+    responses(
+        (status = 201, body = FilmJobSummary),
+        (status = 400, body = ErrorBody),
+        (status = 401, body = ErrorBody),
+        (status = 403, body = ErrorBody),
+        (status = 404, body = ErrorBody),
+        (status = 507, body = ErrorBody)
+    )
+)]
+pub async fn retry_film(
+    State(st): State<AppState>,
+    Extension(p): Extension<Principal>,
+    AxumPath(id): AxumPath<i64>,
+) -> ApiResult<(StatusCode, Json<FilmJobSummary>)> {
+    let uid = require_film_actor(&p)?;
+    let row: FilmJobRow = sqlx::query_as("SELECT * FROM film_jobs WHERE id = ?")
+        .bind(id)
+        .fetch_optional(&st.db)
+        .await?
+        .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, "未找到该成片任务".into()))?;
+
+    if !can_access_job(&p, row.owner_id) {
+        return Err(ApiError::forbidden("无权重试其他用户的成片任务"));
+    }
+    if row.status != "failed" && row.status != "cancelled" {
+        return Err(ApiError::bad("仅支持重试失败或已取消的成片任务"));
+    }
+
+    st.films.check_retention_limits(&st.db, uid).await?;
+
+    // Re-authorize every referenced photo path before enqueueing.
+    let parsed: StoredJobPlan = serde_json::from_str(&row.plan_json)
+        .map_err(|_| ApiError::bad("原任务方案损坏，无法重试，请重新创建"))?;
+    match &parsed {
+        StoredJobPlan::PendingAutoPick {
+            candidate_paths, ..
+        } => {
+            for path in candidate_paths {
+                let real_no_slash = path.trim_start_matches('/');
+                st.authorize(&p, real_no_slash, READ | DOWNLOAD, CH_API, "film_retry")?;
+            }
+        }
+        StoredJobPlan::PendingCopyRegen { base_plan, .. } => {
+            for pp in &base_plan.photos {
+                let real_no_slash = pp.path.trim_start_matches('/');
+                st.authorize(&p, real_no_slash, READ | DOWNLOAD, CH_API, "film_retry")?;
+            }
+        }
+        StoredJobPlan::Materialized(fp) => {
+            for pp in &fp.photos {
+                let real_no_slash = pp.path.trim_start_matches('/');
+                st.authorize(&p, real_no_slash, READ | DOWNLOAD, CH_API, "film_retry")?;
+            }
+        }
+    }
+
+    let ts = now();
+    let new_row: FilmJobRow = sqlx::query_as(
+        "INSERT INTO film_jobs (owner_id, source_job_id, title, template_id, music_id, status, stage, progress, attempt_count, plan_json, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, 'queued', 'queued', 0.0, 0, ?, ?, ?)
+         RETURNING *",
+    )
+    .bind(uid)
+    .bind(row.id)
+    .bind(&row.title)
+    .bind(&row.template_id)
+    .bind(&row.music_id)
+    .bind(&row.plan_json)
     .bind(ts)
     .bind(ts)
     .fetch_one(&st.db)

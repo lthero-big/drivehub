@@ -11,15 +11,16 @@ use crate::film::audio::{
     prepare_normalized_audio, spawn_video_mux_encoder_with_comment, AudioLoudnessStats,
 };
 use crate::film::fancy::{
-    global_fonts, prepare_captions, render_prepared_caption, FontBank, PreparedCaption,
+    global_fonts, prepare_captions_rich, render_prepared_caption, FontBank, PreparedCaption,
+    WindowBoxes,
 };
 use crate::film::layout::{
     contain_fit_in_cell, crop_subject_box, map_box_in_contain_cell, protected_fits_cover,
     solve_cover_crop, PixelRect,
 };
 use crate::film::schema::{
-    FilmPlan, GradeKind, LayoutKind, MotionKind, OverlayKind, PlanShot, SectionKind, TextColor,
-    TextStyle, TransitionKind, FILM_FPS, FILM_HEIGHT, FILM_WIDTH,
+    FilmPlan, GradeKind, LayoutKind, MotionKind, OverlayKind, PlanShot, SectionKind, SubjectKind,
+    TextColor, TextStyle, TransitionKind, FILM_FPS, FILM_HEIGHT, FILM_WIDTH,
 };
 use image::{imageops::FilterType, RgbImage};
 use rand::{rngs::StdRng, Rng, SeedableRng};
@@ -119,13 +120,13 @@ impl RenderContext {
         let fonts = global_fonts();
         let beat_dur = 60.0 / plan.music_bpm.max(40.0);
 
-        // Collect motion-swept mapped (subject, text, empty) boxes across EVERY shot overlapping
-        // each caption window (using the exact shot motion transforms across all 4 layouts!).
+        // Collect motion-swept rich boxes across EVERY shot overlapping each caption window
+        // (separating strict faces/text from coverable landscape/architecture and Stack3 signage!).
         let mut captions = {
             let plan_ref = &plan;
             let photos_ref = &photos;
-            prepare_captions(&fonts, &plan.captions, cancel_flag, &|a, b| {
-                shots_mapped_boxes_in_window(plan_ref, photos_ref, beat_dur, a, b)
+            prepare_captions_rich(&fonts, &plan.captions, cancel_flag, &|a, b| {
+                shots_window_boxes_in_window(plan_ref, photos_ref, beat_dur, a, b)
             })?
         };
         if cancel_flag.is_some_and(|f| f.load(Ordering::Relaxed)) {
@@ -1568,47 +1569,91 @@ fn map_box_in_frame_at(
     )
 }
 
-/// Computes exact mapped `(subject_rects, text_rects, empty_rects)` for shot `k` at exact
-/// timestamp `t`, matching `render_shot` pixel-for-pixel across all 6 motions & 4 layouts.
-fn mapped_boxes_for_shot_at(
+/// Lightweight signage/text clutter estimator on an RGB image (measures high-contrast stroke
+/// edges characteristic of shop signs and posters) so Stack3 captions prefer the cleanest cell.
+fn estimate_text_clutter_score(img: &RgbImage) -> f32 {
+    let (w, h) = img.dimensions();
+    if w < 8 || h < 8 {
+        return 0.0;
+    }
+    let sw = 64u32.min(w);
+    let sh = 48u32.min(h);
+    let small = image::imageops::resize(img, sw, sh, FilterType::Triangle);
+    let mut strong_edges = 0usize;
+    let mut total = 0usize;
+    for y in 1..(sh - 1) {
+        for x in 1..(sw - 1) {
+            let luma = |px: u32, py: u32| -> i32 {
+                let p = small.get_pixel(px, py);
+                (p[0] as i32 * 299 + p[1] as i32 * 587 + p[2] as i32 * 114) / 1000
+            };
+            let gx = (luma(x + 1, y) - luma(x - 1, y)).abs();
+            let gy = (luma(x, y + 1) - luma(x, y - 1)).abs();
+            // Crisp text strokes produce sharp high-contrast transitions in both directions.
+            if gx > 48 || gy > 48 {
+                strong_edges += 1;
+            }
+            total += 1;
+        }
+    }
+    strong_edges as f32 / total.max(1) as f32
+}
+
+fn is_soft_coverable_subject(subject_type: Option<SubjectKind>) -> bool {
+    matches!(
+        subject_type,
+        Some(SubjectKind::Landscape | SubjectKind::Architecture)
+    )
+}
+
+/// Computes exact rich mapped `WindowBoxes` for shot `k` at exact timestamp `t`, matching
+/// `render_shot` pixel-for-pixel across all 6 motions & 4 layouts.
+/// For `Stack3`, maps ALL 3 cells unconditionally (regardless of slide-in stagger) and adds
+/// preferred clean pockets inside the cell with the least text / signage so subtitles never
+/// cover storefront signs when all 3 cells are filled.
+fn mapped_window_boxes_for_shot_at(
     plan: &FilmPlan,
     photos: &[LoadedPhoto],
     beat_dur: f64,
     k: usize,
     t: f64,
-) -> (Vec<PixelRect>, Vec<PixelRect>, Vec<PixelRect>) {
-    let mut subjects = Vec::new();
-    let mut texts = Vec::new();
-    let mut empties = Vec::new();
+) -> WindowBoxes {
+    let mut wb = WindowBoxes::default();
     let Some(s) = plan.shots.get(k) else {
-        return (subjects, texts, empties);
+        return wb;
     };
     let dur = (s.end_secs - s.start_secs).max(1e-3);
     let u = ((t - s.start_secs) / dur).clamp(0.0, 1.0) as f32;
 
+    let push_subject = |wb: &mut WindowBoxes, photo: &LoadedPhoto, r: PixelRect| {
+        if is_soft_coverable_subject(photo.boxes.subject_type) {
+            wb.soft_subjects.push(r);
+        } else {
+            wb.strict_subjects.push(r);
+        }
+    };
+
     match s.layout {
         LayoutKind::Single | LayoutKind::Frame => {
             let Some(&pi) = s.photo_indices.first() else {
-                return (subjects, texts, empties);
+                return wb;
             };
             let Some(photo) = photos.get(pi) else {
-                return (subjects, texts, empties);
+                return wb;
             };
             let (sw, sh) = photo.rgb.dimensions();
             if s.framed || s.layout == LayoutKind::Frame {
-                // Push Polaroid cream frame border strips FIRST so their indices stay fixed across
-                // motion samples and captions NEVER straddle from outside to inside the white border.
                 let (border_avoid, outer_empties) = frame_border_zones_at(sw, sh, u);
-                texts.extend(border_avoid);
-                empties.extend(outer_empties);
+                wb.structural_avoid.extend(border_avoid);
+                wb.empty_rects.extend(outer_empties);
                 if let Some(b) = photo.boxes.subject {
-                    subjects.push(map_box_in_frame_at(b, sw, sh, u));
+                    push_subject(&mut wb, photo, map_box_in_frame_at(b, sw, sh, u));
                 }
                 if let Some(b) = photo.boxes.text {
-                    texts.push(map_box_in_frame_at(b, sw, sh, u));
+                    wb.photo_texts.push(map_box_in_frame_at(b, sw, sh, u));
                 }
                 if let Some(b) = photo.boxes.empty {
-                    empties.push(map_box_in_frame_at(b, sw, sh, u));
+                    wb.empty_rects.push(map_box_in_frame_at(b, sw, sh, u));
                 }
             } else {
                 let (z, px, py, rot) = shot_motion_transform(plan, beat_dur, k, s, t, u);
@@ -1637,20 +1682,18 @@ fn mapped_boxes_for_shot_at(
                         })
                 };
                 if let Some(r) = photo.boxes.subject.and_then(map_b) {
-                    subjects.push(r);
+                    push_subject(&mut wb, photo, r);
                 }
                 if let Some(r) = photo.boxes.text.and_then(map_b) {
-                    texts.push(r);
+                    wb.photo_texts.push(r);
                 }
                 if let Some(r) = photo.boxes.empty.and_then(map_b) {
-                    empties.push(r);
+                    wb.empty_rects.push(r);
                 }
             }
         }
         LayoutKind::Duo => {
-            // Treat the horizontal split line between cell 0 and cell 1 as a hard avoidance zone
-            // so captions stay cleanly inside a single cell.
-            texts.extend(duo_divider_zones());
+            wb.structural_avoid.extend(duo_divider_zones());
             let gap = 10usize;
             let ph = (H - gap) / 2;
             for (n, &pi) in s.photo_indices.iter().take(2).enumerate() {
@@ -1685,59 +1728,69 @@ fn mapped_boxes_for_shot_at(
                         .subject
                         .and_then(|b| vp.map_norm_box(b, sw, sh, W as u32, ph as u32))
                     {
-                        subjects.push(r.offset(0.0, oy as f32));
+                        push_subject(&mut wb, photo, r.offset(0.0, oy as f32));
                     }
                     if let Some(r) = photo
                         .boxes
                         .text
                         .and_then(|b| vp.map_norm_box(b, sw, sh, W as u32, ph as u32))
                     {
-                        texts.push(r.offset(0.0, oy as f32));
+                        wb.photo_texts.push(r.offset(0.0, oy as f32));
                     }
                     if let Some(r) = photo
                         .boxes
                         .empty
                         .and_then(|b| vp.map_norm_box(b, sw, sh, W as u32, ph as u32))
                     {
-                        empties.push(r.offset(0.0, oy as f32));
+                        wb.empty_rects.push(r.offset(0.0, oy as f32));
                     }
                 } else {
                     if let Some(b) = photo.boxes.subject {
-                        subjects.push(map_box_in_contain_cell(b, sw, sh, W, ph, 12, oy));
+                        push_subject(
+                            &mut wb,
+                            photo,
+                            map_box_in_contain_cell(b, sw, sh, W, ph, 12, oy),
+                        );
                     }
                     if let Some(b) = photo.boxes.text {
-                        texts.push(map_box_in_contain_cell(b, sw, sh, W, ph, 12, oy));
+                        wb.photo_texts
+                            .push(map_box_in_contain_cell(b, sw, sh, W, ph, 12, oy));
                     }
                     if let Some(b) = photo.boxes.empty {
-                        empties.push(map_box_in_contain_cell(b, sw, sh, W, ph, 12, oy));
+                        wb.empty_rects
+                            .push(map_box_in_contain_cell(b, sw, sh, W, ph, 12, oy));
                     }
                 }
             }
         }
         LayoutKind::Stack3 => {
-            // Treat BOTH horizontal split lines between the 3 stacked cells as hard avoidance zones
-            // so captions stay completely within one cell and never straddle a divider.
-            texts.extend(stack3_divider_zones());
+            wb.structural_avoid.extend(stack3_divider_zones());
             let gap = 8usize;
             let ph = (H - 2 * gap) / 3;
             let elapsed = (t - s.start_secs).max(0.0);
             let s_dur = (s.end_secs - s.start_secs).max(0.5);
             let z = 1.03 + 0.05 * (elapsed / s_dur) as f32;
-            let stagger = if plan.music_bpm < 95.0 {
-                0.28
-            } else {
-                beat_dur.min(0.45)
-            };
+            let cell_area = (W * ph).max(1) as f32;
+
+            // Track per-cell text coverage & visual signage clutter across ALL 3 cells
+            // (never skip staggered cells so captions won't land on a cell 2/3 storefront sign).
+            struct CellInfo {
+                oy: usize,
+                explicit_text_ratio: f32,
+                clutter_score: f32,
+                empty_rect: Option<PixelRect>,
+            }
+            let mut cells: Vec<CellInfo> = Vec::with_capacity(3);
+
             for (n, &pi) in s.photo_indices.iter().take(3).enumerate() {
-                let s0 = n as f64 * stagger;
-                if elapsed + 1e-4 < s0 {
-                    continue;
-                }
                 let Some(photo) = photos.get(pi) else {
                     continue;
                 };
                 let (sw, sh) = photo.rgb.dimensions();
                 let oy = n * (ph + gap);
+                let mut text_area = 0.0f32;
+                let mut cell_empty: Option<PixelRect> = None;
+
                 if protected_fits_cover(
                     sw,
                     sh,
@@ -1763,55 +1816,123 @@ fn mapped_boxes_for_shot_at(
                         .subject
                         .and_then(|b| vp.map_norm_box(b, sw, sh, W as u32, (ph + 2) as u32))
                     {
-                        subjects.push(r.offset(0.0, oy as f32));
+                        let mr = r.offset(0.0, oy as f32);
+                        if photo.boxes.subject_type == Some(SubjectKind::Text) {
+                            text_area += mr.area();
+                            wb.photo_texts.push(mr);
+                        } else {
+                            push_subject(&mut wb, photo, mr);
+                        }
                     }
                     if let Some(r) = photo
                         .boxes
                         .text
                         .and_then(|b| vp.map_norm_box(b, sw, sh, W as u32, (ph + 2) as u32))
                     {
-                        texts.push(r.offset(0.0, oy as f32));
+                        let mr = r.offset(0.0, oy as f32);
+                        text_area += mr.area();
+                        wb.photo_texts.push(mr);
                     }
                     if let Some(r) = photo
                         .boxes
                         .empty
                         .and_then(|b| vp.map_norm_box(b, sw, sh, W as u32, (ph + 2) as u32))
                     {
-                        empties.push(r.offset(0.0, oy as f32));
+                        cell_empty = Some(r.offset(0.0, oy as f32));
                     }
                 } else {
                     if let Some(b) = photo.boxes.subject {
-                        subjects.push(map_box_in_contain_cell(b, sw, sh, W, ph + 2, 10, oy));
+                        let mr = map_box_in_contain_cell(b, sw, sh, W, ph + 2, 10, oy);
+                        if photo.boxes.subject_type == Some(SubjectKind::Text) {
+                            text_area += mr.area();
+                            wb.photo_texts.push(mr);
+                        } else {
+                            push_subject(&mut wb, photo, mr);
+                        }
                     }
                     if let Some(b) = photo.boxes.text {
-                        texts.push(map_box_in_contain_cell(b, sw, sh, W, ph + 2, 10, oy));
+                        let mr = map_box_in_contain_cell(b, sw, sh, W, ph + 2, 10, oy);
+                        text_area += mr.area();
+                        wb.photo_texts.push(mr);
                     }
                     if let Some(b) = photo.boxes.empty {
-                        empties.push(map_box_in_contain_cell(b, sw, sh, W, ph + 2, 10, oy));
+                        cell_empty = Some(map_box_in_contain_cell(b, sw, sh, W, ph + 2, 10, oy));
                     }
+                }
+
+                cells.push(CellInfo {
+                    oy,
+                    explicit_text_ratio: text_area / cell_area,
+                    clutter_score: estimate_text_clutter_score(&photo.rgb),
+                    empty_rect: cell_empty,
+                });
+            }
+
+            // Prefer the cell with the LEAST text / signage: only emit preferred empty bands
+            // inside the cleanest cell(s) so subtitles gravitate away from shop signs!
+            if !cells.is_empty() {
+                cells.sort_by(|a, b| {
+                    let ha = a.explicit_text_ratio > 0.005;
+                    let hb = b.explicit_text_ratio > 0.005;
+                    ha.cmp(&hb)
+                        .then_with(|| a.explicit_text_ratio.total_cmp(&b.explicit_text_ratio))
+                        .then_with(|| a.clutter_score.total_cmp(&b.clutter_score))
+                });
+                let cleanest = &cells[0];
+                let y_top = (cleanest.oy as f32 + 34.0).max(104.0);
+                let y_bot = ((cleanest.oy + ph) as f32 - 34.0).min(H as f32 - 104.0);
+                if y_bot > y_top + 60.0 {
+                    wb.empty_rects
+                        .push(PixelRect::new(64.0, y_top, W as f32 - 64.0, y_bot));
+                }
+                if let Some(er) = cleanest.empty_rect {
+                    wb.empty_rects.push(er);
                 }
             }
         }
     }
 
-    (subjects, texts, empties)
+    wb
 }
 
-/// Collects motion-swept `(subject_rects, text_rects, empty_rects)` across EVERY shot overlapping
-/// `[win_start, win_end)` by sampling each shot's ACTUAL motion/zoom/pan trajectory across its
-/// overlap interval (covering `single`, `frame`, `duo`, and `stack3`), unioning each cell's swept
-/// footprint so captions & bubbles never overlap faces or photo text at ANY frame of their lifetime!
-fn shots_mapped_boxes_in_window(
+/// Backward-compatible tuple projection of `mapped_window_boxes_for_shot_at` for tests.
+fn mapped_boxes_for_shot_at(
+    plan: &FilmPlan,
+    photos: &[LoadedPhoto],
+    beat_dur: f64,
+    k: usize,
+    t: f64,
+) -> (Vec<PixelRect>, Vec<PixelRect>, Vec<PixelRect>) {
+    let wb = mapped_window_boxes_for_shot_at(plan, photos, beat_dur, k, t);
+    let mut subjects = wb.strict_subjects;
+    subjects.extend(wb.soft_subjects);
+    let mut texts = wb.photo_texts;
+    texts.extend(wb.structural_avoid);
+    (subjects, texts, wb.empty_rects)
+}
+
+/// Collects motion-swept rich `WindowBoxes` across EVERY shot overlapping `[win_start, win_end)`.
+fn shots_window_boxes_in_window(
     plan: &FilmPlan,
     photos: &[LoadedPhoto],
     beat_dur: f64,
     win_start: f64,
     win_end: f64,
-) -> (Vec<PixelRect>, Vec<PixelRect>, Vec<PixelRect>) {
+) -> WindowBoxes {
     const SAMPLES: usize = 7;
-    let mut subjects = Vec::new();
-    let mut texts = Vec::new();
-    let mut empties = Vec::new();
+    let mut out = WindowBoxes::default();
+
+    let merge_vec = |acc: &mut Vec<Option<PixelRect>>, items: Vec<PixelRect>| {
+        if acc.len() < items.len() {
+            acc.resize(items.len(), None);
+        }
+        for (idx, r) in items.into_iter().enumerate() {
+            acc[idx] = Some(match acc[idx] {
+                Some(prev) => prev.union(r),
+                None => r,
+            });
+        }
+    };
 
     for (k, s) in plan.shots.iter().enumerate() {
         if s.end_secs <= win_start + 1e-4 || s.start_secs >= win_end - 1e-4 {
@@ -1820,9 +1941,10 @@ fn shots_mapped_boxes_in_window(
         let ov0 = s.start_secs.max(win_start);
         let ov1 = s.end_secs.min(win_end).max(ov0);
 
-        // Union per-cell subject and text rects across all sampled timestamps in `[ov0, ov1]`.
-        let mut cell_subj: Vec<Option<PixelRect>> = Vec::new();
+        let mut cell_strict: Vec<Option<PixelRect>> = Vec::new();
+        let mut cell_soft: Vec<Option<PixelRect>> = Vec::new();
         let mut cell_text: Vec<Option<PixelRect>> = Vec::new();
+        let mut cell_struct: Vec<Option<PixelRect>> = Vec::new();
 
         for i in 0..SAMPLES {
             let frac = if SAMPLES <= 1 {
@@ -1831,38 +1953,25 @@ fn shots_mapped_boxes_in_window(
                 i as f64 / (SAMPLES - 1) as f64
             };
             let t = ov0 + (ov1 - ov0) * frac;
-            let (sr, tr, er) = mapped_boxes_for_shot_at(plan, photos, beat_dur, k, t);
-
-            if cell_subj.len() < sr.len() {
-                cell_subj.resize(sr.len(), None);
-            }
-            for (idx, r) in sr.into_iter().enumerate() {
-                cell_subj[idx] = Some(match cell_subj[idx] {
-                    Some(prev) => prev.union(r),
-                    None => r,
-                });
-            }
-
-            if cell_text.len() < tr.len() {
-                cell_text.resize(tr.len(), None);
-            }
-            for (idx, r) in tr.into_iter().enumerate() {
-                cell_text[idx] = Some(match cell_text[idx] {
-                    Some(prev) => prev.union(r),
-                    None => r,
-                });
-            }
-
+            let wb = mapped_window_boxes_for_shot_at(plan, photos, beat_dur, k, t);
+            merge_vec(&mut cell_strict, wb.strict_subjects);
+            merge_vec(&mut cell_soft, wb.soft_subjects);
+            merge_vec(&mut cell_text, wb.photo_texts);
+            merge_vec(&mut cell_struct, wb.structural_avoid);
             if i == SAMPLES / 2 {
-                empties.extend(er);
+                out.empty_rects.extend(wb.empty_rects);
             }
         }
 
-        subjects.extend(cell_subj.into_iter().flatten());
-        texts.extend(cell_text.into_iter().flatten());
+        out.strict_subjects
+            .extend(cell_strict.into_iter().flatten());
+        out.soft_subjects.extend(cell_soft.into_iter().flatten());
+        out.photo_texts.extend(cell_text.into_iter().flatten());
+        out.structural_avoid
+            .extend(cell_struct.into_iter().flatten());
     }
 
-    (subjects, texts, empties)
+    out
 }
 
 /// Returns the horizontal cell-divider avoidance strip for `LayoutKind::Duo`.

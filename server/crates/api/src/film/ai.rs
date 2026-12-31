@@ -10,7 +10,8 @@
 //!   3. `run_ai_copy`: full caption & fancy-style copywriting + 1 repair round (never truncates mid-sentence)
 //!   4. `run_ai_design_template`: one-sentence template design validated strictly by Stage 1 schema
 use crate::film::picker::{
-    classify_day_night, photo_similarity, unix_to_ymd, AnalyzedPhoto, DayNightPhase,
+    classify_candidate_day_night, estimate_luma_from_hist, photo_similarity, unix_to_ymd,
+    AnalyzedPhoto, DayNightPhase, DUSK_BRIGHT_DAY_LUMA, DUSK_DARK_NIGHT_LUMA,
 };
 use crate::film::schema::{
     parse_and_validate_template, validate_template, DecoKind, FilmTemplate, LayoutKind, MusicTrack,
@@ -839,7 +840,7 @@ pub fn check_director_day_night_order(
         for &cid in slice {
             let phase = candidates
                 .get(cid)
-                .map(|c| classify_day_night(c.taken_at.or(c.modified_unix)))
+                .map(classify_candidate_day_night)
                 .unwrap_or(DayNightPhase::Unknown);
             match phase {
                 DayNightPhase::Day => day_ids.push(cid),
@@ -884,7 +885,7 @@ pub fn enforce_day_night_order(
     let phase_of = |cid: usize| -> DayNightPhase {
         candidates
             .get(cid)
-            .map(|c| classify_day_night(c.taken_at.or(c.modified_unix)))
+            .map(classify_candidate_day_night)
             .unwrap_or(DayNightPhase::Unknown)
     };
 
@@ -1096,9 +1097,24 @@ pub async fn run_ai_director(
     for (i, c) in candidates.iter().enumerate() {
         let orient = if c.is_landscape() { "横" } else { "竖" };
         let desc = sanitize_untrusted_text(&c.text_hint, 120);
+        let light_tag = estimate_luma_from_hist(&c.color_hist)
+            .map(|l| {
+                let ts = c.taken_at.or(c.modified_unix);
+                let in_dusk_hrs = ts.filter(|&x| x > 946_684_800).is_some_and(|t| {
+                    (17 * 3600..(19 * 3600 + 1800)).contains(&t.rem_euclid(86_400))
+                });
+                if in_dusk_hrs && l >= DUSK_BRIGHT_DAY_LUMA {
+                    " 明亮白天"
+                } else if in_dusk_hrs && l <= DUSK_DARK_NIGHT_LUMA {
+                    " 暗色夜景"
+                } else {
+                    ""
+                }
+            })
+            .unwrap_or("");
         // Never send filenames or filesystem paths!
         list_lines.push(format!(
-            "[{i}] {} {orient} 画质{:.2}｜{}",
+            "[{i}] {}{light_tag} {orient} 画质{:.2}｜{}",
             format_candidate_time(c.taken_at.or(c.modified_unix)),
             c.quality_score,
             if desc.is_empty() { "无描述" } else { &desc }

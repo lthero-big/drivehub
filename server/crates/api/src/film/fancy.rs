@@ -3,7 +3,7 @@
 //! - System Noto CJK SC serif/sans loading & guaranteed non-tofu glyph fallback chain
 //! - 6 styles (`serif`, `cute`, `pop`, `brush`, `hand`, `bubble`), 5 colors, 5 vector decorations
 //! - Staggered per-character entrance animations, safe auto-shrinking/wrapping, and pixmap caching.
-use crate::film::layout::{place_caption_and_deco, PixelRect, ResolvedPlacement};
+use crate::film::layout::{place_caption_and_deco_ex, PixelRect, ResolvedPlacement};
 use crate::film::schema::{DecoKind, TextColor, TextStyle, FILM_HEIGHT, FILM_WIDTH};
 use flate2::read::GzDecoder;
 use std::collections::HashMap;
@@ -1264,10 +1264,27 @@ pub struct PreparedCaption {
     pub high_contrast: bool,
 }
 
+/// Rich obstacle breakdown for caption placement across a caption's visible time window.
+#[derive(Debug, Clone, Default)]
+pub struct WindowBoxes {
+    /// Strictly protected subjects (people/faces, text subjects, or unclassified subjects).
+    pub strict_subjects: Vec<PixelRect>,
+    /// Coverable background subjects (landscape / architecture) that large burst words may
+    /// overlap as a last resort instead of shrinking below 60% of original font size.
+    pub soft_subjects: Vec<PixelRect>,
+    /// Intact photo text / storefront signs (highest avoidance priority — never covered).
+    pub photo_texts: Vec<PixelRect>,
+    /// Structural layout boundaries (Polaroid cream borders, Duo/Stack3 cell divider strips).
+    pub structural_avoid: Vec<PixelRect>,
+    /// Preferred clean / least-text empty pockets (including cleanest Stack3 cell).
+    pub empty_rects: Vec<PixelRect>,
+}
+
 fn placement_obstacle_overlap(
     placement: &ResolvedPlacement,
-    subj_rects: &[PixelRect],
-    text_rects: &[PixelRect],
+    strict_subj_rects: &[PixelRect],
+    photo_text_rects: &[PixelRect],
+    structural_avoid_rects: &[PixelRect],
     occupied: &[PixelRect],
 ) -> f32 {
     let rect = placement.text_rect;
@@ -1276,18 +1293,24 @@ fn placement_obstacle_overlap(
     for occ in occupied {
         ov += rect.expanded(4.0).intersection_area(*occ) * 3.0;
     }
-    for tr in text_rects {
-        ov += rect.expanded(4.0).intersection_area(*tr) * 2.0;
+    for tr in photo_text_rects {
+        ov += rect.expanded(6.0).intersection_area(*tr) * 3.0;
     }
-    for sr in subj_rects {
+    for av in structural_avoid_rects {
+        ov += rect.expanded(4.0).intersection_area(*av) * 2.0;
+    }
+    for sr in strict_subj_rects {
         ov += rect.expanded(2.0).intersection_area(*sr);
     }
     if let Some(dr) = placement.deco_rect {
         for occ in occupied {
             ov += dr.intersection_area(*occ) * 2.0;
         }
-        for tr in text_rects {
-            ov += dr.intersection_area(*tr);
+        for tr in photo_text_rects {
+            ov += dr.intersection_area(*tr) * 2.0;
+        }
+        for av in structural_avoid_rects {
+            ov += dr.intersection_area(*av);
         }
     }
     ov / area
@@ -1301,16 +1324,15 @@ fn is_burst_word_slot(cap: &crate::film::schema::PlanCaption) -> bool {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn eval_caption_placement(
+fn eval_caption_placement_rich(
     fonts: &FontBank,
     cap: &crate::film::schema::PlanCaption,
     lines: Vec<String>,
     sz: f32,
     total_w: f32,
     total_h: f32,
-    subj_rects: &[PixelRect],
-    text_rects: &[PixelRect],
-    empty_rects: &[PixelRect],
+    boxes: &WindowBoxes,
+    allow_soft_overlap: bool,
     occupied: &[PixelRect],
 ) -> (
     f32,
@@ -1349,97 +1371,167 @@ fn eval_caption_placement(
         )
     };
 
-    let placement = place_caption_and_deco(
+    let (hard_subjects, soft_subjects): (Vec<PixelRect>, Vec<PixelRect>) = if allow_soft_overlap {
+        (boxes.strict_subjects.clone(), boxes.soft_subjects.clone())
+    } else {
+        let mut all = Vec::with_capacity(boxes.strict_subjects.len() + boxes.soft_subjects.len());
+        all.extend_from_slice(&boxes.strict_subjects);
+        all.extend_from_slice(&boxes.soft_subjects);
+        (all, Vec::new())
+    };
+
+    let placement = place_caption_and_deco_ex(
         cap.anchor_x,
         cap.anchor_y,
         place_w,
         place_h,
         deco_sz,
-        subj_rects,
-        text_rects,
-        empty_rects,
+        &hard_subjects,
+        &soft_subjects,
+        &boxes.photo_texts,
+        &boxes.structural_avoid,
+        &boxes.empty_rects,
         occupied,
     );
-    let ov = placement_obstacle_overlap(&placement, subj_rects, text_rects, occupied);
+    let ov = placement_obstacle_overlap(
+        &placement,
+        &hard_subjects,
+        &boxes.photo_texts,
+        &boxes.structural_avoid,
+        occupied,
+    );
     (ov, lines, sz, placement, bubble_pixmap)
 }
 
+/// Minimum relative scale for burst-word slots (`q0..q3`): never shrink below 60% of original size.
+pub const BURST_MIN_SCALE: f32 = 0.60;
+
 /// Prepares all captions with geometric avoidance against EVERY shot visible during each
 /// caption's `[start_secs, end_secs)` window and against concurrent captions.
-/// - Burst-word groups (`q0..q3`) share one unified font size (the largest readable size that
-///   fits all four words cleanly without overlapping obstacles).
-/// - Standard captions try 2-line wrapping and progressive font shrinking before accepting
-///   any overlap with subjects, photo text, frame borders, or Duo/Stack3 cell dividers.
 pub fn prepare_captions(
     fonts: &FontBank,
     captions: &[crate::film::schema::PlanCaption],
     cancel_flag: Option<&AtomicBool>,
     shot_boxes_in_window: &dyn Fn(f64, f64) -> (Vec<PixelRect>, Vec<PixelRect>, Vec<PixelRect>),
 ) -> Option<Vec<PreparedCaption>> {
+    prepare_captions_rich(fonts, captions, cancel_flag, &|a, b| {
+        let (sr, tr, er) = shot_boxes_in_window(a, b);
+        WindowBoxes {
+            strict_subjects: sr,
+            soft_subjects: Vec::new(),
+            photo_texts: tr,
+            structural_avoid: Vec::new(),
+            empty_rects: er,
+        }
+    })
+}
+
+/// Rich caption preparation separating strict subjects (faces/people/text) from soft subjects
+/// (landscape/architecture) and photo text from structural dividers:
+/// - Burst-word groups (`q0..q3`) share one unified font size at `>= 60%` of original size; if a
+///   photo cannot fit cleanly at `>= 60%`, falls back to allowing landscape/architecture overlap
+///   while STILL strictly protecting faces/people and photo text.
+/// - Standard captions prefer least-text cells (e.g. Stack3) and try 2-line wrapping + progressive
+///   shrinking before accepting any overlap with subjects, photo text, frame borders, or dividers.
+pub fn prepare_captions_rich(
+    fonts: &FontBank,
+    captions: &[crate::film::schema::PlanCaption],
+    cancel_flag: Option<&AtomicBool>,
+    shot_boxes_in_window: &dyn Fn(f64, f64) -> WindowBoxes,
+) -> Option<Vec<PreparedCaption>> {
     // Pre-fetch shot obstacle boxes once per caption.
-    let mut cap_boxes: Vec<(Vec<PixelRect>, Vec<PixelRect>, Vec<PixelRect>)> =
-        Vec::with_capacity(captions.len());
+    let mut cap_boxes: Vec<WindowBoxes> = Vec::with_capacity(captions.len());
     for cap in captions {
         if cancel_flag.is_some_and(|f| f.load(Ordering::Relaxed)) {
             return None;
         }
         if cap.text.trim().is_empty() {
-            cap_boxes.push((Vec::new(), Vec::new(), Vec::new()));
+            cap_boxes.push(WindowBoxes::default());
         } else {
             cap_boxes.push(shot_boxes_in_window(cap.start_secs, cap.end_secs));
         }
     }
 
     // Compute unified font size for multi-word burst group (`q0..q3`) so all 4 burst words
-    // always render at the EXACT same size instead of shrinking individually.
+    // stay bold (`>= 60%` of original size) and visually consistent.
     let burst_indices: Vec<usize> = captions
         .iter()
         .enumerate()
         .filter(|(_, c)| !c.text.trim().is_empty() && is_burst_word_slot(c))
         .map(|(i, _)| i)
         .collect();
-    let unified_burst_sz: Option<f32> = if burst_indices.len() >= 2 {
-        let min_base_sz = 120.0f32;
-        let burst_scales: &[f32] = &[1.0, 0.85, 0.72, 0.62, 0.52, 0.44, 0.39];
-        let mut best_sz: Option<(f32, f32)> = None; // (max_ov, shared_sz)
-        for &sc in burst_scales {
-            if cancel_flag.is_some_and(|f| f.load(Ordering::Relaxed)) {
-                return None;
-            }
-            // Shared effective font size across ALL burst words at this scale step.
-            let mut shared_sz = f32::INFINITY;
-            for &bi in &burst_indices {
-                let c = &captions[bi];
-                let try_base = (c.font_size * sc).max(min_base_sz);
-                let (_, sz, _, _) =
-                    fit_caption_lines_mode(fonts, &c.text, c.style, try_base, c.max_width, false);
-                shared_sz = shared_sz.min(sz);
-            }
-            if !shared_sz.is_finite() {
-                continue;
-            }
-            let mut max_ov = 0.0f32;
-            for &bi in &burst_indices {
-                let c = &captions[bi];
-                let (ref sr, ref tr, ref er) = cap_boxes[bi];
-                let (lines, sz, tw, th) =
-                    fit_single_line_at_fixed_size(fonts, &c.text, c.style, shared_sz);
-                if lines.is_empty() {
+    let unified_burst_plan: Option<(f32, bool)> = if burst_indices.len() >= 2 {
+        const BURST_SCALES: &[f32] = &[1.0, 0.90, 0.80, 0.72, 0.65, BURST_MIN_SCALE];
+        let eval_burst_pass = |allow_soft: bool| -> Option<(f32, f32)> {
+            let mut best: Option<(f32, f32)> = None; // (max_ov, shared_sz)
+            for &sc in BURST_SCALES {
+                if cancel_flag.is_some_and(|f| f.load(Ordering::Relaxed)) {
+                    return None;
+                }
+                let mut shared_sz = f32::INFINITY;
+                for &bi in &burst_indices {
+                    let c = &captions[bi];
+                    let min_base = (c.font_size * BURST_MIN_SCALE).max(120.0);
+                    let try_base = (c.font_size * sc).max(min_base);
+                    let (_, sz, _, _) = fit_caption_lines_mode(
+                        fonts,
+                        &c.text,
+                        c.style,
+                        try_base,
+                        c.max_width,
+                        false,
+                    );
+                    shared_sz = shared_sz.min(sz);
+                }
+                if !shared_sz.is_finite() {
                     continue;
                 }
-                let (ov, _, _, _, _) =
-                    eval_caption_placement(fonts, c, lines, sz, tw, th, sr, tr, er, &[]);
-                max_ov = max_ov.max(ov);
+                let mut max_ov = 0.0f32;
+                for &bi in &burst_indices {
+                    let c = &captions[bi];
+                    let (lines, sz, tw, th) =
+                        fit_single_line_at_fixed_size(fonts, &c.text, c.style, shared_sz);
+                    if lines.is_empty() {
+                        continue;
+                    }
+                    let (ov, _, _, _, _) = eval_caption_placement_rich(
+                        fonts,
+                        c,
+                        lines,
+                        sz,
+                        tw,
+                        th,
+                        &cap_boxes[bi],
+                        allow_soft,
+                        &[],
+                    );
+                    max_ov = max_ov.max(ov);
+                }
+                if max_ov <= 0.005 {
+                    return Some((max_ov, shared_sz));
+                }
+                if best.is_none_or(|(b_ov, _)| max_ov + 0.02 < b_ov) {
+                    best = Some((max_ov, shared_sz));
+                }
             }
-            if max_ov <= 0.005 {
-                best_sz = Some((max_ov, shared_sz));
-                break;
-            }
-            if best_sz.is_none_or(|(b_ov, _)| max_ov + 0.02 < b_ov) {
-                best_sz = Some((max_ov, shared_sz));
+            best
+        };
+
+        // Pass 1: try keeping >= 60% size while avoiding ALL subjects (including landscape/building).
+        let strict_res = eval_burst_pass(false)?;
+        if strict_res.0 <= 0.005 {
+            Some((strict_res.1, false))
+        } else {
+            // Pass 2: allow covering landscape/architecture while STILL protecting faces & photo text!
+            let soft_res = eval_burst_pass(true)?;
+            if soft_res.0 + 0.005 < strict_res.0
+                || (soft_res.0 <= 0.005 && soft_res.1 >= strict_res.1)
+            {
+                Some((soft_res.1, true))
+            } else {
+                Some((strict_res.1, false))
             }
         }
-        best_sz.map(|(_, sz)| sz)
     } else {
         None
     };
@@ -1452,7 +1544,7 @@ pub fn prepare_captions(
         if cap.text.trim().is_empty() {
             continue;
         }
-        let (ref subj_rects, ref text_rects, ref empty_rects) = cap_boxes[idx];
+        let boxes = &cap_boxes[idx];
 
         // Gather bounding boxes of already-prepared captions whose time windows overlap this one.
         let mut occupied: Vec<PixelRect> = Vec::new();
@@ -1466,22 +1558,15 @@ pub fn prepare_captions(
         }
 
         // If this caption belongs to the unified burst group (`q0..q3`), place it using the
-        // group's shared font size so all 4 burst words stay visually consistent.
-        if let Some(shared_sz) = unified_burst_sz.filter(|_| is_burst_word_slot(cap)) {
+        // group's shared font size (`>= 60%` of original) and soft-overlap policy.
+        if let Some((shared_sz, allow_soft)) =
+            unified_burst_plan.filter(|_| is_burst_word_slot(cap))
+        {
             let (lines, sz, total_w, total_h) =
                 fit_single_line_at_fixed_size(fonts, &cap.text, cap.style, shared_sz);
             if !lines.is_empty() {
-                let (_, lines, sz, placement, bubble_pixmap) = eval_caption_placement(
-                    fonts,
-                    cap,
-                    lines,
-                    sz,
-                    total_w,
-                    total_h,
-                    subj_rects,
-                    text_rects,
-                    empty_rects,
-                    &occupied,
+                let (_, lines, sz, placement, bubble_pixmap) = eval_caption_placement_rich(
+                    fonts, cap, lines, sz, total_w, total_h, boxes, allow_soft, &occupied,
                 );
                 prepared.push(PreparedCaption {
                     id: cap.id.clone(),
@@ -1504,23 +1589,24 @@ pub fn prepare_captions(
 
         // Try default single-line size first; if overlapping any subject/text/border/divider/occupied
         // box, try wrapping into 2 balanced lines AND progressive font shrinking down to a readable
-        // minimum before accepting any overlap.
-        let min_base_sz: f32 = if cap.font_size >= 200.0 {
-            120.0
+        // minimum before accepting any overlap. Burst-sized captions stay `>= 60%` of original size.
+        let is_big_burst = cap.font_size >= 200.0;
+        let min_base_sz: f32 = if is_big_burst {
+            (cap.font_size * BURST_MIN_SCALE).max(120.0)
         } else if cap.is_side_note {
             40.0
         } else {
             (cap.font_size * 0.48).max(42.0)
         };
         let char_count = cap.text.trim().chars().count();
-        let candidates: &[(f32, bool)] = if cap.font_size >= 200.0 {
+        let candidates: &[(f32, bool)] = if is_big_burst {
             &[
                 (1.0, false),
-                (0.85, false),
+                (0.90, false),
+                (0.80, false),
                 (0.72, false),
-                (0.62, false),
-                (0.52, false),
-                (0.44, false),
+                (0.65, false),
+                (BURST_MIN_SCALE, false),
             ]
         } else {
             &[
@@ -1545,60 +1631,65 @@ pub fn prepare_captions(
             placement: ResolvedPlacement,
             bubble_pixmap: Option<Arc<Pixmap>>,
         }
-        let mut best_choice: Option<CaptionChoice> = None;
 
-        for &(sc, two_lines) in candidates {
-            if cancel_flag.is_some_and(|f| f.load(Ordering::Relaxed)) {
-                return None;
+        let eval_standard = |allow_soft: bool| -> Option<CaptionChoice> {
+            let mut best_choice: Option<CaptionChoice> = None;
+            for &(sc, two_lines) in candidates {
+                if cancel_flag.is_some_and(|f| f.load(Ordering::Relaxed)) {
+                    return None;
+                }
+                if two_lines && char_count < 4 {
+                    continue;
+                }
+                let try_base = (cap.font_size * sc).max(min_base_sz);
+                let (lines, sz, total_w, total_h) = fit_caption_lines_mode(
+                    fonts,
+                    &cap.text,
+                    cap.style,
+                    try_base,
+                    cap.max_width,
+                    two_lines,
+                );
+                if lines.is_empty() {
+                    continue;
+                }
+                let (ov, lines, sz, placement, bubble_pixmap) = eval_caption_placement_rich(
+                    fonts, cap, lines, sz, total_w, total_h, boxes, allow_soft, &occupied,
+                );
+                if ov <= 0.005 {
+                    return Some(CaptionChoice {
+                        ov,
+                        lines,
+                        sz,
+                        placement,
+                        bubble_pixmap,
+                    });
+                }
+                if best_choice.as_ref().is_none_or(|b| ov + 0.02 < b.ov) {
+                    best_choice = Some(CaptionChoice {
+                        ov,
+                        lines,
+                        sz,
+                        placement,
+                        bubble_pixmap,
+                    });
+                }
             }
-            if two_lines && char_count < 4 {
-                continue;
-            }
-            let try_base = (cap.font_size * sc).max(min_base_sz);
-            let (lines, sz, total_w, total_h) = fit_caption_lines_mode(
-                fonts,
-                &cap.text,
-                cap.style,
-                try_base,
-                cap.max_width,
-                two_lines,
-            );
-            if lines.is_empty() {
-                continue;
-            }
-            let (ov, lines, sz, placement, bubble_pixmap) = eval_caption_placement(
-                fonts,
-                cap,
-                lines,
-                sz,
-                total_w,
-                total_h,
-                subj_rects,
-                text_rects,
-                empty_rects,
-                &occupied,
-            );
+            best_choice
+        };
 
-            // Prefer the largest readable layout (1-line or 2-line) that achieves zero overlap;
-            // otherwise minimize overlap.
-            if ov <= 0.005 {
-                best_choice = Some(CaptionChoice {
-                    ov,
-                    lines,
-                    sz,
-                    placement,
-                    bubble_pixmap,
-                });
-                break;
-            }
-            if best_choice.as_ref().is_none_or(|b| ov + 0.02 < b.ov) {
-                best_choice = Some(CaptionChoice {
-                    ov,
-                    lines,
-                    sz,
-                    placement,
-                    bubble_pixmap,
-                });
+        let mut best_choice = eval_standard(false);
+        if is_big_burst
+            && !boxes.soft_subjects.is_empty()
+            && best_choice.as_ref().is_some_and(|c| c.ov > 0.005)
+        {
+            if let Some(soft_choice) = eval_standard(true) {
+                if best_choice
+                    .as_ref()
+                    .is_none_or(|b| soft_choice.ov + 0.005 < b.ov)
+                {
+                    best_choice = Some(soft_choice);
+                }
             }
         }
 
