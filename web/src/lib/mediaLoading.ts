@@ -21,6 +21,184 @@ export function hasFatalMediaError(error?: { code?: number | null; message?: str
   return Boolean(error) && !isNonFatalMediaError(error);
 }
 
+/**
+ * Appends or replaces a unique `_retry` cache-busting query parameter on HTTP(S)/relative media URLs
+ * so browsers like Firefox do not reuse an HTTP/MediaCache entry blocked behind a stalled connection.
+ * Preserves existing query parameters (auth/share/gallery tokens, path, preview, inline) and hash;
+ * leaves `blob:` / `data:` URLs untouched.
+ */
+export function buildRetryMediaUrl(rawUrl: string, nonce: string): string {
+  const trimmed = rawUrl.trim();
+  if (!trimmed || /^(?:blob|data):/i.test(trimmed)) return rawUrl;
+  const cleanNonce = nonce.trim();
+  if (!cleanNonce) return rawUrl;
+
+  const hashIdx = trimmed.indexOf("#");
+  const withoutHash = hashIdx >= 0 ? trimmed.slice(0, hashIdx) : trimmed;
+  const hash = hashIdx >= 0 ? trimmed.slice(hashIdx) : "";
+  const qIdx = withoutHash.indexOf("?");
+  const base = qIdx >= 0 ? withoutHash.slice(0, qIdx) : withoutHash;
+  const params = new URLSearchParams(qIdx >= 0 ? withoutHash.slice(qIdx + 1) : "");
+  params.set("_retry", cleanNonce);
+  return `${base}?${params.toString()}${hash}`;
+}
+
+export type PendingUserSeek =
+  | { kind: "ratio"; ratio: number }
+  | { kind: "time"; time: number };
+
+export type SeekActionResult =
+  | { action: "seek_now"; target: number }
+  | { action: "defer" }
+  | { action: "noop" };
+
+export type MetadataSeekResolution = {
+  target: number | null;
+  shouldPlay: boolean;
+  applyPlaybackProps: boolean;
+  source: "user" | "retry";
+};
+
+export type SeekPriorityController = {
+  /** Explicit user seek by progress bar ratio [0, 1]. Always supersedes auto-restore and retry target. */
+  requestUserSeekRatio: (ratio: number, duration: number) => SeekActionResult;
+  /** Explicit user seek by absolute time in seconds. Always supersedes auto-restore and retry target. */
+  requestUserSeekTime: (time: number, duration: number) => SeekActionResult;
+  /** Manual Retry click: records resume position and play intent while preserving any unexecuted user seek. */
+  beginRetry: (resumeAt: number) => void;
+  /** Called on loadedmetadata / durationchange once duration is finite & > 0. */
+  resolveOnMetadata: (duration: number) => MetadataSeekResolution | null;
+  /** True only if neither an explicit user seek nor an active retry resume should block dh_pos restore. */
+  canAutoRestore: () => boolean;
+  /** True if an explicit user seek is still waiting for metadata/duration before it can be applied. */
+  hasPendingUserSeek: () => boolean;
+  /** True if the user has explicitly seeked on the current media source. */
+  hasUserSeeked: () => boolean;
+  reset: () => void;
+};
+
+/**
+ * Pure decision for whether the video control bar may auto-hide after the idle delay.
+ * Keeps controls visible & interactive while paused, hovered by a pointer, dragging, or showing a menu.
+ */
+export function shouldAutoHideControls(input: {
+  paused: boolean;
+  barHovered: boolean;
+  dragging: boolean;
+  menuOpen: boolean;
+}): boolean {
+  return !input.paused && !input.barHovered && !input.dragging && !input.menuOpen;
+}
+
+/**
+ * Pure priority arbitrator for competing early-load `currentTime` assignments:
+ *   1. Explicit user seek (click / drag / keyboard) — highest priority
+ *   2. Manual Retry resume position
+ *   3. Remembered position (`dh_pos`) auto-restore — lowest priority
+ *
+ * Also queues an explicit user seek made before `loadedmetadata` (`!isFinite(duration)`)
+ * so clicking the seekbar immediately on open is applied once duration is known instead of dropped,
+ * even if the user clicks Retry before metadata arrives.
+ */
+export function createSeekPriorityController(): SeekPriorityController {
+  let userSeeked = false;
+  let pendingUserSeek: PendingUserSeek | null = null;
+  let pendingRetry: { time: number | null; shouldPlay: boolean; applyPlaybackProps: boolean } | null = null;
+
+  const isValidDur = (d: number) => isFinite(d) && d > 0;
+  const clamp = (v: number, lo: number, hi: number) => Math.max(lo, Math.min(hi, v));
+
+  const supersedeRetryTarget = () => {
+    if (pendingRetry) {
+      pendingRetry = {
+        time: null,
+        shouldPlay: pendingRetry.shouldPlay,
+        applyPlaybackProps: pendingRetry.applyPlaybackProps,
+      };
+    }
+  };
+
+  return {
+    requestUserSeekRatio(ratio, duration) {
+      if (!isFinite(ratio)) return { action: "noop" };
+      const r = clamp(ratio, 0, 1);
+      userSeeked = true;
+      supersedeRetryTarget();
+      if (isValidDur(duration)) {
+        pendingUserSeek = null;
+        return { action: "seek_now", target: clamp(r * duration, 0, duration) };
+      }
+      pendingUserSeek = { kind: "ratio", ratio: r };
+      return { action: "defer" };
+    },
+    requestUserSeekTime(time, duration) {
+      if (!isFinite(time)) return { action: "noop" };
+      const t = Math.max(0, time);
+      userSeeked = true;
+      supersedeRetryTarget();
+      if (isValidDur(duration)) {
+        pendingUserSeek = null;
+        return { action: "seek_now", target: clamp(t, 0, duration) };
+      }
+      pendingUserSeek = { kind: "time", time: t };
+      return { action: "defer" };
+    },
+    beginRetry(resumeAt) {
+      // Preserve any unexecuted pendingUserSeek (e.g. user clicked seekbar while initial load
+      // or an earlier retry was stalled before metadata arrived). Once a user click has already
+      // executed, pendingUserSeek is null so Retry resumes from the stalled breakpoint `resumeAt`.
+      const safeResume = !pendingUserSeek && isFinite(resumeAt) && resumeAt > 0.25 ? resumeAt : null;
+      pendingRetry = { time: safeResume, shouldPlay: true, applyPlaybackProps: true };
+    },
+    resolveOnMetadata(duration) {
+      if (!isValidDur(duration)) return null;
+      if (pendingUserSeek) {
+        const user = pendingUserSeek;
+        pendingUserSeek = null;
+        const retry = pendingRetry;
+        pendingRetry = null;
+        const target =
+          user.kind === "ratio"
+            ? clamp(user.ratio * duration, 0, duration)
+            : clamp(user.time, 0, duration);
+        return {
+          target,
+          shouldPlay: Boolean(retry?.shouldPlay),
+          applyPlaybackProps: Boolean(retry?.applyPlaybackProps),
+          source: "user",
+        };
+      }
+      if (pendingRetry) {
+        const retry = pendingRetry;
+        pendingRetry = null;
+        const target =
+          retry.time != null && retry.time > 0.25
+            ? Math.min(retry.time, Math.max(0, duration - 0.1))
+            : null;
+        return {
+          target,
+          shouldPlay: retry.shouldPlay,
+          applyPlaybackProps: retry.applyPlaybackProps,
+          source: "retry",
+        };
+      }
+      return null;
+    },
+    canAutoRestore() {
+      if (userSeeked || pendingUserSeek !== null) return false;
+      if (pendingRetry && pendingRetry.time != null && pendingRetry.time > 0.25) return false;
+      return true;
+    },
+    hasPendingUserSeek: () => pendingUserSeek !== null,
+    hasUserSeeked: () => userSeeked,
+    reset() {
+      userSeeked = false;
+      pendingUserSeek = null;
+      pendingRetry = null;
+    },
+  };
+}
+
 export type PositionSaveDecision =
   | { action: "save"; value: string }
   | { action: "remove" }
