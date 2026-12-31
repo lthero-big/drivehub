@@ -6,6 +6,10 @@ import {
   classifyMediaError,
   createMediaLoadingController,
   createPlaybackPositionTracker,
+  decidePositionRestore,
+  decidePositionSave,
+  hasFatalMediaError,
+  isNonFatalMediaError,
   LOADING_SHOW_DELAY_MS,
   LOADING_SLOW_TIMEOUT_MS,
   type TimerScheduler,
@@ -64,6 +68,10 @@ function makeHandle(initialPlaying = false) {
     pause(opts) {
       playing = false;
       calls.push(opts?.exitPiP ? "pause:exitPiP" : "pause");
+    },
+    play() {
+      playing = true;
+      calls.push("play");
     },
     release() {
       playing = false;
@@ -651,6 +659,218 @@ describe("RHEA-930 review regression coverage (auth reload, background track swi
     tracker.recordExplicitSeek(88.5, 9000);
     assert.equal(tracker.getSafeTime(), 88.5);
     assert.equal(tracker.isPrematureEnd({ duration: 90, bufferedEnd: 90, phase: "idle" }), false);
+  });
+});
+
+describe("RHEA-961 rules (non-fatal sink error, buffered disconnect tracking, keep-both-tabs switch, position save/restore)", () => {
+  test("Item 2: OnMediaSinkAudioError is uniformly treated as non-fatal while real errors remain fatal", () => {
+    const sinkErr = { code: 3, message: "NS_ERROR_DOM_MEDIA_MEDIASINK_ERR (0x806e000b) - OnMediaSinkAudioError" };
+    const decodeErr = { code: 3, message: "NS_ERROR_DOM_MEDIA_FATAL_ERR" };
+    const netErr = { code: 2, message: "" };
+
+    assert.equal(isNonFatalMediaError(null), false);
+    assert.equal(isNonFatalMediaError(sinkErr), true);
+    assert.equal(isNonFatalMediaError(decodeErr), false);
+    assert.equal(isNonFatalMediaError(netErr), false);
+
+    assert.equal(hasFatalMediaError(null), false);
+    assert.equal(hasFatalMediaError(sinkErr), false);
+    assert.equal(hasFatalMediaError(decodeErr), true);
+    assert.equal(hasFatalMediaError(netErr), true);
+
+    assert.equal(classifyMediaError({ ...sinkErr, online: true, hasLoadedOnce: false }), "ignore");
+    assert.equal(classifyMediaError({ ...sinkErr, online: false, hasLoadedOnce: true }), "ignore");
+    assert.equal(classifyMediaError({ ...decodeErr, online: true, hasLoadedOnce: false }), "unsupported");
+    assert.equal(classifyMediaError({ ...netErr, online: true, hasLoadedOnce: true }), "network_error");
+  });
+
+  test("Item 3: tracker keeps advancing safeTime for verified buffered playback after network_error, rejecting EOF jump", () => {
+    const tracker = createPlaybackPositionTracker();
+    assert.equal(
+      tracker.recordTimeUpdate({ currentTime: 0.3, duration: 35, playbackRate: 1, nowMs: 1000, hasError: false, phase: "idle", playing: true, bufferedEnd: 11.65 }),
+      true,
+    );
+
+    // Firefox fires MEDIA_ERR_NETWORK at t=0.3s while continuing to play buffered audio up to 11.6s
+    for (let s = 1; s <= 11; s++) {
+      assert.equal(
+        tracker.recordTimeUpdate({
+          currentTime: s + 0.5,
+          duration: 35,
+          playbackRate: 1,
+          nowMs: 1000 + s * 1000,
+          hasError: true,
+          phase: "network_error",
+          playing: true,
+          bufferedEnd: 11.65,
+        }),
+        true,
+        `buffered sample at ${s + 0.5}s must advance safeTime`,
+      );
+    }
+    assert.equal(tracker.getSafeTime(), 11.5);
+
+    // Buffer runs out -> Firefox jumps to duration (35s) and stops playing
+    assert.equal(
+      tracker.recordTimeUpdate({
+        currentTime: 35,
+        duration: 35,
+        playbackRate: 1,
+        nowMs: 12500,
+        hasError: true,
+        phase: "network_error",
+        playing: false,
+        bufferedEnd: 11.65,
+      }),
+      false,
+    );
+    // Even if playing were still true, jumping beyond bufferedEnd or to near-EOF is rejected
+    assert.equal(
+      tracker.recordTimeUpdate({
+        currentTime: 35,
+        duration: 35,
+        playbackRate: 1,
+        nowMs: 12600,
+        hasError: true,
+        phase: "network_error",
+        playing: true,
+        bufferedEnd: 11.65,
+      }),
+      false,
+    );
+    // Backwards reset to 0 during network_error is rejected
+    assert.equal(
+      tracker.recordTimeUpdate({
+        currentTime: 0,
+        duration: 35,
+        playbackRate: 1,
+        nowMs: 12700,
+        hasError: true,
+        phase: "network_error",
+        playing: true,
+        bufferedEnd: 11.65,
+      }),
+      false,
+    );
+    assert.equal(tracker.getSafeTime(), 11.5, "Retry must resume near 11.5s, not 0.3s or 35s");
+  });
+
+  test("Item 4: switching to a track that already has its own tab keeps BOTH tabs in foreground and background", () => {
+    tabsMod.tabs.closeAll();
+    const notes = { path: "/music/notes.txt", name: "notes.txt", size: 64, is_dir: false as const };
+    const t3 = { path: "/music/t3.mp3", name: "t3.mp3", size: 1000, is_dir: false as const };
+    const t4 = { path: "/music/t4.mp3", name: "t4.mp3", size: 1200, is_dir: false as const };
+    const t5 = { path: "/music/t5.mp3", name: "t5.mp3", size: 1400, is_dir: false as const };
+
+    // Foreground: t3 and t4 both open, active is t3 -> Next to t4 keeps BOTH tabs and switches to t4
+    tabsMod.tabs.open(t3, false);
+    tabsMod.tabs.open(t4, false);
+    tabsMod.tabs.activate(t3.path);
+
+    const pool = mediaPoolMod.createMediaPool({ maxRetained: 3, canPlayHls: () => false });
+    pool.syncTabs(tabsMod.tabs.get().tabs, t3.path);
+    pool.syncTabs(tabsMod.tabs.get().tabs, t4.path);
+    pool.syncTabs(tabsMod.tabs.get().tabs, t3.path);
+
+    const slot3 = pool.get().entries.find((e) => e.path === t3.path)!.slotId;
+    const slot4 = pool.get().entries.find((e) => e.path === t4.path)!.slotId;
+    const h3 = makeHandle(true);
+    const h4 = makeHandle(false);
+    pool.registerHandle(slot3, h3.handle);
+    pool.registerHandle(slot4, h4.handle);
+    pool.notifyPlay(t3.path);
+
+    tabsMod.tabs.replaceTab(t3.path, t4);
+    pool.switchToExistingTrack(slot3, t4);
+
+    assert.deepEqual(
+      tabsMod.tabs.get().tabs.map((x) => x.path),
+      [t3.path, t4.path],
+      "both t3 and t4 tabs must be preserved",
+    );
+    assert.equal(tabsMod.tabs.get().active, t4.path, "foreground switch should activate t4");
+    assert.deepEqual(h3.calls, ["pause:exitPiP"]);
+    assert.deepEqual(h4.calls, ["play"]);
+
+    // Background: viewing notes.txt, t3 and t4 both open -> t3 auto-advances to t4 keeps BOTH tabs and stays on notes.txt
+    tabsMod.tabs.open(notes, false);
+    tabsMod.tabs.activate(notes.path);
+    tabsMod.tabs.replaceTab(t3.path, t4);
+    pool.switchToExistingTrack(slot3, t4);
+
+    assert.deepEqual(
+      tabsMod.tabs.get().tabs.map((x) => x.path),
+      [t3.path, t4.path, notes.path],
+      "background auto-next to an already-open tab must keep both track tabs and notes.txt",
+    );
+    assert.equal(tabsMod.tabs.get().active, notes.path, "background auto-next must not steal active tab");
+
+    // When target track does NOT have a tab yet (t4 -> t5), t4 tab is replaced in-place as before
+    tabsMod.tabs.activate(t4.path);
+    pool.replaceEntry(slot4, t5);
+    tabsMod.tabs.replaceTab(t4.path, t5);
+    assert.deepEqual(
+      tabsMod.tabs.get().tabs.map((x) => x.path),
+      [t3.path, t5.path, notes.path],
+      "switching to an unopened track replaces only the current track's tab",
+    );
+    assert.equal(tabsMod.tabs.get().active, t5.path);
+
+    // Evicted already-open tab (not currently in mediaPool) gets mounted with autoPlay=true
+    const poolSmall = mediaPoolMod.createMediaPool({ maxRetained: 2, canPlayHls: () => false });
+    poolSmall.syncTabs([t3, t4, t5], t4.path);
+    poolSmall.syncTabs([t3, t4, t5], t5.path);
+    poolSmall.syncTabs([t3, t4, t5], t3.path); // evicts t4
+    assert.equal(poolSmall.get().entries.some((e) => e.path === t4.path), false);
+    const s3 = poolSmall.get().entries.find((e) => e.path === t3.path)!.slotId;
+    poolSmall.switchToExistingTrack(s3, t4);
+    const mounted4 = poolSmall.get().entries.find((e) => e.path === t4.path);
+    assert.ok(mounted4, "evicted target track should be re-added to mediaPool");
+    assert.equal(mounted4.autoPlay, true, "re-added target track should auto-play");
+
+    tabsMod.tabs.closeAll();
+  });
+
+  test("Item 5: position persistence saves >5s with 0.1s precision (never dropping 5.x), skips <=5s and errors, removes near end", () => {
+    // <= 5s must NOT be recorded
+    assert.deepEqual(decidePositionSave({ safeTime: 0, duration: 35, hasFatalError: false, inErrorPhase: false }), { action: "skip" });
+    assert.deepEqual(decidePositionSave({ safeTime: 4.9, duration: 35, hasFatalError: false, inErrorPhase: false }), { action: "skip" });
+    assert.deepEqual(decidePositionSave({ safeTime: 5.0, duration: 35, hasFatalError: false, inErrorPhase: false }), { action: "skip" });
+
+    // 5.x must NOT be floored to "5" and lost on restore
+    const d502 = decidePositionSave({ safeTime: 5.02, duration: 35, hasFatalError: false, inErrorPhase: false });
+    assert.deepEqual(d502, { action: "save", value: "5.1" });
+    assert.equal(decidePositionRestore(d502.value, 35), 5.1);
+
+    const d58 = decidePositionSave({ safeTime: 5.82, duration: 35, hasFatalError: false, inErrorPhase: false });
+    assert.deepEqual(d58, { action: "save", value: "5.8" });
+    assert.equal(decidePositionRestore(d58.value, 35), 5.8);
+
+    // 6s, 8s, 12s save and restore within 0.1s
+    for (const sample of [6.01, 8.04, 12.37]) {
+      const dec = decidePositionSave({ safeTime: sample, duration: 35, hasFatalError: false, inErrorPhase: false });
+      assert.equal(dec.action, "save");
+      if (dec.action === "save") {
+        const restored = decidePositionRestore(dec.value, 35);
+        assert.ok(restored != null && Math.abs(restored - sample) <= 0.1, `sample ${sample} restored as ${restored}`);
+      }
+    }
+
+    // Near end removes saved record
+    assert.deepEqual(decidePositionSave({ safeTime: 30.2, duration: 35, hasFatalError: false, inErrorPhase: false }), { action: "remove" });
+
+    // Media <= 20s does not save
+    assert.deepEqual(decidePositionSave({ safeTime: 8, duration: 20, hasFatalError: false, inErrorPhase: false }), { action: "skip" });
+    assert.equal(decidePositionRestore("8", 20), null);
+
+    // Fatal error or error phase skips (never writes bad position or deletes valid record)
+    assert.deepEqual(decidePositionSave({ safeTime: 8.5, duration: 35, hasFatalError: true, inErrorPhase: false }), { action: "skip" });
+    assert.deepEqual(decidePositionSave({ safeTime: 35, duration: 35, hasFatalError: true, inErrorPhase: false }), { action: "skip" });
+    assert.deepEqual(decidePositionSave({ safeTime: 8.5, duration: 35, hasFatalError: false, inErrorPhase: true }), { action: "skip" });
+
+    // Legacy <= 5 stored value is still not restored
+    assert.equal(decidePositionRestore("5", 35), null);
+    assert.equal(decidePositionRestore("4.9", 35), null);
   });
 });
 

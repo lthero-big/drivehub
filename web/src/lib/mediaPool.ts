@@ -32,6 +32,8 @@ export type MediaEntry = {
   playing: boolean;
   /** User manually dismissed PiP while hidden; reset when returning to this tab. */
   pipDismissed: boolean;
+  /** Start playback automatically even if mounted in background (e.g. switching to an already-open evicted audio tab). */
+  autoPlay?: boolean;
 };
 
 export type MediaPoolSnapshot = {
@@ -41,6 +43,7 @@ export type MediaPoolSnapshot = {
 
 export type MediaPlayerHandle = {
   pause: (opts?: { exitPiP?: boolean }) => void;
+  play?: () => void;
   release: () => void;
   isPlaying: () => boolean;
   /** Called synchronously inside a user click gesture before hiding, so engines like Firefox retain playback activation. */
@@ -115,6 +118,11 @@ export type MediaPool = {
   syncTabs: (openTabs: MediaTabLike[], activePath: string | null) => void;
   /** Update an existing retained slot in-place (e.g. background or foreground audio playlist track advance). */
   replaceEntry: (slotId: string, nextTab: MediaTabLike) => void;
+  /**
+   * Transfer audio playback from `fromSlotId` to `target` when `target` already has its own open tab,
+   * preserving `fromSlotId`'s slot instead of merging/deleting it.
+   */
+  switchToExistingTrack: (fromSlotId: string, target: MediaTabLike) => void;
   setVisiblePath: (path: string | null) => void;
   getVisiblePath: () => string | null;
   registerHandle: (slotId: string, handle: MediaPlayerHandle) => () => void;
@@ -225,6 +233,72 @@ export function createMediaPool(opts?: {
       }
       if (visiblePath === oldPath) visiblePath = nextTab.path;
       commit(next);
+    },
+    switchToExistingTrack(fromSlotId, target) {
+      const fromHandle = handles.get(fromSlotId);
+      try {
+        fromHandle?.pause({ exitPiP: true });
+      } catch {
+        /* ignore */
+      }
+
+      const kind = mediaKindForName(target.name, canPlayHls);
+      if (!kind) return;
+
+      let next = entries.map((e) => (e.slotId === fromSlotId && e.playing ? { ...e, playing: false } : e));
+      const existingIdx = next.findIndex((e) => e.path === target.path);
+      let existingHandle: MediaPlayerHandle | undefined;
+
+      if (existingIdx >= 0) {
+        const cur = next[existingIdx];
+        existingHandle = handles.get(cur.slotId);
+        next[existingIdx] = {
+          ...cur,
+          name: target.name,
+          size: target.size,
+          modified_unix: target.modified_unix,
+          lastActiveAt: ++seq,
+          pipDismissed: false,
+          autoPlay: existingHandle ? false : true,
+        };
+      } else {
+        next.push({
+          slotId: `media-${++slotSeq}`,
+          path: target.path,
+          name: target.name,
+          size: target.size,
+          modified_unix: target.modified_unix,
+          kind,
+          lastActiveAt: ++seq,
+          playing: false,
+          pipDismissed: false,
+          autoPlay: true,
+        });
+        while (next.length > maxRetained) {
+          let victimIdx = -1;
+          let oldest = Infinity;
+          for (let i = 0; i < next.length; i++) {
+            const e = next[i];
+            if (e.path === target.path || e.path === visiblePath || e.playing) continue;
+            if (e.lastActiveAt < oldest) {
+              oldest = e.lastActiveAt;
+              victimIdx = i;
+            }
+          }
+          if (victimIdx < 0) break;
+          const [evicted] = next.splice(victimIdx, 1);
+          releaseSlot(evicted.slotId);
+        }
+      }
+
+      commit(next);
+      if (existingHandle?.play) {
+        try {
+          existingHandle.play();
+        } catch {
+          /* ignore */
+        }
+      }
     },
     syncTabs(openTabs, activePath) {
       const openMap = new Map<string, MediaTabLike>();
@@ -349,9 +423,10 @@ export function createMediaPool(opts?: {
       let changed = false;
       const next = entries.map((e) => {
         const shouldPlay = e.path === path;
-        if (e.playing !== shouldPlay) {
+        const clearAutoPlay = shouldPlay && e.autoPlay;
+        if (e.playing !== shouldPlay || clearAutoPlay) {
           changed = true;
-          return { ...e, playing: shouldPlay };
+          return { ...e, playing: shouldPlay, autoPlay: clearAutoPlay ? false : e.autoPlay };
         }
         return e;
       });
