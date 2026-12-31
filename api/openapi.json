@@ -10648,6 +10648,16 @@
           "ai_meta": {
             "description": "Reserved for Stage 2 AI provenance metadata."
           },
+          "candidate_boxes": {
+            "type": "object",
+            "description": "Semantic boxes for ALL candidate photos (including those not chosen in this render),\npreserved so rerendering with a new template or seed retains boxes on newly picked photos.",
+            "additionalProperties": {
+              "$ref": "#/components/schemas/PhotoBoxes"
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          },
           "candidate_paths": {
             "type": "array",
             "items": {
@@ -10667,6 +10677,10 @@
           "duration_secs": {
             "type": "number",
             "format": "double"
+          },
+          "explicit_order": {
+            "type": "boolean",
+            "description": "Whether this job was created with `explicit_order = true` (preserved on template/seed rerender)."
           },
           "music_beat0_secs": {
             "type": "number",

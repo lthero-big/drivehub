@@ -69,6 +69,15 @@ impl PixelRect {
         }
     }
 
+    pub fn union(self, other: Self) -> Self {
+        Self {
+            x0: self.x0.min(other.x0),
+            y0: self.y0.min(other.y0),
+            x1: self.x1.max(other.x1),
+            y1: self.y1.max(other.y1),
+        }
+    }
+
     pub fn is_within_bounds(self, min_x: f32, min_y: f32, max_x: f32, max_y: f32) -> bool {
         self.x0 >= min_x && self.y0 >= min_y && self.x1 <= max_x && self.y1 <= max_y
     }
@@ -593,13 +602,15 @@ pub fn place_caption_and_deco(
         candidates.push((ecx, clamp_cy(er.y1 - half_h - 12.0)));
     }
 
-    // Dense vertical scan across safe height at preferred X, center X, left, and right
-    // so multi-cell (`duo`/`stack3`) and multi-shot captions always find any clean gap!
+    // Dense vertical + horizontal scan across safe area so single, multi-cell (`duo`/`stack3`),
+    // and multi-shot captions/bubbles always find any clean gap without overlapping obstacles.
     let xs = [
         clamp_cx(pref_cx),
         clamp_cx(540.0),
-        clamp_cx(300.0),
-        clamp_cx(780.0),
+        clamp_cx(240.0),
+        clamp_cx(360.0),
+        clamp_cx(720.0),
+        clamp_cx(840.0),
     ];
     let mut y = SAFE_Y0 + half_h;
     while y <= SAFE_Y1 - half_h + 1.0 {
@@ -607,21 +618,34 @@ pub fn place_caption_and_deco(
         for &cx in &xs {
             candidates.push((cx, cy));
         }
-        y += 68.0;
+        y += 44.0;
     }
 
-    // Explicit escape edges just above/below every obstacle & occupied rect.
+    // Explicit escape edges just above, below, left, and right of every obstacle & occupied rect.
     for sr in subject_rects {
-        candidates.push((clamp_cx(pref_cx), clamp_cy(sr.y0 - half_h - 24.0)));
-        candidates.push((clamp_cx(pref_cx), clamp_cy(sr.y1 + half_h + 24.0)));
+        let scy = clamp_cy((sr.y0 + sr.y1) * 0.5);
+        candidates.push((clamp_cx(pref_cx), clamp_cy(sr.y0 - half_h - 18.0)));
+        candidates.push((clamp_cx(pref_cx), clamp_cy(sr.y1 + half_h + 18.0)));
+        candidates.push((clamp_cx(540.0), clamp_cy(sr.y0 - half_h - 18.0)));
+        candidates.push((clamp_cx(540.0), clamp_cy(sr.y1 + half_h + 18.0)));
+        candidates.push((clamp_cx(sr.x0 - half_w - 18.0), scy));
+        candidates.push((clamp_cx(sr.x1 + half_w + 18.0), scy));
     }
     for tr in text_rects {
-        candidates.push((clamp_cx(pref_cx), clamp_cy(tr.y0 - half_h - 24.0)));
-        candidates.push((clamp_cx(pref_cx), clamp_cy(tr.y1 + half_h + 24.0)));
+        let tcy = clamp_cy((tr.y0 + tr.y1) * 0.5);
+        candidates.push((clamp_cx(pref_cx), clamp_cy(tr.y0 - half_h - 18.0)));
+        candidates.push((clamp_cx(pref_cx), clamp_cy(tr.y1 + half_h + 18.0)));
+        candidates.push((clamp_cx(540.0), clamp_cy(tr.y0 - half_h - 18.0)));
+        candidates.push((clamp_cx(540.0), clamp_cy(tr.y1 + half_h + 18.0)));
+        candidates.push((clamp_cx(tr.x0 - half_w - 18.0), tcy));
+        candidates.push((clamp_cx(tr.x1 + half_w + 18.0), tcy));
     }
     for occ in occupied {
-        candidates.push((clamp_cx(pref_cx), clamp_cy(occ.y0 - half_h - 22.0)));
-        candidates.push((clamp_cx(pref_cx), clamp_cy(occ.y1 + half_h + 22.0)));
+        let ocy = clamp_cy((occ.y0 + occ.y1) * 0.5);
+        candidates.push((clamp_cx(pref_cx), clamp_cy(occ.y0 - half_h - 18.0)));
+        candidates.push((clamp_cx(pref_cx), clamp_cy(occ.y1 + half_h + 18.0)));
+        candidates.push((clamp_cx(occ.x0 - half_w - 18.0), ocy));
+        candidates.push((clamp_cx(occ.x1 + half_w + 18.0), ocy));
     }
 
     let mut best_pos = candidates[0];

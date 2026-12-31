@@ -497,6 +497,21 @@ pub async fn create_film(
         candidate_paths =
             collect_dir_photos(&st, &p, dir, req.month.as_deref(), cfg.max_candidate_photos)
                 .await?;
+        // Normalize any user-supplied `photo_boxes` for `source_dir` candidates as well.
+        if let Some(ref bmap) = req.photo_boxes {
+            let cand_set: std::collections::HashSet<&str> =
+                candidate_paths.iter().map(String::as_str).collect();
+            for (raw_k, b) in bmap {
+                let norm = if let Ok(mapped) = p.map_in(raw_k) {
+                    format!("/{mapped}")
+                } else {
+                    format!("/{}", raw_k.trim_start_matches('/'))
+                };
+                if cand_set.contains(norm.as_str()) {
+                    normalized_boxes.insert(norm, b.clone());
+                }
+            }
+        }
     } else {
         return Err(ApiError::bad(
             "请提供 photo_paths 或 source_dir 作为候选照片来源",
@@ -840,10 +855,13 @@ pub async fn rerender_film(
             st.authorize(&p, real_no_slash, READ | DOWNLOAD, CH_API, "film_rerender")?;
         }
 
-        // Preserve known semantic boxes from base_plan.photos.
-        let mut photo_boxes: HashMap<String, PhotoBoxes> = HashMap::new();
+        // Preserve ALL candidate photos' semantic boxes (including photos NOT picked in the
+        // previous render!) so newly selected photos retain their exact subject/text/empty boxes.
+        let mut photo_boxes: HashMap<String, PhotoBoxes> = base_plan.candidate_boxes.clone();
         for pp in &base_plan.photos {
-            photo_boxes.insert(pp.path.clone(), pp.boxes.clone());
+            photo_boxes
+                .entry(pp.path.clone())
+                .or_insert_with(|| pp.boxes.clone());
         }
 
         // When only seed changed (same template), carry over existing caption customizations
@@ -890,7 +908,7 @@ pub async fn rerender_film(
                 candidate_paths: pool,
                 photo_boxes,
                 caption_overrides: merged_captions,
-                explicit_order: false,
+                explicit_order: base_plan.explicit_order,
             },
             tid,
             mid,

@@ -642,6 +642,12 @@ impl FilmEngine {
                 )
                 .map_err(|m| FilmExecErr::fail("insufficient_photos", m))?;
 
+                // Preserve ALL user/AI-supplied candidate boxes (including unselected candidates)
+                // verbatim so rerendering with a new seed/template retains exact boxes.
+                if !photo_boxes.is_empty() {
+                    output.plan.candidate_boxes = photo_boxes;
+                }
+
                 // Apply validated user-supplied caption overrides.
                 for cap in &mut output.plan.captions {
                     if let Some(ov) = caption_overrides.get(&cap.id) {
@@ -1609,10 +1615,10 @@ async fn load_selected_photos(
     }
     trim_allocator_heaps();
 
-    // Recompute `shot.framed` on rerender after swapped photos have updated dims & boxes!
+    // Recompute `shot.framed` on rerender (including rewind shots!) after swapped photos have updated dims & boxes.
     if refresh_boxes_and_framing {
         for s in &mut plan.shots {
-            if s.layout == LayoutKind::Single && !s.rewind {
+            if s.layout == LayoutKind::Single {
                 if let Some(&pi) = s.photo_indices.first() {
                     if let Some(p) = plan.photos.get(pi) {
                         let want_frame = p.force_frame
@@ -1754,14 +1760,18 @@ pub fn apply_rerender_patches(
         slot.path = new_path.clone();
         if let Some(b) = boxes_opt {
             slot.boxes = b.clone();
+            plan.candidate_boxes.insert(new_path.clone(), b.clone());
         } else {
             slot.boxes = PhotoBoxes::default();
         }
+        if !plan.candidate_paths.iter().any(|p| p == new_path) {
+            plan.candidate_paths.push(new_path.clone());
+        }
     }
 
-    // Recompute `framed` right away for any swapped photos (will also be refreshed after loading actual dims).
+    // Recompute `framed` right away for ALL single shots (including rewind shots!).
     for s in &mut plan.shots {
-        if s.layout == LayoutKind::Single && !s.rewind {
+        if s.layout == LayoutKind::Single {
             if let Some(&pi) = s.photo_indices.first() {
                 if let Some(p) = plan.photos.get(pi) {
                     s.framed = p.force_frame

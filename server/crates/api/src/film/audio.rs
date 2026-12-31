@@ -272,12 +272,14 @@ pub async fn prepare_normalized_audio(
 }
 
 /// Spawns `ffmpeg` reading raw `1080x1920` RGB24 frames from `stdin` and muxing with the
-/// pre-normalized AAC track into an H.264 + AAC + `faststart` MP4.
+/// pre-normalized AAC track into an H.264 + AAC + `faststart` MP4 with exact duration (no `-shortest` truncation).
+#[allow(clippy::too_many_arguments)]
 pub fn spawn_video_mux_encoder(
     ffmpeg_bin: &str,
     width: u32,
     height: u32,
     fps: u32,
+    duration_secs: f64,
     norm_audio_m4a: &Path,
     dst_mp4: &Path,
     threads: usize,
@@ -285,6 +287,7 @@ pub fn spawn_video_mux_encoder(
     let size_arg = format!("{width}x{height}");
     let fps_arg = fps.to_string();
     let threads_arg = threads.clamp(1, 8).to_string();
+    let dur_arg = format!("{:.6}", duration_secs.max(0.1));
 
     let mut cmd = Command::new(ffmpeg_bin);
     cmd.args([
@@ -324,7 +327,8 @@ pub fn spawn_video_mux_encoder(
         "yuv420p",
         "-c:a",
         "copy",
-        "-shortest",
+        "-t",
+        &dur_arg,
         "-movflags",
         "+faststart",
         "-threads",

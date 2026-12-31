@@ -1009,21 +1009,42 @@ pub fn fit_caption_lines(
             pair
         };
 
-    let max_line_w = lines
+    let mut max_line_w = lines
         .iter()
         .map(|l| fonts.measure_line_width(style, sz, l))
         .fold(0.0f32, f32::max);
-    let line_h = sz * 1.24;
-    let total_h = if style == TextStyle::Bubble {
-        let p = sz * 0.48;
-        lines.len() as f32 * line_h + p * 1.5 + 36.0
+    // For Bubble, ensure the full outer pill width (`bw + 24`) also fits inside safe canvas width.
+    if style == TextStyle::Bubble {
+        let safe_canvas_w = FILM_WIDTH as f32 - 88.0;
+        while sz > 18.0 {
+            let pad = (sz * 0.48).round();
+            let cw = (max_line_w + 2.0 * pad).ceil().max(100.0) + 24.0;
+            if cw <= safe_canvas_w {
+                break;
+            }
+            sz -= 2.0;
+            max_line_w = lines
+                .iter()
+                .map(|l| fonts.measure_line_width(style, sz, l))
+                .fold(0.0f32, f32::max);
+        }
+    }
+    let (total_w, total_h) = if style == TextStyle::Bubble {
+        let pad = (sz * 0.48).round();
+        let line_h = sz * 1.20;
+        let bw = (max_line_w + 2.0 * pad).ceil().max(100.0);
+        let bh = (lines.len() as f32 * line_h + 1.3 * pad).ceil().max(72.0);
+        let tail_h = 46.0f32;
+        (
+            (bw + 24.0).min(FILM_WIDTH as f32 - 88.0),
+            bh + tail_h + 16.0,
+        )
     } else {
-        lines.len() as f32 * line_h + sz * 0.25
-    };
-    let total_w = if style == TextStyle::Bubble {
-        (max_line_w + sz * 1.0).min(FILM_WIDTH as f32 - 88.0)
-    } else {
-        (max_line_w + sz * 0.30).min(FILM_WIDTH as f32 - 88.0)
+        let line_h = sz * 1.24;
+        (
+            (max_line_w + sz * 0.30).min(FILM_WIDTH as f32 - 88.0),
+            lines.len() as f32 * line_h + sz * 0.25,
+        )
     };
     (lines, sz, total_w, total_h)
 }
@@ -1194,18 +1215,8 @@ pub fn prepare_captions(
             None
         };
 
-        let placement = place_caption_and_deco(
-            cap.anchor_x,
-            cap.anchor_y,
-            total_w,
-            total_h,
-            deco_sz,
-            &subj_rects,
-            &text_rects,
-            &empty_rects,
-            &occupied,
-        );
-
+        // Build Bubble pixmap BEFORE placement so avoidance uses the exact rendered outer box
+        // (rounded pill padding + speech tail + slight wobble rotation).
         let bubble_pixmap = if cap.style == TextStyle::Bubble {
             if cancel_flag.is_some_and(|f| f.load(Ordering::Relaxed)) {
                 return None;
@@ -1214,6 +1225,38 @@ pub fn prepare_captions(
         } else {
             None
         };
+
+        let (place_w, place_h) = if let Some(ref pm) = bubble_pixmap {
+            let rw = pm.width() as f32;
+            let rh = pm.height() as f32;
+            let rad = (cap.tilt_deg.abs() + 1.5).to_radians();
+            let c = rad.cos().abs();
+            let s = rad.sin().abs();
+            (
+                (rw * c + rh * s).min(FILM_WIDTH as f32 - 88.0),
+                (rw * s + rh * c).min(FILM_HEIGHT as f32 - 192.0),
+            )
+        } else {
+            let rad = cap.tilt_deg.abs().to_radians();
+            let c = rad.cos().abs();
+            let s = rad.sin().abs();
+            (
+                (total_w * c + total_h * s).min(FILM_WIDTH as f32 - 88.0),
+                (total_w * s + total_h * c).min(FILM_HEIGHT as f32 - 192.0),
+            )
+        };
+
+        let placement = place_caption_and_deco(
+            cap.anchor_x,
+            cap.anchor_y,
+            place_w,
+            place_h,
+            deco_sz,
+            &subj_rects,
+            &text_rects,
+            &empty_rects,
+            &occupied,
+        );
 
         prepared.push(PreparedCaption {
             id: cap.id.clone(),

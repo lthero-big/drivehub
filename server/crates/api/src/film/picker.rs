@@ -429,11 +429,10 @@ pub fn build_rule_plan(
             out
         };
 
-        // Effective frame mode: explicit Frame layout, OR auto-switch single shot when
-        // subject or intact text box cannot fit inside cover crop under this shot's zoom.
+        // Effective frame mode: explicit Frame layout, OR auto-switch ANY single shot (including
+        // rewind shots, matching `render3.py`) when subject or intact text box cannot fit cover crop.
         let framed = tshot.layout == crate::film::schema::LayoutKind::Frame
             || (tshot.layout == crate::film::schema::LayoutKind::Single
-                && !tshot.rewind
                 && photo_indices.first().is_some_and(|&pi| {
                     let p = &plan_photos[pi];
                     p.force_frame
@@ -513,6 +512,12 @@ pub fn build_rule_plan(
         })
         .collect();
 
+    let candidate_boxes: std::collections::HashMap<String, PhotoBoxes> = candidates
+        .iter()
+        .filter(|c| c.boxes.subject.is_some() || c.boxes.text.is_some() || c.boxes.empty.is_some())
+        .map(|c| (c.path.clone(), c.boxes.clone()))
+        .collect();
+
     Ok(PickerOutput {
         plan: crate::film::schema::FilmPlan {
             schema_version: crate::film::schema::FILM_SCHEMA_VERSION,
@@ -528,6 +533,8 @@ pub fn build_rule_plan(
             date_label,
             photos: plan_photos,
             candidate_paths: candidates.iter().map(|c| c.path.clone()).collect(),
+            candidate_boxes,
+            explicit_order,
             shots,
             captions,
             reused_photos,

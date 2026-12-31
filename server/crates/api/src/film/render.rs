@@ -14,8 +14,7 @@ use crate::film::fancy::{
     global_fonts, prepare_captions, render_prepared_caption, FontBank, PreparedCaption,
 };
 use crate::film::layout::{
-    contain_fit_in_cell, map_box_in_contain_cell, map_box_in_frame, protected_fits_cover,
-    solve_cover_crop, PixelRect,
+    contain_fit_in_cell, map_box_in_contain_cell, protected_fits_cover, solve_cover_crop, PixelRect,
 };
 use crate::film::schema::{
     FilmPlan, GradeKind, LayoutKind, MotionKind, OverlayKind, PlanShot, SectionKind, TextColor,
@@ -119,13 +118,13 @@ impl RenderContext {
         let fonts = global_fonts();
         let beat_dur = 60.0 / plan.music_bpm.max(40.0);
 
-        // Collect mapped (subject, text, empty) boxes across EVERY shot overlapping each caption window
-        // (including all cells of `duo` and `stack3` layouts!).
+        // Collect motion-swept mapped (subject, text, empty) boxes across EVERY shot overlapping
+        // each caption window (using the exact shot motion transforms across all 4 layouts!).
         let captions = {
             let plan_ref = &plan;
             let photos_ref = &photos;
             prepare_captions(&fonts, &plan.captions, cancel_flag, &|a, b| {
-                shots_mapped_boxes_in_window(plan_ref, photos_ref, a, b)
+                shots_mapped_boxes_in_window(plan_ref, photos_ref, beat_dur, a, b)
             })?
         };
         if cancel_flag.is_some_and(|f| f.load(Ordering::Relaxed)) {
@@ -347,55 +346,18 @@ impl RenderContext {
         }
     }
 
+    /// Returns the exact mapped `(subject_rects, text_rects, empty_rects)` for the active shot
+    /// at timestamp `t` seconds, using the same motion/layout transforms as `render_shot`.
+    pub fn shot_mapped_boxes_at_time(
+        &self,
+        t: f64,
+    ) -> (Vec<PixelRect>, Vec<PixelRect>, Vec<PixelRect>) {
+        let k = self.shot_index_at(t);
+        mapped_boxes_for_shot_at(&self.plan, &self.photos, self.beat_dur, k, t)
+    }
+
     fn compute_zoom_rot(&self, k: usize, s: &PlanShot, t: f64, u: f32) -> (f32, f32) {
-        let mut z = match s.motion {
-            MotionKind::Push => 1.04 + 0.09 * u,
-            MotionKind::Pull => 1.15 - 0.09 * u,
-            MotionKind::Up | MotionKind::Down => 1.11,
-            MotionKind::Pan => 1.05 + 0.03 * u,
-            MotionKind::Still => 1.02,
-        };
-        let mut rot = 0.0f32;
-
-        if t >= s.start_secs {
-            let v = (t - s.start_secs) as f32;
-            match s.transition {
-                TransitionKind::Punch | TransitionKind::Flash => {
-                    z *= 1.0 + 0.13 * (1.0 - ease_out_4(v / 0.32));
-                }
-                TransitionKind::Zoom => {
-                    z *= 1.0 + 0.55 * (1.0 - ease_out_4(v / 0.34));
-                }
-                TransitionKind::Spin => {
-                    let e = ease_out_4(v / 0.40);
-                    z *= 1.0 + 0.50 * (1.0 - e);
-                    rot = 0.35 * (1.0 - e);
-                }
-                _ => {}
-            }
-            if s.beat_pulse && v > 0.40 {
-                let q = (v as f64 % self.beat_dur) as f32;
-                z *= 1.0 + 0.022 * (-q * 11.0).exp();
-            }
-        }
-
-        // Anticipation ramp into next shot's zoom/spin transition (`0.17s`).
-        if k + 1 < self.plan.shots.len() {
-            let next_tr = self.plan.shots[k + 1].transition;
-            let rem = s.end_secs - t;
-            if (0.0..0.17).contains(&rem) {
-                let r = (1.0 - rem / 0.17) as f32;
-                let r3 = r * r * r;
-                if matches!(next_tr, TransitionKind::Zoom | TransitionKind::Spin) {
-                    z *= 1.0 + 0.70 * r3;
-                }
-                if next_tr == TransitionKind::Spin {
-                    rot -= 0.30 * r3;
-                }
-            }
-        }
-
-        (z.max(1.0), rot)
+        shot_zoom_rot(&self.plan, self.beat_dur, k, s, t, u)
     }
 
     fn compute_motion_transform(
@@ -405,18 +367,7 @@ impl RenderContext {
         t: f64,
         u: f32,
     ) -> (f32, f32, f32, f32) {
-        let (z, rot) = self.compute_zoom_rot(k, s, t, u);
-        let dur = (s.end_secs - s.start_secs).max(0.2) as f32;
-        let (px, py) = match s.motion {
-            MotionKind::Pan => {
-                let dir = if k % 2 == 1 { 1.0 } else { -1.0 };
-                (dir * 0.45 * (u - 0.5) * (dur / 1.2).min(1.0), 0.0)
-            }
-            MotionKind::Up => (0.0, -0.75 + 1.5 * u),
-            MotionKind::Down => (0.0, 0.75 - 1.5 * u),
-            MotionKind::Push | MotionKind::Pull | MotionKind::Still => (0.0, 0.0),
-        };
-        (z, px, py, rot)
+        shot_motion_transform(&self.plan, self.beat_dur, k, s, t, u)
     }
 
     fn render_framed_photo(&self, photo_idx: usize, u: f32, _z: f32) -> Vec<u8> {
@@ -556,21 +507,7 @@ impl RenderContext {
         let gap = 10usize;
         let ph = (H - gap) / 2;
         for (n, &pi) in s.photo_indices.iter().take(2).enumerate() {
-            let (z, px, py) = match s.motion {
-                MotionKind::Up => (1.08, 0.0, -0.4 + 0.8 * u),
-                MotionKind::Down => (1.08, 0.0, 0.4 - 0.8 * u),
-                MotionKind::Pan => (
-                    1.06,
-                    if n == 0 {
-                        -0.35 + 0.7 * u
-                    } else {
-                        0.35 - 0.7 * u
-                    },
-                    0.0,
-                ),
-                MotionKind::Pull => (1.12 - 0.07 * u, 0.0, 0.0),
-                _ => (1.04 + 0.07 * u, 0.0, 0.0),
-            };
+            let (z, px, py) = duo_cell_transform(s.motion, n, u);
             let photo = &self.photos[pi];
             let (sw, sh) = photo.rgb.dimensions();
             let mut half = vec![0u8; W * ph * 3];
@@ -782,13 +719,14 @@ pub async fn render_plan_to_mp4(
     }
     on_progress(0.08);
 
-    // 2. Spawn ffmpeg video encoder receiving RGB24 frames via stdin.
+    // 2. Spawn ffmpeg video encoder receiving RGB24 frames via stdin (explicit duration, no `-shortest`).
     let tmp_mp4 = temp_dir.join("output_tmp.mp4");
     let mut child = spawn_video_mux_encoder(
         ffmpeg_bin,
         FILM_WIDTH,
         FILM_HEIGHT,
         FILM_FPS,
+        duration_secs,
         &norm_m4a,
         &tmp_mp4,
         threads,
@@ -1360,48 +1298,354 @@ fn build_date_stamp_pixmap(fonts: &FontBank, date_label: &str) -> tiny_skia::Pix
     pm
 }
 
-/// Collects mapped `(subject_rects, text_rects, empty_rects)` across EVERY shot overlapping
-/// `[win_start, win_end)` — covering `single`, `frame`, `duo`, and `stack3` cells so captions
-/// never cover faces or photo text even when spanning multiple shots or split layouts!
-fn shots_mapped_boxes_in_window(
+fn shot_zoom_rot(
+    plan: &FilmPlan,
+    beat_dur: f64,
+    k: usize,
+    s: &PlanShot,
+    t: f64,
+    u: f32,
+) -> (f32, f32) {
+    let mut z = match s.motion {
+        MotionKind::Push => 1.04 + 0.09 * u,
+        MotionKind::Pull => 1.15 - 0.09 * u,
+        MotionKind::Up | MotionKind::Down => 1.11,
+        MotionKind::Pan => 1.05 + 0.03 * u,
+        MotionKind::Still => 1.02,
+    };
+    let mut rot = 0.0f32;
+
+    if t >= s.start_secs {
+        let v = (t - s.start_secs) as f32;
+        match s.transition {
+            TransitionKind::Punch | TransitionKind::Flash => {
+                z *= 1.0 + 0.13 * (1.0 - ease_out_4(v / 0.32));
+            }
+            TransitionKind::Zoom => {
+                z *= 1.0 + 0.55 * (1.0 - ease_out_4(v / 0.34));
+            }
+            TransitionKind::Spin => {
+                let e = ease_out_4(v / 0.40);
+                z *= 1.0 + 0.50 * (1.0 - e);
+                rot = 0.35 * (1.0 - e);
+            }
+            _ => {}
+        }
+        if s.beat_pulse && v > 0.40 {
+            let q = (v as f64 % beat_dur) as f32;
+            z *= 1.0 + 0.022 * (-q * 11.0).exp();
+        }
+    }
+
+    // Anticipation ramp into next shot's zoom/spin transition (`0.17s`).
+    if k + 1 < plan.shots.len() {
+        let next_tr = plan.shots[k + 1].transition;
+        let rem = s.end_secs - t;
+        if (0.0..0.17).contains(&rem) {
+            let r = (1.0 - rem / 0.17) as f32;
+            let r3 = r * r * r;
+            if matches!(next_tr, TransitionKind::Zoom | TransitionKind::Spin) {
+                z *= 1.0 + 0.70 * r3;
+            }
+            if next_tr == TransitionKind::Spin {
+                rot -= 0.30 * r3;
+            }
+        }
+    }
+
+    (z.max(1.0), rot)
+}
+
+fn shot_motion_transform(
+    plan: &FilmPlan,
+    beat_dur: f64,
+    k: usize,
+    s: &PlanShot,
+    t: f64,
+    u: f32,
+) -> (f32, f32, f32, f32) {
+    let (z, rot) = shot_zoom_rot(plan, beat_dur, k, s, t, u);
+    let dur = (s.end_secs - s.start_secs).max(0.2) as f32;
+    let (px, py) = match s.motion {
+        MotionKind::Pan => {
+            let dir = if k % 2 == 1 { 1.0 } else { -1.0 };
+            (dir * 0.45 * (u - 0.5) * (dur / 1.2).min(1.0), 0.0)
+        }
+        MotionKind::Up => (0.0, -0.75 + 1.5 * u),
+        MotionKind::Down => (0.0, 0.75 - 1.5 * u),
+        MotionKind::Push | MotionKind::Pull | MotionKind::Still => (0.0, 0.0),
+    };
+    (z, px, py, rot)
+}
+
+fn duo_cell_transform(motion: MotionKind, cell_idx: usize, u: f32) -> (f32, f32, f32) {
+    match motion {
+        MotionKind::Up => (1.08, 0.0, -0.4 + 0.8 * u),
+        MotionKind::Down => (1.08, 0.0, 0.4 - 0.8 * u),
+        MotionKind::Pan => (
+            1.06,
+            if cell_idx == 0 {
+                -0.35 + 0.7 * u
+            } else {
+                0.35 - 0.7 * u
+            },
+            0.0,
+        ),
+        MotionKind::Pull => (1.12 - 0.07 * u, 0.0, 0.0),
+        _ => (1.04 + 0.07 * u, 0.0, 0.0),
+    }
+}
+
+fn rotate_rect_around(
+    rect: PixelRect,
+    cx: f32,
+    cy: f32,
+    rot_rad: f32,
+    max_w: f32,
+    max_h: f32,
+) -> Option<PixelRect> {
+    if rot_rad.abs() < 1e-4 {
+        return Some(rect);
+    }
+    let cos = rot_rad.cos();
+    let sin = rot_rad.sin();
+    let corners = [
+        (rect.x0, rect.y0),
+        (rect.x1, rect.y0),
+        (rect.x0, rect.y1),
+        (rect.x1, rect.y1),
+    ];
+    let mut x0 = f32::INFINITY;
+    let mut y0 = f32::INFINITY;
+    let mut x1 = f32::NEG_INFINITY;
+    let mut y1 = f32::NEG_INFINITY;
+    for (x, y) in corners {
+        let vx = x - cx;
+        let vy = y - cy;
+        let rx = cx + vx * cos - vy * sin;
+        let ry = cy + vx * sin + vy * cos;
+        x0 = x0.min(rx);
+        y0 = y0.min(ry);
+        x1 = x1.max(rx);
+        y1 = y1.max(ry);
+    }
+    let x0 = x0.clamp(0.0, max_w);
+    let x1 = x1.clamp(0.0, max_w);
+    let y0 = y0.clamp(0.0, max_h);
+    let y1 = y1.clamp(0.0, max_h);
+    (x1 > x0 + 2.0 && y1 > y0 + 2.0).then_some(PixelRect::new(x0, y0, x1, y1))
+}
+
+fn map_box_in_frame_at(
+    b: crate::film::schema::NormBox,
+    src_w: u32,
+    src_h: u32,
+    u: f32,
+) -> PixelRect {
+    let w_ratio = if src_h > src_w { 0.80 } else { 0.94 };
+    let card_iw = (W as f32 * w_ratio).round();
+    let card_ih = (card_iw * src_h.max(1) as f32 / src_w.max(1) as f32)
+        .round()
+        .min((H - 180) as f32);
+    let e = ease_out_4(u / 0.50);
+    let rot_deg = -7.0 + 4.5 * e + 1.2 * u;
+    let scale = 0.90 + 0.05 * u + 0.10 * (1.0 - e);
+    let rad = rot_deg.to_radians();
+    let cos = rad.cos();
+    let sin = rad.sin();
+    let cx = W as f32 * 0.5;
+    let cy = H as f32 * 0.5;
+
+    let lx0 = (b.xmin() / 1000.0 - 0.5) * card_iw;
+    let lx1 = (b.xmax() / 1000.0 - 0.5) * card_iw;
+    let ly0 = (b.ymin() / 1000.0 - 0.5) * card_ih;
+    let ly1 = (b.ymax() / 1000.0 - 0.5) * card_ih;
+
+    let mut x0 = f32::INFINITY;
+    let mut y0 = f32::INFINITY;
+    let mut x1 = f32::NEG_INFINITY;
+    let mut y1 = f32::NEG_INFINITY;
+    for (vx, vy) in [(lx0, ly0), (lx1, ly0), (lx0, ly1), (lx1, ly1)] {
+        let rx = cx + (vx * cos - vy * sin) * scale;
+        let ry = cy + (vx * sin + vy * cos) * scale;
+        x0 = x0.min(rx);
+        y0 = y0.min(ry);
+        x1 = x1.max(rx);
+        y1 = y1.max(ry);
+    }
+    PixelRect::new(
+        x0.clamp(0.0, W as f32),
+        y0.clamp(0.0, H as f32),
+        x1.clamp(0.0, W as f32),
+        y1.clamp(0.0, H as f32),
+    )
+}
+
+/// Computes exact mapped `(subject_rects, text_rects, empty_rects)` for shot `k` at exact
+/// timestamp `t`, matching `render_shot` pixel-for-pixel across all 6 motions & 4 layouts.
+fn mapped_boxes_for_shot_at(
     plan: &FilmPlan,
     photos: &[LoadedPhoto],
-    win_start: f64,
-    win_end: f64,
+    beat_dur: f64,
+    k: usize,
+    t: f64,
 ) -> (Vec<PixelRect>, Vec<PixelRect>, Vec<PixelRect>) {
     let mut subjects = Vec::new();
     let mut texts = Vec::new();
     let mut empties = Vec::new();
+    let Some(s) = plan.shots.get(k) else {
+        return (subjects, texts, empties);
+    };
+    let dur = (s.end_secs - s.start_secs).max(1e-3);
+    let u = ((t - s.start_secs) / dur).clamp(0.0, 1.0) as f32;
 
-    for s in &plan.shots {
-        if s.end_secs <= win_start + 1e-4 || s.start_secs >= win_end - 1e-4 {
-            continue;
-        }
-        match s.layout {
-            LayoutKind::Single | LayoutKind::Frame => {
-                let Some(&pi) = s.photo_indices.first() else {
-                    continue;
+    match s.layout {
+        LayoutKind::Single | LayoutKind::Frame => {
+            let Some(&pi) = s.photo_indices.first() else {
+                return (subjects, texts, empties);
+            };
+            let Some(photo) = photos.get(pi) else {
+                return (subjects, texts, empties);
+            };
+            let (sw, sh) = photo.rgb.dimensions();
+            if s.framed || s.layout == LayoutKind::Frame {
+                if let Some(b) = photo.boxes.subject {
+                    subjects.push(map_box_in_frame_at(b, sw, sh, u));
+                }
+                if let Some(b) = photo.boxes.text {
+                    texts.push(map_box_in_frame_at(b, sw, sh, u));
+                }
+                empties.push(PixelRect::new(80.0, 1480.0, 1000.0, 1800.0));
+                empties.push(PixelRect::new(80.0, 120.0, 1000.0, 420.0));
+            } else {
+                let (z, px, py, rot) = shot_motion_transform(plan, beat_dur, k, s, t, u);
+                let vp = solve_cover_crop(
+                    sw,
+                    sh,
+                    FILM_WIDTH,
+                    FILM_HEIGHT,
+                    z,
+                    px,
+                    py,
+                    photo.boxes.subject,
+                    photo.boxes.text,
+                );
+                let map_b = |b| {
+                    vp.map_norm_box(b, sw, sh, FILM_WIDTH, FILM_HEIGHT)
+                        .and_then(|r| {
+                            rotate_rect_around(
+                                r,
+                                W as f32 * 0.5,
+                                H as f32 * 0.5,
+                                rot,
+                                W as f32,
+                                H as f32,
+                            )
+                        })
                 };
+                if let Some(r) = photo.boxes.subject.and_then(map_b) {
+                    subjects.push(r);
+                }
+                if let Some(r) = photo.boxes.text.and_then(map_b) {
+                    texts.push(r);
+                }
+                if let Some(r) = photo.boxes.empty.and_then(map_b) {
+                    empties.push(r);
+                }
+            }
+        }
+        LayoutKind::Duo => {
+            let gap = 10usize;
+            let ph = (H - gap) / 2;
+            for (n, &pi) in s.photo_indices.iter().take(2).enumerate() {
                 let Some(photo) = photos.get(pi) else {
                     continue;
                 };
-                if s.framed || s.layout == LayoutKind::Frame {
-                    if let Some(b) = photo.boxes.subject {
-                        subjects.push(map_box_in_frame(b, photo.orig_w, photo.orig_h));
-                    }
-                    if let Some(b) = photo.boxes.text {
-                        texts.push(map_box_in_frame(b, photo.orig_w, photo.orig_h));
-                    }
-                    empties.push(PixelRect::new(80.0, 1480.0, 1000.0, 1800.0));
-                    empties.push(PixelRect::new(80.0, 120.0, 1000.0, 420.0));
-                } else {
-                    let (sw, sh) = photo.rgb.dimensions();
+                let (sw, sh) = photo.rgb.dimensions();
+                let oy = n * (ph + gap);
+                let (z, px, py) = duo_cell_transform(s.motion, n, u);
+                if protected_fits_cover(
+                    sw,
+                    sh,
+                    W as u32,
+                    ph as u32,
+                    1.0,
+                    photo.boxes.subject,
+                    photo.boxes.text,
+                ) {
                     let vp = solve_cover_crop(
                         sw,
                         sh,
-                        FILM_WIDTH,
-                        FILM_HEIGHT,
-                        1.08,
+                        W as u32,
+                        ph as u32,
+                        z,
+                        px,
+                        py,
+                        photo.boxes.subject,
+                        photo.boxes.text,
+                    );
+                    if let Some(r) = photo
+                        .boxes
+                        .subject
+                        .and_then(|b| vp.map_norm_box(b, sw, sh, W as u32, ph as u32))
+                    {
+                        subjects.push(r.offset(0.0, oy as f32));
+                    }
+                    if let Some(r) = photo
+                        .boxes
+                        .text
+                        .and_then(|b| vp.map_norm_box(b, sw, sh, W as u32, ph as u32))
+                    {
+                        texts.push(r.offset(0.0, oy as f32));
+                    }
+                    if let Some(r) = photo
+                        .boxes
+                        .empty
+                        .and_then(|b| vp.map_norm_box(b, sw, sh, W as u32, ph as u32))
+                    {
+                        empties.push(r.offset(0.0, oy as f32));
+                    }
+                } else {
+                    if let Some(b) = photo.boxes.subject {
+                        subjects.push(map_box_in_contain_cell(b, sw, sh, W, ph, 12, oy));
+                    }
+                    if let Some(b) = photo.boxes.text {
+                        texts.push(map_box_in_contain_cell(b, sw, sh, W, ph, 12, oy));
+                    }
+                }
+            }
+        }
+        LayoutKind::Stack3 => {
+            let gap = 8usize;
+            let ph = (H - 2 * gap) / 3;
+            let elapsed = (t - s.start_secs).max(0.0);
+            let s_dur = (s.end_secs - s.start_secs).max(0.5);
+            let z = 1.03 + 0.05 * (elapsed / s_dur) as f32;
+            for (n, &pi) in s.photo_indices.iter().take(3).enumerate() {
+                let s0 = n as f64 * beat_dur;
+                if elapsed + 1e-4 < s0 {
+                    continue;
+                }
+                let Some(photo) = photos.get(pi) else {
+                    continue;
+                };
+                let (sw, sh) = photo.rgb.dimensions();
+                let oy = n * (ph + gap);
+                if protected_fits_cover(
+                    sw,
+                    sh,
+                    W as u32,
+                    (ph + 2) as u32,
+                    1.0,
+                    photo.boxes.subject,
+                    photo.boxes.text,
+                ) {
+                    let vp = solve_cover_crop(
+                        sw,
+                        sh,
+                        W as u32,
+                        (ph + 2) as u32,
+                        z,
                         0.0,
                         0.0,
                         photo.boxes.subject,
@@ -1410,147 +1654,102 @@ fn shots_mapped_boxes_in_window(
                     if let Some(r) = photo
                         .boxes
                         .subject
-                        .and_then(|b| vp.map_norm_box(b, sw, sh, FILM_WIDTH, FILM_HEIGHT))
+                        .and_then(|b| vp.map_norm_box(b, sw, sh, W as u32, (ph + 2) as u32))
                     {
-                        subjects.push(r);
+                        subjects.push(r.offset(0.0, oy as f32));
                     }
                     if let Some(r) = photo
                         .boxes
                         .text
-                        .and_then(|b| vp.map_norm_box(b, sw, sh, FILM_WIDTH, FILM_HEIGHT))
+                        .and_then(|b| vp.map_norm_box(b, sw, sh, W as u32, (ph + 2) as u32))
                     {
-                        texts.push(r);
+                        texts.push(r.offset(0.0, oy as f32));
                     }
                     if let Some(r) = photo
                         .boxes
                         .empty
-                        .and_then(|b| vp.map_norm_box(b, sw, sh, FILM_WIDTH, FILM_HEIGHT))
+                        .and_then(|b| vp.map_norm_box(b, sw, sh, W as u32, (ph + 2) as u32))
                     {
-                        empties.push(r);
+                        empties.push(r.offset(0.0, oy as f32));
                     }
-                }
-            }
-            LayoutKind::Duo => {
-                let gap = 10usize;
-                let ph = (H - gap) / 2;
-                for (n, &pi) in s.photo_indices.iter().take(2).enumerate() {
-                    let Some(photo) = photos.get(pi) else {
-                        continue;
-                    };
-                    let (sw, sh) = photo.rgb.dimensions();
-                    let oy = n * (ph + gap);
-                    if protected_fits_cover(
-                        sw,
-                        sh,
-                        W as u32,
-                        ph as u32,
-                        1.0,
-                        photo.boxes.subject,
-                        photo.boxes.text,
-                    ) {
-                        let vp = solve_cover_crop(
-                            sw,
-                            sh,
-                            W as u32,
-                            ph as u32,
-                            1.06,
-                            0.0,
-                            0.0,
-                            photo.boxes.subject,
-                            photo.boxes.text,
-                        );
-                        if let Some(r) = photo
-                            .boxes
-                            .subject
-                            .and_then(|b| vp.map_norm_box(b, sw, sh, W as u32, ph as u32))
-                        {
-                            subjects.push(r.offset(0.0, oy as f32));
-                        }
-                        if let Some(r) = photo
-                            .boxes
-                            .text
-                            .and_then(|b| vp.map_norm_box(b, sw, sh, W as u32, ph as u32))
-                        {
-                            texts.push(r.offset(0.0, oy as f32));
-                        }
-                        if let Some(r) = photo
-                            .boxes
-                            .empty
-                            .and_then(|b| vp.map_norm_box(b, sw, sh, W as u32, ph as u32))
-                        {
-                            empties.push(r.offset(0.0, oy as f32));
-                        }
-                    } else {
-                        if let Some(b) = photo.boxes.subject {
-                            subjects.push(map_box_in_contain_cell(b, sw, sh, W, ph, 12, oy));
-                        }
-                        if let Some(b) = photo.boxes.text {
-                            texts.push(map_box_in_contain_cell(b, sw, sh, W, ph, 12, oy));
-                        }
+                } else {
+                    if let Some(b) = photo.boxes.subject {
+                        subjects.push(map_box_in_contain_cell(b, sw, sh, W, ph + 2, 10, oy));
                     }
-                }
-            }
-            LayoutKind::Stack3 => {
-                let gap = 8usize;
-                let ph = (H - 2 * gap) / 3;
-                for (n, &pi) in s.photo_indices.iter().take(3).enumerate() {
-                    let Some(photo) = photos.get(pi) else {
-                        continue;
-                    };
-                    let (sw, sh) = photo.rgb.dimensions();
-                    let oy = n * (ph + gap);
-                    if protected_fits_cover(
-                        sw,
-                        sh,
-                        W as u32,
-                        (ph + 2) as u32,
-                        1.0,
-                        photo.boxes.subject,
-                        photo.boxes.text,
-                    ) {
-                        let vp = solve_cover_crop(
-                            sw,
-                            sh,
-                            W as u32,
-                            (ph + 2) as u32,
-                            1.05,
-                            0.0,
-                            0.0,
-                            photo.boxes.subject,
-                            photo.boxes.text,
-                        );
-                        if let Some(r) = photo
-                            .boxes
-                            .subject
-                            .and_then(|b| vp.map_norm_box(b, sw, sh, W as u32, (ph + 2) as u32))
-                        {
-                            subjects.push(r.offset(0.0, oy as f32));
-                        }
-                        if let Some(r) = photo
-                            .boxes
-                            .text
-                            .and_then(|b| vp.map_norm_box(b, sw, sh, W as u32, (ph + 2) as u32))
-                        {
-                            texts.push(r.offset(0.0, oy as f32));
-                        }
-                        if let Some(r) = photo
-                            .boxes
-                            .empty
-                            .and_then(|b| vp.map_norm_box(b, sw, sh, W as u32, (ph + 2) as u32))
-                        {
-                            empties.push(r.offset(0.0, oy as f32));
-                        }
-                    } else {
-                        if let Some(b) = photo.boxes.subject {
-                            subjects.push(map_box_in_contain_cell(b, sw, sh, W, ph + 2, 10, oy));
-                        }
-                        if let Some(b) = photo.boxes.text {
-                            texts.push(map_box_in_contain_cell(b, sw, sh, W, ph + 2, 10, oy));
-                        }
+                    if let Some(b) = photo.boxes.text {
+                        texts.push(map_box_in_contain_cell(b, sw, sh, W, ph + 2, 10, oy));
                     }
                 }
             }
         }
+    }
+
+    (subjects, texts, empties)
+}
+
+/// Collects motion-swept `(subject_rects, text_rects, empty_rects)` across EVERY shot overlapping
+/// `[win_start, win_end)` by sampling each shot's ACTUAL motion/zoom/pan trajectory across its
+/// overlap interval (covering `single`, `frame`, `duo`, and `stack3`), unioning each cell's swept
+/// footprint so captions & bubbles never overlap faces or photo text at ANY frame of their lifetime!
+fn shots_mapped_boxes_in_window(
+    plan: &FilmPlan,
+    photos: &[LoadedPhoto],
+    beat_dur: f64,
+    win_start: f64,
+    win_end: f64,
+) -> (Vec<PixelRect>, Vec<PixelRect>, Vec<PixelRect>) {
+    const SAMPLES: usize = 7;
+    let mut subjects = Vec::new();
+    let mut texts = Vec::new();
+    let mut empties = Vec::new();
+
+    for (k, s) in plan.shots.iter().enumerate() {
+        if s.end_secs <= win_start + 1e-4 || s.start_secs >= win_end - 1e-4 {
+            continue;
+        }
+        let ov0 = s.start_secs.max(win_start);
+        let ov1 = s.end_secs.min(win_end).max(ov0);
+
+        // Union per-cell subject and text rects across all sampled timestamps in `[ov0, ov1]`.
+        let mut cell_subj: Vec<Option<PixelRect>> = Vec::new();
+        let mut cell_text: Vec<Option<PixelRect>> = Vec::new();
+
+        for i in 0..SAMPLES {
+            let frac = if SAMPLES <= 1 {
+                0.5
+            } else {
+                i as f64 / (SAMPLES - 1) as f64
+            };
+            let t = ov0 + (ov1 - ov0) * frac;
+            let (sr, tr, er) = mapped_boxes_for_shot_at(plan, photos, beat_dur, k, t);
+
+            if cell_subj.len() < sr.len() {
+                cell_subj.resize(sr.len(), None);
+            }
+            for (idx, r) in sr.into_iter().enumerate() {
+                cell_subj[idx] = Some(match cell_subj[idx] {
+                    Some(prev) => prev.union(r),
+                    None => r,
+                });
+            }
+
+            if cell_text.len() < tr.len() {
+                cell_text.resize(tr.len(), None);
+            }
+            for (idx, r) in tr.into_iter().enumerate() {
+                cell_text[idx] = Some(match cell_text[idx] {
+                    Some(prev) => prev.union(r),
+                    None => r,
+                });
+            }
+
+            if i == SAMPLES / 2 {
+                empties.extend(er);
+            }
+        }
+
+        subjects.extend(cell_subj.into_iter().flatten());
+        texts.extend(cell_text.into_iter().flatten());
     }
 
     (subjects, texts, empties)

@@ -1,7 +1,7 @@
 //! Versioned data structures & strict validation for one-click film templates,
 //! music beat tables, photo regions, and persisted render plans.
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use utoipa::ToSchema;
 
 pub const FILM_SCHEMA_VERSION: u32 = 1;
@@ -706,6 +706,13 @@ pub struct FilmPlan {
     /// Original candidate pool saved so rerender with a new template or seed can re-pick cleanly.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub candidate_paths: Vec<String>,
+    /// Semantic boxes for ALL candidate photos (including those not chosen in this render),
+    /// preserved so rerendering with a new template or seed retains boxes on newly picked photos.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub candidate_boxes: HashMap<String, PhotoBoxes>,
+    /// Whether this job was created with `explicit_order = true` (preserved on template/seed rerender).
+    #[serde(default)]
+    pub explicit_order: bool,
     pub shots: Vec<PlanShot>,
     pub captions: Vec<PlanCaption>,
     #[serde(default)]
