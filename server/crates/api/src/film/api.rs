@@ -1449,7 +1449,7 @@ pub async fn stream_film_thumb(
 ) -> ApiResult<Response> {
     let _ = require_film_actor(&p)?;
     let real_no_slash = p.map_in(&q.path)?;
-    st.authorize(&p, &real_no_slash, READ, CH_API, "film_thumb")?;
+    st.authorize(&p, &real_no_slash, READ | DOWNLOAD, CH_API, "film_thumb")?;
     let (mount, rel) = st.vfs.resolve_in(&real_no_slash, false)?;
     let entry = mount
         .driver

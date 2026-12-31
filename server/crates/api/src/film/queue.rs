@@ -40,7 +40,7 @@ use std::sync::{
     Arc, Mutex,
 };
 use std::time::Duration;
-use tokio::sync::{Notify, Semaphore};
+use tokio::sync::{watch, Notify, Semaphore};
 use utoipa::ToSchema;
 
 pub const DEFAULT_MAX_FILMS_PER_USER: usize = 20;
@@ -293,7 +293,7 @@ pub struct FilmDirIndexStatus {
 }
 
 enum CreateIdemState {
-    InFlight(Arc<Notify>),
+    InFlight(watch::Receiver<Option<i64>>),
     Ready(i64, i64),
 }
 
@@ -306,6 +306,7 @@ pub struct CreateIdemGuard {
     map: Arc<Mutex<HashMap<(i64, String), CreateIdemState>>>,
     owner_id: i64,
     key: String,
+    tx: Option<watch::Sender<Option<i64>>>,
     committed: bool,
 }
 
@@ -313,23 +314,19 @@ impl CreateIdemGuard {
     pub fn commit(mut self, job_id: i64) {
         self.committed = true;
         let now_ts = now();
-        let notify = {
+        {
             let mut m = self.map.lock().unwrap();
             m.retain(|_, st| match st {
                 CreateIdemState::InFlight(_) => true,
                 CreateIdemState::Ready(_, ts) => now_ts - *ts <= 600,
             });
-            let prev = m.insert(
+            m.insert(
                 (self.owner_id, self.key.clone()),
                 CreateIdemState::Ready(job_id, now_ts),
             );
-            match prev {
-                Some(CreateIdemState::InFlight(n)) => Some(n),
-                _ => None,
-            }
-        };
-        if let Some(n) = notify {
-            n.notify_waiters();
+        }
+        if let Some(tx) = self.tx.take() {
+            let _ = tx.send(Some(job_id));
         }
     }
 }
@@ -339,21 +336,18 @@ impl Drop for CreateIdemGuard {
         if self.committed {
             return;
         }
-        let notify = {
+        {
             let mut m = self.map.lock().unwrap();
-            match m.get(&(self.owner_id, self.key.clone())) {
-                Some(CreateIdemState::InFlight(_)) => {
-                    match m.remove(&(self.owner_id, self.key.clone())) {
-                        Some(CreateIdemState::InFlight(n)) => Some(n),
-                        _ => None,
-                    }
-                }
-                _ => None,
+            if matches!(
+                m.get(&(self.owner_id, self.key.clone())),
+                Some(CreateIdemState::InFlight(_))
+            ) {
+                m.remove(&(self.owner_id, self.key.clone()));
             }
-        };
-        if let Some(n) = notify {
-            n.notify_waiters();
         }
+        // Dropping `self.tx` closes the watch channel so every waiting follower wakes immediately
+        // with zero possibility of a lost wakeup.
+        drop(self.tx.take());
     }
 }
 
@@ -402,7 +396,7 @@ impl FilmEngine {
     pub async fn acquire_create_idempotency(&self, owner_id: i64, key: &str) -> CreateIdemSlot {
         let map_key = (owner_id, key.to_string());
         loop {
-            let wait_notify = {
+            let mut wait_rx = {
                 let now_ts = now();
                 let mut m = self.create_idempotency.lock().unwrap();
                 m.retain(|_, st| match st {
@@ -413,20 +407,31 @@ impl FilmEngine {
                     Some(CreateIdemState::Ready(job_id, _)) => {
                         return CreateIdemSlot::Existing(*job_id);
                     }
-                    Some(CreateIdemState::InFlight(n)) => Arc::clone(n),
+                    Some(CreateIdemState::InFlight(rx)) => rx.clone(),
                     None => {
-                        let n = Arc::new(Notify::new());
-                        m.insert(map_key.clone(), CreateIdemState::InFlight(n));
+                        let (tx, rx) = watch::channel(None);
+                        m.insert(map_key.clone(), CreateIdemState::InFlight(rx));
                         return CreateIdemSlot::Leader(CreateIdemGuard {
                             map: Arc::clone(&self.create_idempotency),
                             owner_id,
                             key: key.to_string(),
+                            tx: Some(tx),
                             committed: false,
                         });
                     }
                 }
             };
-            wait_notify.notified().await;
+            // Check current value first, then await change — `watch` guarantees zero lost wakeups
+            // even if the leader commits or drops between releasing the mutex and awaiting here.
+            loop {
+                if let Some(job_id) = *wait_rx.borrow() {
+                    return CreateIdemSlot::Existing(job_id);
+                }
+                if wait_rx.changed().await.is_err() {
+                    // Leader dropped without committing (or committed just before drop); re-check map.
+                    break;
+                }
+            }
         }
     }
 
@@ -1162,6 +1167,7 @@ impl FilmEngine {
                             &hint_map,
                             output.plan.duration_secs,
                             seed,
+                            None,
                         )
                         .await
                         {
@@ -1318,6 +1324,12 @@ impl FilmEngine {
                             }
                         }
 
+                        let prev_captions: HashMap<String, String> = plan
+                            .captions
+                            .iter()
+                            .filter(|c| !c.text.trim().is_empty())
+                            .map(|c| (c.id.clone(), c.text.clone()))
+                            .collect();
                         match run_ai_copy(
                             &st.db,
                             acfg,
@@ -1327,6 +1339,7 @@ impl FilmEngine {
                             &hint_map,
                             plan.duration_secs,
                             seed,
+                            (!prev_captions.is_empty()).then_some(&prev_captions),
                         )
                         .await
                         {

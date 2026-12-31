@@ -285,6 +285,54 @@ describe("filmHelpers", () => {
     assert.equal(storage.getItem(PENDING_COMPOSE_KEY), null);
   });
 
+  // QA Round 2 Rec 1: changed prompt/template after network failure must NOT silently send old prompt
+  it("guards against silently reusing an old pending compose when prompt or template changes", async () => {
+    const storage = makeMemStorage();
+    const sent: { key: string; hint?: string }[] = [];
+    let seq = 0;
+
+    const ctrl = createComposeController<{ track: { id: string } }>({
+      storage,
+      makeKey: () => `cmp_${++seq}`,
+      compose: async (body) => {
+        sent.push({ key: body.idempotency_key, hint: body.prompt_hint });
+        if (sent.length === 1) throw new TypeError("Network offline");
+        return { track: { id: `track_${sent.length}` } };
+      },
+    });
+
+    await assert.rejects(() =>
+      ctrl.start({ sig: JSON.stringify(["fast_beat", "海边"]), templateId: "fast_beat", promptHint: "海边" }),
+    );
+    assert.equal(ctrl.getPending()?.promptHint, "海边");
+
+    // Changing prompt to "爵士" without forceNew MUST reject with PENDING_COMPOSE_CONFLICT (no silent old-prompt charge!)
+    await assert.rejects(
+      () =>
+        ctrl.start({
+          sig: JSON.stringify(["fast_beat", "爵士"]),
+          templateId: "fast_beat",
+          promptHint: "爵士",
+        }),
+      (err: unknown) => (err as { code?: string })?.code === "PENDING_COMPOSE_CONFLICT",
+    );
+    assert.equal(sent.length, 1, "conflict guard must not fire a second compose call automatically");
+
+    // Explicitly confirming forceNew sends the new prompt with a fresh idempotency_key
+    const res = await ctrl.start({
+      sig: JSON.stringify(["fast_beat", "爵士"]),
+      templateId: "fast_beat",
+      promptHint: "爵士",
+      forceNew: true,
+    });
+    assert.equal(res.track.id, "track_2");
+    assert.deepEqual(sent, [
+      { key: "cmp_1", hint: "海边" },
+      { key: "cmp_2", hint: "爵士" },
+    ]);
+    assert.equal(ctrl.getPending(), null);
+  });
+
   // Item 5: filmTracker retries with exponential backoff after transient network errors
   it("keeps polling with exponential backoff after network failure and notifies on completion", async () => {
     let callCount = 0;

@@ -12,6 +12,7 @@ use axum::{
 use drivehub_api::{
     connect,
     film::{
+        ai::check_copy_differs_from_previous,
         fancy::{global_fonts, prepare_captions_rich, WindowBoxes, BURST_MIN_SCALE},
         layout::PixelRect,
         music::builtin_test_tracks,
@@ -948,4 +949,185 @@ async fn private_dir_index_no_public_gallery_and_thumb_cache() {
         .unwrap();
     let resp304 = app.clone().oneshot(req304).await.unwrap();
     assert_eq!(resp304.status(), StatusCode::NOT_MODIFIED);
+}
+
+#[tokio::test]
+async fn film_thumb_enforces_download_permission_matching_preview() {
+    let tmp = TempDir::new().unwrap();
+    let mount_dir = tmp.path().join("mnt");
+    let trip_dir = mount_dir.join("trip");
+    std::fs::create_dir_all(&trip_dir).unwrap();
+
+    let img = RgbImage::from_pixel(320, 240, Rgb([120, 160, 200]));
+    img.save(trip_dir.join("shot_01.jpg")).unwrap();
+
+    let (_st, app, admin_tok) = setup_api(&tmp, &mount_dir).await;
+
+    // Create two regular users:
+    // - `reader_only`: allow `read`, deny `download` on `/local/trip`
+    // - `viewer`: allow `read` + `download` on `/local/trip`
+    let (su1, u1) = req_json(
+        &app,
+        Method::POST,
+        "/api/admin/users",
+        Some(&admin_tok),
+        Some(json!({
+            "username": "reader_only",
+            "password": "Password123!",
+            "role": "user",
+            "visible_mounts": ["local"]
+        })),
+    )
+    .await;
+    assert!(su1.is_success(), "create reader_only failed: {su1} {u1}");
+    let reader_id = u1["id"].as_i64().unwrap();
+
+    let (su2, u2) = req_json(
+        &app,
+        Method::POST,
+        "/api/admin/users",
+        Some(&admin_tok),
+        Some(json!({
+            "username": "viewer",
+            "password": "Password123!",
+            "role": "user",
+            "visible_mounts": ["local"]
+        })),
+    )
+    .await;
+    assert!(su2.is_success(), "create viewer failed: {su2} {u2}");
+    let viewer_id = u2["id"].as_i64().unwrap();
+
+    // ACL rules: reader_only gets read-only (download denied); viewer gets read + download
+    let (sa1, a1) = req_json(
+        &app,
+        Method::POST,
+        "/api/acl/rules",
+        Some(&admin_tok),
+        Some(json!({
+            "subject": "user",
+            "subject_id": reader_id,
+            "path": "/local/trip",
+            "allow": ["read"],
+            "deny": ["download"]
+        })),
+    )
+    .await;
+    assert!(sa1.is_success(), "acl reader_only failed: {sa1} {a1}");
+
+    let (sa2, a2) = req_json(
+        &app,
+        Method::POST,
+        "/api/acl/rules",
+        Some(&admin_tok),
+        Some(json!({
+            "subject": "user",
+            "subject_id": viewer_id,
+            "path": "/local/trip",
+            "allow": ["read", "download"],
+            "deny": []
+        })),
+    )
+    .await;
+    assert!(sa2.is_success(), "acl viewer failed: {sa2} {a2}");
+
+    // Login as both users
+    let (sl1, l1) = req_json(
+        &app,
+        Method::POST,
+        "/api/auth/login",
+        None,
+        Some(json!({ "login": "reader_only", "password": "Password123!" })),
+    )
+    .await;
+    assert_eq!(sl1, StatusCode::OK, "{l1}");
+    let reader_tok = l1["access_token"].as_str().unwrap();
+
+    let (sl2, l2) = req_json(
+        &app,
+        Method::POST,
+        "/api/auth/login",
+        None,
+        Some(json!({ "login": "viewer", "password": "Password123!" })),
+    )
+    .await;
+    assert_eq!(sl2, StatusCode::OK, "{l2}");
+    let viewer_tok = l2["access_token"].as_str().unwrap();
+
+    // 1. reader_only (download denied) MUST get 403 on BOTH preview AND /api/films/thumb!
+    let preview_req = Request::builder()
+        .method(Method::GET)
+        .uri("/api/fs/download?preview=true&path=/local/trip/shot_01.jpg")
+        .header("authorization", format!("Bearer {reader_tok}"))
+        .body(Body::empty())
+        .unwrap();
+    let preview_resp = app.clone().oneshot(preview_req).await.unwrap();
+    assert_eq!(preview_resp.status(), StatusCode::FORBIDDEN);
+
+    let thumb_denied_req = Request::builder()
+        .method(Method::GET)
+        .uri("/api/films/thumb?path=/local/trip/shot_01.jpg")
+        .header("authorization", format!("Bearer {reader_tok}"))
+        .body(Body::empty())
+        .unwrap();
+    let thumb_denied_resp = app.clone().oneshot(thumb_denied_req).await.unwrap();
+    assert_eq!(
+        thumb_denied_resp.status(),
+        StatusCode::FORBIDDEN,
+        "user without DOWNLOAD permission must receive 403 from /api/films/thumb"
+    );
+
+    // 2. viewer (read + download allowed) MUST get 200 WebP thumbnail!
+    let thumb_ok_req = Request::builder()
+        .method(Method::GET)
+        .uri("/api/films/thumb?path=/local/trip/shot_01.jpg")
+        .header("authorization", format!("Bearer {viewer_tok}"))
+        .body(Body::empty())
+        .unwrap();
+    let thumb_ok_resp = app.clone().oneshot(thumb_ok_req).await.unwrap();
+    assert_eq!(thumb_ok_resp.status(), StatusCode::OK);
+    assert_eq!(
+        thumb_ok_resp
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok()),
+        Some("image/webp")
+    );
+}
+
+#[test]
+fn copy_regen_flags_identical_previous_captions_as_invalid() {
+    let mut prev = std::collections::HashMap::new();
+    prev.insert("title".to_string(), "出发去吹吹海风".to_string());
+    prev.insert("hero".to_string(), "风里都是好心情".to_string());
+    prev.insert("q0".to_string(), "快".to_string());
+    prev.insert("q1".to_string(), "门".to_string());
+    prev.insert("q2".to_string(), "卡".to_string());
+    prev.insert("q3".to_string(), "点".to_string());
+
+    let expected = vec!["title".to_string(), "hero".to_string(), "q".to_string()];
+
+    // Unchanged title (even with trailing exclamation) and unchanged q1 MUST be rejected
+    let repeated = json!({
+        "title": { "t": "出发去吹吹海风！", "style": "serif", "color": "white", "deco": "sun" },
+        "hero": { "t": "海面亮晶晶的", "style": "cute", "color": "yellow", "deco": "none" },
+        "q": { "t": ["冲", "门", "呀", "耶"], "style": "pop", "color": "yellow", "deco": "sparkle" }
+    });
+    let errs = check_copy_differs_from_previous(&repeated, &expected, true, &prev);
+    assert_eq!(errs.len(), 2, "expected title + q1 flagged, got {:?}", errs);
+    assert!(errs.iter().any(|e| e.contains("title")));
+    assert!(errs.iter().any(|e| e.contains("q1")));
+
+    // Completely fresh rewrite passes with zero errors
+    let fresh = json!({
+        "title": { "t": "把晴天装进口袋", "style": "hand", "color": "yellow", "deco": "wave" },
+        "hero": { "t": "海面亮晶晶的", "style": "cute", "color": "yellow", "deco": "none" },
+        "q": { "t": ["冲", "鸭", "绝", "了"], "style": "pop", "color": "coral", "deco": "sparkle" }
+    });
+    let errs_fresh = check_copy_differs_from_previous(&fresh, &expected, true, &prev);
+    assert!(
+        errs_fresh.is_empty(),
+        "fresh rewrite should pass cleanly, got {:?}",
+        errs_fresh
+    );
 }

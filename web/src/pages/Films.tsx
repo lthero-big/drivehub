@@ -458,13 +458,39 @@ export function FilmsPage({ subRoute = "" }: { subRoute?: string }) {
     if (composing || !activeTemplate) return;
     const sig = JSON.stringify([activeTemplate.id, composeHint.trim()]);
     setComposeNotice(null);
+
+    const pending = filmComposeController.getPending();
+    let forceNew = false;
+    if (pending && pending.sig !== sig) {
+      const discardAndNew = await confirmDlg("上一次作曲尚未确认完成", {
+        label: `上次作曲（${pending.promptHint ? `提示「${pending.promptHint}」` : `模板 ${pending.templateId ?? ""}`}）因网络中断尚未取回结果。现在按新要求重新作曲可能会产生新的费用；你也可以点击「取消」后直接恢复上一次作曲（不重复计费）。`,
+        confirm: "按新要求重新作曲",
+        danger: true,
+      });
+      if (!discardAndNew) return;
+      forceNew = true;
+    }
+
     try {
       const res = await filmComposeController.start({
         sig,
         templateId: selectedTemplateId === "__inline_ai__" ? undefined : activeTemplate.id,
         template: selectedTemplateId === "__inline_ai__" ? activeTemplate : undefined,
         promptHint: composeHint.trim() || undefined,
+        forceNew,
       });
+      await applyComposeResult(res);
+    } catch (e) {
+      toast.err(errMsg(e));
+    }
+  };
+
+  const handleResumePendingCompose = async () => {
+    if (composing) return;
+    const p = filmComposeController.resumeIfPending();
+    if (!p) return;
+    try {
+      const res = await p;
       await applyComposeResult(res);
     } catch (e) {
       toast.err(errMsg(e));
@@ -1350,6 +1376,38 @@ export function FilmsPage({ subRoute = "" }: { subRoute?: string }) {
                       ）
                     </Button>
                   </div>
+                  {composeState.pending && !composing && (
+                    <div
+                      className="flex flex-col gap-2 rounded-xl border border-warn/30 bg-warn/10 p-2.5 text-xs text-fg-2 sm:flex-row sm:items-center sm:justify-between"
+                      data-compose-pending-banner=""
+                    >
+                      <span>
+                        上一次作曲尚未确认完成
+                        {composeState.pending.promptHint
+                          ? `（提示：「${composeState.pending.promptHint}」）`
+                          : ""}
+                        ，可免费恢复结果或清除后按新要求作曲。
+                      </span>
+                      <div className="flex shrink-0 flex-wrap items-center gap-1.5">
+                        <Button
+                          size="sm"
+                          variant="outline"
+                          data-compose-resume-btn=""
+                          onClick={handleResumePendingCompose}
+                        >
+                          恢复上一次（不重复计费）
+                        </Button>
+                        <Button
+                          size="sm"
+                          variant="ghost"
+                          data-compose-discard-btn=""
+                          onClick={() => filmComposeController.discardPending()}
+                        >
+                          放弃旧记录
+                        </Button>
+                      </div>
+                    </div>
+                  )}
                   {composeNotice && (
                     <p className="text-xs text-warn" data-compose-notice="">
                       {composeNotice}

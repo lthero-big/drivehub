@@ -544,16 +544,36 @@ export function createComposeController<TResp, TTemplate = unknown>(deps: {
       listeners.add(l);
       return () => void listeners.delete(l);
     },
+    getPending(): PendingComposeSession<TTemplate> | null {
+      return readPending();
+    },
+    discardPending() {
+      if (inFlightPromise) return;
+      clearPending();
+      state = { ...state, pending: null, lastError: null };
+      emit();
+    },
     start(input: {
       sig: string;
       templateId?: string;
       template?: TTemplate;
       promptHint?: string;
+      forceNew?: boolean;
     }): Promise<TResp> {
       if (inFlightPromise) return inFlightPromise;
       const existing = readPending();
       if (existing) {
-        return runWithEntry(existing);
+        if (existing.sig === input.sig) {
+          return runWithEntry(existing);
+        }
+        if (!input.forceNew) {
+          const err = new Error("上一次作曲尚未确认完成，且模板或提示词已变更") as Error & {
+            code?: string;
+          };
+          err.code = "PENDING_COMPOSE_CONFLICT";
+          return Promise.reject(err);
+        }
+        clearPending();
       }
       const entry: PendingComposeSession<TTemplate> = {
         key: makeKey(),
