@@ -3,9 +3,11 @@ import { readFileSync } from "node:fs";
 import { after, before, describe, test } from "node:test";
 import { createServer, type ViteDevServer } from "vite";
 import {
+  buildRetryMediaUrl,
   classifyMediaError,
   createMediaLoadingController,
   createPlaybackPositionTracker,
+  createSeekPriorityController,
   decidePositionRestore,
   decidePositionSave,
   hasFatalMediaError,
@@ -871,6 +873,127 @@ describe("RHEA-961 rules (non-fatal sink error, buffered disconnect tracking, ke
     // Legacy <= 5 stored value is still not restored
     assert.equal(decidePositionRestore("5", 35), null);
     assert.equal(decidePositionRestore("4.9", 35), null);
+  });
+});
+
+describe("RHEA-967 Firefox retry cache-busting & early seek priority rules", () => {
+  test("buildRetryMediaUrl adds unique _retry param while preserving auth, share, gallery tokens and hash", () => {
+    // Logged-in download URL with access_token, path_password, preview
+    const authUrl = "/api/fs/download?path=%2Flocal%2Fv.mp4&access_token=jwt123&path_password=pw1&preview=true";
+    const r1 = buildRetryMediaUrl(authUrl, "1-abc");
+    const u1 = new URL(r1, "http://localhost");
+    assert.equal(u1.pathname, "/api/fs/download");
+    assert.equal(u1.searchParams.get("path"), "/local/v.mp4");
+    assert.equal(u1.searchParams.get("access_token"), "jwt123");
+    assert.equal(u1.searchParams.get("path_password"), "pw1");
+    assert.equal(u1.searchParams.get("preview"), "true");
+    assert.equal(u1.searchParams.get("_retry"), "1-abc");
+
+    // Repeated retry replaces _retry instead of duplicating it
+    const r2 = buildRetryMediaUrl(r1, "2-def");
+    const u2 = new URL(r2, "http://localhost");
+    assert.deepEqual(u2.searchParams.getAll("_retry"), ["2-def"]);
+    assert.equal(u2.searchParams.get("access_token"), "jwt123");
+
+    // Public gallery URL with no existing query string
+    const galNoQuery = buildRetryMediaUrl("/api/g/demo/play/clip.mp4", "1-g1");
+    assert.equal(galNoQuery, "/api/g/demo/play/clip.mp4?_retry=1-g1");
+
+    // Password-protected gallery / share URL with token & hash
+    const galTok = buildRetryMediaUrl("/api/g/secret/play/song.mp3?t=tok_xyz#t=1", "3-g2");
+    assert.equal(galTok, "/api/g/secret/play/song.mp3?t=tok_xyz&_retry=3-g2#t=1");
+
+    const shareUrl = buildRetryMediaUrl("/api/s/code1/download?path=%2Fa.mp4&t=sv1&inline=true", "1-s1");
+    const us = new URL(shareUrl, "http://localhost");
+    assert.equal(us.searchParams.get("t"), "sv1");
+    assert.equal(us.searchParams.get("inline"), "true");
+    assert.equal(us.searchParams.get("_retry"), "1-s1");
+
+    // Absolute URL preserved
+    const abs = buildRetryMediaUrl("https://cdn.example.com/v.mp4?sig=abc", "1-abs");
+    assert.equal(abs, "https://cdn.example.com/v.mp4?sig=abc&_retry=1-abs");
+
+    // blob: / data: / empty URLs untouched
+    assert.equal(buildRetryMediaUrl("blob:https://example.com/123", "1-b"), "blob:https://example.com/123");
+    assert.equal(buildRetryMediaUrl("data:audio/mpeg;base64,AAA", "1-d"), "data:audio/mpeg;base64,AAA");
+    assert.equal(buildRetryMediaUrl("", "1-e"), "");
+  });
+
+  test("createSeekPriorityController prioritizes explicit user seek over remembered position and pending retry", () => {
+    const sp = createSeekPriorityController();
+    assert.equal(sp.canAutoRestore(), true);
+    assert.equal(sp.hasUserSeeked(), false);
+
+    // 1. Clicking seekbar BEFORE metadata arrives defers seek and blocks dh_pos auto-restore
+    assert.deepEqual(sp.requestUserSeekRatio(0.5, Number.NaN), { action: "defer" });
+    assert.equal(sp.canAutoRestore(), false, "user click before metadata must block dh_pos restore");
+    assert.equal(sp.hasUserSeeked(), true);
+
+    // Rapid consecutive clicks before metadata: latest click wins
+    assert.deepEqual(sp.requestUserSeekRatio(0.75, 0), { action: "defer" });
+    const resolvedEarly = sp.resolveOnMetadata(30);
+    assert.deepEqual(resolvedEarly, {
+      target: 22.5,
+      shouldPlay: false,
+      applyPlaybackProps: false,
+      source: "user",
+    });
+    // Subsequent metadata/durationchange events do not re-apply consumed seek
+    assert.equal(sp.resolveOnMetadata(30), null);
+    assert.equal(sp.canAutoRestore(), false);
+
+    // 2. Manual retry resumes from safeTime and blocks dh_pos restore
+    sp.reset();
+    assert.equal(sp.canAutoRestore(), true);
+    sp.beginRetry(12.4);
+    assert.equal(sp.canAutoRestore(), false);
+    assert.deepEqual(sp.resolveOnMetadata(30), {
+      target: 12.4,
+      shouldPlay: true,
+      applyPlaybackProps: true,
+      source: "retry",
+    });
+
+    // 3. User clicks seekbar WHILE a retry is still loading (before loadedmetadata):
+    //    user target wins, while retry's shouldPlay & playback props restoration are preserved!
+    sp.reset();
+    sp.beginRetry(8.0);
+    assert.deepEqual(sp.requestUserSeekRatio(0.6, Number.NaN), { action: "defer" });
+    assert.deepEqual(sp.resolveOnMetadata(30), {
+      target: 18.0,
+      shouldPlay: true,
+      applyPlaybackProps: true,
+      source: "user",
+    });
+
+    // 4. User clicks seekbar while retry is active AND duration is already known:
+    //    seeks immediately and clears retry's old target so loadedmetadata won't overwrite it.
+    sp.reset();
+    sp.beginRetry(8.0);
+    assert.deepEqual(sp.requestUserSeekTime(21.5, 30), { action: "seek_now", target: 21.5 });
+    assert.deepEqual(sp.resolveOnMetadata(30), {
+      target: null,
+      shouldPlay: true,
+      applyPlaybackProps: true,
+      source: "retry",
+    });
+
+    // 5. Clicking Retry after an earlier user seek honors retry target and keeps auto-restore disabled
+    sp.reset();
+    assert.deepEqual(sp.requestUserSeekRatio(0.5, 30), { action: "seek_now", target: 15 });
+    sp.beginRetry(16.2);
+    assert.equal(sp.canAutoRestore(), false);
+    assert.deepEqual(sp.resolveOnMetadata(30), {
+      target: 16.2,
+      shouldPlay: true,
+      applyPlaybackProps: true,
+      source: "retry",
+    });
+
+    // 6. Reset on path switch restores initial state
+    sp.reset();
+    assert.equal(sp.canAutoRestore(), true);
+    assert.equal(sp.hasUserSeeked(), false);
   });
 });
 

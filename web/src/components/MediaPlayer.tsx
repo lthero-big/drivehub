@@ -49,8 +49,10 @@ import {
   type GalleryPlayProbeResult,
 } from "../lib/galleryMedia";
 import {
+  buildRetryMediaUrl,
   createMediaLoadingController,
   createPlaybackPositionTracker,
+  createSeekPriorityController,
   decidePositionRestore,
   decidePositionSave,
   hasFatalMediaError,
@@ -112,7 +114,7 @@ function bufferedEndOf(m: HTMLMediaElement): number | null {
 function usePos(
   path: string,
   el: React.RefObject<HTMLMediaElement | null>,
-  skipRestoreRef: React.RefObject<boolean>,
+  canAutoRestore: () => boolean,
   safePos: {
     getSafeTime: () => number;
     hasError: () => boolean;
@@ -123,6 +125,8 @@ function usePos(
 ) {
   const [resumed, setResumed] = useState<number | null>(null);
   const restoredPathRef = useRef<string | null>(null);
+  const canAutoRestoreRef = useRef(canAutoRestore);
+  canAutoRestoreRef.current = canAutoRestore;
   const safePosRef = useRef(safePos);
   safePosRef.current = safePos;
   useEffect(() => {
@@ -148,7 +152,7 @@ function usePos(
       }
     };
     const meta = () => {
-      if (skipRestoreRef.current || restoredPathRef.current === path) return;
+      if (!canAutoRestoreRef.current() || restoredPathRef.current === path) return;
       if (!isFinite(m.duration) || m.duration <= 0) return;
       restoredPathRef.current = path;
       const v = decidePositionRestore(localStorage.getItem(posKey(path)), m.duration);
@@ -184,7 +188,7 @@ function usePos(
       window.removeEventListener("beforeunload", onPageHide);
       document.removeEventListener("visibilitychange", onVisibilityChange);
     };
-  }, [path, el, skipRestoreRef, enabled]);
+  }, [path, el, enabled]);
   return resumed;
 }
 
@@ -200,6 +204,8 @@ function useMediaLoading(
     disabled?: boolean;
     onAuthRequired?: () => void;
     onErrorPause?: () => void;
+    onBeforeRetry?: () => void;
+    onSeekApplied?: (t: number) => void;
   },
 ) {
   const ctrlRef = useRef<ReturnType<typeof createMediaLoadingController> | null>(null);
@@ -210,12 +216,15 @@ function useMediaLoading(
   if (!trackerRef.current) trackerRef.current = createPlaybackPositionTracker();
   const tracker = trackerRef.current;
 
+  const seekPriorityRef = useRef<ReturnType<typeof createSeekPriorityController> | null>(null);
+  if (!seekPriorityRef.current) seekPriorityRef.current = createSeekPriorityController();
+  const seekPriority = seekPriorityRef.current;
+
   const state = useSyncExternalStore(ctrl.subscribe, ctrl.getState);
   const [probeResult, setProbeResult] = useState<GalleryPlayProbeResult | null>(null);
   const probeAbortRef = useRef<AbortController | null>(null);
   const prevTimeRef = useRef(0);
-  const pendingRetryRef = useRef<{ time: number; shouldPlay: boolean } | null>(null);
-  const skipPosRestoreRef = useRef(false);
+  const retrySeqRef = useRef(0);
   const suppressErrorRef = useRef(false);
   const mountedPathRef = useRef(path);
 
@@ -235,16 +244,15 @@ function useMediaLoading(
       probeAbortRef.current = null;
       setProbeResult(null);
       tracker.reset();
+      seekPriority.reset();
       prevTimeRef.current = 0;
-      pendingRetryRef.current = null;
-      skipPosRestoreRef.current = false;
       suppressErrorRef.current = false;
       ctrl.reset();
       if (optsRef.current.disabled) {
         ctrl.onPlaying();
       }
     }
-  }, [path, ctrl, tracker]);
+  }, [path, ctrl, tracker, seekPriority]);
 
   useEffect(() => {
     return () => {
@@ -333,6 +341,39 @@ function useMediaLoading(
     [tracker],
   );
 
+  const applyImmediateSeek = useCallback(
+    (m: HTMLMediaElement, target: number) => {
+      noteSeekTarget(target);
+      m.currentTime = target;
+      optsRef.current.onSeekApplied?.(target);
+    },
+    [noteSeekTarget],
+  );
+
+  const seekUserTime = useCallback(
+    (t: number) => {
+      const m = elRef.current;
+      if (!m) return;
+      const res = seekPriority.requestUserSeekTime(t, m.duration);
+      if (res.action === "seek_now") {
+        applyImmediateSeek(m, res.target);
+      }
+    },
+    [elRef, seekPriority, applyImmediateSeek],
+  );
+
+  const seekUserRatio = useCallback(
+    (ratio: number) => {
+      const m = elRef.current;
+      if (!m) return;
+      const res = seekPriority.requestUserSeekRatio(ratio, m.duration);
+      if (res.action === "seek_now") {
+        applyImmediateSeek(m, res.target);
+      }
+    },
+    [elRef, seekPriority, applyImmediateSeek],
+  );
+
   const handleSeeking = useCallback(
     (m: HTMLMediaElement) => {
       const cur = m.currentTime;
@@ -376,30 +417,30 @@ function useMediaLoading(
 
   const handleLoadedMetadata = useCallback(
     (m: HTMLMediaElement) => {
-      const pending = pendingRetryRef.current;
-      if (!pending) return;
-      pendingRetryRef.current = null;
-      skipPosRestoreRef.current = false;
+      const resolved = seekPriority.resolveOnMetadata(m.duration);
+      if (!resolved) return;
 
-      m.playbackRate = optsRef.current.rate;
-      m.volume = optsRef.current.vol;
-      m.muted = optsRef.current.muted;
+      if (resolved.applyPlaybackProps) {
+        m.playbackRate = optsRef.current.rate;
+        m.volume = optsRef.current.vol;
+        m.muted = optsRef.current.muted;
+      }
 
-      if (pending.time > 0.25) {
-        const target = isFinite(m.duration) && m.duration > 0 ? Math.min(pending.time, Math.max(0, m.duration - 0.1)) : pending.time;
+      if (resolved.target != null) {
         try {
-          m.currentTime = target;
-          tracker.recordExplicitSeek(target, Date.now());
-          prevTimeRef.current = target;
+          m.currentTime = resolved.target;
+          tracker.recordExplicitSeek(resolved.target, Date.now());
+          prevTimeRef.current = resolved.target;
+          optsRef.current.onSeekApplied?.(resolved.target);
         } catch {
           /* ignore */
         }
       }
-      if (pending.shouldPlay) {
+      if (resolved.shouldPlay) {
         void m.play().catch(() => {});
       }
     },
-    [tracker],
+    [tracker, seekPriority],
   );
 
   const handleError = useCallback(
@@ -457,24 +498,25 @@ function useMediaLoading(
     probeAbortRef.current?.abort();
     probeAbortRef.current = null;
     setProbeResult(null);
+    optsRef.current.onBeforeRetry?.();
     // Always resume from the last verified normal playback time, never an anomalous jump-to-end value.
     const resumeAt = tracker.getSafeTime();
-    pendingRetryRef.current = { time: resumeAt, shouldPlay: true };
-    skipPosRestoreRef.current = resumeAt > 0.25;
+    seekPriority.beginRetry(resumeAt);
     ctrl.onRetry({ resuming: resumeAt > 0.25 });
 
     const freshUrl = optsRef.current.resolveSrc ? optsRef.current.resolveSrc() : fileUrl(path);
+    const retryUrl = buildRetryMediaUrl(freshUrl, `${++retrySeqRef.current}-${Date.now().toString(36)}`);
     suppressErrorRef.current = true;
     try {
       m.pause();
       m.removeAttribute("src");
       m.load();
-      m.src = freshUrl;
+      m.src = retryUrl;
       m.load();
     } finally {
       suppressErrorRef.current = false;
     }
-  }, [path, elRef, ctrl, tracker]);
+  }, [path, elRef, ctrl, tracker, seekPriority]);
 
   const clearProbeResult = useCallback(() => {
     setProbeResult((cur) => (cur ? null : cur));
@@ -507,6 +549,8 @@ function useMediaLoading(
     [tracker, ctrl, noteSeekTarget, elRef],
   );
 
+  const canAutoRestore = useCallback(() => seekPriority.canAutoRestore(), [seekPriority]);
+
   return {
     state,
     probeResult,
@@ -514,13 +558,15 @@ function useMediaLoading(
     ctrl,
     retry,
     noteSeekTarget,
+    seekUserTime,
+    seekUserRatio,
     handleSeeking,
     handleTimeUpdate,
     handleLoadedMetadata,
     handleError,
     handlePrematureEnd,
     safePos,
-    skipPosRestoreRef,
+    canAutoRestore,
     suppressErrorRef,
   };
 }
@@ -778,6 +824,7 @@ export function VideoPlayer({
   const [hover, setHover] = useState<{ x: number; t: number } | null>(null);
   const [flash, setFlash] = useState<{ k: number; icon: ReactNode } | null>(null);
   const [drag, setDrag] = useState(false);
+  const dragRef = useRef(false);
   const idleT = useRef<number>(0);
   const activeRef = useRef(active);
   activeRef.current = active;
@@ -816,13 +863,18 @@ export function VideoPlayer({
     probeOnError: isPublicGallery,
     disabled: publicUnplayable,
     onAuthRequired: () => onAuthRequiredRef.current?.(),
+    onBeforeRetry: () => {
+      releaseMediaElement(pv.current);
+      pv.current = null;
+    },
+    onSeekApplied: (t) => setCur(t),
     onErrorPause: () => {
       setPlaying(false);
       onPlayingChangeRef.current?.(false);
       if (slotId) mediaPool.notifyPause(pathRef.current);
     },
   });
-  const resumed = usePos(item.path, v, loading.skipPosRestoreRef, loading.safePos, !isPublicGallery);
+  const resumed = usePos(item.path, v, loading.canAutoRestore, loading.safePos, !isPublicGallery);
 
   // Public gallery mutual-exclusion & strict disconnect on close/switch/leave.
   useEffect(() => {
@@ -1039,12 +1091,7 @@ export function VideoPlayer({
   }, []);
   const seek = useCallback(
     (t: number) => {
-      const m = v.current;
-      if (m && isFinite(m.duration)) {
-        const clamped = Math.max(0, Math.min(m.duration, t));
-        loading.noteSeekTarget(clamped);
-        m.currentTime = clamped;
-      }
+      loading.seekUserTime(t);
     },
     [loading],
   );
@@ -1136,15 +1183,25 @@ export function VideoPlayer({
     return Math.max(0, Math.min(1, (e.clientX - r.left) / r.width));
   };
   const onSeekDown = (e: RPointerEvent<HTMLDivElement>) => {
-    (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
+    try {
+      (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
+    } catch {
+      /* ignore */
+    }
+    dragRef.current = true;
     setDrag(true);
-    seek(pctOf(e, e.currentTarget) * resolveDur());
+    loading.seekUserRatio(pctOf(e, e.currentTarget));
+  };
+  const endDrag = () => {
+    if (!dragRef.current) return;
+    dragRef.current = false;
+    setDrag(false);
   };
   const onSeekMove = (e: RPointerEvent<HTMLDivElement>) => {
     const d = resolveDur();
     const p = pctOf(e, e.currentTarget);
     setHover({ x: p, t: p * d });
-    if (drag) seek(p * d);
+    if (dragRef.current) loading.seekUserRatio(p);
     // Skip secondary preview <video> in public gallery mode to preserve single-stream budget.
     if (hls || !d || isPublicGallery) return;
     if (!pv.current) {
@@ -1340,7 +1397,10 @@ export function VideoPlayer({
           onSeeking={(e) => loading.handleSeeking(e.currentTarget)}
           onSeeked={(e) => loading.ctrl.onSeeked({ paused: e.currentTarget.paused, readyState: e.currentTarget.readyState })}
           onTimeUpdate={onTime}
-          onDurationChange={(e) => syncDur(e.currentTarget)}
+          onDurationChange={(e) => {
+            syncDur(e.currentTarget);
+            loading.handleLoadedMetadata(e.currentTarget);
+          }}
           onProgress={() => {
             const m = v.current;
             if (m && m.buffered.length) setBuf(m.buffered.end(m.buffered.length - 1));
@@ -1389,8 +1449,10 @@ export function VideoPlayer({
             aria-valuenow={Math.floor(cur)}
             onPointerDown={onSeekDown}
             onPointerMove={onSeekMove}
-            onPointerUp={() => setDrag(false)}
-            onPointerLeave={() => !drag && setHover(null)}
+            onPointerUp={endDrag}
+            onPointerCancel={endDrag}
+            onLostPointerCapture={endDrag}
+            onPointerLeave={() => !dragRef.current && setHover(null)}
           >
             <div className="track">
               <div className="buf" style={{ width: `${dur ? (buf / dur) * 100 : 0}%` }} />
@@ -1527,8 +1589,8 @@ function decodeText(b: Uint8Array, enc: number) {
   const dec = enc === 0 ? "latin1" : enc === 1 ? "utf-16" : enc === 2 ? "utf-16be" : "utf-8";
   return new TextDecoder(dec).decode(b).replace(/\0+$/, "");
 }
-async function readId3(path: string): Promise<Meta> {
-  const r = await rawFetch(fileUrl(path), { headers: { range: "bytes=0-1048575" } });
+async function readId3(path: string, signal?: AbortSignal): Promise<Meta> {
+  const r = await rawFetch(fileUrl(path), { headers: { range: "bytes=0-1048575" }, signal });
   const b = new Uint8Array(await r.arrayBuffer());
   const out: Meta = {};
   if (b.length < 10 || b[0] !== 0x49 || b[1] !== 0x44 || b[2] !== 0x33) return out;
@@ -1565,9 +1627,9 @@ async function readId3(path: string): Promise<Meta> {
 
 const hueOf = (s: string) => [...s].reduce((a, c) => (a * 31 + c.charCodeAt(0)) % 360, 7);
 
-async function peaksOf(path: string, size: number, n: number): Promise<number[] | null> {
+async function peaksOf(path: string, size: number, n: number, signal?: AbortSignal): Promise<number[] | null> {
   if (size > 40 << 20) return null;
-  const r = await rawFetch(fileUrl(path));
+  const r = await rawFetch(fileUrl(path), { signal });
   const ab = await r.arrayBuffer();
   const Ctx = window.AudioContext ?? (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
   const ac = new Ctx();
@@ -1884,6 +1946,8 @@ export function AudioPlayer({
     }
   }, [autoPlayInBackground]);
   const coverUrlRef = useRef<string | null>(null);
+  const id3AbortRef = useRef<AbortController | null>(null);
+  const peaksAbortRef = useRef<AbortController | null>(null);
 
   const loading = useMediaLoading(url, a, {
     rate,
@@ -1893,13 +1957,20 @@ export function AudioPlayer({
     probeOnError: isPublicGallery,
     disabled: publicUnplayable,
     onAuthRequired: () => onAuthRequiredRef.current?.(),
+    onBeforeRetry: () => {
+      id3AbortRef.current?.abort();
+      id3AbortRef.current = null;
+      peaksAbortRef.current?.abort();
+      peaksAbortRef.current = null;
+    },
+    onSeekApplied: (t) => setCur(t),
     onErrorPause: () => {
       setPlaying(false);
       onPlayingChangeRef.current?.(false);
       if (slotId) mediaPool.notifyPause(pathRef.current);
     },
   });
-  const resumed = usePos(item.path, a, loading.skipPosRestoreRef, loading.safePos, !isPublicGallery);
+  const resumed = usePos(item.path, a, loading.canAutoRestore, loading.safePos, !isPublicGallery);
 
   // Public gallery mutual-exclusion & strict disconnect on close/switch/leave.
   useEffect(() => {
@@ -2014,9 +2085,18 @@ export function AudioPlayer({
       setMetaFor(item.path);
     };
     let peaksLive = true;
-    readId3(item.path).then(done, () => done({}));
-    const t = setTimeout(() => done({}), 1500); // slow / huge file: fall back to the file name
-    peaksOf(item.path, item.size, 140).then(
+    const id3Ac = new AbortController();
+    const peaksAc = new AbortController();
+    id3AbortRef.current?.abort();
+    peaksAbortRef.current?.abort();
+    id3AbortRef.current = id3Ac;
+    peaksAbortRef.current = peaksAc;
+    readId3(item.path, id3Ac.signal).then(done, () => done({}));
+    const t = setTimeout(() => {
+      id3Ac.abort();
+      done({});
+    }, 1500); // slow / huge file: fall back to the file name and abort the stalled fetch
+    peaksOf(item.path, item.size, 140, peaksAc.signal).then(
       (p) => peaksLive && setPeaks(p),
       () => peaksLive && setPeaks(null),
     );
@@ -2024,6 +2104,10 @@ export function AudioPlayer({
       live = false;
       peaksLive = false;
       clearTimeout(t);
+      id3Ac.abort();
+      peaksAc.abort();
+      if (id3AbortRef.current === id3Ac) id3AbortRef.current = null;
+      if (peaksAbortRef.current === peaksAc) peaksAbortRef.current = null;
     };
   }, [isPublicGallery, item.path, item.size]);
 
@@ -2086,11 +2170,7 @@ export function AudioPlayer({
   }, []);
   const seek = useCallback(
     (t: number) => {
-      if (a.current && isFinite(a.current.duration)) {
-        const clamped = Math.max(0, Math.min(a.current.duration, t));
-        loading.noteSeekTarget(clamped);
-        a.current.currentTime = clamped;
-      }
+      loading.seekUserTime(t);
     },
     [loading],
   );
@@ -2274,7 +2354,7 @@ export function AudioPlayer({
                 peaks={null}
                 seed={item.name}
                 progress={effectiveDur ? cur / effectiveDur : 0}
-                onSeek={(p) => seek(p * (dur || effectiveDur))}
+                onSeek={(p) => loading.seekUserRatio(p)}
                 active={active}
               />
               <div className="-mt-2 flex justify-between font-mono text-xs opacity-70 tabular-nums">
@@ -2423,7 +2503,10 @@ export function AudioPlayer({
                   setCur(e.currentTarget.currentTime);
                   loading.handleTimeUpdate(e.currentTarget);
                 }}
-                onDurationChange={(e) => syncDur(e.currentTarget)}
+                onDurationChange={(e) => {
+                  syncDur(e.currentTarget);
+                  loading.handleLoadedMetadata(e.currentTarget);
+                }}
                 onEnded={(e) => {
                   setPlaying(false);
                   onPlayingChangeRef.current?.(false);
@@ -2472,11 +2555,7 @@ export function AudioPlayer({
           peaks={peaks}
           seed={item.name}
           progress={dur ? cur / dur : 0}
-          onSeek={(p) => {
-            const d = dur > 0 ? dur : a.current && isFinite(a.current.duration) && a.current.duration > 0 ? a.current.duration : 0;
-            if (d > 0 && dur !== d) setDur(d);
-            seek(p * d);
-          }}
+          onSeek={(p) => loading.seekUserRatio(p)}
           active={active}
         />
         <div className="-mt-3 flex justify-between text-xs tabular-nums text-muted">
@@ -2595,7 +2674,10 @@ export function AudioPlayer({
             setCur(e.currentTarget.currentTime);
             loading.handleTimeUpdate(e.currentTarget);
           }}
-          onDurationChange={(e) => syncDur(e.currentTarget)}
+          onDurationChange={(e) => {
+            syncDur(e.currentTarget);
+            loading.handleLoadedMetadata(e.currentTarget);
+          }}
           onEnded={(e) => {
             setPlaying(false);
             if (slotId) mediaPool.notifyPause(pathRef.current);
