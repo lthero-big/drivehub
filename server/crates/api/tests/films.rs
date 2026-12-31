@@ -2415,7 +2415,7 @@ fn rewind_shots_auto_frame_for_wide_subject_and_intact_text_including_rerender()
     // a wide intact text box, so every rewind shot is guaranteed to reference one.
     let cands: Vec<AnalyzedPhoto> = (0..28)
         .map(|i| {
-            let is_wide_group = i % 2 == 0;
+            let is_wide_group = i.is_multiple_of(2);
             let (w, h) = if is_wide_group {
                 (1600, 1066)
             } else {
