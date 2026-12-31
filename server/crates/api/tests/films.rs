@@ -2413,7 +2413,7 @@ fn rewind_shots_auto_frame_for_wide_subject_and_intact_text_including_rerender()
 
     // Create 28 photos where EVERY photo has either a 60%-wide landscape group subject or
     // a wide intact text box, so every rewind shot is guaranteed to reference one.
-    let cands: Vec<AnalyzedPhoto> = (0..28)
+    let cands: Vec<AnalyzedPhoto> = (0..28u32)
         .map(|i| {
             let is_wide_group = i.is_multiple_of(2);
             let (w, h) = if is_wide_group {
