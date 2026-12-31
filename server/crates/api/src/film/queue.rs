@@ -1,17 +1,19 @@
 //! Global single-render film task queue, persistence, cancellation, restart recovery,
 //! double permission verification, remote mount protection (115 rate-limit stop, thumbnail
-//! preference, concurrency/size/count caps), and non-destructive quota enforcement.
+//! preference, concurrency/size/count caps), two-phase low-memory photo loading,
+//! panic-safe worker isolation, and non-destructive quota enforcement.
 use crate::auth::{now, Principal};
 use crate::error::{ApiError, ApiResult};
 use crate::film::audio::check_ffmpeg_available;
-use crate::film::layout::fill_missing_boxes;
+use crate::film::layout::{fill_missing_boxes, needs_frame_for_boxes};
 use crate::film::music::{resolve_track, ResolvedTrack};
 use crate::film::picker::{
     analyze_image_features, build_rule_plan, decode_embedding_blob, AnalyzedPhoto,
 };
 use crate::film::render::{render_plan_to_mp4, LoadedPhoto, RenderContext};
 use crate::film::schema::{
-    FilmPlan, FilmTemplate, PhotoBoxes, FILM_SCHEMA_VERSION, MIN_PHOTOS_REQUIRED,
+    FilmPlan, FilmTemplate, LayoutKind, PhotoBoxes, FILM_FPS, FILM_SCHEMA_VERSION,
+    MAX_CAPTION_CHARS, MAX_DURATION_SECS, MIN_DURATION_SECS, MIN_PHOTOS_REQUIRED,
 };
 use crate::gallery::media::{is_supported_image, parse_exif_and_orientation, ThumbSize};
 use crate::mount_guard::{is_p115_kind, with_op_kind, OpKind};
@@ -21,16 +23,16 @@ use axum::http::StatusCode;
 use drivehub_core::acl::{DOWNLOAD, READ};
 use drivehub_storage::StorageError;
 use futures::{stream, StreamExt, TryStreamExt};
-use image::RgbImage;
+use image::metadata::Orientation;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicUsize, Ordering},
     Arc, Mutex,
 };
 use std::time::Duration;
-use tokio::sync::Notify;
+use tokio::sync::{Notify, Semaphore};
 use utoipa::ToSchema;
 
 pub const DEFAULT_MAX_FILMS_PER_USER: usize = 20;
@@ -138,8 +140,8 @@ impl FilmConfig {
 #[serde(tag = "mode", rename_all = "snake_case")]
 #[allow(clippy::large_enum_variant)]
 pub enum StoredJobPlan {
-    /// Initial auto-pick request waiting for worker execution; replaced with `Materialized`
-    /// once photos are fetched & planned.
+    /// Initial auto-pick (or template/seed-changed rerender) request waiting for worker execution;
+    /// replaced with `Materialized` once photos are fetched & planned.
     PendingAutoPick {
         seed: u64,
         template: FilmTemplate,
@@ -158,6 +160,7 @@ pub enum StoredJobPlan {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
 pub struct CaptionOverride {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
@@ -167,6 +170,39 @@ pub struct CaptionOverride {
     pub color: Option<crate::film::schema::TextColor>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub deco: Option<crate::film::schema::DecoKind>,
+}
+
+/// Unified caption override validator used by BOTH create and rerender endpoints:
+/// rejects unknown slot IDs, texts exceeding the slot's `max_chars` (capped at `MAX_CAPTION_CHARS`),
+/// and control/newline characters.
+pub fn validate_caption_overrides(
+    template: &FilmTemplate,
+    overrides: &HashMap<String, CaptionOverride>,
+) -> Result<(), String> {
+    let slot_map: HashMap<&str, &crate::film::schema::CaptionSlotSpec> = template
+        .caption_slots
+        .iter()
+        .map(|s| (s.id.as_str(), s))
+        .collect();
+
+    for (id, ov) in overrides {
+        let Some(slot) = slot_map.get(id.as_str()) else {
+            return Err(format!("文案编号 `{id}` 在模板 `{}` 中不存在", template.id));
+        };
+        if let Some(ref text) = ov.text {
+            let max_c = slot.max_chars.min(MAX_CAPTION_CHARS);
+            let len = text.chars().count();
+            if len > max_c {
+                return Err(format!(
+                    "文案 `{id}` 长度为 {len} 字，超过该位置上限 {max_c} 字"
+                ));
+            }
+            if text.chars().any(|c| c.is_control()) {
+                return Err(format!("文案 `{id}` 不能包含换行或控制字符"));
+            }
+        }
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, sqlx::FromRow)]
@@ -212,6 +248,8 @@ pub struct FilmEngine {
     cfg: Mutex<FilmConfig>,
     notify: Notify,
     active_cancels: Mutex<HashMap<i64, Arc<AtomicBool>>>,
+    /// Strict 1-at-a-time decode gate so multiple huge (12MP/48MP) photos are never decoded in RAM simultaneously.
+    decode_sem: Arc<Semaphore>,
     /// Optional test hook pausing right after a job enters `running` (used for deterministic concurrency/cancel tests).
     test_hold_before_fetch: Mutex<Option<Duration>>,
 }
@@ -226,6 +264,7 @@ impl FilmEngine {
             cfg: Mutex::new(cfg),
             notify: Notify::new(),
             active_cancels: Mutex::new(HashMap::new()),
+            decode_sem: Arc::new(Semaphore::new(1)),
             test_hold_before_fetch: Mutex::new(None),
         })
     }
@@ -327,10 +366,9 @@ impl FilmEngine {
         Ok(())
     }
 
-    /// Cancels a queued or running job. Returns updated status (`"cancelled"`).
+    /// Cancels a queued or running job. Returns `true` if cancellation was triggered.
     pub async fn cancel_job(&self, db: &sqlx::SqlitePool, job_id: i64) -> ApiResult<bool> {
         let ts = now();
-        // Fast path: cancel while still queued.
         let r = sqlx::query(
             "UPDATE film_jobs SET status='cancelled', stage='cancelled', error_code='cancelled', error_message='任务已取消', finished_at=?, updated_at=? WHERE id=? AND status='queued'",
         )
@@ -343,7 +381,6 @@ impl FilmEngine {
             return Ok(true);
         }
 
-        // Running path: signal cancellation token and mark cancelled.
         let signalled = {
             let map = self.active_cancels.lock().unwrap();
             if let Some(flag) = map.get(&job_id) {
@@ -386,7 +423,26 @@ impl FilmEngine {
                             .insert(job.id, Arc::clone(&cancel_flag));
                     }
 
-                    let res = self.execute_job(&st, &job, Arc::clone(&cancel_flag)).await;
+                    // Run each job inside an isolated spawned task so a panic in preparation
+                    // or rendering only fails THIS job and never stops the global queue.
+                    let me = Arc::clone(&self);
+                    let st_run = st.clone();
+                    let job_run = job.clone();
+                    let cf_run = Arc::clone(&cancel_flag);
+                    let res = match tokio::spawn(async move {
+                        me.execute_job(&st_run, &job_run, cf_run).await
+                    })
+                    .await
+                    {
+                        Ok(r) => r,
+                        Err(e) => {
+                            tracing::error!(job_id = job.id, error = %e, "film job panicked");
+                            Err(FilmExecErr::fail(
+                                "internal_error",
+                                "渲染任务发生内部异常，已终止该任务，请重试",
+                            ))
+                        }
+                    };
 
                     {
                         self.active_cancels.lock().unwrap().remove(&job.id);
@@ -394,7 +450,6 @@ impl FilmEngine {
 
                     match res {
                         Ok(done) => {
-                            // If user cancelled right at the end, do not overwrite cancelled state & remove output residue.
                             if cancel_flag.load(Ordering::SeqCst) {
                                 let _ = tokio::fs::remove_file(&done.abs_output_path).await;
                                 let _ = mark_job_cancelled(&st.db, job.id).await;
@@ -507,9 +562,20 @@ impl FilmEngine {
         let job_tmp = cfg
             .tmp_dir()
             .join(format!("job-{}-{:08x}", job.id, rand::random::<u32>()));
-        std::fs::create_dir_all(&job_tmp)
-            .map_err(|e| FilmExecErr::fail("io_error", format!("创建临时目录失败: {e}")))?;
+        std::fs::create_dir_all(&job_tmp).map_err(|e| {
+            tracing::warn!(error = %e, "create job temp dir failed");
+            if e.raw_os_error() == Some(libc::ENOSPC) {
+                FilmExecErr::fail(
+                    "disk_full",
+                    "服务器磁盘空间已满，无法创建临时目录，请清理空间后重试",
+                )
+            } else {
+                FilmExecErr::fail("io_error", "无法创建渲染临时目录，请检查存储目录权限")
+            }
+        })?;
         let _tmp_guard = TempDirGuard(job_tmp.clone());
+        let src_cache_dir = job_tmp.join("src_cache");
+        let _ = std::fs::create_dir_all(&src_cache_dir);
 
         // 2. Check free disk space BEFORE heavy work.
         check_free_disk_space(&cfg.films_dir, cfg.min_free_disk_bytes)?;
@@ -523,8 +589,10 @@ impl FilmEngine {
         let owner_principal = load_owner_principal(st, job.owner_id).await?;
 
         // 5. Parse stored plan.
-        let stored: StoredJobPlan = serde_json::from_str(&job.plan_json)
-            .map_err(|e| FilmExecErr::fail("invalid_plan", format!("任务方案损坏: {e}")))?;
+        let stored: StoredJobPlan = serde_json::from_str(&job.plan_json).map_err(|e| {
+            tracing::warn!(job_id = job.id, error = %e, "invalid stored film plan json");
+            FilmExecErr::fail("invalid_plan", "任务方案数据损坏，请重新创建任务")
+        })?;
 
         let _ = update_job_stage(&st.db, job.id, "fetching", 0.05).await;
 
@@ -538,17 +606,23 @@ impl FilmEngine {
                 caption_overrides,
                 explicit_order,
             } => {
+                validate_caption_overrides(&template, &caption_overrides)
+                    .map_err(|m| FilmExecErr::fail("invalid_caption", m))?;
+
                 let track = resolve_track(&cfg.music_dir(), &cfg.music_cache_dir(), &music_id)
                     .map_err(|m| FilmExecErr::fail("music_not_found", m))?;
 
+                // Phase 1: Analyze all candidates with 1-at-a-time decode semaphore; drops full-res
+                // immediately and caches remote raw bytes on disk so Phase 2 never re-downloads!
                 let fetched = fetch_and_analyze_candidates(
                     st,
                     &owner_principal,
                     &cfg,
                     &candidate_paths,
                     &photo_boxes,
+                    &src_cache_dir,
+                    &self.decode_sem,
                     &cancel_flag,
-                    false,
                 )
                 .await?;
 
@@ -556,7 +630,7 @@ impl FilmEngine {
                     return Err(FilmExecErr::Cancelled);
                 }
 
-                let _ = update_job_stage(&st.db, job.id, "selecting", 0.16).await;
+                let _ = update_job_stage(&st.db, job.id, "selecting", 0.14).await;
 
                 let mut output = build_rule_plan(
                     &fetched.analyzed,
@@ -568,7 +642,7 @@ impl FilmEngine {
                 )
                 .map_err(|m| FilmExecErr::fail("insufficient_photos", m))?;
 
-                // Apply any user-supplied caption overrides.
+                // Apply validated user-supplied caption overrides.
                 for cap in &mut output.plan.captions {
                     if let Some(ov) = caption_overrides.get(&cap.id) {
                         if let Some(ref t) = ov.text {
@@ -586,58 +660,55 @@ impl FilmEngine {
                     }
                 }
 
-                let loaded = materialize_loaded_photos(&output.plan, fetched.images_by_path)?;
-                (output.plan, track, loaded)
-            }
-            StoredJobPlan::Materialized(plan_box) => {
-                let plan = *plan_box;
-                let track = resolve_track(&cfg.music_dir(), &cfg.music_cache_dir(), &plan.music_id)
-                    .map_err(|m| FilmExecErr::fail("music_not_found", m))?;
-
-                let paths: Vec<String> = plan.photos.iter().map(|p| p.path.clone()).collect();
-                let mut boxes_map = HashMap::new();
-                for p in &plan.photos {
-                    boxes_map.insert(p.path.clone(), p.boxes.clone());
-                }
-                let fetched = fetch_and_analyze_candidates(
+                // Phase 2: Load ONLY the selected 16..27 photos sequentially (<= 1920px each).
+                let loaded = load_selected_photos(
                     st,
                     &owner_principal,
                     &cfg,
-                    &paths,
-                    &boxes_map,
+                    &mut output.plan,
+                    &fetched.cached_files,
+                    &self.decode_sem,
+                    &cancel_flag,
+                    false,
+                )
+                .await?;
+                (output.plan, track, loaded)
+            }
+            StoredJobPlan::Materialized(plan_box) => {
+                let mut plan = *plan_box;
+                let track = resolve_track(&cfg.music_dir(), &cfg.music_cache_dir(), &plan.music_id)
+                    .map_err(|m| FilmExecErr::fail("music_not_found", m))?;
+
+                // Sequentially load ONLY the photos referenced by this plan, updating dims/boxes
+                // and recomputing `shot.framed` (e.g. when a photo was swapped to one with intact text).
+                let empty_cache: HashMap<String, PathBuf> = HashMap::new();
+                let loaded = load_selected_photos(
+                    st,
+                    &owner_principal,
+                    &cfg,
+                    &mut plan,
+                    &empty_cache,
+                    &self.decode_sem,
                     &cancel_flag,
                     true,
                 )
                 .await?;
-
-                if cancel_flag.load(Ordering::SeqCst) {
-                    return Err(FilmExecErr::Cancelled);
-                }
-
-                let mut updated_plan = plan;
-                // Update any newly filled boxes & dimensions if a photo was swapped.
-                let analyzed_map: HashMap<&str, &AnalyzedPhoto> = fetched
-                    .analyzed
-                    .iter()
-                    .map(|a| (a.path.as_str(), a))
-                    .collect();
-                for pp in &mut updated_plan.photos {
-                    if let Some(a) = analyzed_map.get(pp.path.as_str()) {
-                        pp.width = a.width;
-                        pp.height = a.height;
-                        pp.boxes = a.boxes.clone();
-                    }
-                }
-                let loaded = materialize_loaded_photos(&updated_plan, fetched.images_by_path)?;
-                (updated_plan, track, loaded)
+                (plan, track, loaded)
             }
         };
+
+        if cancel_flag.load(Ordering::SeqCst) {
+            return Err(FilmExecErr::Cancelled);
+        }
 
         // Persist materialized plan immediately so clients can inspect it even while rendering.
         let plan_json_str = serde_json::to_string(&StoredJobPlan::Materialized(Box::new(
             plan.clone(),
         )))
-        .map_err(|e| FilmExecErr::fail("serialize_error", format!("序列化方案失败: {e}")))?;
+        .map_err(|e| {
+            tracing::warn!(job_id = job.id, error = %e, "serialize film plan failed");
+            FilmExecErr::fail("serialize_error", "保存任务方案失败，请重试")
+        })?;
         let _ = sqlx::query("UPDATE film_jobs SET plan_json=?, stage='rendering', progress=0.20, updated_at=? WHERE id=?")
             .bind(&plan_json_str)
             .bind(now())
@@ -645,7 +716,20 @@ impl FilmEngine {
             .execute(&st.db)
             .await;
 
-        let ctx = Arc::new(RenderContext::new(plan.clone(), loaded_photos));
+        // Prepare RenderContext (caption rasterization & LUTs) on blocking thread with cancellation!
+        let plan_for_ctx = plan.clone();
+        let cancel_for_ctx = Arc::clone(&cancel_flag);
+        let ctx = tokio::task::spawn_blocking(move || {
+            RenderContext::new_cancellable(plan_for_ctx, loaded_photos, Some(&cancel_for_ctx))
+        })
+        .await
+        .map_err(|e| {
+            tracing::error!(job_id = job.id, error = %e, "RenderContext prep panicked");
+            FilmExecErr::fail("internal_error", "渲染准备阶段发生内部异常，请重试")
+        })?
+        .ok_or(FilmExecErr::Cancelled)?;
+        let ctx = Arc::new(ctx);
+
         let rel_output_path = format!("{}/{}.mp4", job.owner_id, job.id);
         let abs_output_path = cfg.outputs_dir().join(&rel_output_path);
 
@@ -677,6 +761,11 @@ impl FilmEngine {
         .map_err(|m| {
             if cancel_flag.load(Ordering::SeqCst) || m == "任务已取消" {
                 FilmExecErr::Cancelled
+            } else if m == "DISK_FULL" {
+                FilmExecErr::fail(
+                    "disk_full",
+                    "服务器磁盘空间已满，渲染已中断，请清理磁盘空间后重试",
+                )
             } else {
                 FilmExecErr::fail("render_failed", m)
             }
@@ -788,13 +877,15 @@ async fn mark_job_cancelled(db: &sqlx::SqlitePool, job_id: i64) -> sqlx::Result<
 
 async fn load_owner_principal(st: &AppState, owner_id: i64) -> Result<Principal, FilmExecErr> {
     if owner_id == 0 {
-        // Setup-mode owner (no user accounts created yet).
         return Ok(Principal::anonymous(true, String::new()));
     }
     let user = st
         .load_user(owner_id)
         .await
-        .map_err(|e| FilmExecErr::fail("db_error", format!("读取用户信息失败: {}", e.message)))?
+        .map_err(|e| {
+            tracing::warn!(owner_id, error = %e.message, "load_owner_principal failed");
+            FilmExecErr::fail("db_error", "读取用户信息失败，请稍后重试")
+        })?
         .ok_or_else(|| {
             FilmExecErr::fail("permission_denied", "账号已禁用或不存在，无法继续生成短片")
         })?;
@@ -848,24 +939,28 @@ fn check_free_disk_space(dir: &Path, min_bytes: u64) -> Result<(), FilmExecErr> 
 
 struct FetchedCandidates {
     analyzed: Vec<AnalyzedPhoto>,
-    images_by_path: HashMap<String, RgbImage>,
+    /// Disk-cached raw bytes for remote downloads so Phase 2 never re-downloads from upstream.
+    cached_files: HashMap<String, PathBuf>,
     skipped_corrupt: Vec<String>,
 }
 
-/// Fetches candidate photos with:
+/// Phase 1: Fetches & analyzes candidate photos WITHOUT retaining full-resolution bitmaps in RAM.
 /// - Render-time ACL re-verification per photo
 /// - Per-mount concurrency & pacing (`OpKind::Background`)
 /// - Immediate stop without auto-retry on 115 / mount rate-limiting
-/// - Preference for local `gallery` `lg` cache or remote provider thumbnail for large files
-/// - EXIF orientation correction & corrupt-file handling
+/// - Local `gallery` `lg` cache or remote provider thumbnail preference for large files
+/// - 1-at-a-time decode semaphore so peak RAM stays well below 1.5 GB even on 60 × 48MP pools
+/// - Remote bytes cached to `src_cache_dir` so Phase 2 never re-downloads from remote mounts.
+#[allow(clippy::too_many_arguments)]
 async fn fetch_and_analyze_candidates(
     st: &AppState,
     owner: &Principal,
     cfg: &FilmConfig,
     paths: &[String],
     provided_boxes: &HashMap<String, PhotoBoxes>,
+    src_cache_dir: &Path,
+    decode_sem: &Arc<Semaphore>,
     cancel_flag: &Arc<AtomicBool>,
-    strict_all_required: bool,
 ) -> Result<FetchedCandidates, FilmExecErr> {
     let mut unique_paths = Vec::new();
     let mut seen = HashSet::new();
@@ -879,7 +974,7 @@ async fn fetch_and_analyze_candidates(
         }
     }
 
-    if !strict_all_required && unique_paths.len() < MIN_PHOTOS_REQUIRED {
+    if unique_paths.len() < MIN_PHOTOS_REQUIRED {
         let missing = MIN_PHOTOS_REQUIRED - unique_paths.len();
         return Err(FilmExecErr::fail(
             "insufficient_photos",
@@ -892,12 +987,11 @@ async fn fetch_and_analyze_candidates(
         ));
     }
 
-    // Group paths by mount so per-mount concurrency (1 for p115, 2 for remote, 4 for fs) is strictly enforced.
     let mut analyzed = Vec::with_capacity(unique_paths.len());
-    let mut images_by_path = HashMap::new();
+    let mut cached_files: HashMap<String, PathBuf> = HashMap::new();
     let mut skipped_corrupt = Vec::new();
 
-    // Pre-fetch embeddings and photo_meta for these paths in bulk.
+    // Pre-fetch embeddings and photo_meta for these paths.
     let mut meta_map: HashMap<String, (Option<i64>, bool, String)> = HashMap::new();
     let mut embed_map: HashMap<String, Vec<f32>> = HashMap::new();
     for p in &unique_paths {
@@ -955,6 +1049,8 @@ async fn fetch_and_analyze_candidates(
         }
     }
 
+    let cache_seq = Arc::new(AtomicUsize::new(0));
+
     for (mount_name, mpaths) in by_mount {
         let mount = st.vfs.get(&mount_name).ok_or_else(|| {
             FilmExecErr::fail(
@@ -962,22 +1058,22 @@ async fn fetch_and_analyze_candidates(
                 format!("挂载点 {mount_name} 不存在或已停用"),
             )
         })?;
-        let conc = if is_p115_kind(&mount.cfg.kind) {
+        // Local fs reads are fast so sequential (`conc = 1`) avoids holding multiple large files in RAM;
+        // 115 stays strictly sequential (`conc = 1`) so rate-limit stops on the very first error;
+        // other remote mounts fetch at most 2 in flight (still decoded 1 at a time via `decode_sem`).
+        let conc = if is_p115_kind(&mount.cfg.kind) || mount.cfg.kind == "fs" {
             1
-        } else if mount.cfg.kind == "fs" {
-            4
         } else {
             2
         };
 
-        // For 115 mounts, fetch sequentially so rate-limit stops immediately on the very first error.
         let mut results = Vec::with_capacity(mpaths.len());
         if conc == 1 {
             for p in mpaths {
                 if cancel_flag.load(Ordering::SeqCst) {
                     return Err(FilmExecErr::Cancelled);
                 }
-                let r = fetch_one_photo(
+                let r = analyze_one_candidate(
                     st,
                     owner,
                     cfg,
@@ -985,18 +1081,16 @@ async fn fetch_and_analyze_candidates(
                     provided_boxes.get(&p).cloned().unwrap_or_default(),
                     meta_map.get(&p),
                     embed_map.get(&p).cloned(),
+                    src_cache_dir,
+                    &cache_seq,
+                    decode_sem,
                 )
                 .await;
                 match r {
                     Ok(item) => results.push(Ok(item)),
                     Err(e @ PhotoFetchErr::RateLimited(_)) => return Err(e.into_exec_err()),
                     Err(e @ PhotoFetchErr::PermissionDenied(_)) => return Err(e.into_exec_err()),
-                    Err(e @ PhotoFetchErr::NotFound(_)) if strict_all_required => {
-                        return Err(e.into_exec_err())
-                    }
-                    Err(e @ PhotoFetchErr::Corrupt(_)) if strict_all_required => {
-                        return Err(e.into_exec_err())
-                    }
+                    Err(e @ PhotoFetchErr::DiskFull) => return Err(e.into_exec_err()),
                     Err(e) => results.push(Err((p, e))),
                 }
             }
@@ -1008,9 +1102,23 @@ async fn fetch_and_analyze_candidates(
                 let pbox = provided_boxes.get(&p).cloned().unwrap_or_default();
                 let meta = meta_map.get(&p).cloned();
                 let emb = embed_map.get(&p).cloned();
+                let cdir = src_cache_dir.to_path_buf();
+                let cseq = Arc::clone(&cache_seq);
+                let dsem = Arc::clone(decode_sem);
                 async move {
-                    let res =
-                        fetch_one_photo(&st, &owner, &cfg, &p, pbox, meta.as_ref(), emb).await;
+                    let res = analyze_one_candidate(
+                        &st,
+                        &owner,
+                        &cfg,
+                        &p,
+                        pbox,
+                        meta.as_ref(),
+                        emb,
+                        &cdir,
+                        &cseq,
+                        &dsem,
+                    )
+                    .await;
                     (p, res)
                 }
             }))
@@ -1024,12 +1132,7 @@ async fn fetch_and_analyze_candidates(
                     Ok(item) => results.push(Ok(item)),
                     Err(e @ PhotoFetchErr::RateLimited(_)) => return Err(e.into_exec_err()),
                     Err(e @ PhotoFetchErr::PermissionDenied(_)) => return Err(e.into_exec_err()),
-                    Err(e @ PhotoFetchErr::NotFound(_)) if strict_all_required => {
-                        return Err(e.into_exec_err())
-                    }
-                    Err(e @ PhotoFetchErr::Corrupt(_)) if strict_all_required => {
-                        return Err(e.into_exec_err())
-                    }
+                    Err(e @ PhotoFetchErr::DiskFull) => return Err(e.into_exec_err()),
                     Err(e) => results.push(Err((p, e))),
                 }
             }
@@ -1037,8 +1140,10 @@ async fn fetch_and_analyze_candidates(
 
         for r in results {
             match r {
-                Ok((ap, img)) => {
-                    images_by_path.insert(ap.path.clone(), img);
+                Ok((ap, cached_path_opt)) => {
+                    if let Some(cp) = cached_path_opt {
+                        cached_files.insert(ap.path.clone(), cp);
+                    }
                     analyzed.push(ap);
                 }
                 Err((p, PhotoFetchErr::NotFound(_))) => {
@@ -1053,6 +1158,7 @@ async fn fetch_and_analyze_candidates(
     }
 
     // Preserve original input order for deterministic behavior across concurrent fetches.
+    trim_allocator_heaps();
     let order_idx: HashMap<&str, usize> = unique_paths
         .iter()
         .enumerate()
@@ -1065,7 +1171,7 @@ async fn fetch_and_analyze_candidates(
             .unwrap_or(usize::MAX)
     });
 
-    if !strict_all_required && analyzed.len() < MIN_PHOTOS_REQUIRED {
+    if analyzed.len() < MIN_PHOTOS_REQUIRED {
         let missing = MIN_PHOTOS_REQUIRED - analyzed.len();
         return Err(FilmExecErr::fail(
             "insufficient_photos",
@@ -1081,9 +1187,22 @@ async fn fetch_and_analyze_candidates(
 
     Ok(FetchedCandidates {
         analyzed,
-        images_by_path,
+        cached_files,
         skipped_corrupt,
     })
+}
+
+/// Releases freed heap arenas back to the OS on glibc Linux after heavy image decode phases,
+/// preventing retained decode arenas from inflating peak RSS while `ffmpeg` runs.
+#[inline]
+fn trim_allocator_heaps() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    unsafe {
+        extern "C" {
+            fn malloc_trim(pad: usize) -> std::os::raw::c_int;
+        }
+        let _ = malloc_trim(0);
+    }
 }
 
 enum PhotoFetchErr {
@@ -1091,6 +1210,7 @@ enum PhotoFetchErr {
     RateLimited(String),
     NotFound(String),
     Corrupt(String),
+    DiskFull,
     Other(String),
 }
 
@@ -1101,20 +1221,27 @@ impl PhotoFetchErr {
             PhotoFetchErr::RateLimited(m) => FilmExecErr::fail("rate_limited", m),
             PhotoFetchErr::NotFound(m) => FilmExecErr::fail("photo_not_found", m),
             PhotoFetchErr::Corrupt(m) => FilmExecErr::fail("photo_corrupt", m),
+            PhotoFetchErr::DiskFull => FilmExecErr::fail(
+                "disk_full",
+                "服务器磁盘空间已满，无法缓存照片，请清理磁盘空间后重试",
+            ),
             PhotoFetchErr::Other(m) => FilmExecErr::fail("fetch_failed", m),
         }
     }
 }
 
-async fn fetch_one_photo(
+struct RawPhotoFetch {
+    bytes: Vec<u8>,
+    modified_unix: Option<i64>,
+    downloaded_from_remote: bool,
+}
+
+async fn read_photo_raw_bytes(
     st: &AppState,
     owner: &Principal,
     cfg: &FilmConfig,
     real_path: &str,
-    provided_boxes: PhotoBoxes,
-    cached_meta: Option<&(Option<i64>, bool, String)>,
-    embedding: Option<Vec<f32>>,
-) -> Result<(AnalyzedPhoto, RgbImage), PhotoFetchErr> {
+) -> Result<RawPhotoFetch, PhotoFetchErr> {
     let real_no_slash = real_path.trim_start_matches('/');
 
     // 1. Render-time ACL re-check!
@@ -1124,10 +1251,10 @@ async fn fetch_one_photo(
         )));
     }
 
-    let (mount, rel) = st
-        .vfs
-        .resolve_in(real_no_slash, false)
-        .map_err(|e| PhotoFetchErr::NotFound(format!("无法定位照片 {real_path}: {}", e.message)))?;
+    let (mount, rel) = st.vfs.resolve_in(real_no_slash, false).map_err(|e| {
+        tracing::warn!(path = real_path, error = %e.message, "vfs resolve_in failed");
+        PhotoFetchErr::NotFound(format!("无法定位照片：{real_path}"))
+    })?;
 
     // Check mount cooldown BEFORE touching upstream (115 protection).
     if mount.runtime.is_in_cooldown() {
@@ -1147,15 +1274,19 @@ async fn fetch_one_photo(
             StorageError::NotFound(_) => {
                 PhotoFetchErr::NotFound(format!("照片已被删除或不存在：{real_path}"))
             }
-            other => PhotoFetchErr::Other(format!("读取照片信息失败：{other}")),
+            other => {
+                tracing::warn!(path = real_path, error = %other, "driver stat failed");
+                PhotoFetchErr::Other(format!("读取照片信息失败：{real_path}"))
+            }
         })?;
 
     if entry.is_dir {
         return Err(PhotoFetchErr::Corrupt("路径是目录而非照片".into()));
     }
 
+    let is_remote = mount.cfg.kind != "fs";
+
     // 2. Try local gallery `lg` WebP cache first (fast, zero remote bandwidth).
-    let mut raw_bytes: Option<Vec<u8>> = None;
     let lg_hash = crate::gallery::media::GalleryEngine::cache_hash(
         real_path,
         entry.size,
@@ -1163,14 +1294,15 @@ async fn fetch_one_photo(
         ThumbSize::Lg,
     );
     if let Some(cached) = st.gallery.read_cached(&lg_hash).await {
-        raw_bytes = Some(cached);
+        return Ok(RawPhotoFetch {
+            bytes: cached,
+            modified_unix: entry.modified_unix,
+            downloaded_from_remote: false,
+        });
     }
 
     // 3. For large remote photos, prefer provider's remote thumbnail when resolution is sufficient.
-    if raw_bytes.is_none()
-        && mount.cfg.kind != "fs"
-        && entry.size > cfg.thumb_prefer_threshold_bytes
-    {
+    if is_remote && entry.size > cfg.thumb_prefer_threshold_bytes {
         match with_op_kind(OpKind::Background, mount.driver.thumbnail(&rel)).await {
             Ok(Some(remote_thumb)) => {
                 if let Ok(tbytes) = fetch_trusted_thumbnail(&remote_thumb).await {
@@ -1179,7 +1311,11 @@ async fn fetch_one_photo(
                     {
                         if let Ok((tw, th)) = reader.into_dimensions() {
                             if tw.max(th) >= 1080 || tw.min(th) >= 720 {
-                                raw_bytes = Some(tbytes);
+                                return Ok(RawPhotoFetch {
+                                    bytes: tbytes,
+                                    modified_unix: entry.modified_unix,
+                                    downloaded_from_remote: true,
+                                });
                             }
                         }
                     }
@@ -1196,138 +1332,315 @@ async fn fetch_one_photo(
     }
 
     // 4. Fallback: read original bytes within single-photo byte cap.
-    let bytes = match raw_bytes {
-        Some(b) => b,
-        None => {
-            if entry.size > cfg.max_photo_bytes {
-                return Err(PhotoFetchErr::Corrupt(format!(
-                    "单张照片超过大小限制（{} MiB）",
-                    cfg.max_photo_bytes / (1024 * 1024)
-                )));
+    if entry.size > cfg.max_photo_bytes {
+        return Err(PhotoFetchErr::Corrupt(format!(
+            "单张照片超过大小限制（{} MiB）",
+            cfg.max_photo_bytes / (1024 * 1024)
+        )));
+    }
+    let _pacing_permit = if is_p115_kind(&mount.cfg.kind) {
+        Some(mount.runtime.acquire_cover_slot().await)
+    } else {
+        None
+    };
+    let mut stream = with_op_kind(OpKind::Background, mount.driver.read(&rel, None))
+        .await
+        .map_err(|e| match e {
+            StorageError::RateLimited { message, .. } => PhotoFetchErr::RateLimited(format!(
+                "网盘触发访问限流，已停止读取且不自动重试：{message}"
+            )),
+            StorageError::NotFound(_) => {
+                PhotoFetchErr::NotFound(format!("照片已被删除或不存在：{real_path}"))
             }
-            // Pace 115 requests via existing MountRuntime cover pacing guard.
-            let _pacing_permit = if is_p115_kind(&mount.cfg.kind) {
-                Some(mount.runtime.acquire_cover_slot().await)
-            } else {
-                None
-            };
-            let mut stream = with_op_kind(OpKind::Background, mount.driver.read(&rel, None))
-                .await
-                .map_err(|e| match e {
-                    StorageError::RateLimited { message, .. } => PhotoFetchErr::RateLimited(
-                        format!("网盘触发访问限流，已停止读取且不自动重试：{message}"),
-                    ),
-                    StorageError::NotFound(_) => {
-                        PhotoFetchErr::NotFound(format!("照片已被删除或不存在：{real_path}"))
-                    }
-                    other => PhotoFetchErr::Other(format!("下载照片失败：{other}")),
-                })?;
+            other => {
+                tracing::warn!(path = real_path, error = %other, "driver read failed");
+                PhotoFetchErr::Other(format!("下载照片失败：{real_path}"))
+            }
+        })?;
 
-            let mut buf = Vec::with_capacity((entry.size as usize).min(4 * 1024 * 1024));
-            let limit = cfg.max_photo_bytes as usize;
-            while let Some(chunk) = stream
-                .try_next()
-                .await
-                .map_err(|e| PhotoFetchErr::Other(format!("读取照片流失败：{e}")))?
-            {
-                if buf.len() + chunk.len() > limit {
-                    return Err(PhotoFetchErr::Corrupt("照片体积超出单张限制".into()));
-                }
-                buf.extend_from_slice(&chunk);
-            }
-            buf
+    let mut buf = Vec::with_capacity((entry.size as usize).min(4 * 1024 * 1024));
+    let limit = cfg.max_photo_bytes as usize;
+    while let Some(chunk) = stream.try_next().await.map_err(|e| {
+        tracing::warn!(path = real_path, error = %e, "photo stream chunk error");
+        PhotoFetchErr::Other(format!("读取照片内容中断：{real_path}"))
+    })? {
+        if buf.len() + chunk.len() > limit {
+            return Err(PhotoFetchErr::Corrupt("照片体积超出单张限制".into()));
         }
+        buf.extend_from_slice(&chunk);
+    }
+
+    Ok(RawPhotoFetch {
+        bytes: buf,
+        modified_unix: entry.modified_unix,
+        downloaded_from_remote: is_remote,
+    })
+}
+
+/// Phase 1 per-photo helper: fetches raw bytes, caches remote downloads to disk, decodes
+/// under the 1-at-a-time decode semaphore, computes features/boxes on a tiny thumbnail, and
+/// IMMEDIATELY drops the full-resolution bitmap so peak RAM stays tiny!
+#[allow(clippy::too_many_arguments)]
+async fn analyze_one_candidate(
+    st: &AppState,
+    owner: &Principal,
+    cfg: &FilmConfig,
+    real_path: &str,
+    provided_boxes: PhotoBoxes,
+    cached_meta: Option<&(Option<i64>, bool, String)>,
+    embedding: Option<Vec<f32>>,
+    src_cache_dir: &Path,
+    cache_seq: &Arc<AtomicUsize>,
+    decode_sem: &Arc<Semaphore>,
+) -> Result<(AnalyzedPhoto, Option<PathBuf>), PhotoFetchErr> {
+    let fetched = read_photo_raw_bytes(st, owner, cfg, real_path).await?;
+    let bytes = fetched.bytes;
+    let mod_unix = fetched.modified_unix;
+
+    // Persist remote downloads to per-job disk cache so Phase 2 never re-downloads from upstream!
+    let cached_path = if fetched.downloaded_from_remote {
+        let seq = cache_seq.fetch_add(1, Ordering::Relaxed);
+        let p = src_cache_dir.join(format!("remote_{seq:04}.bin"));
+        if let Err(e) = tokio::fs::write(&p, &bytes).await {
+            tracing::warn!(error = %e, "write remote photo cache failed");
+            if e.raw_os_error() == Some(libc::ENOSPC) {
+                return Err(PhotoFetchErr::DiskFull);
+            }
+            None
+        } else {
+            Some(p)
+        }
+    } else {
+        None
     };
 
-    // 5. Decode image, apply EXIF orientation, compute quality + dHash + boxes in spawn_blocking.
     let featured = cached_meta.is_some_and(|m| m.1);
     let text_hint = cached_meta.map(|m| m.2.clone()).unwrap_or_default();
     let db_taken_at = cached_meta.and_then(|m| m.0);
-    let mod_unix = entry.modified_unix;
     let real_path_owned = real_path.to_string();
 
-    tokio::task::spawn_blocking(move || {
+    // Acquire strict 1-at-a-time decode semaphore BEFORE decoding huge images!
+    let _decode_permit = decode_sem
+        .acquire()
+        .await
+        .map_err(|_| PhotoFetchErr::Other("解码队列不可用".into()))?;
+
+    let ap = tokio::task::spawn_blocking(move || {
         let (orientation, exif_meta) = parse_exif_and_orientation(&bytes);
         let mut dyn_img = image::load_from_memory(&bytes)
             .map_err(|_| PhotoFetchErr::Corrupt("图片文件已损坏或格式不支持".into()))?;
+        drop(bytes);
         if let Some(orient) = orientation {
-            dyn_img.apply_orientation(orient);
+            if orient != Orientation::NoTransforms {
+                dyn_img.apply_orientation(orient);
+            }
         }
-        let rgb = dyn_img.to_rgb8();
+        // Zero-copy move for RGB8 images (avoids doubling RAM on 48MP photos!).
+        let rgb = dyn_img.into_rgb8();
         let (w, h) = rgb.dimensions();
         if w < 16 || h < 16 {
             return Err(PhotoFetchErr::Corrupt("图片尺寸过小".into()));
         }
 
-        // Downsample very large working images early to save peak RAM.
-        let rgb_work = if w.max(h) > 2160 {
-            let scale = 2160.0 / w.max(h) as f32;
+        // Immediately downsample to max 256px for scoring + box estimation, then DROP full-res!
+        let max_e = w.max(h);
+        let tiny = if max_e > 256 {
+            let scale = 256.0 / max_e as f32;
             let nw = ((w as f32 * scale).round() as u32).max(16);
             let nh = ((h as f32 * scale).round() as u32).max(16);
             image::imageops::resize(&rgb, nw, nh, image::imageops::FilterType::Triangle)
         } else {
-            rgb
+            rgb.clone()
         };
+        drop(rgb);
 
         let (quality_score, dhash, color_hist) =
-            analyze_image_features(&rgb_work, featured, &text_hint);
-        let boxes = fill_missing_boxes(&rgb_work, &provided_boxes);
+            analyze_image_features(&tiny, featured, &text_hint);
+        let boxes = fill_missing_boxes(&tiny, &provided_boxes);
         let taken_at = db_taken_at.or(exif_meta.taken_at);
 
-        Ok((
-            AnalyzedPhoto {
-                path: real_path_owned,
-                taken_at,
-                modified_unix: mod_unix,
-                width: w,
-                height: h,
-                quality_score,
-                dhash,
-                color_hist,
-                embedding,
-                boxes,
-                force_frame: false,
-                featured,
-                text_hint,
-            },
-            rgb_work,
-        ))
+        Ok(AnalyzedPhoto {
+            path: real_path_owned,
+            taken_at,
+            modified_unix: mod_unix,
+            width: w,
+            height: h,
+            quality_score,
+            dhash,
+            color_hist,
+            embedding,
+            boxes,
+            force_frame: false,
+            featured,
+            text_hint,
+        })
     })
     .await
-    .map_err(|_| PhotoFetchErr::Other("图片解码线程异常".into()))?
+    .map_err(|_| PhotoFetchErr::Other("图片解码线程异常".into()))??;
+
+    Ok((ap, cached_path))
 }
 
-fn materialize_loaded_photos(
-    plan: &FilmPlan,
-    images_by_path: HashMap<String, RgbImage>,
+/// Phase 2: Sequentially loads ONLY the selected `plan.photos` (typically 16..27 photos),
+/// decoding 1 photo at a time, immediately resizing to <= 1920px long edge, and dropping
+/// full-resolution buffers before moving to the next photo.
+///
+/// When `refresh_boxes_and_framing` is `true` (used for `Materialized` rerenders), updates
+/// each photo's dimensions & missing boxes and recomputes `shot.framed` so photo swaps to
+/// intact-text or wide-subject photos automatically switch to Polaroid frame mode!
+#[allow(clippy::too_many_arguments)]
+async fn load_selected_photos(
+    st: &AppState,
+    owner: &Principal,
+    cfg: &FilmConfig,
+    plan: &mut FilmPlan,
+    cached_files: &HashMap<String, PathBuf>,
+    decode_sem: &Arc<Semaphore>,
+    cancel_flag: &Arc<AtomicBool>,
+    refresh_boxes_and_framing: bool,
 ) -> Result<Vec<LoadedPhoto>, FilmExecErr> {
     let mut need_frame_bg: HashSet<usize> = HashSet::new();
     for s in &plan.shots {
-        if s.framed || s.layout == crate::film::schema::LayoutKind::Frame {
+        if s.framed || s.layout == LayoutKind::Frame {
             for &pi in &s.photo_indices {
                 need_frame_bg.insert(pi);
             }
         }
     }
 
-    let mut out = Vec::with_capacity(plan.photos.len());
-    for (idx, pp) in plan.photos.iter().enumerate() {
-        let rgb = images_by_path.get(&pp.path).cloned().ok_or_else(|| {
-            FilmExecErr::fail(
-                "photo_not_found",
-                format!("渲染所需照片缺失或已被删除：{}", pp.path),
-            )
-        })?;
+    let mut loaded_idx_by_path: HashMap<String, (usize, u32, u32, PhotoBoxes)> = HashMap::new();
+    let mut out: Vec<LoadedPhoto> = Vec::with_capacity(plan.photos.len());
+
+    for (idx, pp) in plan.photos.iter_mut().enumerate() {
+        if cancel_flag.load(Ordering::SeqCst) {
+            return Err(FilmExecErr::Cancelled);
+        }
+
+        // Always enforce render-time ACL before using cached or freshly read photo bytes.
+        let real_no_slash = pp.path.trim_start_matches('/');
+        if !st.perms(owner, real_no_slash).has(READ | DOWNLOAD) {
+            return Err(FilmExecErr::fail(
+                "permission_denied",
+                format!("无权读取照片 {}（访问权限已被收回）", pp.path),
+            ));
+        }
+
+        if let Some(&(prev_idx, orig_w, orig_h, ref boxes)) = loaded_idx_by_path.get(&pp.path) {
+            if refresh_boxes_and_framing {
+                pp.width = orig_w;
+                pp.height = orig_h;
+                pp.boxes = boxes.clone();
+            }
+            let mut cloned = out[prev_idx].clone();
+            cloned.boxes = pp.boxes.clone();
+            if need_frame_bg.contains(&idx) && cloned.frame_bg_small.is_none() {
+                cloned = LoadedPhoto::from_rgb(cloned.rgb, pp.boxes.clone(), true);
+            }
+            out.push(cloned);
+            continue;
+        }
+
+        // Read from Phase 1 disk cache (remote mounts: zero re-download!) or from VFS (local fs / rerender).
+        let bytes = if let Some(cpath) = cached_files.get(&pp.path) {
+            tokio::fs::read(cpath).await.map_err(|e| {
+                tracing::warn!(path = %pp.path, error = %e, "read cached photo failed");
+                FilmExecErr::fail("io_error", format!("读取照片缓存失败：{}", pp.path))
+            })?
+        } else {
+            read_photo_raw_bytes(st, owner, cfg, &pp.path)
+                .await
+                .map_err(PhotoFetchErr::into_exec_err)?
+                .bytes
+        };
+
+        let existing_boxes = pp.boxes.clone();
+        let _decode_permit = decode_sem
+            .acquire()
+            .await
+            .map_err(|_| FilmExecErr::fail("internal_error", "解码队列不可用"))?;
+
+        let (working_rgb, orig_w, orig_h, final_boxes) = tokio::task::spawn_blocking(move || {
+            let (orientation, _exif) = parse_exif_and_orientation(&bytes);
+            let mut dyn_img = image::load_from_memory(&bytes)
+                .map_err(|_| PhotoFetchErr::Corrupt("图片文件已损坏或格式不支持".into()))?;
+            drop(bytes);
+            if let Some(orient) = orientation {
+                if orient != Orientation::NoTransforms {
+                    dyn_img.apply_orientation(orient);
+                }
+            }
+            let rgb = dyn_img.into_rgb8();
+            let (w, h) = rgb.dimensions();
+            if w < 16 || h < 16 {
+                return Err(PhotoFetchErr::Corrupt("图片尺寸过小".into()));
+            }
+            // Resize immediately to <= 1920px long edge and DROP full-res buffer right here!
+            let working = if w.max(h) > 1920 {
+                let scale = 1920.0 / w.max(h) as f32;
+                let nw = ((w as f32 * scale).round() as u32).max(16);
+                let nh = ((h as f32 * scale).round() as u32).max(16);
+                image::imageops::resize(&rgb, nw, nh, image::imageops::FilterType::Triangle)
+            } else {
+                rgb
+            };
+            let boxes = if refresh_boxes_and_framing {
+                fill_missing_boxes(&working, &existing_boxes)
+            } else {
+                existing_boxes
+            };
+            Ok((working, w, h, boxes))
+        })
+        .await
+        .map_err(|_| FilmExecErr::fail("internal_error", "图片解码线程异常"))?
+        .map_err(PhotoFetchErr::into_exec_err)?;
+
+        if refresh_boxes_and_framing {
+            pp.width = orig_w;
+            pp.height = orig_h;
+            pp.boxes = final_boxes.clone();
+        }
+
+        loaded_idx_by_path.insert(pp.path.clone(), (idx, orig_w, orig_h, final_boxes));
         out.push(LoadedPhoto::from_rgb(
-            rgb,
+            working_rgb,
             pp.boxes.clone(),
             need_frame_bg.contains(&idx),
         ));
     }
+    trim_allocator_heaps();
+
+    // Recompute `shot.framed` on rerender after swapped photos have updated dims & boxes!
+    if refresh_boxes_and_framing {
+        for s in &mut plan.shots {
+            if s.layout == LayoutKind::Single && !s.rewind {
+                if let Some(&pi) = s.photo_indices.first() {
+                    if let Some(p) = plan.photos.get(pi) {
+                        let want_frame = p.force_frame
+                            || needs_frame_for_boxes(
+                                p.width,
+                                p.height,
+                                s.motion,
+                                s.transition,
+                                p.boxes.subject,
+                                p.boxes.text,
+                            );
+                        s.framed = want_frame;
+                        if want_frame && out[pi].frame_bg_small.is_none() {
+                            out[pi] =
+                                LoadedPhoto::from_rgb(out[pi].rgb.clone(), p.boxes.clone(), true);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     Ok(out)
 }
 
-/// Helper for collecting candidate photos from a directory (optionally filtered by `"YYYY-MM"`).
+/// Collects candidate photos from a directory (optionally filtered by `"YYYY-MM"`).
+/// When the directory contains more than `max_candidates` readable images, sorts chronologically
+/// and samples evenly across the entire timeline instead of taking only the first 60 alphabetically.
 pub async fn collect_dir_photos(
     st: &AppState,
     p: &Principal,
@@ -1366,7 +1679,8 @@ pub async fn collect_dir_photos(
         })
         .transpose()?;
 
-    let mut out = Vec::new();
+    // Collect all readable image paths with their best-available timestamp.
+    let mut timed: Vec<(i64, String)> = Vec::new();
     for e in entries {
         if e.is_dir || !is_supported_image(&e.name) {
             continue;
@@ -1376,40 +1690,58 @@ pub async fn collect_dir_photos(
             continue;
         }
         let full = format!("/{real}");
+        let db_ts: Option<Option<i64>> =
+            sqlx::query_scalar("SELECT taken_at FROM photo_meta WHERE path = ?")
+                .bind(&full)
+                .fetch_optional(&st.db)
+                .await?;
+        let ts = db_ts.flatten().or(e.modified_unix);
         if let Some((ty, tm)) = target_ym {
-            let db_ts: Option<Option<i64>> =
-                sqlx::query_scalar("SELECT taken_at FROM photo_meta WHERE path = ?")
-                    .bind(&full)
-                    .fetch_optional(&st.db)
-                    .await?;
-            let ts = db_ts.flatten().or(e.modified_unix);
             let Some(t) = ts else { continue };
             let (y, m, _) = crate::film::picker::unix_to_ymd(t + 8 * 3600);
             if (y, m) != (ty, tm) {
                 continue;
             }
         }
-        out.push(full);
-        if out.len() >= max_candidates {
-            break;
-        }
+        timed.push((ts.unwrap_or(i64::MAX), full));
     }
-    Ok(out)
+
+    // Sort chronologically (tie-break deterministically by path).
+    timed.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+
+    let paths: Vec<String> = timed.into_iter().map(|(_, path)| path).collect();
+    Ok(uniform_sample_paths(&paths, max_candidates))
 }
 
-/// Validates and applies a rerender request against a saved `FilmPlan`.
+/// Uniformly samples up to `max_count` items spanning the full ordered slice `[0..len-1]`.
+pub fn uniform_sample_paths(paths: &[String], max_count: usize) -> Vec<String> {
+    let n = paths.len();
+    if n <= max_count || max_count == 0 {
+        return paths.to_vec();
+    }
+    if max_count == 1 {
+        return vec![paths[0].clone()];
+    }
+    (0..max_count)
+        .map(|i| {
+            let idx = i * (n - 1) / (max_count - 1);
+            paths[idx].clone()
+        })
+        .collect()
+}
+
+/// Validates and applies a same-template / same-seed rerender patch (caption edits, photo swaps,
+/// and/or music change) against a saved `FilmPlan`.
 pub fn apply_rerender_patches(
     base_plan: &FilmPlan,
-    new_template: Option<FilmTemplate>,
     new_music: Option<&ResolvedTrack>,
     caption_patches: &HashMap<String, CaptionOverride>,
     photo_swaps: &[(usize, String, Option<PhotoBoxes>)],
-    new_seed: Option<u64>,
 ) -> Result<FilmPlan, String> {
     let mut plan = base_plan.clone();
-    if let Some(s) = new_seed {
-        plan.seed = s;
-    }
+
+    // Validate caption overrides using the exact same rules as creation.
+    validate_caption_overrides(&plan.template, caption_patches)?;
 
     // Apply photo swaps by index in `plan.photos`.
     for (idx, new_path, boxes_opt) in photo_swaps {
@@ -1427,13 +1759,29 @@ pub fn apply_rerender_patches(
         }
     }
 
-    // Apply caption edits.
+    // Recompute `framed` right away for any swapped photos (will also be refreshed after loading actual dims).
+    for s in &mut plan.shots {
+        if s.layout == LayoutKind::Single && !s.rewind {
+            if let Some(&pi) = s.photo_indices.first() {
+                if let Some(p) = plan.photos.get(pi) {
+                    s.framed = p.force_frame
+                        || needs_frame_for_boxes(
+                            p.width,
+                            p.height,
+                            s.motion,
+                            s.transition,
+                            p.boxes.subject,
+                            p.boxes.text,
+                        );
+                }
+            }
+        }
+    }
+
+    // Apply validated caption edits.
     for cap in &mut plan.captions {
         if let Some(ov) = caption_patches.get(&cap.id) {
             if let Some(ref t) = ov.text {
-                if t.chars().count() > 60 {
-                    return Err(format!("文案 {} 长度超过 60 字限制", cap.id));
-                }
                 cap.text = t.clone();
             }
             if let Some(s) = ov.style {
@@ -1453,14 +1801,14 @@ pub fn apply_rerender_patches(
         plan.music_id = track.meta.id.clone();
         plan.music_bpm = track.meta.bpm;
         plan.music_is_test = track.meta.is_test;
-        let beat0 = track.meta.time_at_beat(0.0);
+        let beat0 = track.meta.time_at_beat(0.0).max(0.0);
+        plan.music_beat0_secs = beat0;
         for s in &mut plan.shots {
             s.start_secs = (track.meta.time_at_beat(s.start_beat) - beat0).max(0.0);
             s.end_secs = (track.meta.time_at_beat(s.end_beat) - beat0)
-                .max(s.start_secs + 1.0 / crate::film::schema::FILM_FPS as f64);
-            s.start_frame = (s.start_secs * crate::film::schema::FILM_FPS as f64).round() as u32;
-            s.end_frame = ((s.end_secs * crate::film::schema::FILM_FPS as f64).round() as u32)
-                .max(s.start_frame + 1);
+                .max(s.start_secs + 1.0 / FILM_FPS as f64);
+            s.start_frame = (s.start_secs * FILM_FPS as f64).round() as u32;
+            s.end_frame = ((s.end_secs * FILM_FPS as f64).round() as u32).max(s.start_frame + 1);
         }
         for k in 0..plan.shots.len().saturating_sub(1) {
             let next_start = plan.shots[k + 1].start_frame;
@@ -1470,8 +1818,8 @@ pub fn apply_rerender_patches(
             .shots
             .last()
             .map(|s| s.end_frame)
-            .unwrap_or(crate::film::schema::FILM_FPS * 30);
-        plan.duration_secs = plan.total_frames as f64 / crate::film::schema::FILM_FPS as f64;
+            .unwrap_or(FILM_FPS * 30);
+        plan.duration_secs = plan.total_frames as f64 / FILM_FPS as f64;
         for c in &mut plan.captions {
             c.start_secs = (track.meta.time_at_beat(c.start_beat) - beat0).max(0.0);
             c.end_secs = (track.meta.time_at_beat(c.end_beat) - beat0)
@@ -1480,10 +1828,14 @@ pub fn apply_rerender_patches(
         }
     }
 
-    if let Some(tpl) = new_template {
-        plan.template_id = tpl.id.clone();
-        plan.template = tpl;
+    // Strictly verify actual resulting plan duration is within [28, 33] seconds!
+    if !(MIN_DURATION_SECS..=MAX_DURATION_SECS).contains(&plan.duration_secs) {
+        return Err(format!(
+            "重渲染后的实际片长为 {:.2}s，不在允许范围 {:.0}–{:.0}s 内，请搭配节奏匹配的模板与音乐",
+            plan.duration_secs, MIN_DURATION_SECS, MAX_DURATION_SECS
+        ));
     }
+
     plan.schema_version = FILM_SCHEMA_VERSION;
     Ok(plan)
 }

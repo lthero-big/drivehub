@@ -4,11 +4,12 @@ use crate::auth::{now, Principal, CH_API};
 use crate::error::{ApiError, ApiResult, ErrorBody};
 use crate::film::music::{default_music_for_template, list_tracks, resolve_track};
 use crate::film::queue::{
-    apply_rerender_patches, collect_dir_photos, CaptionOverride, FilmJobRow, StoredJobPlan,
+    apply_rerender_patches, collect_dir_photos, validate_caption_overrides, CaptionOverride,
+    FilmJobRow, StoredJobPlan,
 };
 use crate::film::schema::{
     parse_and_validate_template, validate_template, FilmPlan, MusicTrack, PhotoBoxes,
-    TemplateValidationSummary, MIN_PHOTOS_REQUIRED,
+    TemplateValidationSummary, MAX_PHOTO_BOXES_ENTRIES, MIN_PHOTOS_REQUIRED,
 };
 use crate::film::templates::{
     list_templates_for_user, load_template_for_user, TemplateListItem, TEMPLATE_FAST_BEAT,
@@ -102,6 +103,7 @@ pub struct CreateFilmRequest {
 }
 
 #[derive(Debug, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
 pub struct PhotoSwap {
     /// Index into `plan.photos` to replace.
     pub index: usize,
@@ -112,6 +114,7 @@ pub struct PhotoSwap {
 }
 
 #[derive(Debug, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
 pub struct RerenderFilmRequest {
     #[serde(default)]
     pub title: Option<String>,
@@ -442,6 +445,35 @@ pub async fn create_film(
         )));
     }
 
+    // Validate caption overrides strictly BEFORE creating the job (same rules as rerender).
+    let caption_overrides = req.captions.unwrap_or_default();
+    validate_caption_overrides(&template, &caption_overrides).map_err(ApiError::bad)?;
+
+    // Validate photo_boxes count & box bounds if provided.
+    if let Some(ref bmap) = req.photo_boxes {
+        if bmap.len() > MAX_PHOTO_BOXES_ENTRIES {
+            return Err(ApiError::bad(format!(
+                "photo_boxes 条目数超过上限（最多 {} 条）",
+                MAX_PHOTO_BOXES_ENTRIES
+            )));
+        }
+        for (k, pb) in bmap {
+            for (field, bx) in [
+                ("subject", pb.subject),
+                ("text", pb.text),
+                ("empty", pb.empty),
+            ] {
+                if let Some(b) = bx {
+                    if !b.is_valid() {
+                        return Err(ApiError::bad(format!(
+                            "photo_boxes[`{k}`].{field} 坐标无效（须在 0..1000 且 ymax>ymin、xmax>xmin）"
+                        )));
+                    }
+                }
+            }
+        }
+    }
+
     // 3. Collect & authorize every candidate photo at creation time (render-time re-check also runs).
     let mut candidate_paths: Vec<String> = Vec::new();
     let mut normalized_boxes: HashMap<String, PhotoBoxes> = HashMap::new();
@@ -502,7 +534,7 @@ pub async fn create_film(
         music_id: resolved_music.meta.id.clone(),
         candidate_paths,
         photo_boxes: normalized_boxes,
-        caption_overrides: req.captions.unwrap_or_default(),
+        caption_overrides,
         explicit_order: req.explicit_order.unwrap_or(false),
     };
     let plan_json = serde_json::to_string(&stored_plan)
@@ -696,55 +728,75 @@ pub async fn rerender_film(
     };
 
     let cfg = st.films.config();
-    let new_template = if let Some(ref tid) = req.template_id {
-        let tpl = load_template_for_user(&st.db, uid, p.is_admin(), tid)
+    let template_changed = req
+        .template_id
+        .as_deref()
+        .is_some_and(|tid| tid != base_plan.template_id);
+    let seed_changed = req.seed.is_some_and(|s| s != base_plan.seed);
+
+    let target_template = if let Some(ref tid) = req.template_id {
+        load_template_for_user(&st.db, uid, p.is_admin(), tid)
             .await?
-            .ok_or_else(|| ApiError::bad(format!("未找到指定模板：{tid}")))?;
-        Some(tpl)
+            .ok_or_else(|| ApiError::bad(format!("未找到指定模板：{tid}")))?
     } else {
-        None
-    };
-    let new_music = if let Some(ref mid) = req.music_id {
-        Some(resolve_track(&cfg.music_dir(), &cfg.music_cache_dir(), mid).map_err(ApiError::bad)?)
-    } else {
-        None
+        base_plan.template.clone()
     };
 
-    // Authorize all replacement photos AND existing photos in the plan!
-    let mut swaps = Vec::new();
-    if let Some(ref raw_swaps) = req.photo_swaps {
-        for sw in raw_swaps {
-            let real_no_slash = p.map_in(&sw.new_path)?;
-            st.authorize(&p, &real_no_slash, READ | DOWNLOAD, CH_API, "film_rerender")?;
-            swaps.push((sw.index, format!("/{real_no_slash}"), sw.boxes.clone()));
+    let target_music_id = if let Some(ref mid) = req.music_id {
+        mid.clone()
+    } else if template_changed {
+        // When switching templates without specifying music_id, keep old music only if compatible,
+        // otherwise pick the new template's default track.
+        let base_ok = resolve_track(
+            &cfg.music_dir(),
+            &cfg.music_cache_dir(),
+            &base_plan.music_id,
+        )
+        .ok()
+        .is_some_and(|t| validate_template(&target_template, Some(&t.meta)).valid);
+        if base_ok {
+            base_plan.music_id.clone()
+        } else {
+            default_music_for_template(&target_template.id).to_string()
         }
-    }
+    } else {
+        base_plan.music_id.clone()
+    };
 
-    let patched = apply_rerender_patches(
-        &base_plan,
-        new_template,
-        new_music.as_ref(),
-        &req.captions.unwrap_or_default(),
-        &swaps,
-        req.seed,
-    )
-    .map_err(ApiError::bad)?;
-
-    // Re-authorize every photo in the resulting plan for the caller.
-    for pp in &patched.photos {
-        let real_no_slash = pp.path.trim_start_matches('/');
-        st.authorize(&p, real_no_slash, READ | DOWNLOAD, CH_API, "film_rerender")?;
-    }
-
-    // Re-validate template + music duration consistency.
-    let eff_music = resolve_track(&cfg.music_dir(), &cfg.music_cache_dir(), &patched.music_id)
+    let resolved_music = resolve_track(&cfg.music_dir(), &cfg.music_cache_dir(), &target_music_id)
         .map_err(ApiError::bad)?;
-    let vsum = validate_template(&patched.template, Some(&eff_music.meta));
+
+    // Validate template + music duration consistency BEFORE enqueuing.
+    let vsum = validate_template(&target_template, Some(&resolved_music.meta));
     if !vsum.valid {
         return Err(ApiError::bad(format!(
             "重渲染方案校验未通过：{}",
             vsum.errors.join("；")
         )));
+    }
+
+    // Validate caption patches strictly against the target template.
+    let req_captions = req.captions.unwrap_or_default();
+    validate_caption_overrides(&target_template, &req_captions).map_err(ApiError::bad)?;
+
+    let raw_swaps = req.photo_swaps.unwrap_or_default();
+    for sw in &raw_swaps {
+        if let Some(ref pb) = sw.boxes {
+            for (field, bx) in [
+                ("subject", pb.subject),
+                ("text", pb.text),
+                ("empty", pb.empty),
+            ] {
+                if let Some(b) = bx {
+                    if !b.is_valid() {
+                        return Err(ApiError::bad(format!(
+                            "photo_swaps[{}].{field} 坐标无效（须在 0..1000 且 ymax>ymin、xmax>xmin）",
+                            sw.index
+                        )));
+                    }
+                }
+            }
+        }
     }
 
     let title = req
@@ -757,7 +809,117 @@ pub async fn rerender_film(
         .take(64)
         .collect::<String>();
 
-    let plan_json = serde_json::to_string(&StoredJobPlan::Materialized(Box::new(patched.clone())))
+    let (stored_plan, final_template_id, final_music_id) = if template_changed || seed_changed {
+        if !raw_swaps.is_empty() {
+            return Err(ApiError::bad(
+                "更换模板或随机种子会重新选片和排布镜头，不支持同时按旧索引使用 photo_swaps；请先切换模板或种子后再替换单张照片",
+            ));
+        }
+
+        // Rebuild full shot list from saved candidate pool (or base_plan.photos fallback).
+        let mut pool: Vec<String> = if base_plan.candidate_paths.len() >= MIN_PHOTOS_REQUIRED {
+            base_plan.candidate_paths.clone()
+        } else {
+            base_plan.photos.iter().map(|pp| pp.path.clone()).collect()
+        };
+        let mut dedup = std::collections::HashSet::new();
+        pool.retain(|x| dedup.insert(x.clone()));
+        if pool.len() < MIN_PHOTOS_REQUIRED {
+            let missing = MIN_PHOTOS_REQUIRED - pool.len();
+            return Err(ApiError::bad(format!(
+                "原任务保存的候选照片不足（仅 {} 张，至少需要 {} 张，还差 {} 张），无法更换模板或重抽选片",
+                pool.len(),
+                MIN_PHOTOS_REQUIRED,
+                missing
+            )));
+        }
+
+        // Authorize every candidate photo for the caller at creation time.
+        for path in &pool {
+            let real_no_slash = path.trim_start_matches('/');
+            st.authorize(&p, real_no_slash, READ | DOWNLOAD, CH_API, "film_rerender")?;
+        }
+
+        // Preserve known semantic boxes from base_plan.photos.
+        let mut photo_boxes: HashMap<String, PhotoBoxes> = HashMap::new();
+        for pp in &base_plan.photos {
+            photo_boxes.insert(pp.path.clone(), pp.boxes.clone());
+        }
+
+        // When only seed changed (same template), carry over existing caption customizations
+        // and layer any newly provided caption patches on top.
+        let mut merged_captions: HashMap<String, CaptionOverride> = HashMap::new();
+        if !template_changed {
+            for c in &base_plan.captions {
+                merged_captions.insert(
+                    c.id.clone(),
+                    CaptionOverride {
+                        text: Some(c.text.clone()),
+                        style: Some(c.style),
+                        color: Some(c.color),
+                        deco: Some(c.deco),
+                    },
+                );
+            }
+        }
+        for (k, ov) in req_captions {
+            let entry = merged_captions.entry(k).or_default();
+            if ov.text.is_some() {
+                entry.text = ov.text;
+            }
+            if ov.style.is_some() {
+                entry.style = ov.style;
+            }
+            if ov.color.is_some() {
+                entry.color = ov.color;
+            }
+            if ov.deco.is_some() {
+                entry.deco = ov.deco;
+            }
+        }
+        validate_caption_overrides(&target_template, &merged_captions).map_err(ApiError::bad)?;
+
+        let new_seed = req.seed.unwrap_or(base_plan.seed);
+        let tid = target_template.id.clone();
+        let mid = resolved_music.meta.id.clone();
+        (
+            StoredJobPlan::PendingAutoPick {
+                seed: new_seed,
+                template: target_template,
+                music_id: mid.clone(),
+                candidate_paths: pool,
+                photo_boxes,
+                caption_overrides: merged_captions,
+                explicit_order: false,
+            },
+            tid,
+            mid,
+        )
+    } else {
+        // Same template & same seed: patch existing plan deterministically (captions / photo swaps / music).
+        let mut swaps = Vec::with_capacity(raw_swaps.len());
+        for sw in &raw_swaps {
+            let real_no_slash = p.map_in(&sw.new_path)?;
+            st.authorize(&p, &real_no_slash, READ | DOWNLOAD, CH_API, "film_rerender")?;
+            swaps.push((sw.index, format!("/{real_no_slash}"), sw.boxes.clone()));
+        }
+
+        let music_opt = (target_music_id != base_plan.music_id).then_some(&resolved_music);
+        let patched = apply_rerender_patches(&base_plan, music_opt, &req_captions, &swaps)
+            .map_err(ApiError::bad)?;
+
+        // Re-authorize every photo in the resulting plan for the caller.
+        for pp in &patched.photos {
+            let real_no_slash = pp.path.trim_start_matches('/');
+            st.authorize(&p, real_no_slash, READ | DOWNLOAD, CH_API, "film_rerender")?;
+        }
+
+        let tid = patched.template_id.clone();
+        let mid = patched.music_id.clone();
+        (StoredJobPlan::Materialized(Box::new(patched)), tid, mid)
+    };
+
+    let plan_json = serde_json::to_string(&stored_plan)
         .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     let ts = now();
 
@@ -769,8 +931,8 @@ pub async fn rerender_film(
     .bind(uid)
     .bind(row.id)
     .bind(&title)
-    .bind(&patched.template_id)
-    .bind(&patched.music_id)
+    .bind(&final_template_id)
+    .bind(&final_music_id)
     .bind(plan_json)
     .bind(ts)
     .bind(ts)

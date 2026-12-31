@@ -10,7 +10,10 @@ use std::collections::HashMap;
 use std::f32::consts::PI;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc, Mutex, OnceLock,
+};
 use tiny_skia::{
     Color, FillRule, LineCap, LineJoin, Paint, PathBuilder, Pixmap, PixmapPaint, Stroke, Transform,
 };
@@ -924,14 +927,23 @@ pub fn fit_caption_lines(
     base_sz: f32,
     max_width: f32,
 ) -> (Vec<String>, f32, f32, f32) {
-    let safe_maxw = max_width.min(FILM_WIDTH as f32 - 110.0);
+    let safe_maxw = max_width.min(FILM_WIDTH as f32 - 120.0);
     let mut sz = (base_sz * style_scale(style)).clamp(28.0, 360.0);
-    let clean = text.trim();
-    if clean.is_empty() {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
         return (vec![], sz, 0.0, 0.0);
     }
-
+    // Hard defensive cap so pathological input never overflows canvas or stalls layout.
+    let clean_owned: String = trimmed
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(crate::film::schema::MAX_CAPTION_CHARS)
+        .collect();
+    let clean = clean_owned.as_str();
     let chars: Vec<char> = clean.chars().collect();
+    if chars.is_empty() {
+        return (vec![], sz, 0.0, 0.0);
+    }
     // Try single line first by shrinking down to 65% of base size.
     let min_single_sz = (sz * 0.65).max(36.0);
     let mut single_sz = sz;
@@ -943,7 +955,7 @@ pub fn fit_caption_lines(
     let lines =
         if fonts.measure_line_width(style, single_sz, clean) <= safe_maxw || chars.len() <= 6 {
             sz = single_sz;
-            while fonts.measure_line_width(style, sz, clean) > safe_maxw && sz > 24.0 {
+            while fonts.measure_line_width(style, sz, clean) > safe_maxw && sz > 18.0 {
                 sz -= 2.0;
             }
             vec![clean.to_string()]
@@ -984,13 +996,13 @@ pub fn fit_caption_lines(
             } else {
                 vec![l1, l2]
             };
-            sz = (sz * 0.88).max(30.0);
+            sz = (sz * 0.88).max(26.0);
             while pair
                 .iter()
                 .map(|l| fonts.measure_line_width(style, sz, l))
                 .fold(0.0f32, f32::max)
                 > safe_maxw
-                && sz > 24.0
+                && sz > 18.0
             {
                 sz -= 2.0;
             }
@@ -1140,15 +1152,20 @@ pub struct PreparedCaption {
     pub bubble_pixmap: Option<Arc<Pixmap>>,
 }
 
-/// Prepares all captions with geometric avoidance against active shot subject/text boxes and
-/// against concurrent captions so no two texts/decorations overlap or cover faces.
+/// Prepares all captions with geometric avoidance against EVERY shot visible during each
+/// caption's `[start_secs, end_secs)` window and against concurrent captions, checking
+/// `cancel_flag` so preparation aborts immediately when cancelled.
 pub fn prepare_captions(
     fonts: &FontBank,
     captions: &[crate::film::schema::PlanCaption],
-    shot_boxes_at_time: &dyn Fn(f64) -> (Option<PixelRect>, Option<PixelRect>, Option<PixelRect>),
-) -> Vec<PreparedCaption> {
+    cancel_flag: Option<&AtomicBool>,
+    shot_boxes_in_window: &dyn Fn(f64, f64) -> (Vec<PixelRect>, Vec<PixelRect>, Vec<PixelRect>),
+) -> Option<Vec<PreparedCaption>> {
     let mut prepared: Vec<PreparedCaption> = Vec::with_capacity(captions.len());
     for cap in captions {
+        if cancel_flag.is_some_and(|f| f.load(Ordering::Relaxed)) {
+            return None;
+        }
         if cap.text.trim().is_empty() {
             continue;
         }
@@ -1157,8 +1174,8 @@ pub fn prepare_captions(
         if lines.is_empty() {
             continue;
         }
-        let mid_t = (cap.start_secs + cap.end_secs) * 0.5;
-        let (subj_rect, text_rect, empty_rect) = shot_boxes_at_time(mid_t);
+        let (subj_rects, text_rects, empty_rects) =
+            shot_boxes_in_window(cap.start_secs, cap.end_secs);
 
         // Gather bounding boxes of already-prepared captions whose time windows overlap this one.
         let mut occupied: Vec<PixelRect> = Vec::new();
@@ -1183,13 +1200,16 @@ pub fn prepare_captions(
             total_w,
             total_h,
             deco_sz,
-            subj_rect,
-            text_rect,
-            empty_rect,
+            &subj_rects,
+            &text_rects,
+            &empty_rects,
             &occupied,
         );
 
         let bubble_pixmap = if cap.style == TextStyle::Bubble {
+            if cancel_flag.is_some_and(|f| f.load(Ordering::Relaxed)) {
+                return None;
+            }
             Some(Arc::new(build_bubble_pixmap(fonts, &lines, sz)))
         } else {
             None
@@ -1210,7 +1230,7 @@ pub fn prepare_captions(
             bubble_pixmap,
         });
     }
-    prepared
+    Some(prepared)
 }
 
 fn build_bubble_pixmap(fonts: &FontBank, lines: &[String], sz: f32) -> Pixmap {

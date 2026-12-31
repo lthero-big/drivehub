@@ -350,6 +350,12 @@ pub fn build_rule_plan(
         ensure_non_adjacent_sequence(&mut base_sequence);
     }
 
+    // 4b. Prefer placing photos whose protected subject/text cannot fit in Duo/Stack3 cells
+    // into Single/Frame slots (where Polaroid frame renders them intact).
+    if !explicit_order {
+        swap_unfit_multi_cell_photos(template, &plan_photos, &mut base_sequence);
+    }
+
     // Track which photo index has already been assigned to a non-rewind shot so we accurately
     // log every non-rewind reuse in `reused_photos` (and zero entries when distinct >= unique_slots).
     let mut seen_in_non_rewind: std::collections::HashSet<usize> = std::collections::HashSet::new();
@@ -361,7 +367,7 @@ pub fn build_rule_plan(
     let mut rewind_pool: Vec<usize> = Vec::new();
     let mut rewind_cursor = 0usize;
 
-    let beat0_time = music.time_at_beat(0.0);
+    let beat0_time = music.time_at_beat(0.0).max(0.0);
 
     for (shot_idx, tshot) in template.shots.iter().enumerate() {
         let start_beat = beat_pos;
@@ -376,7 +382,9 @@ pub fn build_rule_plan(
 
         let photo_indices: Vec<usize> = if tshot.rewind {
             if rewind_pool.is_empty() {
-                // Mirror prototype `render3.py`: quick highlights + day photos in reverse.
+                // Mirror prototype `render3.py`: earlier non-rewind highlights in reverse,
+                // ensuring the first rewind shot is NOT the same photo as the shot right before it.
+                let prev_photo = shots.last().and_then(|s| s.photo_indices.last().copied());
                 let mut pool: Vec<usize> = shots
                     .iter()
                     .filter(|s| !s.rewind)
@@ -385,6 +393,12 @@ pub fn build_rule_plan(
                 pool.reverse();
                 if pool.is_empty() {
                     pool.push(0);
+                } else if let Some(prev) = prev_photo {
+                    if pool[0] == prev {
+                        if let Some(pos) = pool.iter().position(|&x| x != prev) {
+                            pool.swap(0, pos);
+                        }
+                    }
                 }
                 rewind_pool = pool;
             }
@@ -416,16 +430,18 @@ pub fn build_rule_plan(
         };
 
         // Effective frame mode: explicit Frame layout, OR auto-switch single shot when
-        // intact text box would be clipped by cover crop.
+        // subject or intact text box cannot fit inside cover crop under this shot's zoom.
         let framed = tshot.layout == crate::film::schema::LayoutKind::Frame
             || (tshot.layout == crate::film::schema::LayoutKind::Single
                 && !tshot.rewind
                 && photo_indices.first().is_some_and(|&pi| {
                     let p = &plan_photos[pi];
                     p.force_frame
-                        || crate::film::layout::needs_frame_for_text(
+                        || crate::film::layout::needs_frame_for_boxes(
                             p.width,
                             p.height,
+                            tshot.motion,
+                            tshot.transition,
                             p.boxes.subject,
                             p.boxes.text,
                         )
@@ -506,10 +522,12 @@ pub fn build_rule_plan(
             music_id: music.id.clone(),
             music_bpm: music.bpm,
             music_is_test: music.is_test,
+            music_beat0_secs: beat0_time,
             total_frames,
             duration_secs,
             date_label,
             photos: plan_photos,
+            candidate_paths: candidates.iter().map(|c| c.path.clone()).collect(),
             shots,
             captions,
             reused_photos,
@@ -517,6 +535,70 @@ pub fn build_rule_plan(
             ai_meta: None,
         },
     })
+}
+
+/// Swaps photos that would be clipped in `Duo`/`Stack3` cells with `Single`-slot photos that fit
+/// cleanly in those cells, keeping wide-subject/text photos in `Single` (which auto-frames them).
+fn swap_unfit_multi_cell_photos(
+    template: &FilmTemplate,
+    plan_photos: &[PlanPhoto],
+    seq: &mut [usize],
+) {
+    use crate::film::layout::protected_fits_cover;
+    use crate::film::schema::{LayoutKind, FILM_HEIGHT, FILM_WIDTH};
+
+    let mut slot_layouts: Vec<LayoutKind> = Vec::with_capacity(seq.len());
+    for s in &template.shots {
+        if !s.rewind {
+            for _ in 0..s.photos {
+                slot_layouts.push(s.layout);
+            }
+        }
+    }
+    let n = seq.len().min(slot_layouts.len());
+    let fits_layout = |pidx: usize, layout: LayoutKind| -> bool {
+        let p = &plan_photos[pidx];
+        match layout {
+            LayoutKind::Duo => protected_fits_cover(
+                p.width,
+                p.height,
+                FILM_WIDTH,
+                (FILM_HEIGHT - 10) / 2,
+                1.04,
+                p.boxes.subject,
+                p.boxes.text,
+            ),
+            LayoutKind::Stack3 => protected_fits_cover(
+                p.width,
+                p.height,
+                FILM_WIDTH,
+                (FILM_HEIGHT - 16) / 3,
+                1.04,
+                p.boxes.subject,
+                p.boxes.text,
+            ),
+            _ => true,
+        }
+    };
+
+    for i in 0..n {
+        let lay = slot_layouts[i];
+        if !matches!(lay, LayoutKind::Duo | LayoutKind::Stack3) {
+            continue;
+        }
+        if fits_layout(seq[i], lay) {
+            continue;
+        }
+        for j in 0..n {
+            if !matches!(slot_layouts[j], LayoutKind::Single | LayoutKind::Frame) {
+                continue;
+            }
+            if fits_layout(seq[j], lay) && seq[j] != seq[i] {
+                seq.swap(i, j);
+                break;
+            }
+        }
+    }
 }
 
 /// Selects up to `target` distinct photos using time-bucket stratification + MMR deduplication

@@ -8,22 +8,26 @@ use axum::{
 use drivehub_api::{
     connect,
     film::{
+        audio::is_disk_full_stderr,
         fancy::{fit_caption_lines, global_fonts, prepare_captions, render_prepared_caption},
         layout::{
-            estimate_boxes, needs_frame_for_text, place_caption_and_deco, solve_cover_crop,
-            PixelRect,
+            estimate_boxes, needs_frame_for_boxes, needs_frame_for_text, place_caption_and_deco,
+            solve_cover_crop, PixelRect,
         },
-        music::{builtin_test_tracks, default_music_for_template},
+        music::{builtin_test_tracks, default_music_for_template, resolve_track},
         picker::{analyze_image_features, build_rule_plan, AnalyzedPhoto},
-        queue::{recover_interrupted_jobs, StoredJobPlan},
+        queue::{
+            apply_rerender_patches, recover_interrupted_jobs, uniform_sample_paths, StoredJobPlan,
+        },
+        render::{render_plan_to_mp4, LoadedPhoto, RenderContext},
         schema::{
-            parse_and_validate_template, validate_template, DecoKind, MusicSection, MusicTrack,
-            NormBox, PhotoBoxes, PlanCaption, TextColor, TextStyle, FILM_FPS, FILM_HEIGHT,
-            FILM_WIDTH,
+            parse_and_validate_template, validate_template, DecoKind, LayoutKind, MotionKind,
+            MusicSection, MusicTrack, NormBox, PhotoBoxes, PlanCaption, PlanPhoto, PlanShot,
+            SectionKind, TextColor, TextStyle, TransitionKind, FILM_FPS, FILM_HEIGHT, FILM_WIDTH,
         },
         templates::{
             builtin_templates, daily_film_template, fast_beat_template, travel_epic_template,
-            TEMPLATE_DAILY_FILM, TEMPLATE_FAST_BEAT,
+            TEMPLATE_DAILY_FILM, TEMPLATE_FAST_BEAT, TEMPLATE_TRAVEL_EPIC,
         },
     },
     router, AppState,
@@ -439,6 +443,7 @@ fn subject_box_never_cropped_and_wide_text_switches_to_frame() {
         -0.8,
         0.0,
         Some(subj),
+        None,
     );
     let mapped = vp
         .map_norm_box(subj, 2000, 1000, FILM_WIDTH, FILM_HEIGHT)
@@ -514,9 +519,10 @@ fn captions_and_decorations_avoid_face_text_bounds_and_each_other() {
         },
     ];
 
-    let prepared = prepare_captions(&fonts, &caps, &|_| {
-        (Some(subject_rect), Some(text_rect), Some(empty_rect))
-    });
+    let prepared = prepare_captions(&fonts, &caps, None, &|_, _| {
+        (vec![subject_rect], vec![text_rect], vec![empty_rect])
+    })
+    .unwrap();
     assert_eq!(prepared.len(), 2);
 
     let face_zone = PixelRect::new(
@@ -580,9 +586,9 @@ fn captions_and_decorations_avoid_face_text_bounds_and_each_other() {
         500.0,
         110.0,
         Some(90.0),
-        Some(subject_rect),
-        None,
-        Some(empty_rect),
+        &[subject_rect],
+        &[],
+        &[empty_rect],
         &[],
     );
     assert!(!single.text_rect.overlaps(face_zone));
@@ -636,7 +642,8 @@ fn all_six_fancy_styles_render_and_fallback_rare_chars_without_tofu() {
             stagger_speed: 1.0,
             is_side_note: false,
         };
-        let prep = prepare_captions(&fonts, &[cap], &|_| (None, None, None));
+        let prep =
+            prepare_captions(&fonts, &[cap], None, &|_, _| (vec![], vec![], vec![])).unwrap();
         render_prepared_caption(&fonts, &mut frame, &prep[0], 1.2);
         let painted = frame.iter().filter(|&&b| b != 20).count();
         assert!(
@@ -1318,7 +1325,7 @@ async fn audio_two_pass_loudnorm_hits_spec_window() {
     let tmp = TempDir::new().unwrap();
     let track = resolve_track(tmp.path(), tmp.path(), "test_upbeat_120").unwrap();
     let m4a = tmp.path().join("norm.m4a");
-    let stats = prepare_normalized_audio("ffmpeg", &track.audio_path, &m4a, 6.0, 2)
+    let stats = prepare_normalized_audio("ffmpeg", &track.audio_path, &m4a, 0.0, 6.0, 2)
         .await
         .expect("two-pass loudnorm should succeed");
     assert!(
@@ -1440,7 +1447,8 @@ fn generate_six_fancy_styles_showcase() {
             stagger_speed: 0.5,
             is_side_note: false,
         };
-        let prep = prepare_captions(&fonts, &[cap], &|_| (None, None, None));
+        let prep =
+            prepare_captions(&fonts, &[cap], None, &|_, _| (vec![], vec![], vec![])).unwrap();
         render_prepared_caption(&fonts, &mut frame, &prep[0], 1.6);
 
         let full = RgbImage::from_raw(FILM_WIDTH, FILM_HEIGHT, frame).unwrap();
@@ -1474,4 +1482,890 @@ async fn wait_for_terminal(app: &axum::Router, tok: &str, job_id: i64) -> Value 
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     panic!("job {job_id} did not reach terminal state in time");
+}
+
+// =========================================================================
+// 7. Regression tests for Review Round 1 fixes (1..7 + bonus 1..4)
+// =========================================================================
+
+/// Fix 1: Non-zero `beats[0]` click-track MP4 test measuring actual audio click peaks
+/// against video cut timestamps (< 1 frame = 33.33ms).
+#[tokio::test]
+async fn nonzero_beat0_click_track_aligns_within_one_frame() {
+    use std::sync::{atomic::AtomicBool, Arc};
+    use tokio::process::Command;
+
+    let tmp = TempDir::new().unwrap();
+    let wav_path = tmp.path().join("click_025.wav");
+    let sr = 44_100u32;
+    let total_secs = 5.0f64;
+    let n_samples = (sr as f64 * total_secs) as usize;
+    let beat0 = 0.25f64;
+    let beat_step = 0.5f64; // 120 BPM
+    let click_times: Vec<f64> = (0..9).map(|i| beat0 + i as f64 * beat_step).collect();
+
+    // Synthesize stereo 16-bit WAV with quiet sine bed + crisp 12ms click impulses at each beat.
+    let mut pcm: Vec<i16> = Vec::with_capacity(n_samples * 2);
+    for i in 0..n_samples {
+        let t = i as f64 / sr as f64;
+        let mut s = 0.04 * (2.0 * std::f64::consts::PI * 220.0 * t).sin();
+        for &ct in &click_times {
+            let dt = t - ct;
+            if (0.0..0.012).contains(&dt) {
+                let env = (1.0 - dt / 0.012) * 0.90;
+                s += env * (2.0 * std::f64::consts::PI * 1800.0 * dt).sin();
+            }
+        }
+        let v = (s.clamp(-0.98, 0.98) * 32767.0) as i16;
+        pcm.push(v);
+        pcm.push(v);
+    }
+    let data_bytes = (pcm.len() * 2) as u32;
+    let mut wav = Vec::with_capacity(44 + data_bytes as usize);
+    wav.extend_from_slice(b"RIFF");
+    wav.extend_from_slice(&(36 + data_bytes).to_le_bytes());
+    wav.extend_from_slice(b"WAVEfmt ");
+    wav.extend_from_slice(&16u32.to_le_bytes());
+    wav.extend_from_slice(&1u16.to_le_bytes());
+    wav.extend_from_slice(&2u16.to_le_bytes());
+    wav.extend_from_slice(&sr.to_le_bytes());
+    wav.extend_from_slice(&(sr * 4).to_le_bytes());
+    wav.extend_from_slice(&4u16.to_le_bytes());
+    wav.extend_from_slice(&16u16.to_le_bytes());
+    wav.extend_from_slice(b"data");
+    wav.extend_from_slice(&data_bytes.to_le_bytes());
+    for s in pcm {
+        wav.extend_from_slice(&s.to_le_bytes());
+    }
+    std::fs::write(&wav_path, wav).unwrap();
+
+    // Build a 3-shot plan (beats 0..2, 2..4, 4..6 -> video cuts at 0.0s, 1.0s, 2.0s; beat0 = 0.25s).
+    let mut tpl = daily_film_template();
+    tpl.caption_slots.clear();
+    let photos = vec![
+        PlanPhoto {
+            path: "/a.jpg".into(),
+            taken_at: None,
+            width: 320,
+            height: 480,
+            quality_score: 1.0,
+            boxes: PhotoBoxes::default(),
+            force_frame: false,
+        },
+        PlanPhoto {
+            path: "/b.jpg".into(),
+            taken_at: None,
+            width: 320,
+            height: 480,
+            quality_score: 1.0,
+            boxes: PhotoBoxes::default(),
+            force_frame: false,
+        },
+        PlanPhoto {
+            path: "/c.jpg".into(),
+            taken_at: None,
+            width: 320,
+            height: 480,
+            quality_score: 1.0,
+            boxes: PhotoBoxes::default(),
+            force_frame: false,
+        },
+    ];
+    let shots = vec![
+        PlanShot {
+            index: 0,
+            section: SectionKind::Intro,
+            layout: LayoutKind::Single,
+            photo_indices: vec![0],
+            start_beat: 0.0,
+            end_beat: 2.0,
+            start_secs: 0.0,
+            end_secs: 1.0,
+            start_frame: 0,
+            end_frame: 30,
+            transition: TransitionKind::None,
+            motion: MotionKind::Still,
+            beat_pulse: false,
+            rewind: false,
+            framed: false,
+        },
+        PlanShot {
+            index: 1,
+            section: SectionKind::Verse,
+            layout: LayoutKind::Single,
+            photo_indices: vec![1],
+            start_beat: 2.0,
+            end_beat: 4.0,
+            start_secs: 1.0,
+            end_secs: 2.0,
+            start_frame: 30,
+            end_frame: 60,
+            transition: TransitionKind::Punch,
+            motion: MotionKind::Still,
+            beat_pulse: false,
+            rewind: false,
+            framed: false,
+        },
+        PlanShot {
+            index: 2,
+            section: SectionKind::Ending,
+            layout: LayoutKind::Single,
+            photo_indices: vec![2],
+            start_beat: 4.0,
+            end_beat: 6.0,
+            start_secs: 2.0,
+            end_secs: 3.0,
+            start_frame: 60,
+            end_frame: 90,
+            transition: TransitionKind::Punch,
+            motion: MotionKind::Still,
+            beat_pulse: false,
+            rewind: false,
+            framed: false,
+        },
+    ];
+    let plan = drivehub_api::film::schema::FilmPlan {
+        schema_version: 1,
+        seed: 1,
+        template_id: tpl.id.clone(),
+        template: tpl,
+        music_id: "click_025".into(),
+        music_bpm: 120.0,
+        music_is_test: true,
+        music_beat0_secs: beat0,
+        total_frames: 90,
+        duration_secs: 3.0,
+        date_label: "2026.01.01".into(),
+        photos,
+        candidate_paths: vec![],
+        shots,
+        captions: vec![],
+        reused_photos: vec![],
+        skipped_corrupt_photos: vec![],
+        ai_meta: None,
+    };
+    let loaded = (0..3)
+        .map(|i| {
+            LoadedPhoto::from_rgb(
+                make_synthetic_photo(320, 480, i + 1),
+                PhotoBoxes::default(),
+                false,
+            )
+        })
+        .collect();
+    let ctx = Arc::new(RenderContext::new(plan, loaded));
+    let out_mp4 = tmp.path().join("click_out.mp4");
+    render_plan_to_mp4(
+        ctx,
+        "ffmpeg",
+        &wav_path,
+        tmp.path(),
+        &out_mp4,
+        2,
+        Arc::new(AtomicBool::new(false)),
+        |_| {},
+    )
+    .await
+    .expect("click-track MP4 render should succeed");
+
+    // Extract rendered MP4 audio back to mono 44.1kHz f32 PCM and locate peak click around 1.0s & 2.0s.
+    let pcm_out = Command::new("ffmpeg")
+        .args([
+            "-v",
+            "error",
+            "-i",
+            out_mp4.to_str().unwrap(),
+            "-ac",
+            "1",
+            "-ar",
+            "44100",
+            "-f",
+            "f32le",
+            "pipe:1",
+        ])
+        .output()
+        .await
+        .unwrap();
+    assert!(pcm_out.status.success());
+    let samples: Vec<f32> = pcm_out
+        .stdout
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|b| f32::from_le_bytes(*b))
+        .collect();
+
+    for expected_cut_secs in [1.0f64, 2.0f64] {
+        // Search +/- 350ms window around expected cut time for the click peak.
+        let win_start = ((expected_cut_secs - 0.35) * sr as f64) as usize;
+        let win_end = (((expected_cut_secs + 0.35) * sr as f64) as usize).min(samples.len());
+        let (peak_off, _peak_val) = samples[win_start..win_end]
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.abs().total_cmp(&b.1.abs()))
+            .unwrap();
+        let measured_secs = (win_start + peak_off) as f64 / sr as f64;
+        let err_secs = (measured_secs - expected_cut_secs).abs();
+        assert!(
+            err_secs < 1.0 / FILM_FPS as f64,
+            "cut at {expected_cut_secs}s misaligned with MP4 audio click at {measured_secs:.4}s (err = {:.1}ms > 33.3ms)",
+            err_secs * 1000.0
+        );
+    }
+}
+
+/// Fix 2: Crop protects BOTH wide group subjects (60%-wide landscape -> auto-frame)
+/// and portrait edge text boxes (like "春天面馆"), plus Duo/Stack3 swapping & contain fallback.
+#[test]
+fn crop_protects_wide_group_subject_and_edge_text_box() {
+    // 1. Landscape 4000x2666 group photo with 60%-wide subject -> cannot fit 9:16 cover -> MUST use frame!
+    let wide_group = NormBox::new(240.0, 200.0, 820.0, 800.0);
+    assert!(
+        needs_frame_for_boxes(
+            4000,
+            2666,
+            MotionKind::Push,
+            TransitionKind::Punch,
+            Some(wide_group),
+            None
+        ),
+        "60%-wide landscape group subject must switch to Polaroid frame"
+    );
+
+    // 2. Portrait 1080x1920 photo with subject + near-edge intact text ("春天面馆"):
+    let subj = NormBox::new(420.0, 320.0, 880.0, 680.0);
+    let edge_sign = NormBox::new(120.0, 720.0, 280.0, 970.0);
+    assert!(
+        needs_frame_for_boxes(
+            1080,
+            1920,
+            MotionKind::Push,
+            TransitionKind::Punch,
+            Some(subj),
+            Some(edge_sign)
+        ),
+        "portrait photo with edge intact text under Push+Punch zoom must switch to frame"
+    );
+
+    // 3. Even inside solve_cover_crop directly, union(subject, text) is protected without clipping.
+    let mid_sign = NormBox::new(160.0, 150.0, 280.0, 850.0);
+    let vp = solve_cover_crop(
+        1080,
+        1920,
+        FILM_WIDTH,
+        FILM_HEIGHT,
+        1.25,
+        0.5,
+        0.5,
+        Some(subj),
+        Some(mid_sign),
+    );
+    let mapped_text = vp
+        .map_norm_box(mid_sign, 1080, 1920, FILM_WIDTH, FILM_HEIGHT)
+        .unwrap();
+    let expected_tw = ((mid_sign.xmax() - mid_sign.xmin()) / 1000.0 * 1080.0) * vp.scale;
+    assert!(
+        mapped_text.width() >= expected_tw * 0.96,
+        "text box clipped in cover crop: {} vs {}",
+        mapped_text.width(),
+        expected_tw
+    );
+}
+
+/// Fix 3: Captions avoid faces in `duo`, `stack3`, and across multi-shot windows!
+#[test]
+fn captions_avoid_faces_in_duo_stack3_and_across_multi_shot_windows() {
+    let mut tpl = travel_epic_template();
+    tpl.caption_slots.clear();
+
+    // Photo 0: face in upper half; Photo 1: face in lower half (will appear in Duo / Shot 1 & 2).
+    let face_top = NormBox::new(80.0, 220.0, 420.0, 780.0);
+    let face_mid = NormBox::new(320.0, 220.0, 680.0, 780.0);
+    let photos = vec![
+        PlanPhoto {
+            path: "/p0.jpg".into(),
+            taken_at: None,
+            width: 1080,
+            height: 1920,
+            quality_score: 1.0,
+            boxes: PhotoBoxes {
+                subject: Some(face_top),
+                text: None,
+                empty: None,
+            },
+            force_frame: false,
+        },
+        PlanPhoto {
+            path: "/p1.jpg".into(),
+            taken_at: None,
+            width: 1080,
+            height: 1920,
+            quality_score: 1.0,
+            boxes: PhotoBoxes {
+                subject: Some(face_mid),
+                text: None,
+                empty: None,
+            },
+            force_frame: false,
+        },
+        PlanPhoto {
+            path: "/p2.jpg".into(),
+            taken_at: None,
+            width: 1080,
+            height: 1920,
+            quality_score: 1.0,
+            boxes: PhotoBoxes {
+                subject: Some(NormBox::new(620.0, 220.0, 920.0, 780.0)),
+                text: None,
+                empty: None,
+            },
+            force_frame: false,
+        },
+    ];
+
+    let shots = vec![
+        PlanShot {
+            index: 0,
+            section: SectionKind::Verse,
+            layout: LayoutKind::Duo,
+            photo_indices: vec![0, 1],
+            start_beat: 0.0,
+            end_beat: 4.0,
+            start_secs: 0.0,
+            end_secs: 2.0,
+            start_frame: 0,
+            end_frame: 60,
+            transition: TransitionKind::None,
+            motion: MotionKind::Still,
+            beat_pulse: false,
+            rewind: false,
+            framed: false,
+        },
+        PlanShot {
+            index: 1,
+            section: SectionKind::Tri,
+            layout: LayoutKind::Stack3,
+            photo_indices: vec![0, 1, 2],
+            start_beat: 4.0,
+            end_beat: 8.0,
+            start_secs: 2.0,
+            end_secs: 4.0,
+            start_frame: 60,
+            end_frame: 120,
+            transition: TransitionKind::Punch,
+            motion: MotionKind::Still,
+            beat_pulse: false,
+            rewind: false,
+            framed: false,
+        },
+        // Cross-shot caption spans Shot 2 (face at top) and Shot 3 (face at bottom).
+        PlanShot {
+            index: 2,
+            section: SectionKind::Hero,
+            layout: LayoutKind::Single,
+            photo_indices: vec![0], // face_top
+            start_beat: 8.0,
+            end_beat: 12.0,
+            start_secs: 4.0,
+            end_secs: 6.0,
+            start_frame: 120,
+            end_frame: 180,
+            transition: TransitionKind::Punch,
+            motion: MotionKind::Still,
+            beat_pulse: false,
+            rewind: false,
+            framed: false,
+        },
+        PlanShot {
+            index: 3,
+            section: SectionKind::Ending,
+            layout: LayoutKind::Single,
+            photo_indices: vec![2], // face at bottom [620..920]
+            start_beat: 12.0,
+            end_beat: 16.0,
+            start_secs: 6.0,
+            end_secs: 8.0,
+            start_frame: 180,
+            end_frame: 240,
+            transition: TransitionKind::Punch,
+            motion: MotionKind::Still,
+            beat_pulse: false,
+            rewind: false,
+            framed: false,
+        },
+    ];
+
+    let captions = vec![
+        // Duo caption anchored directly on top cell's face -> must move out of face!
+        PlanCaption {
+            id: "duo_cap".into(),
+            text: "每一程都值得出发".into(),
+            style: TextStyle::Serif,
+            color: TextColor::White,
+            deco: DecoKind::None,
+            start_beat: 0.0,
+            end_beat: 4.0,
+            start_secs: 0.0,
+            end_secs: 2.0,
+            anchor_x: 540.0,
+            anchor_y: 250.0, // right on top cell face!
+            font_size: 72.0,
+            tilt_deg: 0.0,
+            max_width: 900.0,
+            stagger_speed: 1.0,
+            is_side_note: false,
+        },
+        // Cross-shot caption spanning Shot 2 (face at top [150..800]) + Shot 3 (face at bottom [1190..1766]) -> must land in clear middle band!
+        PlanCaption {
+            id: "cross_cap".into(),
+            text: "跨越两镜头的字幕".into(),
+            style: TextStyle::Cute,
+            color: TextColor::Yellow,
+            deco: DecoKind::None,
+            start_beat: 10.0,
+            end_beat: 14.0,
+            start_secs: 5.0,
+            end_secs: 7.0,
+            anchor_x: 540.0,
+            anchor_y: 1450.0, // right on Shot 3's bottom face!
+            font_size: 72.0,
+            tilt_deg: 0.0,
+            max_width: 900.0,
+            stagger_speed: 1.0,
+            is_side_note: false,
+        },
+    ];
+
+    let plan = drivehub_api::film::schema::FilmPlan {
+        schema_version: 1,
+        seed: 1,
+        template_id: tpl.id.clone(),
+        template: tpl,
+        music_id: "test_cinematic_96".into(),
+        music_bpm: 96.0,
+        music_is_test: true,
+        music_beat0_secs: 0.0,
+        total_frames: 240,
+        duration_secs: 8.0,
+        date_label: "2026.01.01".into(),
+        photos: photos.clone(),
+        candidate_paths: vec![],
+        shots,
+        captions,
+        reused_photos: vec![],
+        skipped_corrupt_photos: vec![],
+        ai_meta: None,
+    };
+    let loaded: Vec<LoadedPhoto> = photos
+        .iter()
+        .enumerate()
+        .map(|(i, p)| {
+            LoadedPhoto::from_rgb(
+                make_synthetic_photo(360, 640, i as u32 + 1),
+                p.boxes.clone(),
+                false,
+            )
+        })
+        .collect();
+    let ctx = RenderContext::new(plan, loaded);
+    let duo_cap = ctx.captions.iter().find(|c| c.id == "duo_cap").unwrap();
+    // Duo top cell face is roughly around y=100..400 -> caption must not sit on y=250.
+    assert!(
+        (duo_cap.placement.cy - 250.0).abs() > 140.0,
+        "duo caption stayed on top cell face: cy={}",
+        duo_cap.placement.cy
+    );
+
+    let cross_cap = ctx.captions.iter().find(|c| c.id == "cross_cap").unwrap();
+    // Must avoid BOTH Shot 2 top face (y ~ 150..500) AND Shot 3 bottom face (y ~ 1190..1600)!
+    assert!(
+        cross_cap.placement.text_rect.y0 >= 500.0 && cross_cap.placement.text_rect.y1 <= 1250.0,
+        "cross-shot caption failed to land in clear middle band: {:?}",
+        cross_cap.placement.text_rect
+    );
+}
+
+/// Fix 4: Overlong captions (210 chars / 400k chars), unknown slot IDs, custom template slot caps,
+/// and instant cancellation of `RenderContext::new_cancellable`.
+#[tokio::test]
+async fn caption_validation_rejects_dos_unknown_slots_and_supports_cancel() {
+    use std::sync::atomic::AtomicBool;
+
+    let (_tmp, _st, app, _admin_tok, alice_tok, _bob_tok) = setup_app_with_users().await;
+
+    // 1. 210-char title rejected at creation with 400.
+    let long_210 = "很".repeat(210);
+    let (s210, b210) = req(
+        &app,
+        Method::POST,
+        "/api/films",
+        Some(&alice_tok),
+        Some(json!({
+            "template_id": TEMPLATE_DAILY_FILM,
+            "source_dir": "/m_a",
+            "captions": { "title": { "text": long_210 } }
+        })),
+    )
+    .await;
+    assert_eq!(
+        s210,
+        StatusCode::BAD_REQUEST,
+        "210-char title must be rejected: {b210}"
+    );
+
+    // 2. 400,000-char DoS caption rejected immediately (< 1s, HTTP 400, never queued!).
+    let huge_400k = "哈".repeat(400_000);
+    let (s400k, _) = req(
+        &app,
+        Method::POST,
+        "/api/films",
+        Some(&alice_tok),
+        Some(json!({
+            "template_id": TEMPLATE_DAILY_FILM,
+            "source_dir": "/m_a",
+            "captions": { "title": { "text": huge_400k } }
+        })),
+    )
+    .await;
+    assert_eq!(s400k, StatusCode::BAD_REQUEST);
+
+    // 3. Unknown caption slot ID rejected with 400.
+    let (s_unk, b_unk) = req(
+        &app,
+        Method::POST,
+        "/api/films",
+        Some(&alice_tok),
+        Some(json!({
+            "template_id": TEMPLATE_DAILY_FILM,
+            "source_dir": "/m_a",
+            "captions": { "does_not_exist": { "text": "hello" } }
+        })),
+    )
+    .await;
+    assert_eq!(s_unk, StatusCode::BAD_REQUEST);
+    assert!(b_unk["error"].as_str().unwrap().contains("不存在"));
+
+    // 4. Custom template exceeding 32 caption slots or overlong default text rejected!
+    let mut bad_tpl = daily_film_template();
+    bad_tpl.caption_slots[0].default_text =
+        "超长默认文案超长默认文案超长默认文案超长默认文案".into();
+    let v = validate_template(&bad_tpl, None);
+    assert!(!v.valid);
+    assert!(v.errors.iter().any(|e| e.contains("默认文案长度")));
+
+    let mut too_many = daily_film_template();
+    let base_slot = too_many.caption_slots[0].clone();
+    too_many.caption_slots.clear();
+    for i in 0..33 {
+        let mut s = base_slot.clone();
+        s.id = format!("s{i}");
+        too_many.caption_slots.push(s);
+    }
+    let v2 = validate_template(&too_many, None);
+    assert!(!v2.valid);
+    assert!(v2
+        .errors
+        .iter()
+        .any(|e| e.contains("caption_slots 数量过多")));
+
+    // 5. RenderContext::new_cancellable aborts immediately when cancel flag is set.
+    let cancel = AtomicBool::new(true);
+    let tpl = daily_film_template();
+    let cands: Vec<AnalyzedPhoto> = (0..22)
+        .map(|i| {
+            let img = make_synthetic_photo(320, 480, i + 1);
+            let (q, dh, hist) = analyze_image_features(&img, false, "");
+            AnalyzedPhoto {
+                path: format!("/m_a/p_{i:02}.jpg"),
+                taken_at: Some(1_700_000_000 + i as i64 * 1800),
+                modified_unix: None,
+                width: 320,
+                height: 480,
+                quality_score: q,
+                dhash: dh,
+                color_hist: hist,
+                embedding: None,
+                boxes: PhotoBoxes::default(),
+                force_frame: false,
+                featured: false,
+                text_hint: String::new(),
+            }
+        })
+        .collect();
+    let track = builtin_test_tracks()
+        .into_iter()
+        .find(|t| t.id == "test_lofi_75")
+        .unwrap();
+    let built = build_rule_plan(&cands, &tpl, &track, 1, vec![], false).unwrap();
+    let loaded = built
+        .plan
+        .photos
+        .iter()
+        .enumerate()
+        .map(|(i, p)| {
+            LoadedPhoto::from_rgb(
+                make_synthetic_photo(160, 240, i as u32),
+                p.boxes.clone(),
+                false,
+            )
+        })
+        .collect();
+    assert!(RenderContext::new_cancellable(built.plan, loaded, Some(&cancel)).is_none());
+}
+
+/// Fix 6 + Bonus 1 + Bonus 2 + Bonus 3 + Fix 7:
+/// - Rerender photo swap recomputes `framed = true` for wide intact text
+/// - Rerender switching template (`fast_beat` -> `travel_epic`) rebuilds shots within 28..33s
+/// - Rerender switching only seed re-picks photos with new seed
+/// - Rerender with mismatched music (38.8s) or unknown caption slot rejected with 400
+/// - Rewind shot 0 != previous shot photo
+/// - `film/music` alias dir resolves custom tracks
+/// - `uniform_sample_paths` spans entire 120-item timeline
+/// - `is_disk_full_stderr` recognizes ENOSPC messages
+#[tokio::test]
+async fn rerender_fixes_rewind_music_alias_sampling_and_disk_full_detection() {
+    let (tmp, st, app, _admin_tok, alice_tok, _bob_tok) = setup_app_with_users().await;
+    st.films.set_test_hold(Some(Duration::from_secs(5)));
+
+    let cands: Vec<AnalyzedPhoto> = (0..24)
+        .map(|i| {
+            let img = make_synthetic_photo(420, 640, i + 1);
+            let (q, dh, hist) = analyze_image_features(&img, false, "");
+            AnalyzedPhoto {
+                path: format!("/m_a/p_{i:02}.jpg"),
+                taken_at: Some(1_700_000_000 + i as i64 * 1800),
+                modified_unix: None,
+                width: 420,
+                height: 640,
+                quality_score: q,
+                dhash: dh,
+                color_hist: hist,
+                embedding: None,
+                boxes: PhotoBoxes::default(),
+                force_frame: false,
+                featured: false,
+                text_hint: String::new(),
+            }
+        })
+        .collect();
+    let fb_tpl = fast_beat_template();
+    let fb_track = builtin_test_tracks()
+        .into_iter()
+        .find(|t| t.id == "test_upbeat_120")
+        .unwrap();
+    let built = build_rule_plan(&cands, &fb_tpl, &fb_track, 42, vec![], false).unwrap();
+
+    // Bonus 1: First rewind shot must NOT use the exact same photo as the shot right before it!
+    if let Some(first_rw_idx) = built.plan.shots.iter().position(|s| s.rewind) {
+        let prev_photo = built.plan.shots[first_rw_idx - 1]
+            .photo_indices
+            .last()
+            .copied();
+        let rw_photo = built.plan.shots[first_rw_idx]
+            .photo_indices
+            .first()
+            .copied();
+        assert_ne!(
+            prev_photo, rw_photo,
+            "rewind shot 0 repeated the immediately preceding shot photo"
+        );
+    }
+
+    // Fix 6a: apply_rerender_patches with wide intact text photo swap sets `framed = true`!
+    let patched_swap = apply_rerender_patches(
+        &built.plan,
+        None,
+        &std::collections::HashMap::new(),
+        &[(
+            0,
+            "/m_a/p_00.jpg".into(),
+            Some(PhotoBoxes {
+                subject: None,
+                text: Some(NormBox::new(150.0, 40.0, 320.0, 960.0)),
+                empty: None,
+            }),
+        )],
+    )
+    .unwrap();
+    let shot_using_0 = patched_swap
+        .shots
+        .iter()
+        .find(|s| s.layout == LayoutKind::Single && !s.rewind && s.photo_indices == vec![0])
+        .unwrap();
+    assert!(
+        shot_using_0.framed,
+        "swapping to intact-text photo must recompute framed=true"
+    );
+
+    // Fix 6b: apply_rerender_patches rejects mismatched music producing 38.8s (fast_beat 62 beats @ 96 BPM)!
+    let epic_track = resolve_track(tmp.path(), tmp.path(), "test_cinematic_96").unwrap();
+    let bad_dur = apply_rerender_patches(
+        &built.plan,
+        Some(&epic_track),
+        &std::collections::HashMap::new(),
+        &[],
+    );
+    assert!(bad_dur.is_err(), "38.8s rerender must be rejected");
+    assert!(bad_dur.unwrap_err().contains("不在允许范围"));
+
+    // Insert completed `fast_beat` job for HTTP rerender tests.
+    let plan_json =
+        serde_json::to_string(&StoredJobPlan::Materialized(Box::new(built.plan.clone()))).unwrap();
+    let alice_id: i64 = sqlx::query_scalar("SELECT id FROM users WHERE username = 'alice'")
+        .fetch_one(&st.db)
+        .await
+        .unwrap();
+    let orig_id: i64 = sqlx::query_scalar(
+        "INSERT INTO film_jobs (owner_id, title, template_id, music_id, status, stage, progress, attempt_count, plan_json, output_path, output_size, duration_secs, width, height, fps, created_at, updated_at)
+         VALUES (?, '卡点原版', 'fast_beat', 'test_upbeat_120', 'done', 'done', 1.0, 1, ?, '1/fb.mp4', 1024, 31.0, 1080, 1920, 30.0, 100, 100) RETURNING id",
+    )
+    .bind(alice_id)
+    .bind(&plan_json)
+    .fetch_one(&st.db)
+    .await
+    .unwrap();
+
+    // Fix 6c: Switch template `fast_beat` -> `travel_epic` + `test_epic_96` -> enqueues PendingAutoPick with travel_epic!
+    let (s_sw, j_sw) = req(
+        &app,
+        Method::POST,
+        &format!("/api/films/{orig_id}/rerender"),
+        Some(&alice_tok),
+        Some(json!({
+            "template_id": TEMPLATE_TRAVEL_EPIC,
+            "music_id": "test_cinematic_96"
+        })),
+    )
+    .await;
+    assert_eq!(
+        s_sw,
+        StatusCode::CREATED,
+        "template switch rerender failed: {j_sw}"
+    );
+    let sw_id = j_sw["id"].as_i64().unwrap();
+    let raw_plan: String = sqlx::query_scalar("SELECT plan_json FROM film_jobs WHERE id = ?")
+        .bind(sw_id)
+        .fetch_one(&st.db)
+        .await
+        .unwrap();
+    let parsed_sw: StoredJobPlan = serde_json::from_str(&raw_plan).unwrap();
+    match parsed_sw {
+        StoredJobPlan::PendingAutoPick {
+            template, music_id, ..
+        } => {
+            assert_eq!(template.id, TEMPLATE_TRAVEL_EPIC);
+            assert_eq!(music_id, "test_cinematic_96");
+        }
+        _ => panic!("template switch must enqueue PendingAutoPick to rebuild shots"),
+    }
+    req(
+        &app,
+        Method::POST,
+        &format!("/api/films/{sw_id}/cancel"),
+        Some(&alice_tok),
+        None,
+    )
+    .await;
+
+    // Fix 6d: Change only `seed` -> enqueues PendingAutoPick with new seed so selection changes!
+    let (s_sd, j_sd) = req(
+        &app,
+        Method::POST,
+        &format!("/api/films/{orig_id}/rerender"),
+        Some(&alice_tok),
+        Some(json!({ "seed": 99999 })),
+    )
+    .await;
+    assert_eq!(s_sd, StatusCode::CREATED);
+    let sd_id = j_sd["id"].as_i64().unwrap();
+    let raw_sd: String = sqlx::query_scalar("SELECT plan_json FROM film_jobs WHERE id = ?")
+        .bind(sd_id)
+        .fetch_one(&st.db)
+        .await
+        .unwrap();
+    match serde_json::from_str::<StoredJobPlan>(&raw_sd).unwrap() {
+        StoredJobPlan::PendingAutoPick { seed, .. } => assert_eq!(seed, 99999),
+        _ => panic!("seed change must enqueue PendingAutoPick to re-pick photos"),
+    }
+    req(
+        &app,
+        Method::POST,
+        &format!("/api/films/{sd_id}/cancel"),
+        Some(&alice_tok),
+        None,
+    )
+    .await;
+
+    // Fix 6e: Mismatched music on rerender (`fast_beat` + `test_epic_96` = 38.8s) rejected with 400!
+    let (s_bad_m, _) = req(
+        &app,
+        Method::POST,
+        &format!("/api/films/{orig_id}/rerender"),
+        Some(&alice_tok),
+        Some(json!({ "music_id": "test_cinematic_96" })),
+    )
+    .await;
+    assert_eq!(s_bad_m, StatusCode::BAD_REQUEST);
+
+    // Fix 6f: Combining `seed` change + `photo_swaps` rejected cleanly with 400.
+    let (s_combo, _) = req(
+        &app,
+        Method::POST,
+        &format!("/api/films/{orig_id}/rerender"),
+        Some(&alice_tok),
+        Some(json!({
+            "seed": 777,
+            "photo_swaps": [{ "index": 0, "new_path": "/m_a/p_01.jpg" }]
+        })),
+    )
+    .await;
+    assert_eq!(s_combo, StatusCode::BAD_REQUEST);
+
+    // Fix 4 on rerender: unknown caption slot & overlong caption rejected with 400.
+    let (s_rcap, _) = req(
+        &app,
+        Method::POST,
+        &format!("/api/films/{orig_id}/rerender"),
+        Some(&alice_tok),
+        Some(json!({ "captions": { "unknown_slot": { "text": "hi" } } })),
+    )
+    .await;
+    assert_eq!(s_rcap, StatusCode::BAD_REQUEST);
+
+    // Fix 7: Disk-full stderr classifier recognizes ENOSPC messages.
+    assert!(is_disk_full_stderr(
+        "av_interleaved_write_frame(): No space left on device"
+    ));
+    assert!(is_disk_full_stderr("Error writing trailer: ENOSPC"));
+    assert!(!is_disk_full_stderr("Broken pipe"));
+
+    // Bonus 2: `film/music` alias directory resolves custom track when `films/music` doesn't have it.
+    let alias_dir = tmp.path().join("alias_root").join("film").join("music");
+    let canonical_dir = tmp.path().join("alias_root").join("films").join("music");
+    std::fs::create_dir_all(&alias_dir).unwrap();
+    let base_track = resolve_track(tmp.path(), tmp.path(), "test_lofi_75").unwrap();
+    std::fs::copy(&base_track.audio_path, alias_dir.join("custom_alias.wav")).unwrap();
+    let mut custom_val = serde_json::to_value(&base_track.meta).unwrap();
+    custom_val["id"] = json!("custom_alias");
+    custom_val["is_test"] = json!(false);
+    custom_val["audio_file"] = json!("custom_alias.wav");
+    std::fs::write(
+        alias_dir.join("custom_alias.json"),
+        serde_json::to_string(&custom_val).unwrap(),
+    )
+    .unwrap();
+    let resolved_alias = resolve_track(&canonical_dir, tmp.path(), "custom_alias")
+        .expect("film/music alias directory should be recognized");
+    assert_eq!(resolved_alias.meta.id, "custom_alias");
+
+    // Bonus 3: Uniform chronological sampling spans index 0..119 evenly when > 60 photos.
+    let all_120: Vec<String> = (0..120).map(|i| format!("/m/p_{i:03}.jpg")).collect();
+    let sampled = uniform_sample_paths(&all_120, 60);
+    assert_eq!(sampled.len(), 60);
+    assert_eq!(sampled.first().unwrap(), "/m/p_000.jpg");
+    assert_eq!(sampled.last().unwrap(), "/m/p_119.jpg");
+    // Ensure middle of month is represented too (~p_059 or p_060).
+    assert!(sampled
+        .iter()
+        .any(|p| p == "/m/p_058.jpg" || p == "/m/p_059.jpg" || p == "/m/p_060.jpg"));
 }

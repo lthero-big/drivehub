@@ -11,6 +11,9 @@ pub const FILM_FPS: u32 = 30;
 pub const MIN_PHOTOS_REQUIRED: usize = 20;
 pub const MIN_DURATION_SECS: f64 = 28.0;
 pub const MAX_DURATION_SECS: f64 = 33.0;
+pub const MAX_CAPTION_SLOTS: usize = 32;
+pub const MAX_CAPTION_CHARS: usize = 40;
+pub const MAX_PHOTO_BOXES_ENTRIES: usize = 200;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "snake_case")]
@@ -519,10 +522,17 @@ pub fn validate_template(
     }
 
     // Validate caption slots.
+    if tpl.caption_slots.len() > MAX_CAPTION_SLOTS {
+        errors.push(format!(
+            "caption_slots 数量过多（{} > {}）",
+            tpl.caption_slots.len(),
+            MAX_CAPTION_SLOTS
+        ));
+    }
     let mut slot_ids = HashSet::new();
     for (idx, slot) in tpl.caption_slots.iter().enumerate() {
-        if slot.id.trim().is_empty() {
-            errors.push(format!("caption_slots[{idx}] id 不能为空"));
+        if slot.id.trim().is_empty() || slot.id.len() > 32 {
+            errors.push(format!("caption_slots[{idx}] id 长度必须为 1–32 字符"));
         } else if !slot_ids.insert(slot.id.clone()) {
             errors.push(format!("caption_slots 存在重复 id: {}", slot.id));
         }
@@ -537,11 +547,27 @@ pub fn validate_template(
                 idx, slot.id, slot.start_beat, slot.end_beat, total_beats
             ));
         }
-        if slot.max_chars == 0 || slot.max_chars > 60 {
+        if slot.max_chars == 0 || slot.max_chars > MAX_CAPTION_CHARS {
             errors.push(format!(
-                "caption_slots[{}] ({}) max_chars 必须在 1–60 之间",
-                idx, slot.id
+                "caption_slots[{}] ({}) max_chars 必须在 1–{} 之间",
+                idx, slot.id, MAX_CAPTION_CHARS
             ));
+        }
+        if slot.default_text != "{DATE}" {
+            let dlen = slot.default_text.chars().count();
+            let eff_max = slot.max_chars.min(MAX_CAPTION_CHARS);
+            if dlen > eff_max {
+                errors.push(format!(
+                    "caption_slots[{}] ({}) 默认文案长度为 {} 字，超过上限 {} 字",
+                    idx, slot.id, dlen, eff_max
+                ));
+            }
+            if slot.default_text.chars().any(|c| c.is_control()) {
+                errors.push(format!(
+                    "caption_slots[{}] ({}) 默认文案不能包含控制字符或换行",
+                    idx, slot.id
+                ));
+            }
         }
         if !slot.font_size.is_finite() || !(24.0..=400.0).contains(&slot.font_size) {
             errors.push(format!(
@@ -670,10 +696,16 @@ pub struct FilmPlan {
     pub music_id: String,
     pub music_bpm: f64,
     pub music_is_test: bool,
+    /// Audio timestamp (seconds) corresponding to beat 0 (`track.beats[0]`).
+    #[serde(default)]
+    pub music_beat0_secs: f64,
     pub total_frames: u32,
     pub duration_secs: f64,
     pub date_label: String,
     pub photos: Vec<PlanPhoto>,
+    /// Original candidate pool saved so rerender with a new template or seed can re-pick cleanly.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub candidate_paths: Vec<String>,
     pub shots: Vec<PlanShot>,
     pub captions: Vec<PlanCaption>,
     #[serde(default)]

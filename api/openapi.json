@@ -9787,7 +9787,8 @@
               "null"
             ]
           }
-        }
+        },
+        "additionalProperties": false
       },
       "CaptionSlotSpec": {
         "type": "object",
@@ -10647,6 +10648,13 @@
           "ai_meta": {
             "description": "Reserved for Stage 2 AI provenance metadata."
           },
+          "candidate_paths": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Original candidate pool saved so rerender with a new template or seed can re-pick cleanly."
+          },
           "captions": {
             "type": "array",
             "items": {
@@ -10659,6 +10667,11 @@
           "duration_secs": {
             "type": "number",
             "format": "double"
+          },
+          "music_beat0_secs": {
+            "type": "number",
+            "format": "double",
+            "description": "Audio timestamp (seconds) corresponding to beat 0 (`track.beats[0]`)."
           },
           "music_bpm": {
             "type": "number",
@@ -12692,7 +12705,8 @@
             "type": "string",
             "description": "User-visible path of the replacement photo."
           }
-        }
+        },
+        "additionalProperties": false
       },
       "PlanCaption": {
         "type": "object",
@@ -13483,7 +13497,8 @@
               "null"
             ]
           }
-        }
+        },
+        "additionalProperties": false
       },
       "ResetBody": {
         "type": "object",

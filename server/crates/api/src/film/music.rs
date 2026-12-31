@@ -1,9 +1,9 @@
 //! Music catalog (audio file + beat table + section timeline) and procedural test-audio
 //! synthesizer for Stage 1 (explicitly marked `is_test: true`).
 //!
-//! Official tracks can be dropped into `<data_dir>/film/music/` as `<id>.json` sidecars
-//! referencing a local audio file (`mp3`/`wav`/`m4a`/`flac`/`ogg`) with `beats` and `sections`,
-//! without any code changes.
+//! Official tracks can be dropped into `<data_dir>/films/music/` (or legacy alias
+//! `<data_dir>/film/music/`) as `<id>.json` sidecars referencing a local audio file
+//! (`mp3`/`wav`/`m4a`/`flac`/`ogg`) with `beats` and `sections`, without any code changes.
 use crate::film::schema::{MusicSection, MusicTrack};
 use serde::Deserialize;
 use std::f64::consts::PI;
@@ -105,38 +105,57 @@ pub fn default_music_for_template(template_id: &str) -> &'static str {
     }
 }
 
+fn candidate_music_dirs(music_dir: &Path) -> Vec<PathBuf> {
+    let mut dirs = vec![music_dir.to_path_buf()];
+    // Also support legacy `<data_dir>/film/music` alias alongside canonical `<data_dir>/films/music`.
+    if music_dir.file_name().and_then(|s| s.to_str()) == Some("music") {
+        if let Some(parent) = music_dir.parent() {
+            if parent.file_name().and_then(|s| s.to_str()) == Some("films") {
+                if let Some(data_dir) = parent.parent() {
+                    dirs.push(data_dir.join("film").join("music"));
+                }
+            }
+        }
+    }
+    dirs
+}
+
 /// Lists all available music tracks: external tracks under `music_dir` plus built-in test tracks.
 pub fn list_tracks(music_dir: &Path) -> Vec<MusicTrack> {
     let mut tracks = Vec::new();
-    if let Ok(rd) = std::fs::read_dir(music_dir) {
-        for ent in rd.flatten() {
-            let path = ent.path();
-            if path.extension().and_then(|s| s.to_str()) != Some("json") {
-                continue;
-            }
-            if let Ok(raw) = std::fs::read_to_string(&path) {
-                if let Ok(sc) = serde_json::from_str::<ExternalTrackSidecar>(&raw) {
-                    let audio_path = music_dir.join(&sc.audio_file);
-                    // Prevent path traversal outside music_dir.
-                    if sc.audio_file.contains("..")
-                        || sc.audio_file.contains('/')
-                        || sc.audio_file.contains('\\')
-                        || !audio_path.is_file()
-                    {
-                        continue;
-                    }
-                    let meta = MusicTrack {
-                        id: sc.id,
-                        title: sc.title,
-                        description: sc.description,
-                        bpm: sc.bpm,
-                        duration_secs: sc.duration_secs,
-                        is_test: sc.is_test,
-                        beats: sc.beats,
-                        sections: sc.sections,
-                    };
-                    if meta.validate().is_ok() {
-                        tracks.push(meta);
+    for dir in candidate_music_dirs(music_dir) {
+        if let Ok(rd) = std::fs::read_dir(&dir) {
+            for ent in rd.flatten() {
+                let path = ent.path();
+                if path.extension().and_then(|s| s.to_str()) != Some("json") {
+                    continue;
+                }
+                if let Ok(raw) = std::fs::read_to_string(&path) {
+                    if let Ok(sc) = serde_json::from_str::<ExternalTrackSidecar>(&raw) {
+                        let audio_path = dir.join(&sc.audio_file);
+                        // Prevent path traversal outside music_dir.
+                        if sc.audio_file.contains("..")
+                            || sc.audio_file.contains('/')
+                            || sc.audio_file.contains('\\')
+                            || !audio_path.is_file()
+                        {
+                            continue;
+                        }
+                        let meta = MusicTrack {
+                            id: sc.id,
+                            title: sc.title,
+                            description: sc.description,
+                            bpm: sc.bpm,
+                            duration_secs: sc.duration_secs,
+                            is_test: sc.is_test,
+                            beats: sc.beats,
+                            sections: sc.sections,
+                        };
+                        if meta.validate().is_ok()
+                            && !tracks.iter().any(|x: &MusicTrack| x.id == meta.id)
+                        {
+                            tracks.push(meta);
+                        }
                     }
                 }
             }
@@ -164,35 +183,37 @@ pub fn resolve_track(
         return Err(format!("非法的音乐 ID: {id}"));
     }
 
-    // 1. Check external track sidecar `<music_dir>/<id>.json`.
-    let sidecar_path = music_dir.join(format!("{id}.json"));
-    if sidecar_path.is_file() {
-        let raw = std::fs::read_to_string(&sidecar_path)
-            .map_err(|e| format!("读取音乐元数据失败: {e}"))?;
-        let sc: ExternalTrackSidecar =
-            serde_json::from_str(&raw).map_err(|e| format!("音乐元数据格式错误: {e}"))?;
-        if sc.audio_file.contains("..")
-            || sc.audio_file.contains('/')
-            || sc.audio_file.contains('\\')
-        {
-            return Err("音乐文件路径不合法".into());
+    // 1. Check external track sidecar `<music_dir>/<id>.json` (and legacy `<data_dir>/film/music`).
+    for dir in candidate_music_dirs(music_dir) {
+        let sidecar_path = dir.join(format!("{id}.json"));
+        if sidecar_path.is_file() {
+            let raw = std::fs::read_to_string(&sidecar_path)
+                .map_err(|_| "读取音乐元数据失败".to_string())?;
+            let sc: ExternalTrackSidecar =
+                serde_json::from_str(&raw).map_err(|_| "音乐元数据格式错误".to_string())?;
+            if sc.audio_file.contains("..")
+                || sc.audio_file.contains('/')
+                || sc.audio_file.contains('\\')
+            {
+                return Err("音乐文件路径不合法".into());
+            }
+            let audio_path = dir.join(&sc.audio_file);
+            if !audio_path.is_file() {
+                return Err(format!("音乐文件不存在: {}", sc.audio_file));
+            }
+            let meta = MusicTrack {
+                id: sc.id,
+                title: sc.title,
+                description: sc.description,
+                bpm: sc.bpm,
+                duration_secs: sc.duration_secs,
+                is_test: sc.is_test,
+                beats: sc.beats,
+                sections: sc.sections,
+            };
+            meta.validate()?;
+            return Ok(ResolvedTrack { meta, audio_path });
         }
-        let audio_path = music_dir.join(&sc.audio_file);
-        if !audio_path.is_file() {
-            return Err(format!("音乐文件不存在: {}", sc.audio_file));
-        }
-        let meta = MusicTrack {
-            id: sc.id,
-            title: sc.title,
-            description: sc.description,
-            bpm: sc.bpm,
-            duration_secs: sc.duration_secs,
-            is_test: sc.is_test,
-            beats: sc.beats,
-            sections: sc.sections,
-        };
-        meta.validate()?;
-        return Ok(ResolvedTrack { meta, audio_path });
     }
 
     // 2. Check built-in test tracks (synthesized deterministically as 48kHz stereo WAV).

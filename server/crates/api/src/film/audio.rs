@@ -77,36 +77,75 @@ fn parse_json_f64(v: &serde_json::Value, key: &str) -> Option<f64> {
     })
 }
 
-/// Prepares a duration-matched, fade-out, two-pass EBU R128 loudness-normalized AAC file
-/// (`target -15.0 LUFS`, `TP -1.5 dBTP`) so the final MP4 reliably lands within
-/// `[-16, -14] LUFS` with true peak `<= -1.0 dBTP`.
+/// Returns true when `stderr` indicates the filesystem ran out of disk space.
+pub fn is_disk_full_stderr(stderr: &str) -> bool {
+    let lower = stderr.to_ascii_lowercase();
+    lower.contains("no space left on device")
+        || lower.contains("disk quota exceeded")
+        || lower.contains("enospc")
+        || lower.contains("edquot")
+        || lower.contains("not enough space")
+}
+
+/// Checks if the filesystem holding `dir` has fewer than `threshold_bytes` available.
+pub fn is_disk_nearly_full(dir: &Path, threshold_bytes: u64) -> bool {
+    #[cfg(unix)]
+    {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        let target = if dir.exists() {
+            dir
+        } else {
+            dir.parent().unwrap_or_else(|| Path::new("/"))
+        };
+        if let Ok(cpath) = CString::new(target.as_os_str().as_bytes()) {
+            let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
+            let rc = unsafe { libc::statvfs(cpath.as_ptr(), &mut st) };
+            if rc == 0 {
+                #[allow(clippy::unnecessary_cast)]
+                let avail = (st.f_bavail as u64).saturating_mul(st.f_frsize as u64);
+                return avail < threshold_bytes;
+            }
+        }
+    }
+    let _ = (dir, threshold_bytes);
+    false
+}
+
+/// Prepares a duration-matched, beat0-aligned, fade-out, two-pass EBU R128 loudness-normalized
+/// AAC file (`target -15.0 LUFS`, `TP -2.5 dBTP`) so the final MP4 reliably lands within
+/// `[-16, -14] LUFS` with true peak `<= -1.0 dBTP` and beat 0 aligned to video frame 0.
 pub async fn prepare_normalized_audio(
     ffmpeg_bin: &str,
     src_audio: &Path,
     dst_m4a: &Path,
+    audio_start_secs: f64,
     duration_secs: f64,
     threads: usize,
 ) -> Result<AudioLoudnessStats, String> {
     if !duration_secs.is_finite() || duration_secs <= 1.0 {
         return Err("无效的音频目标时长".into());
     }
+    let start_s = if audio_start_secs.is_finite() && audio_start_secs > 0.0 {
+        audio_start_secs
+    } else {
+        0.0
+    };
     let fade_dur = 0.70f64.min(duration_secs * 0.2);
     let fade_start = (duration_secs - fade_dur).max(0.0);
     let dur_str = format!("{duration_secs:.3}");
     let threads_str = threads.clamp(1, 8).to_string();
 
-    // Pass 1: measure integrated loudness, LRA, true peak, threshold, target offset.
+    // Pass 1: trim starting at `start_s` (`beats[0]`) so audio beat 0 aligns to video frame 0.
     // Target TP=-2.5 dBTP leaves headroom for post-normalization AAC lossy inter-sample peaks
     // so the final muxed MP4 reliably stays <= -1.0 dBTP.
     let af_pass1 = format!(
-        "atrim=0:{duration_secs:.3},asetpts=PTS-STARTPTS,afade=t=out:st={fade_start:.3}:d={fade_dur:.3},loudnorm=I=-15.0:TP=-2.5:LRA=11.0:print_format=json"
+        "atrim=start={start_s:.6}:duration={duration_secs:.6},asetpts=PTS-STARTPTS,afade=t=out:st={fade_start:.3}:d={fade_dur:.3},loudnorm=I=-15.0:TP=-2.5:LRA=11.0:print_format=json"
     );
     let mut cmd1 = Command::new(ffmpeg_bin);
     cmd1.args(["-hide_banner", "-nostdin", "-y", "-stream_loop", "-1", "-i"])
         .arg(src_audio)
         .args([
-            "-t",
-            &dur_str,
             "-vn",
             "-ac",
             "2",
@@ -114,6 +153,8 @@ pub async fn prepare_normalized_audio(
             "48000",
             "-af",
             &af_pass1,
+            "-t",
+            &dur_str,
             "-threads",
             &threads_str,
             "-f",
@@ -125,11 +166,13 @@ pub async fn prepare_normalized_audio(
         .stderr(Stdio::piped());
     configure_low_priority(&mut cmd1);
 
-    let out1 = cmd1
-        .output()
-        .await
-        .map_err(|e| format!("音频响度分析启动失败: {e}"))?;
+    let out1 = cmd1.output().await.map_err(|e| {
+        tracing::warn!(error = %e, "ffmpeg loudnorm pass1 spawn failed");
+        "音频响度分析启动失败，请检查服务端 ffmpeg 环境".to_string()
+    })?;
     if !out1.status.success() {
+        let stderr1 = String::from_utf8_lossy(&out1.stderr);
+        tracing::warn!(stderr = %stderr1.chars().take(300).collect::<String>(), "ffmpeg loudnorm pass1 failed");
         return Err("音频响度分析失败，请确认音乐文件格式有效".into());
     }
     let stderr1 = String::from_utf8_lossy(&out1.stderr);
@@ -155,12 +198,12 @@ pub async fn prepare_normalized_audio(
         }
     }) {
         format!(
-            "atrim=0:{duration_secs:.3},asetpts=PTS-STARTPTS,afade=t=out:st={fade_start:.3}:d={fade_dur:.3},loudnorm=I=-15.0:TP=-2.5:LRA=11.0:measured_I={:.2}:measured_TP={:.2}:measured_LRA={:.2}:measured_thresh={:.2}:offset={:.2}:linear=true:print_format=json",
+            "atrim=start={start_s:.6}:duration={duration_secs:.6},asetpts=PTS-STARTPTS,afade=t=out:st={fade_start:.3}:d={fade_dur:.3},loudnorm=I=-15.0:TP=-2.5:LRA=11.0:measured_I={:.2}:measured_TP={:.2}:measured_LRA={:.2}:measured_thresh={:.2}:offset={:.2}:linear=true:print_format=json",
             m.0, m.1, m.2, m.3, m.4
         )
     } else {
         format!(
-            "atrim=0:{duration_secs:.3},asetpts=PTS-STARTPTS,afade=t=out:st={fade_start:.3}:d={fade_dur:.3},loudnorm=I=-15.0:TP=-2.5:LRA=11.0:print_format=json"
+            "atrim=start={start_s:.6}:duration={duration_secs:.6},asetpts=PTS-STARTPTS,afade=t=out:st={fade_start:.3}:d={fade_dur:.3},loudnorm=I=-15.0:TP=-2.5:LRA=11.0:print_format=json"
         )
     };
 
@@ -168,8 +211,6 @@ pub async fn prepare_normalized_audio(
     cmd2.args(["-hide_banner", "-nostdin", "-y", "-stream_loop", "-1", "-i"])
         .arg(src_audio)
         .args([
-            "-t",
-            &dur_str,
             "-vn",
             "-ac",
             "2",
@@ -177,6 +218,8 @@ pub async fn prepare_normalized_audio(
             "48000",
             "-af",
             &af_pass2,
+            "-t",
+            &dur_str,
             "-c:a",
             "aac",
             "-b:a",
@@ -190,11 +233,20 @@ pub async fn prepare_normalized_audio(
         .stderr(Stdio::piped());
     configure_low_priority(&mut cmd2);
 
-    let out2 = cmd2
-        .output()
-        .await
-        .map_err(|e| format!("音频标准化编码启动失败: {e}"))?;
+    let out2 = cmd2.output().await.map_err(|e| {
+        tracing::warn!(error = %e, "ffmpeg loudnorm pass2 spawn failed");
+        "音频标准化编码启动失败，请检查服务端 ffmpeg 环境".to_string()
+    })?;
     if !out2.status.success() {
+        let stderr2 = String::from_utf8_lossy(&out2.stderr);
+        tracing::warn!(stderr = %stderr2.chars().take(300).collect::<String>(), "ffmpeg loudnorm pass2 failed");
+        if is_disk_full_stderr(&stderr2)
+            || dst_m4a
+                .parent()
+                .is_some_and(|p| is_disk_nearly_full(p, 16 * 1024 * 1024))
+        {
+            return Err("DISK_FULL".into());
+        }
         return Err("音频标准化编码失败".into());
     }
 
@@ -284,8 +336,10 @@ pub fn spawn_video_mux_encoder(
     .stderr(Stdio::piped());
     configure_low_priority(&mut cmd);
 
-    cmd.spawn()
-        .map_err(|e| format!("无法启动视频编码器 ffmpeg: {e}"))
+    cmd.spawn().map_err(|e| {
+        tracing::warn!(error = %e, "ffmpeg video mux spawn failed");
+        "无法启动视频编码器 ffmpeg，请联系管理员检查服务端环境".to_string()
+    })
 }
 
 /// Measures actual integrated loudness & true peak on a finished MP4 file (used for verification).

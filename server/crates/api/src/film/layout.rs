@@ -1,6 +1,9 @@
-//! Smart subject-preserving cropping, intact-text automatic frame fallback,
-//! saliency heuristic box estimation, and geometric text/decoration avoidance.
-use crate::film::schema::{NormBox, PhotoBoxes, FILM_HEIGHT, FILM_WIDTH};
+//! Smart subject+text-preserving cropping, automatic frame/contain fallback when protected
+//! regions cannot fit under cover crop, saliency heuristic box estimation, and multi-shot
+//! geometric text/decoration avoidance across all 4 layouts (`single`, `frame`, `duo`, `stack3`).
+use crate::film::schema::{
+    MotionKind, NormBox, PhotoBoxes, TransitionKind, FILM_HEIGHT, FILM_WIDTH,
+};
 use image::{imageops::FilterType, RgbImage};
 
 /// Axis-aligned rectangle in output canvas pixels (`1080×1920`).
@@ -23,6 +26,15 @@ impl PixelRect {
             y0: cy - h * 0.5,
             x1: cx + w * 0.5,
             y1: cy + h * 0.5,
+        }
+    }
+
+    pub fn offset(self, dx: f32, dy: f32) -> Self {
+        Self {
+            x0: self.x0 + dx,
+            y0: self.y0 + dy,
+            x1: self.x1 + dx,
+            y1: self.y1 + dy,
         }
     }
 
@@ -62,8 +74,43 @@ impl PixelRect {
     }
 }
 
+/// Computes the union of optional `subject` and `text` boxes so cropping protects BOTH.
+pub fn union_protected_box(subject: Option<NormBox>, text: Option<NormBox>) -> Option<NormBox> {
+    match (
+        subject.and_then(NormBox::sanitized),
+        text.and_then(NormBox::sanitized),
+    ) {
+        (Some(s), Some(t)) => Some(NormBox::new(
+            s.ymin().min(t.ymin()),
+            s.xmin().min(t.xmin()),
+            s.ymax().max(t.ymax()),
+            s.xmax().max(t.xmax()),
+        )),
+        (Some(s), None) => Some(s),
+        (None, Some(t)) => Some(t),
+        (None, None) => None,
+    }
+}
+
+/// Maximum zoom reached during a shot's motion & entrance transition.
+pub fn max_shot_zoom(motion: MotionKind, transition: TransitionKind) -> f32 {
+    let base = match motion {
+        MotionKind::Push => 1.13,
+        MotionKind::Pull => 1.15,
+        MotionKind::Up | MotionKind::Down => 1.11,
+        MotionKind::Pan => 1.08,
+        MotionKind::Still => 1.02,
+    };
+    let tr_mult = match transition {
+        TransitionKind::Punch | TransitionKind::Flash => 1.13,
+        TransitionKind::Zoom => 1.55,
+        TransitionKind::Spin => 1.50,
+        _ => 1.0,
+    };
+    base * tr_mult
+}
+
 /// Heuristic estimation of `subject` and `empty` boxes when AI vision boxes are absent.
-/// Uses downsampled color-contrast + edge-gradient saliency (same principle as `ref/render3.py`).
 pub fn estimate_boxes(img: &RgbImage) -> PhotoBoxes {
     let (w, h) = img.dimensions();
     if w == 0 || h == 0 {
@@ -139,7 +186,6 @@ pub fn estimate_boxes(img: &RgbImage) -> PhotoBoxes {
         (0.5, 0.5)
     };
 
-    // Estimate spread around centroid for subject bounding box.
     let mut vx_acc = 0.0f32;
     let mut vy_acc = 0.0f32;
     if total_w > 1e-4 {
@@ -153,8 +199,8 @@ pub fn estimate_boxes(img: &RgbImage) -> PhotoBoxes {
             }
         }
     }
-    let rx = (vx_acc / total_w.max(1e-4)).sqrt().clamp(0.14, 0.30);
-    let ry = (vy_acc / total_w.max(1e-4)).sqrt().clamp(0.14, 0.30);
+    let rx = (vx_acc / total_w.max(1e-4)).sqrt().clamp(0.14, 0.28);
+    let ry = (vy_acc / total_w.max(1e-4)).sqrt().clamp(0.14, 0.28);
     let subject = NormBox::new(
         ((fcy - ry) * 1000.0).clamp(0.0, 950.0),
         ((fcx - rx) * 1000.0).clamp(0.0, 950.0),
@@ -162,15 +208,14 @@ pub fn estimate_boxes(img: &RgbImage) -> PhotoBoxes {
         ((fcx + rx) * 1000.0).clamp(50.0, 1000.0),
     );
 
-    // Search low-saliency rectangular windows for the cleanest `empty` region.
     let candidates = [
-        [60.0f32, 100.0, 260.0, 900.0], // top band
-        [740.0, 100.0, 940.0, 900.0],   // bottom band
-        [100.0, 60.0, 320.0, 520.0],    // top-left
-        [100.0, 480.0, 320.0, 940.0],   // top-right
-        [680.0, 60.0, 900.0, 520.0],    // bottom-left
-        [680.0, 480.0, 900.0, 940.0],   // bottom-right
-        [400.0, 120.0, 600.0, 880.0],   // mid band
+        [60.0f32, 100.0, 260.0, 900.0],
+        [740.0, 100.0, 940.0, 900.0],
+        [100.0, 60.0, 320.0, 520.0],
+        [100.0, 480.0, 320.0, 940.0],
+        [680.0, 60.0, 900.0, 520.0],
+        [680.0, 480.0, 900.0, 940.0],
+        [400.0, 120.0, 600.0, 880.0],
     ];
     let mut best_empty = NormBox::new(740.0, 100.0, 940.0, 900.0);
     let mut best_sal = f32::INFINITY;
@@ -188,7 +233,6 @@ pub fn estimate_boxes(img: &RgbImage) -> PhotoBoxes {
             }
         }
         let mean_s = acc / cnt.max(1) as f32;
-        // Penalize overlap with subject box.
         let ov_x = (b[3].min(subject.xmax()) - b[1].max(subject.xmin())).max(0.0);
         let ov_y = (b[2].min(subject.ymax()) - b[0].max(subject.ymin())).max(0.0);
         let ov_frac = (ov_x * ov_y) / ((b[3] - b[1]) * (b[2] - b[0])).max(1.0);
@@ -272,7 +316,7 @@ impl CoverViewport {
 }
 
 /// Solves a `cover` crop viewport that honors requested zoom `z` and normalized pan `px/py`
-/// while guaranteeing that `subject` is NOT cropped off whenever it can fit inside the viewport.
+/// while strictly protecting the union of `subject` AND `text` boxes whenever it can fit.
 #[allow(clippy::too_many_arguments)]
 pub fn solve_cover_crop(
     src_w: u32,
@@ -283,6 +327,7 @@ pub fn solve_cover_crop(
     px: f32,
     py: f32,
     subject: Option<NormBox>,
+    text: Option<NormBox>,
 ) -> CoverViewport {
     let sw = src_w.max(1) as f32;
     let sh = src_h.max(1) as f32;
@@ -291,16 +336,16 @@ pub fn solve_cover_crop(
 
     let base = (dw / sw).max(dh / sh);
     let mut z = requested_z.max(1.0);
+    let protected = union_protected_box(subject, text);
 
-    // If a subject box exists and requested zoom would clip it, relax zoom down toward 1.0
-    // so the subject fits inside the viewport.
-    if let Some(sb) = subject.and_then(NormBox::sanitized) {
-        let sub_w = (sb.xmax() - sb.xmin()) / 1000.0 * sw;
-        let sub_h = (sb.ymax() - sb.ymin()) / 1000.0 * sh;
+    // Relax zoom down toward 1.0 if requested zoom would clip the protected union (`subject` + `text`).
+    if let Some(pb) = protected {
+        let prot_w = (pb.xmax() - pb.xmin()) / 1000.0 * sw;
+        let prot_h = (pb.ymax() - pb.ymin()) / 1000.0 * sh;
         let max_vw = dw / base;
         let max_vh = dh / base;
-        let need_w = sub_w * 1.04;
-        let need_h = sub_h * 1.04;
+        let need_w = prot_w * 1.04;
+        let need_h = prot_h * 1.04;
         if need_w > 1.0 && dw / (base * z) < need_w {
             let max_z_w = (max_vw / need_w).max(1.0);
             z = z.min(max_z_w);
@@ -317,29 +362,24 @@ pub fn solve_cover_crop(
     let mx = (sw - vw).max(0.0);
     let my = (sh - vh).max(0.0);
 
-    let (fx, fy) = subject
-        .and_then(NormBox::sanitized)
-        .map(NormBox::center_norm)
-        .unwrap_or((0.5, 0.5));
-
+    let (fx, fy) = protected.map(NormBox::center_norm).unwrap_or((0.5, 0.5));
     let base_cx = (fx * sw).clamp(vw * 0.5, sw - vw * 0.5);
     let base_cy = (fy * sh).clamp(vh * 0.5, sh - vh * 0.5);
     let mut cx = (base_cx + px * mx * 0.5).clamp(vw * 0.5, sw - vw * 0.5);
     let mut cy = (base_cy + py * my * 0.5).clamp(vh * 0.5, sh - vh * 0.5);
 
-    // Strictly clamp (cx, cy) so `subject` stays inside `[cx - vw/2, cx + vw/2] × [cy - vh/2, cy + vh/2]`.
-    if let Some(sb) = subject.and_then(NormBox::sanitized) {
-        let sx0 = sb.xmin() / 1000.0 * sw;
-        let sx1 = sb.xmax() / 1000.0 * sw;
-        let sy0 = sb.ymin() / 1000.0 * sh;
-        let sy1 = sb.ymax() / 1000.0 * sh;
+    // Strictly clamp (cx, cy) so BOTH `subject` and `text` stay completely inside `[cx-vw/2, cx+vw/2] × [cy-vh/2, cy+vh/2]`.
+    if let Some(pb) = protected {
+        let sx0 = pb.xmin() / 1000.0 * sw;
+        let sx1 = pb.xmax() / 1000.0 * sw;
+        let sy0 = pb.ymin() / 1000.0 * sh;
+        let sy1 = pb.ymax() / 1000.0 * sh;
 
         let min_cx = (sx1 - vw * 0.5).max(vw * 0.5);
         let max_cx = (sx0 + vw * 0.5).min(sw - vw * 0.5);
         if min_cx <= max_cx {
             cx = cx.clamp(min_cx, max_cx);
         } else {
-            // Subject wider than viewport even at z=1.0: center on subject.
             cx = ((sx0 + sx1) * 0.5).clamp(vw * 0.5, sw - vw * 0.5);
         }
 
@@ -361,59 +401,146 @@ pub fn solve_cover_crop(
     }
 }
 
-/// Checks whether a photo containing an intact `text_box` (sign/poster) cannot fit cleanly inside
-/// a vertical 9:16 `cover` crop (alongside `subject_box` if present) and therefore must switch to
-/// Polaroid `frame` layout so the entire text remains readable and unclipped.
+/// Returns `true` iff the photo's protected region (`union(subject, text)`) fits completely inside
+/// a `cover` crop of `(dst_w × dst_h)` without slicing off any part of the subject or intact text.
+///
+/// Checks against the unzoomed base cover crop (`z=1.0`, since `solve_cover_crop` relaxes zoom
+/// down to 1.0 when needed) with a 4% safety margin, AND checks whether `motion` + `transition`
+/// max zoom would still fit when strict zoom headroom is desired. If the protected box exceeds
+/// what `cover` can show even at `z = 1.0` (e.g. a 60%-wide group photo in a 9:16 frame, or a
+/// wide storefront sign / edge-to-edge text + subject), returns `false` so the caller switches
+/// to `frame` (for `single`) or contain-fit-in-cell (for `duo` / `stack3`)!
+#[allow(clippy::too_many_arguments)]
+pub fn protected_fits_cover(
+    src_w: u32,
+    src_h: u32,
+    dst_w: u32,
+    dst_h: u32,
+    eval_zoom: f32,
+    subject: Option<NormBox>,
+    text: Option<NormBox>,
+) -> bool {
+    let Some(pb) = union_protected_box(subject, text) else {
+        return true;
+    };
+    let sw = src_w.max(1) as f32;
+    let sh = src_h.max(1) as f32;
+    let dw = dst_w.max(1) as f32;
+    let dh = dst_h.max(1) as f32;
+
+    let base = (dw / sw).max(dh / sh);
+    let sc = base * eval_zoom.max(1.0);
+    let vw = (dw / sc).min(sw);
+    let vh = (dh / sc).min(sh);
+
+    let prot_w = (pb.xmax() - pb.xmin()) / 1000.0 * sw;
+    let prot_h = (pb.ymax() - pb.ymin()) / 1000.0 * sh;
+
+    prot_w <= vw * 0.96 && prot_h <= vh * 0.96
+}
+
+/// Returns `true` when a photo MUST switch from `single` `cover` crop to Polaroid `frame` mode
+/// so neither `subject` nor `text` is ever cut off during the shot's motion/transition zoom.
+pub fn needs_frame_for_boxes(
+    src_w: u32,
+    src_h: u32,
+    motion: MotionKind,
+    transition: TransitionKind,
+    subject: Option<NormBox>,
+    text: Option<NormBox>,
+) -> bool {
+    if union_protected_box(subject, text).is_none() {
+        return false;
+    }
+    // Check against base cover crop (z=1.0) first: if protected region cannot even fit at z=1.0,
+    // cover crop will ALWAYS cut it off -> MUST use frame!
+    if !protected_fits_cover(src_w, src_h, FILM_WIDTH, FILM_HEIGHT, 1.0, subject, text) {
+        return true;
+    }
+    // For photos carrying explicit intact `text_box`, also require headroom for the shot's
+    // max motion+transition zoom; if zoom would squeeze or clip it, prefer crisp `frame` display.
+    if text.and_then(NormBox::sanitized).is_some() {
+        let z_max = max_shot_zoom(motion, transition);
+        if !protected_fits_cover(src_w, src_h, FILM_WIDTH, FILM_HEIGHT, z_max, subject, text) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Backwards-compatible wrapper checking whether a photo needs `frame` mode on a 9:16 single shot.
 pub fn needs_frame_for_text(
     src_w: u32,
     src_h: u32,
     subject: Option<NormBox>,
     text_box: Option<NormBox>,
 ) -> bool {
-    let Some(tb) = text_box.and_then(NormBox::sanitized) else {
-        return false;
-    };
-    let sw = src_w.max(1) as f32;
-    let sh = src_h.max(1) as f32;
-    let dw = FILM_WIDTH as f32;
-    let dh = FILM_HEIGHT as f32;
-
-    let base = (dw / sw).max(dh / sh);
-    // Evaluate at slight motion zoom (1.06) to guarantee text never clips during subtle motion.
-    let vw = (dw / (base * 1.06)).min(sw);
-    let vh = (dh / (base * 1.06)).min(sh);
-
-    let tx0 = tb.xmin() / 1000.0 * sw;
-    let tx1 = tb.xmax() / 1000.0 * sw;
-    let ty0 = tb.ymin() / 1000.0 * sh;
-    let ty1 = tb.ymax() / 1000.0 * sh;
-
-    // Union of text_box and subject_box (if any) must fit inside (vw, vh) with 2% safety margin.
-    let (ux0, ux1, uy0, uy1) = if let Some(sb) = subject.and_then(NormBox::sanitized) {
-        let sx0 = sb.xmin() / 1000.0 * sw;
-        let sx1 = sb.xmax() / 1000.0 * sw;
-        let sy0 = sb.ymin() / 1000.0 * sh;
-        let sy1 = sb.ymax() / 1000.0 * sh;
-        (tx0.min(sx0), tx1.max(sx1), ty0.min(sy0), ty1.max(sy1))
-    } else {
-        (tx0, tx1, ty0, ty1)
-    };
-
-    (ux1 - ux0) > vw * 0.96 || (uy1 - uy0) > vh * 0.96
+    needs_frame_for_boxes(
+        src_w,
+        src_h,
+        MotionKind::Push,
+        TransitionKind::Punch,
+        subject,
+        text_box,
+    )
 }
 
 /// Maps a normalized box on a photo rendered in Polaroid `frame` mode onto canvas pixels.
 pub fn map_box_in_frame(b: NormBox, src_w: u32, src_h: u32) -> PixelRect {
-    let w_ratio = if src_h > src_w { 0.80 } else { 0.92 };
-    let card_w = FILM_WIDTH as f32 * w_ratio * 0.94;
-    let card_h = card_w * (src_h.max(1) as f32 / src_w.max(1) as f32);
-    let ox = (FILM_WIDTH as f32 - card_w) * 0.5;
-    let oy = (FILM_HEIGHT as f32 - card_h) * 0.5;
+    let w_ratio = if src_h > src_w { 0.80 } else { 0.94 };
+    let card_iw = (FILM_WIDTH as f32 * w_ratio).round();
+    let card_ih = (card_iw * (src_h.max(1) as f32 / src_w.max(1) as f32))
+        .round()
+        .min((FILM_HEIGHT - 180) as f32);
+    let scale = 0.95f32;
+    let dw = card_iw * scale;
+    let dh = card_ih * scale;
+    let ox = (FILM_WIDTH as f32 - dw) * 0.5;
+    let oy = (FILM_HEIGHT as f32 - dh) * 0.5;
     PixelRect::new(
-        ox + b.xmin() / 1000.0 * card_w,
-        oy + b.ymin() / 1000.0 * card_h,
-        ox + b.xmax() / 1000.0 * card_w,
-        oy + b.ymax() / 1000.0 * card_h,
+        ox + b.xmin() / 1000.0 * dw,
+        oy + b.ymin() / 1000.0 * dh,
+        ox + b.xmax() / 1000.0 * dw,
+        oy + b.ymax() / 1000.0 * dh,
+    )
+}
+
+/// Computes destination rect for contain-fit inside a cell `(cell_w × cell_h)` with `pad` margin,
+/// used when a `duo` or `stack3` cell photo cannot fit its protected box under `cover` crop.
+pub fn contain_fit_in_cell(
+    src_w: u32,
+    src_h: u32,
+    cell_w: usize,
+    cell_h: usize,
+    pad: usize,
+) -> (usize, usize, usize, usize) {
+    let avail_w = cell_w.saturating_sub(2 * pad).max(16) as f32;
+    let avail_h = cell_h.saturating_sub(2 * pad).max(16) as f32;
+    let sc = (avail_w / src_w.max(1) as f32).min(avail_h / src_h.max(1) as f32);
+    let rw = ((src_w as f32 * sc).round() as usize).clamp(16, cell_w);
+    let rh = ((src_h as f32 * sc).round() as usize).clamp(16, cell_h);
+    let ox = (cell_w.saturating_sub(rw)) / 2;
+    let oy = (cell_h.saturating_sub(rh)) / 2;
+    (ox, oy, rw, rh)
+}
+
+/// Maps a normalized box on a contain-fit cell photo onto full canvas coordinates.
+#[allow(clippy::too_many_arguments)]
+pub fn map_box_in_contain_cell(
+    b: NormBox,
+    src_w: u32,
+    src_h: u32,
+    cell_w: usize,
+    cell_h: usize,
+    pad: usize,
+    cell_oy: usize,
+) -> PixelRect {
+    let (ox, oy, rw, rh) = contain_fit_in_cell(src_w, src_h, cell_w, cell_h, pad);
+    PixelRect::new(
+        ox as f32 + b.xmin() / 1000.0 * rw as f32,
+        (cell_oy + oy) as f32 + b.ymin() / 1000.0 * rh as f32,
+        ox as f32 + b.xmax() / 1000.0 * rw as f32,
+        (cell_oy + oy) as f32 + b.ymax() / 1000.0 * rh as f32,
     )
 }
 
@@ -427,11 +554,12 @@ pub struct ResolvedPlacement {
 }
 
 /// Solves safe, non-overlapping placement for a caption and its optional decoration on the
-/// `1080×1920` canvas so that:
+/// `1080×1920` canvas across ALL shots visible during the caption's lifetime so that:
 /// 1. Neither text nor decoration ever leaves safe canvas margins `[44..1036, 96..1824]`.
 /// 2. Neither overlaps any already-placed concurrent caption or decoration.
-/// 3. Both avoid covering `subject_rect` (especially the upper face/head half) and `text_rect`.
-/// 4. Prefers `empty_rect` and stays close to the slot's default `(pref_cx, pref_cy)`.
+/// 3. Both avoid covering EVERY `subject_rect` (especially upper face/head zone) and `text_rect`
+///    across all shots shown while this caption is visible (including `duo` & `stack3` cells!).
+/// 4. Prefers `empty_rects` and stays close to the slot's default `(pref_cx, pref_cy)`.
 #[allow(clippy::too_many_arguments)]
 pub fn place_caption_and_deco(
     pref_cx: f32,
@@ -439,9 +567,9 @@ pub fn place_caption_and_deco(
     text_w: f32,
     text_h: f32,
     deco_size: Option<f32>,
-    subject_rect: Option<PixelRect>,
-    text_rect: Option<PixelRect>,
-    empty_rect: Option<PixelRect>,
+    subject_rects: &[PixelRect],
+    text_rects: &[PixelRect],
+    empty_rects: &[PixelRect],
     occupied: &[PixelRect],
 ) -> ResolvedPlacement {
     const SAFE_X0: f32 = 44.0;
@@ -454,43 +582,47 @@ pub fn place_caption_and_deco(
     let clamp_cx = |x: f32| x.clamp(SAFE_X0 + half_w, SAFE_X1 - half_w);
     let clamp_cy = |y: f32| y.clamp(SAFE_Y0 + half_h, SAFE_Y1 - half_h);
 
-    let mut candidates: Vec<(f32, f32)> = vec![
-        (clamp_cx(pref_cx), clamp_cy(pref_cy)),
-        (clamp_cx(pref_cx), clamp_cy(1560.0)),
-        (clamp_cx(pref_cx), clamp_cy(1660.0)),
-        (clamp_cx(pref_cx), clamp_cy(280.0)),
-        (clamp_cx(pref_cx), clamp_cy(400.0)),
-        (clamp_cx(pref_cx), clamp_cy(1400.0)),
-        (clamp_cx(pref_cx), clamp_cy(560.0)),
-        (clamp_cx(pref_cx), clamp_cy(1240.0)),
-        (clamp_cx(pref_cx), clamp_cy(960.0)),
-        (clamp_cx(320.0), clamp_cy(360.0)),
-        (clamp_cx(760.0), clamp_cy(360.0)),
-        (clamp_cx(320.0), clamp_cy(1580.0)),
-        (clamp_cx(760.0), clamp_cy(1580.0)),
-    ];
+    let mut candidates: Vec<(f32, f32)> = Vec::with_capacity(96);
+    candidates.push((clamp_cx(pref_cx), clamp_cy(pref_cy)));
 
-    if let Some(er) = empty_rect {
+    for er in empty_rects {
         let ecx = clamp_cx((er.x0 + er.x1) * 0.5);
         let ecy = clamp_cy((er.y0 + er.y1) * 0.5);
-        candidates.insert(1, (ecx, ecy));
+        candidates.push((ecx, ecy));
         candidates.push((ecx, clamp_cy(er.y0 + half_h + 12.0)));
         candidates.push((ecx, clamp_cy(er.y1 - half_h - 12.0)));
     }
 
-    // Also add vertical offsets directly above/below subject and occupied rects for clean escape.
-    if let Some(sr) = subject_rect {
-        candidates.push((clamp_cx(pref_cx), clamp_cy(sr.y1 + half_h + 32.0)));
-        candidates.push((clamp_cx(pref_cx), clamp_cy(sr.y0 - half_h - 32.0)));
-    }
-    for occ in occupied {
-        candidates.push((clamp_cx(pref_cx), clamp_cy(occ.y1 + half_h + 24.0)));
-        candidates.push((clamp_cx(pref_cx), clamp_cy(occ.y0 - half_h - 24.0)));
+    // Dense vertical scan across safe height at preferred X, center X, left, and right
+    // so multi-cell (`duo`/`stack3`) and multi-shot captions always find any clean gap!
+    let xs = [
+        clamp_cx(pref_cx),
+        clamp_cx(540.0),
+        clamp_cx(300.0),
+        clamp_cx(780.0),
+    ];
+    let mut y = SAFE_Y0 + half_h;
+    while y <= SAFE_Y1 - half_h + 1.0 {
+        let cy = clamp_cy(y);
+        for &cx in &xs {
+            candidates.push((cx, cy));
+        }
+        y += 68.0;
     }
 
-    // Upper 45% of subject box is treated as high-priority face/head zone.
-    let face_rect =
-        subject_rect.map(|sr| PixelRect::new(sr.x0, sr.y0, sr.x1, sr.y0 + sr.height() * 0.45));
+    // Explicit escape edges just above/below every obstacle & occupied rect.
+    for sr in subject_rects {
+        candidates.push((clamp_cx(pref_cx), clamp_cy(sr.y0 - half_h - 24.0)));
+        candidates.push((clamp_cx(pref_cx), clamp_cy(sr.y1 + half_h + 24.0)));
+    }
+    for tr in text_rects {
+        candidates.push((clamp_cx(pref_cx), clamp_cy(tr.y0 - half_h - 24.0)));
+        candidates.push((clamp_cx(pref_cx), clamp_cy(tr.y1 + half_h + 24.0)));
+    }
+    for occ in occupied {
+        candidates.push((clamp_cx(pref_cx), clamp_cy(occ.y0 - half_h - 22.0)));
+        candidates.push((clamp_cx(pref_cx), clamp_cy(occ.y1 + half_h + 22.0)));
+    }
 
     let mut best_pos = candidates[0];
     let mut best_score = f32::INFINITY;
@@ -500,45 +632,45 @@ pub fn place_caption_and_deco(
         let area = rect.area().max(1.0);
         let mut cost = 0.0f32;
 
-        // Hard penalty: overlapping any already-placed caption or decoration.
+        // Hard penalty: overlapping any already-placed concurrent caption or decoration.
         for occ in occupied {
             let ov = rect.expanded(8.0).intersection_area(*occ);
             if ov > 0.0 {
-                cost += 1000.0 + (ov / area) * 2000.0;
+                cost += 2000.0 + (ov / area) * 4000.0;
             }
         }
 
-        // High penalty: overlapping subject (especially upper face zone).
-        if let Some(fr) = face_rect {
-            let ov = rect.intersection_area(fr);
+        // Very high penalty: overlapping ANY subject box (especially upper face/head zone).
+        for sr in subject_rects {
+            let face_rect = PixelRect::new(sr.x0, sr.y0, sr.x1, sr.y0 + sr.height() * 0.55);
+            let ov_face = rect.expanded(6.0).intersection_area(face_rect);
+            if ov_face > 0.0 {
+                cost += 700.0 + (ov_face / area) * 1400.0;
+            }
+            let ov_sub = rect.expanded(4.0).intersection_area(*sr);
+            if ov_sub > 0.0 {
+                cost += 350.0 + (ov_sub / area) * 700.0;
+            }
+        }
+
+        // High penalty: overlapping ANY intact photo text box.
+        for tr in text_rects {
+            let ov = rect.expanded(6.0).intersection_area(*tr);
             if ov > 0.0 {
-                cost += 350.0 + (ov / area) * 600.0;
-            }
-        }
-        if let Some(sr) = subject_rect {
-            let ov = rect.intersection_area(sr);
-            if ov > 0.0 {
-                cost += 120.0 + (ov / area) * 260.0;
+                cost += 500.0 + (ov / area) * 1000.0;
             }
         }
 
-        // High penalty: overlapping photo's intact text box.
-        if let Some(tr) = text_rect {
-            let ov = rect.intersection_area(tr);
-            if ov > 0.0 {
-                cost += 220.0 + (ov / area) * 400.0;
-            }
+        // Bonus for landing inside empty regions.
+        let mut empty_bonus = 0.0f32;
+        for er in empty_rects {
+            empty_bonus = empty_bonus.max(rect.intersection_area(*er) / area);
         }
+        cost -= empty_bonus * 24.0;
 
-        // Bonus for landing inside empty_rect.
-        if let Some(er) = empty_rect {
-            let ov = rect.intersection_area(er) / area;
-            cost -= ov * 24.0;
-        }
-
-        // Small distance tie-breaker keeping captions close to template anchor when clear.
-        let dist = ((cx - pref_cx).hypot(cy - pref_cy)) / 1000.0;
-        cost += dist * 18.0;
+        // Gentle distance tie-breaker keeping captions close to template anchor when clear.
+        let dist = (cx - pref_cx).hypot(cy - pref_cy) / 1000.0;
+        cost += dist * 16.0;
 
         if cost < best_score {
             best_score = cost;
@@ -548,26 +680,25 @@ pub fn place_caption_and_deco(
 
     let text_rect_final = PixelRect::from_center(best_pos.0, best_pos.1, text_w, text_h);
 
-    // Place optional decoration on the cleanest corner around `text_rect_final`.
     let (deco_center, deco_rect) = if let Some(ds) = deco_size {
         let half_d = ds * 0.5;
         let d_candidates = [
             (
                 text_rect_final.x1 + half_d * 0.45,
                 text_rect_final.y0 - half_d * 0.35,
-            ), // top-right
+            ),
             (
                 text_rect_final.x0 - half_d * 0.45,
                 text_rect_final.y0 - half_d * 0.35,
-            ), // top-left
+            ),
             (
                 text_rect_final.x1 + half_d * 0.45,
                 text_rect_final.y1 + half_d * 0.25,
-            ), // bottom-right
+            ),
             (
                 text_rect_final.x0 - half_d * 0.45,
                 text_rect_final.y1 + half_d * 0.25,
-            ), // bottom-left
+            ),
         ];
         let mut best_dc = (
             d_candidates[0].0.clamp(SAFE_X0 + half_d, SAFE_X1 - half_d),
@@ -579,25 +710,23 @@ pub fn place_caption_and_deco(
             let dy = raw_dy.clamp(SAFE_Y0 + half_d, SAFE_Y1 - half_d);
             let dr = PixelRect::from_center(dx, dy, ds, ds);
             let darea = dr.area().max(1.0);
-            let mut cost = 0.0f32;
-            // Avoid overlapping own text body too heavily.
-            cost += (dr.intersection_area(text_rect_final) / darea) * 80.0;
+            let mut cost = (dr.intersection_area(text_rect_final) / darea) * 80.0;
             for occ in occupied {
                 let ov = dr.expanded(4.0).intersection_area(*occ);
                 if ov > 0.0 {
-                    cost += 1000.0 + (ov / darea) * 1500.0;
+                    cost += 1200.0 + (ov / darea) * 1800.0;
                 }
             }
-            if let Some(sr) = subject_rect {
-                let ov = dr.intersection_area(sr);
+            for sr in subject_rects {
+                let ov = dr.intersection_area(*sr);
                 if ov > 0.0 {
-                    cost += 150.0 + (ov / darea) * 300.0;
+                    cost += 350.0 + (ov / darea) * 700.0;
                 }
             }
-            if let Some(tr) = text_rect {
-                let ov = dr.intersection_area(tr);
+            for tr in text_rects {
+                let ov = dr.intersection_area(*tr);
                 if ov > 0.0 {
-                    cost += 200.0 + (ov / darea) * 300.0;
+                    cost += 400.0 + (ov / darea) * 800.0;
                 }
             }
             if cost < best_dc_cost {
