@@ -487,7 +487,7 @@ impl RenderContext {
     fn render_stack3(&self, s: &PlanShot, elapsed: f64) -> Vec<u8> {
         let mut out = vec![0u8; FRAME_BYTES];
         // Deep charcoal background (8, 9, 14) matching `ref/render3.py`.
-        for px in out.chunks_exact_mut(3) {
+        for px in out.as_chunks_mut::<3>().0 {
             px[0] = 8;
             px[1] = 9;
             px[2] = 14;
@@ -513,7 +513,7 @@ impl RenderContext {
 
     fn render_duo(&self, s: &PlanShot, u: f32) -> Vec<u8> {
         let mut out = vec![0u8; FRAME_BYTES];
-        for px in out.chunks_exact_mut(3) {
+        for px in out.as_chunks_mut::<3>().0 {
             px[0] = 12;
             px[1] = 12;
             px[2] = 15;

@@ -200,8 +200,10 @@ pub fn decode_embedding_blob(raw: &[u8]) -> Option<Vec<f32>> {
         return None;
     }
     let mut v: Vec<f32> = raw
-        .chunks_exact(4)
-        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|c| f32::from_le_bytes(*c))
         .collect();
     let norm = v.iter().map(|x| x * x).sum::<f32>().sqrt();
     if !norm.is_finite() || norm <= 1e-6 {
