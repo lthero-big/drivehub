@@ -1157,6 +1157,7 @@ async fn film_restart_recovery_requeues_or_fails_running_jobs() {
         template: daily_film_template(),
         music_id: "test_lofi_75".into(),
         candidate_paths: vec![],
+        month_filter: None,
         photo_boxes: Default::default(),
         caption_overrides: Default::default(),
         explicit_order: false,

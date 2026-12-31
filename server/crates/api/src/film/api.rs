@@ -1059,11 +1059,19 @@ pub async fn create_film(
         .take(64)
         .collect::<String>();
 
+    let normalized_month = req
+        .month
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+
     let stored_plan = StoredJobPlan::PendingAutoPick {
         seed,
         template: template.clone(),
         music_id: resolved_music.meta.id.clone(),
         candidate_paths,
+        month_filter: normalized_month,
         photo_boxes: normalized_boxes,
         caption_overrides,
         explicit_order: req.explicit_order.unwrap_or(false),
@@ -1563,6 +1571,7 @@ pub async fn rerender_film(
                 template: target_template,
                 music_id: mid.clone(),
                 candidate_paths: pool,
+                month_filter: None,
                 photo_boxes,
                 caption_overrides: merged_captions,
                 explicit_order,

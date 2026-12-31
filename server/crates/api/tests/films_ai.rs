@@ -32,8 +32,8 @@ use drivehub_api::{
             TEST_TRACK_TRAVEL_96,
         },
         picker::{
-            analyze_image_features, build_rule_plan, classify_day_night, time_of_day_phase_secs,
-            AnalyzedPhoto, DayNightPhase,
+            analyze_image_features, build_rule_plan, check_rule_day_night_order,
+            classify_day_night, time_of_day_phase_secs, AnalyzedPhoto, DayNightPhase,
         },
         render::{
             duo_divider_zones, frame_border_zones_at, render_plan_to_mp4, stack3_divider_zones,
@@ -49,7 +49,9 @@ use drivehub_api::{
             TEMPLATE_FAST_BEAT, TEMPLATE_TRAVEL_EPIC,
         },
     },
-    router, AppState,
+    router,
+    vfs::MountConfig,
+    AppState,
 };
 use http_body_util::BodyExt;
 use image::{Rgb, RgbImage};
@@ -4116,6 +4118,724 @@ async fn round2_copy_clock_cap_burst_size_dividers_and_director_day_night() {
         }
         if has_night {
             seen_night = true;
+        }
+    }
+}
+
+// =========================================================================
+// Round-3 Review Fixes:
+// 1. Zero remote photo reads during `POST /api/films` with `month` + accurate
+//    boundary attribution in background Phase 1
+// 2. Remote thumbnail EXIF backfill (same 64 KiB peek + 115 pacing + rate-limit stop)
+// 3. Rule picker Day -> Night order across all 3 templates × 25 seeds
+// =========================================================================
+
+#[derive(Clone)]
+struct MockRemoteFile {
+    name: String,
+    bytes: Vec<u8>,
+    reported_size: u64,
+    modified_unix: Option<i64>,
+    thumbnail: Option<drivehub_storage::RemoteThumbnail>,
+}
+
+struct CountingRemoteDriver {
+    kind_str: &'static str,
+    files: Arc<std::collections::HashMap<String, MockRemoteFile>>,
+    full_reads: Arc<AtomicUsize>,
+    range_reads: Arc<AtomicUsize>,
+    thumb_calls: Arc<AtomicUsize>,
+    max_range_end: Arc<AtomicUsize>,
+    rate_limit_after_reads: Arc<Mutex<Option<usize>>>,
+}
+
+impl CountingRemoteDriver {
+    fn total_reads(&self) -> usize {
+        self.full_reads.load(Ordering::SeqCst) + self.range_reads.load(Ordering::SeqCst)
+    }
+}
+
+#[async_trait::async_trait]
+impl drivehub_storage::StorageDriver for CountingRemoteDriver {
+    fn kind(&self) -> &'static str {
+        self.kind_str
+    }
+
+    async fn list(&self, path: &str) -> drivehub_storage::Result<Vec<drivehub_storage::Entry>> {
+        let prefix = path.trim_matches('/');
+        let mut out = Vec::new();
+        for (k, f) in self.files.iter() {
+            let parent = k.rsplit_once('/').map(|(p, _)| p).unwrap_or("");
+            if parent == prefix {
+                out.push(drivehub_storage::Entry {
+                    path: k.clone(),
+                    name: f.name.clone(),
+                    is_dir: false,
+                    size: f.reported_size,
+                    modified_unix: f.modified_unix,
+                });
+            }
+        }
+        out.sort_by(|a, b| a.path.cmp(&b.path));
+        Ok(out)
+    }
+
+    async fn list_recursive(
+        &self,
+        path: &str,
+    ) -> drivehub_storage::Result<Vec<drivehub_storage::Entry>> {
+        self.list(path).await
+    }
+
+    async fn stat(&self, path: &str) -> drivehub_storage::Result<drivehub_storage::Entry> {
+        let key = path.trim_matches('/');
+        let f = self
+            .files
+            .get(key)
+            .ok_or_else(|| drivehub_storage::StorageError::NotFound(key.to_string()))?;
+        Ok(drivehub_storage::Entry {
+            path: key.to_string(),
+            name: f.name.clone(),
+            is_dir: false,
+            size: f.reported_size,
+            modified_unix: f.modified_unix,
+        })
+    }
+
+    async fn read(
+        &self,
+        path: &str,
+        range: Option<drivehub_storage::ByteRange>,
+    ) -> drivehub_storage::Result<drivehub_storage::ByteStream> {
+        let key = path.trim_matches('/');
+        let f = self
+            .files
+            .get(key)
+            .ok_or_else(|| drivehub_storage::StorageError::NotFound(key.to_string()))?;
+
+        let prev_total = if let Some(r) = range {
+            let prev = self.range_reads.fetch_add(1, Ordering::SeqCst)
+                + self.full_reads.load(Ordering::SeqCst);
+            if let Some(end) = r.end {
+                self.max_range_end.fetch_max(end as usize, Ordering::SeqCst);
+            }
+            prev
+        } else {
+            self.full_reads.fetch_add(1, Ordering::SeqCst) + self.range_reads.load(Ordering::SeqCst)
+        };
+
+        if let Some(limit) = *self.rate_limit_after_reads.lock().unwrap() {
+            if prev_total >= limit {
+                return Err(drivehub_storage::StorageError::RateLimited {
+                    code: "p115_rate_limited".into(),
+                    message: "115 接口频控限制，请稍后重试".into(),
+                    retry_after_secs: 60,
+                });
+            }
+        }
+
+        let slice = if let Some(r) = range {
+            let start = (r.start as usize).min(f.bytes.len());
+            let end = r
+                .end
+                .map(|e| (e as usize).min(f.bytes.len()))
+                .unwrap_or(f.bytes.len());
+            f.bytes[start..end.max(start)].to_vec()
+        } else {
+            f.bytes.clone()
+        };
+        let strm = futures::stream::once(async move { Ok(bytes::Bytes::from(slice)) });
+        Ok(Box::pin(strm))
+    }
+
+    async fn write(&self, _path: &str, _data: bytes::Bytes) -> drivehub_storage::Result<()> {
+        Err(drivehub_storage::StorageError::Unsupported("ro".into()))
+    }
+
+    async fn write_stream(
+        &self,
+        _path: &str,
+        _data: drivehub_storage::ByteStream,
+        _on_progress: &(dyn Fn(u64) + Send + Sync),
+    ) -> drivehub_storage::Result<u64> {
+        Err(drivehub_storage::StorageError::Unsupported("ro".into()))
+    }
+
+    async fn mkdir(&self, _path: &str) -> drivehub_storage::Result<()> {
+        Err(drivehub_storage::StorageError::Unsupported("ro".into()))
+    }
+
+    async fn rename(&self, _from: &str, _to: &str) -> drivehub_storage::Result<()> {
+        Err(drivehub_storage::StorageError::Unsupported("ro".into()))
+    }
+
+    async fn r#move(&self, _from: &str, _to: &str) -> drivehub_storage::Result<()> {
+        Err(drivehub_storage::StorageError::Unsupported("ro".into()))
+    }
+
+    async fn copy(&self, _from: &str, _to: &str) -> drivehub_storage::Result<()> {
+        Err(drivehub_storage::StorageError::Unsupported("ro".into()))
+    }
+
+    async fn delete(&self, _path: &str) -> drivehub_storage::Result<()> {
+        Err(drivehub_storage::StorageError::Unsupported("ro".into()))
+    }
+
+    async fn link(
+        &self,
+        _path: &str,
+        _expire: Duration,
+    ) -> drivehub_storage::Result<Option<String>> {
+        Ok(None)
+    }
+
+    async fn thumbnail(
+        &self,
+        path: &str,
+    ) -> drivehub_storage::Result<Option<drivehub_storage::RemoteThumbnail>> {
+        self.thumb_calls.fetch_add(1, Ordering::SeqCst);
+        let key = path.trim_matches('/');
+        Ok(self.files.get(key).and_then(|f| f.thumbnail.clone()))
+    }
+}
+
+fn encode_jpeg_with_exif_bytes(img: &RgbImage, dt_str: &str, offset_opt: Option<&str>) -> Vec<u8> {
+    let tmp = TempDir::new().unwrap();
+    let p = tmp.path().join("exif.jpg");
+    write_jpeg_with_exif_datetime(&p, img, dt_str, offset_opt);
+    std::fs::read(&p).unwrap()
+}
+
+fn encode_plain_jpeg_bytes(img: &RgbImage) -> Vec<u8> {
+    let mut raw = Vec::new();
+    let mut cursor = std::io::Cursor::new(&mut raw);
+    img.write_to(&mut cursor, image::ImageFormat::Jpeg).unwrap();
+    raw
+}
+
+#[tokio::test]
+async fn round3_month_create_zero_remote_reads_and_boundary_accuracy() {
+    let (_tmp, st, app, admin_tok, _bob_tok, _photos_dir) = setup_app().await;
+
+    // Build a counting remote WebDAV mount with 24 indexed June photos + 4 boundary photos:
+    // - may31_2200.jpg: EXIF 2026:05:31 22:00:00 +08:00 (UTC 2026-05-31 14:00) -> MUST be excluded from 2026-06
+    // - jun01_0300.jpg: EXIF 2026:06:01 03:00:00 +08:00 (UTC 2026-05-31 19:00 in photo_meta!) -> MUST be included in 2026-06
+    // - jun30_2300.jpg: EXIF 2026:06:30 23:00:00 -05:00 (UTC 2026-07-01 04:00 in photo_meta!) -> MUST be included in 2026-06
+    // - jul01_0200.jpg: EXIF 2026:07:01 02:00:00 +08:00 (UTC 2026-06-30 18:00 in photo_meta!) -> MUST be excluded from 2026-06
+    let mut files = std::collections::HashMap::new();
+    let june1_utc = 1_780_272_000i64; // 2026-06-01 00:00:00 UTC
+    let july1_utc = 1_782_864_000i64; // 2026-07-01 00:00:00 UTC
+
+    for i in 0..24u32 {
+        let day = 5 + (i % 20);
+        let hr = 9 + (i % 8);
+        let name = format!("core_{i:02}.jpg");
+        let bytes = encode_jpeg_with_exif_bytes(
+            &make_photo(720, 540, 600 + i),
+            &format!("2026:06:{day:02} {hr:02}:15:00"),
+            Some("+08:00"),
+        );
+        let utc_ts = june1_utc + (day as i64 - 1) * 86_400 + (hr as i64 - 8) * 3600 + 900;
+        let rel = format!("trip/{name}");
+        let vpath = format!("/remote_dav/{rel}");
+        sqlx::query(
+            "INSERT INTO photo_meta (path, size, taken_at, updated_at) VALUES (?, ?, ?, 1700000000)",
+        )
+        .bind(&vpath)
+        .bind(bytes.len() as i64)
+        .bind(utc_ts)
+        .execute(&st.db)
+        .await
+        .unwrap();
+        files.insert(
+            rel,
+            MockRemoteFile {
+                name,
+                reported_size: bytes.len() as u64,
+                bytes,
+                modified_unix: Some(utc_ts),
+                thumbnail: None,
+            },
+        );
+    }
+
+    let boundary_specs = [
+        (
+            "may31_2200.jpg",
+            "2026:05:31 22:00:00",
+            "+08:00",
+            june1_utc - 10 * 3600,
+        ),
+        (
+            "jun01_0300.jpg",
+            "2026:06:01 03:00:00",
+            "+08:00",
+            june1_utc - 5 * 3600,
+        ),
+        (
+            "jun30_2300.jpg",
+            "2026:06:30 23:00:00",
+            "-05:00",
+            july1_utc + 4 * 3600,
+        ),
+        (
+            "jul01_0200.jpg",
+            "2026:07:01 02:00:00",
+            "+08:00",
+            july1_utc - 6 * 3600,
+        ),
+    ];
+    for (idx, (name, dt, tz, utc_ts)) in boundary_specs.iter().enumerate() {
+        let bytes =
+            encode_jpeg_with_exif_bytes(&make_photo(720, 540, 700 + idx as u32), dt, Some(tz));
+        let rel = format!("trip/{name}");
+        let vpath = format!("/remote_dav/{rel}");
+        sqlx::query(
+            "INSERT INTO photo_meta (path, size, taken_at, updated_at) VALUES (?, ?, ?, 1700000000)",
+        )
+        .bind(&vpath)
+        .bind(bytes.len() as i64)
+        .bind(*utc_ts)
+        .execute(&st.db)
+        .await
+        .unwrap();
+        files.insert(
+            rel,
+            MockRemoteFile {
+                name: (*name).to_string(),
+                reported_size: bytes.len() as u64,
+                bytes,
+                modified_unix: Some(*utc_ts),
+                thumbnail: None,
+            },
+        );
+    }
+
+    let driver = Arc::new(CountingRemoteDriver {
+        kind_str: "webdav",
+        files: Arc::new(files),
+        full_reads: Arc::new(AtomicUsize::new(0)),
+        range_reads: Arc::new(AtomicUsize::new(0)),
+        thumb_calls: Arc::new(AtomicUsize::new(0)),
+        max_range_end: Arc::new(AtomicUsize::new(0)),
+        rate_limit_after_reads: Arc::new(Mutex::new(None)),
+    });
+    st.vfs.insert_mount_for_test(
+        MountConfig {
+            name: "remote_dav".into(),
+            kind: "webdav".into(),
+            options: Default::default(),
+            read_only: true,
+            hidden: false,
+            enabled: true,
+            sort_order: 10,
+            transfer_mode: "proxy".into(),
+            auto_index: Some(false),
+            index_rate_limit: None,
+            health_status: None,
+            health_error: None,
+            health_checked_at: None,
+            health_latency_ms: None,
+            health_retry_at: None,
+            health_retry_after_secs: None,
+            space: None,
+        },
+        driver.clone(),
+    );
+
+    // Pause background worker BEFORE creation so we can prove POST /api/films does 0 photo reads!
+    st.films.set_test_hold(Some(Duration::from_secs(5)));
+    let (s, created) = req(
+        &app,
+        Method::POST,
+        "/api/films",
+        Some(&admin_tok),
+        Some(json!({
+            "template_id": TEMPLATE_DAILY_FILM,
+            "source_dir": "/remote_dav/trip",
+            "month": "2026-06",
+            "use_ai": false
+        })),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "create failed: {created}");
+    assert_eq!(
+        driver.total_reads(),
+        0,
+        "POST /api/films with month filter must perform ZERO original-photo reads synchronously! full={} range={}",
+        driver.full_reads.load(Ordering::SeqCst),
+        driver.range_reads.load(Ordering::SeqCst),
+    );
+
+    // Release hold and verify background Phase 1 filters boundary photos accurately using EXIF.
+    st.films.set_test_hold(None);
+    let detail =
+        wait_job_plan_and_cancel_render(&app, &admin_tok, created["id"].as_i64().unwrap()).await;
+    let cands: Vec<String> = detail["plan"]["candidate_paths"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap().to_string())
+        .collect();
+    assert!(
+        cands.iter().any(|p| p.ends_with("/jun01_0300.jpg")),
+        "June 1 03:00 (+08:00, UTC May 31 19:00) must be included in 2026-06: {cands:?}"
+    );
+    assert!(
+        cands.iter().any(|p| p.ends_with("/jun30_2300.jpg")),
+        "June 30 23:00 (-05:00, UTC July 1 04:00) must be included in 2026-06: {cands:?}"
+    );
+    assert!(
+        !cands.iter().any(|p| p.ends_with("/may31_2200.jpg")),
+        "May 31 22:00 (+08:00) must be excluded from 2026-06: {cands:?}"
+    );
+    assert!(
+        !cands.iter().any(|p| p.ends_with("/jul01_0200.jpg")),
+        "July 1 02:00 (+08:00, UTC June 30 18:00) must be excluded from 2026-06: {cands:?}"
+    );
+}
+
+#[tokio::test]
+async fn round3_remote_thumbnail_exif_backfill_and_p115_rate_limit_stop() {
+    let (_tmp, st, app, admin_tok, _bob_tok, _photos_dir) = setup_app().await;
+
+    // Spin up a local loopback thumbnail HTTP server returning a 1200x900 JPEG with NO EXIF.
+    let thumb_bytes = Arc::new(encode_plain_jpeg_bytes(&make_photo(1200, 900, 888)));
+    let thumb_app = Router::new().route(
+        "/thumb.jpg",
+        axum::routing::get({
+            let tb = Arc::clone(&thumb_bytes);
+            move || {
+                let tb = Arc::clone(&tb);
+                async move {
+                    (
+                        StatusCode::OK,
+                        [(axum::http::header::CONTENT_TYPE, "image/jpeg")],
+                        (*tb).clone(),
+                    )
+                }
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, thumb_app).await;
+    });
+    let thumb_url = format!("http://{addr}/thumb.jpg");
+    let loopback_host = addr.to_string();
+
+    // Build 20 large remote `p115` photos (reported_size = 6 MiB > thumb_prefer_threshold_bytes):
+    // - Half have `photo_meta.taken_at` stored as UTC 00:10 (for EXIF 08:10 +08:00)
+    // - Half have NO `photo_meta` row and upload-time `modified_unix` at 14:00 UTC (22:00 Beijing)
+    // All originals contain real EXIF `2026:06:01 08:10:00` + `+08:00`.
+    let june1_utc = 1_780_272_000i64;
+    let mut files = std::collections::HashMap::new();
+    let mut photo_paths = Vec::new();
+    for i in 0..20u32 {
+        let name = format!("big_{i:02}.jpg");
+        let rel = format!("album/{name}");
+        let vpath = format!("/p115_test/{rel}");
+        let exif_bytes = encode_jpeg_with_exif_bytes(
+            &make_photo(720, 540, 900 + i),
+            "2026:06:01 08:10:00",
+            Some("+08:00"),
+        );
+        if i < 10 {
+            sqlx::query(
+                "INSERT INTO photo_meta (path, size, taken_at, updated_at) VALUES (?, ?, ?, 1700000000)",
+            )
+            .bind(&vpath)
+            .bind(6_500_000i64)
+            .bind(june1_utc + 600) // UTC 00:10 (must NOT be used as 00:10!)
+            .execute(&st.db)
+            .await
+            .unwrap();
+        }
+        files.insert(
+            rel,
+            MockRemoteFile {
+                name,
+                bytes: exif_bytes,
+                reported_size: 6_500_000, // > 4 MiB threshold -> forces remote thumbnail path
+                modified_unix: Some(june1_utc + 14 * 3600), // upload time 22:00 Beijing (must NOT override EXIF 08:10!)
+                thumbnail: Some(drivehub_storage::RemoteThumbnail {
+                    url: thumb_url.clone(),
+                    trusted_hosts: vec![],
+                    allow_loopback_host: Some(loopback_host.clone()),
+                    headers: vec![],
+                }),
+            },
+        );
+        photo_paths.push(vpath);
+    }
+
+    let driver = Arc::new(CountingRemoteDriver {
+        kind_str: "p115",
+        files: Arc::new(files),
+        full_reads: Arc::new(AtomicUsize::new(0)),
+        range_reads: Arc::new(AtomicUsize::new(0)),
+        thumb_calls: Arc::new(AtomicUsize::new(0)),
+        max_range_end: Arc::new(AtomicUsize::new(0)),
+        rate_limit_after_reads: Arc::new(Mutex::new(None)),
+    });
+    let mut p115_opts = std::collections::HashMap::new();
+    // Fast pacing for unit test (1 ms) while still exercising `acquire_cover_slot` on p115!
+    p115_opts.insert("cover_min_interval_ms".into(), "1".into());
+    st.vfs.insert_mount_for_test(
+        MountConfig {
+            name: "p115_test".into(),
+            kind: "p115".into(),
+            options: p115_opts,
+            read_only: true,
+            hidden: false,
+            enabled: true,
+            sort_order: 11,
+            transfer_mode: "proxy".into(),
+            auto_index: Some(false),
+            index_rate_limit: None,
+            health_status: None,
+            health_error: None,
+            health_checked_at: None,
+            health_latency_ms: None,
+            health_retry_at: None,
+            health_retry_after_secs: None,
+            space: None,
+        },
+        driver.clone(),
+    );
+
+    // Part A: Large remote photos take thumbnail path + 64 KiB EXIF peek -> 0 full reads, exact 08:10 wall-clock!
+    let (s, j_ok) = req(
+        &app,
+        Method::POST,
+        "/api/films",
+        Some(&admin_tok),
+        Some(json!({
+            "template_id": TEMPLATE_DAILY_FILM,
+            "photo_paths": photo_paths,
+            "use_ai": false
+        })),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "create failed: {j_ok}");
+    let d_ok =
+        wait_job_plan_and_cancel_render(&app, &admin_tok, j_ok["id"].as_i64().unwrap()).await;
+    assert!(
+        driver.thumb_calls.load(Ordering::SeqCst) >= 20,
+        "remote thumbnail path should be used for large photos"
+    );
+    assert_eq!(
+        driver.full_reads.load(Ordering::SeqCst),
+        0,
+        "large remote photos using thumbnails should not trigger full-file downloads"
+    );
+    assert!(
+        driver.range_reads.load(Ordering::SeqCst) >= 20
+            && driver.max_range_end.load(Ordering::SeqCst) <= 65_536,
+        "stripped-EXIF thumbnails should backfill via <=64KiB range reads: range_reads={} max_end={}",
+        driver.range_reads.load(Ordering::SeqCst),
+        driver.max_range_end.load(Ordering::SeqCst),
+    );
+    for ph in d_ok["plan"]["photos"].as_array().unwrap() {
+        let ts = ph["taken_at"].as_i64().unwrap();
+        let hr = ts.rem_euclid(86_400) / 3600;
+        let min = (ts.rem_euclid(86_400) % 3600) / 60;
+        assert_eq!(
+            (hr, min),
+            (8, 10),
+            "remote thumbnail photo must recover EXIF 08:10 wall-clock (not UTC 00:10 or upload 22:00), got {hr:02}:{min:02}"
+        );
+    }
+
+    // Part B: Rate limit triggered during background EXIF peek -> immediately stops job with `rate_limited`!
+    driver.range_reads.store(0, Ordering::SeqCst);
+    driver.full_reads.store(0, Ordering::SeqCst);
+    *driver.rate_limit_after_reads.lock().unwrap() = Some(1);
+    let (s, j_rl) = req(
+        &app,
+        Method::POST,
+        "/api/films",
+        Some(&admin_tok),
+        Some(json!({
+            "template_id": TEMPLATE_DAILY_FILM,
+            "photo_paths": photo_paths,
+            "use_ai": false
+        })),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED);
+    let rl_id = j_rl["id"].as_i64().unwrap();
+    let mut final_rl = Value::Null;
+    for _ in 0..100 {
+        let (_, det) = req(
+            &app,
+            Method::GET,
+            &format!("/api/films/{rl_id}"),
+            Some(&admin_tok),
+            None,
+        )
+        .await;
+        if det["status"] == "failed" {
+            final_rl = det;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(final_rl["status"], "failed", "job did not fail: {final_rl}");
+    assert_eq!(
+        final_rl["error_code"], "rate_limited",
+        "EXIF peek rate limit must stop job with rate_limited: {final_rl}"
+    );
+    assert!(
+        driver.range_reads.load(Ordering::SeqCst) <= 2,
+        "p115 must stop immediately upon first rate limit instead of continuing all 20 photos, got {} reads",
+        driver.range_reads.load(Ordering::SeqCst)
+    );
+}
+
+#[test]
+fn round3_rule_picker_day_night_order_across_all_templates_and_25_seeds() {
+    let base_day = 1_780_272_000i64; // 2026-06-01 00:00:00 wall-clock
+                                     // Build a challenging pool with mixed Day / Dusk / Night photos across multiple days,
+                                     // including tall/wide photos with wide subject/text boxes that intentionally fail Duo/Stack3
+                                     // cover-crop (`swap_unfit_multi_cell_photos`) so every swap & boundary-collage path is hit!
+    let make_pool = |count: usize| -> Vec<AnalyzedPhoto> {
+        let hours = [
+            8i64, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 0, 1, 10, 14, 21, 22,
+            8, 12, 15, 18, 20, 23, 11, 22,
+        ];
+        (0..count)
+            .map(|i| {
+                let day_off = (i as i64 % 3) * 86_400;
+                let hr = hours[i % hours.len()];
+                let ts = base_day + day_off + hr * 3600 + (i as i64 * 61) % 3000;
+                // Deliberately mix portrait/landscape and wide/tall boxes to force multi-cell swaps.
+                let (w, h) = if i % 3 == 0 {
+                    (1000, 1600) // tall portrait -> unfit for wide Stack3/Duo cells!
+                } else {
+                    (1600, 1000)
+                };
+                let boxes = if i % 3 == 0 {
+                    PhotoBoxes {
+                        subject: Some(NormBox([0.15, 0.08, 0.85, 0.92])),
+                        subject_type: Some(SubjectKind::Person),
+                        text: Some(NormBox([0.10, 0.82, 0.90, 0.94])),
+                        empty: None,
+                        what: None,
+                    }
+                } else {
+                    PhotoBoxes {
+                        subject: Some(NormBox([0.30, 0.35, 0.70, 0.65])),
+                        subject_type: Some(SubjectKind::Object),
+                        text: None,
+                        empty: None,
+                        what: None,
+                    }
+                };
+                let img = make_photo(128, 128, 1000 + i as u32);
+                let (q, dh, ch) = analyze_image_features(&img, false, "");
+                AnalyzedPhoto {
+                    path: format!("/local/mix_{i:02}.jpg"),
+                    taken_at: Some(ts),
+                    modified_unix: Some(ts),
+                    width: w,
+                    height: h,
+                    quality_score: q,
+                    dhash: dh,
+                    color_hist: ch,
+                    embedding: None,
+                    boxes,
+                    force_frame: false,
+                    featured: false,
+                    text_hint: String::new(),
+                }
+            })
+            .collect()
+    };
+
+    let tracks = builtin_test_tracks();
+    let templates_and_tracks = [
+        (
+            fast_beat_template(),
+            tracks.iter().find(|t| t.id == TEST_TRACK_FAST_120).unwrap(),
+        ),
+        (
+            travel_epic_template(),
+            tracks
+                .iter()
+                .find(|t| t.id == TEST_TRACK_TRAVEL_96)
+                .unwrap(),
+        ),
+        (
+            daily_film_template(),
+            tracks.iter().find(|t| t.id == TEST_TRACK_FILM_75).unwrap(),
+        ),
+    ];
+
+    // Test both 30-photo pool (distinct >= unique_slots) AND 20-photo pool (reuse triggered)
+    // across all 3 templates × 25 seeds = 150 runs!
+    for pool_size in [30usize, 20usize] {
+        let pool = make_pool(pool_size);
+        for (tpl, music) in &templates_and_tracks {
+            for seed in 1u64..=25 {
+                let out = build_rule_plan(&pool, tpl, music, seed, vec![], false)
+                    .unwrap_or_else(|e| panic!("{} seed={} failed: {e}", tpl.id, seed));
+                let plan = &out.plan;
+
+                // Flatten non-rewind shot indices and verify via `check_rule_day_night_order`
+                // AND directly over `plan.shots`!
+                let flat: Vec<usize> = plan
+                    .shots
+                    .iter()
+                    .filter(|s| !s.rewind)
+                    .flat_map(|s| s.photo_indices.iter().copied())
+                    .collect();
+                let errs = check_rule_day_night_order(tpl, &plan.photos, &flat);
+                assert!(
+                    errs.is_empty(),
+                    "rule picker violated Day->Night order for {} pool={} seed={}: {:?}",
+                    tpl.id,
+                    pool_size,
+                    seed,
+                    errs
+                );
+
+                let mut seen_night = false;
+                for sh in &plan.shots {
+                    if sh.rewind {
+                        continue;
+                    }
+                    let phases: Vec<DayNightPhase> = sh
+                        .photo_indices
+                        .iter()
+                        .map(|&pi| classify_day_night(plan.photos[pi].taken_at))
+                        .collect();
+                    let has_day = phases.contains(&DayNightPhase::Day);
+                    let has_night = phases.contains(&DayNightPhase::Night);
+                    if sh.photo_indices.len() >= 2 {
+                        assert!(
+                            !(has_day && has_night),
+                            "{} pool={} seed={} shot {} mixed Day+Night collage: {:?}",
+                            tpl.id,
+                            pool_size,
+                            seed,
+                            sh.index,
+                            phases
+                        );
+                    }
+                    if seen_night {
+                        assert!(
+                            !has_day,
+                            "{} pool={} seed={} shot {} put Day after Night: {:?}",
+                            tpl.id, pool_size, seed, sh.index, phases
+                        );
+                    }
+                    if has_night {
+                        seen_night = true;
+                    }
+                }
+            }
         }
     }
 }

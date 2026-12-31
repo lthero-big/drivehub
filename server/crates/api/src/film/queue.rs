@@ -155,6 +155,10 @@ pub enum StoredJobPlan {
         template: FilmTemplate,
         music_id: String,
         candidate_paths: Vec<String>,
+        /// Optional `"YYYY-MM"` wall-clock month filter applied after Phase-1 EXIF analysis so
+        /// `POST /api/films` never reads remote photo bytes synchronously during creation.
+        #[serde(default)]
+        month_filter: Option<String>,
         #[serde(default)]
         photo_boxes: HashMap<String, PhotoBoxes>,
         #[serde(default)]
@@ -648,6 +652,7 @@ impl FilmEngine {
                 template,
                 music_id,
                 candidate_paths,
+                month_filter,
                 photo_boxes,
                 caption_overrides,
                 explicit_order,
@@ -660,6 +665,14 @@ impl FilmEngine {
             } => {
                 validate_caption_overrides(&template, &caption_overrides)
                     .map_err(|m| FilmExecErr::fail("invalid_caption", m))?;
+
+                let month_bounds = month_filter
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(parse_month_bounds)
+                    .transpose()
+                    .map_err(|e| FilmExecErr::fail("invalid_month", e.message))?;
 
                 let track = resolve_track_for_user(
                     &cfg.music_dir(),
@@ -685,6 +698,7 @@ impl FilmEngine {
                     &owner_principal,
                     &cfg,
                     &candidate_paths,
+                    month_bounds,
                     &photo_boxes,
                     &src_cache_dir,
                     &self.decode_sem,
@@ -1477,6 +1491,7 @@ async fn fetch_and_analyze_candidates(
     owner: &Principal,
     cfg: &FilmConfig,
     paths: &[String],
+    month_bounds: Option<(i64, i64)>,
     provided_boxes: &HashMap<String, PhotoBoxes>,
     src_cache_dir: &Path,
     decode_sem: &Arc<Semaphore>,
@@ -1691,18 +1706,41 @@ async fn fetch_and_analyze_candidates(
             .unwrap_or(usize::MAX)
     });
 
+    // Apply strict wall-clock month filtering AFTER Phase-1 EXIF analysis so boundary photos
+    // (kept ±1 day during `collect_dir_photos` with zero remote reads) are accurately kept or
+    // excluded based on their true shooting-location wall-clock time.
+    let mut excluded_out_of_month = 0usize;
+    if let Some((m_start, m_end)) = month_bounds {
+        let before = analyzed.len();
+        analyzed.retain(|ap| {
+            ap.taken_at
+                .or(ap.modified_unix)
+                .is_some_and(|ts| ts >= m_start && ts < m_end)
+        });
+        excluded_out_of_month = before.saturating_sub(analyzed.len());
+    }
+
     if analyzed.len() < MIN_PHOTOS_REQUIRED {
         let missing = MIN_PHOTOS_REQUIRED - analyzed.len();
-        return Err(FilmExecErr::fail(
-            "insufficient_photos",
+        let detail = if excluded_out_of_month > 0 {
+            format!(
+                "该月份有效照片数量不足：跳过 {} 张损坏/已删除文件并剔除 {} 张非目标月份边界照片后仅剩 {} 张，一键成片至少需要 {} 张（还差 {} 张）",
+                skipped_corrupt.len(),
+                excluded_out_of_month,
+                analyzed.len(),
+                MIN_PHOTOS_REQUIRED,
+                missing
+            )
+        } else {
             format!(
                 "有效照片数量不足：跳过 {} 张损坏或已删除文件后仅剩 {} 张，一键成片至少需要 {} 张（还差 {} 张）",
                 skipped_corrupt.len(),
                 analyzed.len(),
                 MIN_PHOTOS_REQUIRED,
                 missing
-            ),
-        ));
+            )
+        };
+        return Err(FilmExecErr::fail("insufficient_photos", detail));
     }
 
     Ok(FetchedCandidates {
@@ -1754,20 +1792,55 @@ struct RawPhotoFetch {
     bytes: Vec<u8>,
     modified_unix: Option<i64>,
     downloaded_from_remote: bool,
-    from_gallery_cache: bool,
+    /// True when bytes came from a derived cache (local gallery WebP cache OR remote provider
+    /// thumbnail) that may have stripped EXIF headers, so background analysis should backfill
+    /// shooting-location wall-clock EXIF from the first 64 KiB of the original file.
+    needs_exif_backfill: bool,
 }
 
 /// Peeks at most the first 64 KiB of the original photo file to extract its EXIF shooting-location
 /// wall-clock timestamp (`DateTimeOriginal` / `DateTimeDigitized` / `DateTime` without applying
-/// `OffsetTimeOriginal`). Used when a gallery WebP cache hit stripped EXIF or when checking
-/// boundary files during month filtering.
-async fn peek_exif_wall_clock_ts(st: &AppState, real_path: &str) -> Option<i64> {
+/// `OffsetTimeOriginal`). Used during background analysis when a gallery WebP cache hit or
+/// remote provider thumbnail stripped EXIF. Enforces 115 pacing (`acquire_cover_slot`) and stops
+/// immediately on `RateLimited` / cooldown.
+async fn peek_exif_wall_clock_ts(
+    st: &AppState,
+    real_path: &str,
+) -> Result<Option<i64>, PhotoFetchErr> {
     let real_no_slash = real_path.trim_start_matches('/');
-    let (mount, rel) = st.vfs.resolve_in(real_no_slash, false).ok()?;
+    let Ok((mount, rel)) = st.vfs.resolve_in(real_no_slash, false) else {
+        return Ok(None);
+    };
     if mount.runtime.is_in_cooldown() {
-        return None;
+        let cd = mount.runtime.snapshot();
+        return Err(PhotoFetchErr::RateLimited(cd.message.unwrap_or_else(
+            || "网盘触发访问限流，已停止读取，请稍后再试".into(),
+        )));
     }
-    let mut stream = with_op_kind(
+    let _pacing_permit = if is_p115_kind(&mount.cfg.kind) {
+        Some(
+            mount
+                .runtime
+                .acquire_cover_slot()
+                .await
+                .map_err(|e| match e {
+                    StorageError::RateLimited { message, .. } => PhotoFetchErr::RateLimited(
+                        format!("网盘触发访问限流，已停止读取且不自动重试：{message}"),
+                    ),
+                    other => {
+                        tracing::warn!(
+                            path = real_path,
+                            error = %other,
+                            "acquire_cover_slot failed during EXIF peek"
+                        );
+                        PhotoFetchErr::Other(format!("获取网盘读取配额失败：{real_path}"))
+                    }
+                })?,
+        )
+    } else {
+        None
+    };
+    let mut stream = match with_op_kind(
         OpKind::Background,
         mount.driver.read(
             &rel,
@@ -1778,16 +1851,29 @@ async fn peek_exif_wall_clock_ts(st: &AppState, real_path: &str) -> Option<i64> 
         ),
     )
     .await
-    .ok()?;
+    {
+        Ok(s) => s,
+        Err(StorageError::RateLimited { message, .. }) => {
+            return Err(PhotoFetchErr::RateLimited(format!(
+                "网盘触发访问限流，已停止读取且不自动重试：{message}"
+            )));
+        }
+        Err(_) => return Ok(None),
+    };
     let mut buf = Vec::with_capacity(16 * 1024);
-    while let Some(Ok(chunk)) = stream.next().await {
-        let take = (65_536usize.saturating_sub(buf.len())).min(chunk.len());
-        buf.extend_from_slice(&chunk[..take]);
-        if buf.len() >= 65_536 {
-            break;
+    while let Some(chunk_res) = stream.next().await {
+        match chunk_res {
+            Ok(chunk) => {
+                let take = (65_536usize.saturating_sub(buf.len())).min(chunk.len());
+                buf.extend_from_slice(&chunk[..take]);
+                if buf.len() >= 65_536 {
+                    break;
+                }
+            }
+            Err(_) => break,
         }
     }
-    parse_exif_wall_clock_ts(&buf)
+    Ok(parse_exif_wall_clock_ts(&buf))
 }
 
 async fn read_photo_raw_bytes(
@@ -1852,7 +1938,7 @@ async fn read_photo_raw_bytes(
             bytes: cached,
             modified_unix: entry.modified_unix,
             downloaded_from_remote: false,
-            from_gallery_cache: true,
+            needs_exif_backfill: true,
         });
     }
 
@@ -1870,7 +1956,7 @@ async fn read_photo_raw_bytes(
                                     bytes: tbytes,
                                     modified_unix: entry.modified_unix,
                                     downloaded_from_remote: true,
-                                    from_gallery_cache: false,
+                                    needs_exif_backfill: true,
                                 });
                             }
                         }
@@ -1895,7 +1981,25 @@ async fn read_photo_raw_bytes(
         )));
     }
     let _pacing_permit = if is_p115_kind(&mount.cfg.kind) {
-        Some(mount.runtime.acquire_cover_slot().await)
+        Some(
+            mount
+                .runtime
+                .acquire_cover_slot()
+                .await
+                .map_err(|e| match e {
+                    StorageError::RateLimited { message, .. } => PhotoFetchErr::RateLimited(
+                        format!("网盘触发访问限流，已停止读取且不自动重试：{message}"),
+                    ),
+                    other => {
+                        tracing::warn!(
+                            path = real_path,
+                            error = %other,
+                            "acquire_cover_slot failed"
+                        );
+                        PhotoFetchErr::Other(format!("获取网盘读取配额失败：{real_path}"))
+                    }
+                })?,
+        )
     } else {
         None
     };
@@ -1930,7 +2034,7 @@ async fn read_photo_raw_bytes(
         bytes: buf,
         modified_unix: entry.modified_unix,
         downloaded_from_remote: is_remote,
-        from_gallery_cache: false,
+        needs_exif_backfill: false,
     })
 }
 
@@ -1976,11 +2080,16 @@ async fn analyze_one_candidate(
     let db_taken_at = cached_meta.and_then(|m| m.0);
     let real_path_owned = real_path.to_string();
 
-    // If bytes came from the gallery WebP cache (which strips EXIF), peek the original file's
-    // EXIF header so photos with `OffsetTimeOriginal` still recover true shooting-location
-    // wall-clock time instead of using ambiguous `photo_meta.taken_at`.
-    let pre_exif_wall_ts = if fetched.from_gallery_cache {
-        peek_exif_wall_clock_ts(st, real_path).await
+    // If bytes came from the gallery WebP cache or a remote provider thumbnail (which typically
+    // strip EXIF), first check if the fetched bytes themselves carry EXIF; if not, peek the first
+    // 64 KiB of the original file (enforcing 115 pacing & rate-limit stop) so photos with
+    // `OffsetTimeOriginal` still recover true shooting-location wall-clock time instead of using
+    // UTC `photo_meta.taken_at` or upload `modified_unix`.
+    let pre_exif_wall_ts = if fetched.needs_exif_backfill {
+        match parse_exif_wall_clock_ts(&bytes) {
+            Some(ts) => Some(ts),
+            None => peek_exif_wall_clock_ts(st, real_path).await?,
+        }
     } else {
         None
     };
@@ -2294,9 +2403,33 @@ fn finalize_ai_meta(meta: &mut FilmAiMeta) {
         (meta.total_estimated_cost_usd * 1_000_000.0).round() / 1_000_000.0;
 }
 
+/// Parses `"YYYY-MM"` into exact wall-clock bounds `[month_start, month_end)` in seconds.
+pub fn parse_month_bounds(month: &str) -> ApiResult<(i64, i64)> {
+    let s = month.trim();
+    let (ys, ms) = s
+        .split_once('-')
+        .ok_or_else(|| ApiError::bad("month 格式必须为 YYYY-MM"))?;
+    let y: i32 = ys
+        .parse()
+        .map_err(|_| ApiError::bad("month 年份格式无效"))?;
+    let m: u32 = ms
+        .parse()
+        .map_err(|_| ApiError::bad("month 月份格式无效"))?;
+    if !(1..=12).contains(&m) {
+        return Err(ApiError::bad("month 月份必须在 01–12 之间"));
+    }
+    let start = ymd_to_unix(y, m, 1);
+    let (ny, nm) = if m == 12 { (y + 1, 1) } else { (y, m + 1) };
+    let end = ymd_to_unix(ny, nm, 1);
+    Ok((start, end))
+}
+
 /// Collects candidate photos from a directory (optionally filtered by `"YYYY-MM"`).
-/// When the directory contains more than `max_candidates` readable images, sorts chronologically
-/// and samples evenly across the entire timeline instead of taking only the first 60 alphabetically.
+/// Never reads photo file contents synchronously during creation: when `month_filter` is set,
+/// filters using indexed `photo_meta.taken_at` or local-adjusted `modified_unix` widened by ±1 day
+/// so boundary files stay as candidates and are strictly filtered after background Phase-1 EXIF
+/// analysis. When more than `max_candidates` readable images match, sorts chronologically and
+/// samples evenly across the timeline.
 pub async fn collect_dir_photos(
     st: &AppState,
     p: &Principal,
@@ -2315,36 +2448,15 @@ pub async fn collect_dir_photos(
     let (mount, rel) = st.vfs.resolve_in(&real_dir, false)?;
     let entries = mount.driver.list(&rel).await?;
 
-    let target_ym = month_filter
+    let month_bounds = month_filter
         .map(|s| s.trim())
         .filter(|s| !s.is_empty())
-        .map(|s| -> ApiResult<(i32, u32)> {
-            let (ys, ms) = s
-                .split_once('-')
-                .ok_or_else(|| ApiError::bad("month 格式必须为 YYYY-MM"))?;
-            let y: i32 = ys
-                .parse()
-                .map_err(|_| ApiError::bad("month 年份格式无效"))?;
-            let m: u32 = ms
-                .parse()
-                .map_err(|_| ApiError::bad("month 月份格式无效"))?;
-            if !(1..=12).contains(&m) {
-                return Err(ApiError::bad("month 月份必须在 01–12 之间"));
-            }
-            Ok((y, m))
-        })
+        .map(parse_month_bounds)
         .transpose()?;
 
-    // Precompute exact month bounds `[month_start, month_end)` in wall-clock seconds when filtering.
-    let month_bounds = target_ym.map(|(ty, tm)| {
-        let start = ymd_to_unix(ty, tm, 1);
-        let (ny, nm) = if tm == 12 { (ty + 1, 1) } else { (ty, tm + 1) };
-        let end = ymd_to_unix(ny, nm, 1);
-        (start, end)
-    });
-
-    // Collect all readable image paths with their best-available wall-clock timestamp.
-    let mut timed: Vec<(i64, String)> = Vec::new();
+    // Collect readable image paths using ONLY directory metadata + `photo_meta` (zero photo reads!).
+    let mut core_timed: Vec<(i64, String)> = Vec::new();
+    let mut boundary_timed: Vec<(i64, String)> = Vec::new();
     for e in entries {
         if e.is_dir || !is_supported_image(&e.name) {
             continue;
@@ -2363,37 +2475,54 @@ pub async fn collect_dir_photos(
         let mod_wall = e.modified_unix.map(utc_to_local_wall_clock);
 
         if let Some((m_start, m_end)) = month_bounds {
-            // 1. Coarse pre-filter widened by ±1 day to accommodate UTC/local/offset differences
-            //    (e.g. Beijing 2026-06-01 03:00 has UTC mtime 2026-05-31 19:00).
+            // Coarse pre-filter widened by ±1 day to cover any UTC/timezone offset difference
+            // (e.g. Beijing 2026-06-01 03:00 with UTC taken_at 2026-05-31 19:00, or Americas
+            // 2026-06-30 23:00 with UTC taken_at 2026-07-01 04:00). Strict wall-clock exclusion
+            // runs in background Phase 1 after EXIF is read.
             let coarse_ts = db_taken.or(mod_wall);
             let Some(ct) = coarse_ts else { continue };
             if ct < m_start - 86_400 || ct >= m_end + 86_400 {
                 continue;
             }
-            // 2. For files within ±1 day of either month boundary (or with ambiguous `photo_meta.taken_at`),
-            //    peek EXIF wall-clock directly and filter strictly by the final wall-clock month!
-            let near_boundary = ct < m_start + 86_400 || ct >= m_end - 86_400;
-            let final_ts = if near_boundary || db_taken.is_some() {
-                let exif_wall = peek_exif_wall_clock_ts(st, &full).await;
-                exif_wall.or(db_taken).or(mod_wall).unwrap_or(ct)
+            if ct >= m_start && ct < m_end {
+                core_timed.push((ct, full));
             } else {
-                ct
-            };
-            if final_ts < m_start || final_ts >= m_end {
-                continue;
+                boundary_timed.push((ct, full));
             }
-            timed.push((final_ts, full));
         } else {
             let ts = db_taken.or(mod_wall);
-            timed.push((ts.unwrap_or(i64::MAX), full));
+            core_timed.push((ts.unwrap_or(i64::MAX), full));
         }
     }
 
-    // Sort chronologically (tie-break deterministically by path).
-    timed.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    core_timed.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    boundary_timed.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
 
-    let paths: Vec<String> = timed.into_iter().map(|(_, path)| path).collect();
-    Ok(uniform_sample_paths(&paths, max_candidates))
+    if boundary_timed.is_empty() {
+        let paths: Vec<String> = core_timed.into_iter().map(|(_, path)| path).collect();
+        return Ok(uniform_sample_paths(&paths, max_candidates));
+    }
+
+    if core_timed.len() + boundary_timed.len() <= max_candidates || max_candidates == 0 {
+        let mut combined = core_timed;
+        combined.extend(boundary_timed);
+        combined.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        return Ok(combined.into_iter().map(|(_, path)| path).collect());
+    }
+
+    // Reserve up to 1/4 of candidate slots (or whatever core doesn't fill) for ±1-day boundary
+    // files so out-of-month neighbors never crowd out core-month photos while true timezone-shifted
+    // boundary photos still get a fair chance to enter Phase 1.
+    let boundary_cap = boundary_timed
+        .len()
+        .min((max_candidates / 4).max(max_candidates.saturating_sub(core_timed.len())));
+    let core_cap = max_candidates.saturating_sub(boundary_cap);
+
+    let core_paths: Vec<String> = core_timed.into_iter().map(|(_, path)| path).collect();
+    let boundary_paths: Vec<String> = boundary_timed.into_iter().map(|(_, path)| path).collect();
+    let mut out = uniform_sample_paths(&core_paths, core_cap);
+    out.extend(uniform_sample_paths(&boundary_paths, boundary_cap));
+    Ok(out)
 }
 
 /// Uniformly samples up to `max_count` items spanning the full ordered slice `[0..len-1]`.
