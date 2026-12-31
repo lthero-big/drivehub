@@ -5,6 +5,7 @@ pub mod auth;
 pub mod auth_api;
 pub mod dav;
 pub mod error;
+pub mod film;
 pub mod fs_api;
 pub mod gallery;
 pub mod geoip;
@@ -81,6 +82,8 @@ pub struct AppState {
     pub mount_auth: Arc<mount_auth_api::MountAuthState>,
     /// Server-side Office-to-PDF preview converter & cache (RHEA-830).
     pub preview: Arc<preview::PreviewEngine>,
+    /// One-click short-film renderer, templates, and single-render queue (RHEA-986).
+    pub films: Arc<film::FilmEngine>,
 }
 
 impl AppState {
@@ -120,12 +123,14 @@ impl AppState {
         let video_covers = Arc::new(video_cover::VideoCoverEngine::new(data_dir));
         let mount_auth = Arc::new(mount_auth_api::MountAuthState::new());
         let preview = Arc::new(preview::PreviewEngine::from_env(data_dir));
+        let films = film::FilmEngine::new(data_dir);
         let st = Self {
             updater,
             gallery,
             video_covers,
             mount_auth,
             preview,
+            films,
             data_dir: data_dir.map(|d| d.to_path_buf()),
             audit_log,
             share_guard: Arc::new(share_api::ShareGuard::from_env()),
@@ -152,6 +157,10 @@ impl AppState {
             .await?;
         if resumed > 0 {
             tracing::info!(resumed, "resumed interrupted tasks");
+        }
+        let recovered_films = st.films.start(st.clone()).await?;
+        if recovered_films > 0 {
+            tracing::info!(recovered_films, "recovered interrupted film render jobs");
         }
         st.sweep_uploads();
         if data_dir.is_some() {
@@ -431,7 +440,18 @@ impl AppState {
         gallery::api::admin_ai_caption,
         gallery::api::admin_ai_caption_batch,
         gallery::api::admin_ai_embed_batch,
-        gallery::api::admin_ai_jobs
+        gallery::api::admin_ai_jobs,
+        film::api::list_templates,
+        film::api::validate_template_endpoint,
+        film::api::list_music,
+        film::api::stream_music_audio,
+        film::api::list_films,
+        film::api::create_film,
+        film::api::get_film,
+        film::api::stream_film_video,
+        film::api::cancel_film,
+        film::api::rerender_film,
+        film::api::delete_film
     ),
     components(schemas(
         VersionInfo,
@@ -900,6 +920,28 @@ pub fn router(mut state: AppState, web_dir: Option<PathBuf>) -> Router {
             post(gallery::api::admin_ai_embed_batch),
         )
         .route("/galleries/{id}/ai/jobs", get(gallery::api::admin_ai_jobs))
+        // One-click short-film engine (RHEA-986)
+        .route("/films/templates", get(film::api::list_templates))
+        .route(
+            "/films/templates/validate",
+            post(film::api::validate_template_endpoint),
+        )
+        .route("/films/music", get(film::api::list_music))
+        .route(
+            "/films/music/{id}/audio",
+            get(film::api::stream_music_audio),
+        )
+        .route(
+            "/films",
+            get(film::api::list_films).post(film::api::create_film),
+        )
+        .route(
+            "/films/{id}",
+            get(film::api::get_film).delete(film::api::delete_film),
+        )
+        .route("/films/{id}/video", get(film::api::stream_film_video))
+        .route("/films/{id}/cancel", post(film::api::cancel_film))
+        .route("/films/{id}/rerender", post(film::api::rerender_film))
         .layer(DefaultBodyLimit::disable())
         .layer(middleware::from_fn_with_state(state.clone(), auth::authn))
         .layer(middleware::from_fn(version_gate));

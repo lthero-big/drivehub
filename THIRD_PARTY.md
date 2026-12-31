@@ -25,3 +25,16 @@ Rust crate（见 `Cargo.lock`）、npm 包（见 `web/package-lock.json`）、An
 | 组件 | 来源 | 版本 | 许可证 | 用途 |
 |---|---|---|---|---|
 | SheetJS Community Edition (`xlsx`) | https://cdn.sheetjs.com/xlsx-0.20.3/xlsx-0.20.3.tgz | `0.20.3` | Apache-2.0 | Web Worker 内离线解析 `.xlsx` / `.xls` / `.ods` 表格（避开 npm 停更的 `0.18.5` 已知漏洞） |
+
+## 随程序发布的字体
+
+以下中文字体来源于 Google Fonts，经 gzip 压缩后随 `drivehub` 服务端内嵌分发，用于「一键成片」花字渲染；完整 SIL OFL 1.1 许可证文本见 `server/crates/api/assets/fonts/*-OFL.txt`：
+
+| 字体 | 上游来源 | 许可证 | DriveHub 中的位置 |
+|---|---|---|---|
+| ZCOOL KuaiLe（站酷快乐体） | https://github.com/google/fonts/tree/main/ofl/zcoolkuaile | SIL OFL 1.1 | `server/crates/api/assets/fonts/ZCOOLKuaiLe-Regular.ttf.gz` |
+| ZCOOL QingKe HuangYou（站酷庆科黄油体） | https://github.com/google/fonts/tree/main/ofl/zcoolqingkehuangyou | SIL OFL 1.1 | `server/crates/api/assets/fonts/ZCOOLQingKeHuangYou-Regular.ttf.gz` |
+| Ma Shan Zheng（马善政毛笔楷书） | https://github.com/google/fonts/tree/main/ofl/mashanzheng | SIL OFL 1.1 | `server/crates/api/assets/fonts/MaShanZheng-Regular.ttf.gz` |
+| Long Cang（龙藏体） | https://github.com/google/fonts/tree/main/ofl/longcang | SIL OFL 1.1 | `server/crates/api/assets/fonts/LongCang-Regular.ttf.gz` |
+
+文艺宋体样式及缺字回退优先读取系统安装的 Noto CJK 字体（`fonts-noto-cjk`，SIL OFL 1.1）。
