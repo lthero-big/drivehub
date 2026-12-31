@@ -130,6 +130,7 @@ struct GlyphKey {
     style: TextStyle,
     color: TextColor,
     size_px: u32,
+    high_contrast: bool,
 }
 
 pub struct RenderedGlyph {
@@ -412,12 +413,25 @@ impl FontBank {
         color: TextColor,
         sz: f32,
     ) -> Arc<RenderedGlyph> {
+        self.render_glyph_contrast(ch, style, color, sz, false)
+    }
+
+    /// Renders a single styled glyph with optional strengthened stroke/shadow for bright backgrounds.
+    pub fn render_glyph_contrast(
+        &self,
+        ch: char,
+        style: TextStyle,
+        color: TextColor,
+        sz: f32,
+        high_contrast: bool,
+    ) -> Arc<RenderedGlyph> {
         let size_px = sz.round().clamp(16.0, 420.0) as u32;
         let key = GlyphKey {
             ch,
             style,
             color,
             size_px,
+            high_contrast,
         };
         {
             let cache = self.glyph_cache.lock().unwrap();
@@ -465,7 +479,7 @@ impl FontBank {
             if let Some(gid) = face.glyph_index(ch) {
                 let baseline_y = pad + ascender.clamp(sz_f * 0.72, sz_f * 1.05);
                 if let Some(path) = build_glyph_path(&face, gid, scale, pad, baseline_y) {
-                    paint_styled_glyph(&mut pixmap, &path, style, color, sz_f);
+                    paint_styled_glyph(&mut pixmap, &path, style, color, sz_f, high_contrast);
                 }
             }
         }
@@ -665,6 +679,7 @@ fn paint_styled_glyph(
     style: TextStyle,
     color: TextColor,
     sz: f32,
+    high_contrast: bool,
 ) {
     let fc = color_rgb(color);
     let id = Transform::identity();
@@ -729,18 +744,31 @@ fn paint_styled_glyph(
         }
         TextStyle::Serif | TextStyle::Brush | TextStyle::Hand => {
             // Soft outer halo shadow + tighter inner shadow (matching `ref/fancy.py`).
+            // On bright backgrounds (beach/sky/snow), strengthen shadow & add crisp dark ink rim.
+            let sh1_alpha = if high_contrast { 250 } else { 220 };
+            let sh2_alpha = if high_contrast { 225 } else { 155 };
+            let sh_w = if high_contrast {
+                (sz * 0.08).clamp(5.0, 12.0)
+            } else {
+                4.0
+            };
+
             let mut sh1 = Pixmap::new(pm.width(), pm.height()).unwrap();
-            stroke_path_round(&mut sh1, path, 4.0, (0, 0, 0), 220, id);
-            fill_path_color(&mut sh1, path, (0, 0, 0), 220, id);
-            blur_pixmap_in_place(&mut sh1, 8);
+            stroke_path_round(&mut sh1, path, sh_w, (0, 0, 0), sh1_alpha, id);
+            fill_path_color(&mut sh1, path, (0, 0, 0), sh1_alpha, id);
+            blur_pixmap_in_place(&mut sh1, if high_contrast { 9 } else { 8 });
             pm.draw_pixmap(0, 0, sh1.as_ref(), &PixmapPaint::default(), id, None);
 
             let mut sh2 = Pixmap::new(pm.width(), pm.height()).unwrap();
-            stroke_path_round(&mut sh2, path, 4.0, (0, 0, 0), 155, id);
-            fill_path_color(&mut sh2, path, (0, 0, 0), 155, id);
+            stroke_path_round(&mut sh2, path, sh_w, (0, 0, 0), sh2_alpha, id);
+            fill_path_color(&mut sh2, path, (0, 0, 0), sh2_alpha, id);
             blur_pixmap_in_place(&mut sh2, 3);
             pm.draw_pixmap(0, 0, sh2.as_ref(), &PixmapPaint::default(), id, None);
 
+            if high_contrast {
+                let rim_w = (sz * 0.085).clamp(4.0, 10.0);
+                stroke_path_round(pm, path, rim_w, (20, 18, 26), 235, id);
+            }
             if style == TextStyle::Brush && color != TextColor::White {
                 stroke_path_round(pm, path, (sz * 0.09).max(5.0), CREAM_RGB, 255, id);
             }
@@ -927,93 +955,19 @@ pub fn fit_caption_lines(
     base_sz: f32,
     max_width: f32,
 ) -> (Vec<String>, f32, f32, f32) {
-    let safe_maxw = max_width.min(FILM_WIDTH as f32 - 120.0);
-    let mut sz = (base_sz * style_scale(style)).clamp(28.0, 360.0);
-    let trimmed = text.trim();
-    if trimmed.is_empty() {
-        return (vec![], sz, 0.0, 0.0);
-    }
-    // Hard defensive cap so pathological input never overflows canvas or stalls layout.
-    let clean_owned: String = trimmed
-        .chars()
-        .filter(|c| !c.is_control())
-        .take(crate::film::schema::MAX_CAPTION_CHARS)
-        .collect();
-    let clean = clean_owned.as_str();
-    let chars: Vec<char> = clean.chars().collect();
-    if chars.is_empty() {
-        return (vec![], sz, 0.0, 0.0);
-    }
-    // Try single line first by shrinking down to 65% of base size.
-    let min_single_sz = (sz * 0.65).max(36.0);
-    let mut single_sz = sz;
-    while fonts.measure_line_width(style, single_sz, clean) > safe_maxw && single_sz > min_single_sz
-    {
-        single_sz -= 2.0;
-    }
+    fit_caption_lines_mode(fonts, text, style, base_sz, max_width, false)
+}
 
-    let lines =
-        if fonts.measure_line_width(style, single_sz, clean) <= safe_maxw || chars.len() <= 6 {
-            sz = single_sz;
-            while fonts.measure_line_width(style, sz, clean) > safe_maxw && sz > 18.0 {
-                sz -= 2.0;
-            }
-            vec![clean.to_string()]
-        } else {
-            // Wrap cleanly into 2 balanced lines preferring punctuation or whitespace near midpoint.
-            let mid = chars.len() / 2;
-            let mut split_at = mid;
-            let mut best_dist = usize::MAX;
-            for (i, &c) in chars
-                .iter()
-                .enumerate()
-                .skip(2)
-                .take(chars.len().saturating_sub(4))
-            {
-                if matches!(
-                    c,
-                    '，' | '。' | '！' | '？' | '、' | ',' | '.' | '!' | '?' | ' ' | '—' | '·'
-                ) {
-                    let d = i.abs_diff(mid);
-                    if d < best_dist {
-                        best_dist = d;
-                        split_at = i + 1;
-                    }
-                }
-            }
-            let l1: String = chars[..split_at]
-                .iter()
-                .collect::<String>()
-                .trim()
-                .to_string();
-            let l2: String = chars[split_at..]
-                .iter()
-                .collect::<String>()
-                .trim()
-                .to_string();
-            let pair = if l1.is_empty() || l2.is_empty() {
-                vec![clean.to_string()]
-            } else {
-                vec![l1, l2]
-            };
-            sz = (sz * 0.88).max(26.0);
-            while pair
-                .iter()
-                .map(|l| fonts.measure_line_width(style, sz, l))
-                .fold(0.0f32, f32::max)
-                > safe_maxw
-                && sz > 18.0
-            {
-                sz -= 2.0;
-            }
-            pair
-        };
-
+fn measure_caption_box(
+    fonts: &FontBank,
+    lines: &[String],
+    style: TextStyle,
+    mut sz: f32,
+) -> (f32, f32, f32) {
     let mut max_line_w = lines
         .iter()
         .map(|l| fonts.measure_line_width(style, sz, l))
         .fold(0.0f32, f32::max);
-    // For Bubble, ensure the full outer pill width (`bw + 24`) also fits inside safe canvas width.
     if style == TextStyle::Bubble {
         let safe_canvas_w = FILM_WIDTH as f32 - 88.0;
         while sz > 18.0 {
@@ -1046,6 +1000,141 @@ pub fn fit_caption_lines(
             lines.len() as f32 * line_h + sz * 0.25,
         )
     };
+    (sz, total_w, total_h)
+}
+
+fn split_two_balanced_lines(chars: &[char], clean: &str) -> Vec<String> {
+    if chars.len() < 4 {
+        return vec![clean.to_string()];
+    }
+    let mid = chars.len() / 2;
+    let mut split_at = mid;
+    let mut best_dist = usize::MAX;
+    for (i, &c) in chars
+        .iter()
+        .enumerate()
+        .skip(2)
+        .take(chars.len().saturating_sub(4))
+    {
+        if matches!(
+            c,
+            '，' | '。' | '！' | '？' | '、' | ',' | '.' | '!' | '?' | ' ' | '—' | '·'
+        ) {
+            let d = i.abs_diff(mid);
+            if d < best_dist {
+                best_dist = d;
+                split_at = i + 1;
+            }
+        }
+    }
+    let l1: String = chars[..split_at]
+        .iter()
+        .collect::<String>()
+        .trim()
+        .to_string();
+    let l2: String = chars[split_at..]
+        .iter()
+        .collect::<String>()
+        .trim()
+        .to_string();
+    if l1.is_empty() || l2.is_empty() {
+        vec![clean.to_string()]
+    } else {
+        vec![l1, l2]
+    }
+}
+
+fn fit_caption_lines_mode(
+    fonts: &FontBank,
+    text: &str,
+    style: TextStyle,
+    base_sz: f32,
+    max_width: f32,
+    force_two_lines: bool,
+) -> (Vec<String>, f32, f32, f32) {
+    let safe_maxw = max_width.min(FILM_WIDTH as f32 - 120.0);
+    let mut sz = (base_sz * style_scale(style)).clamp(28.0, 360.0);
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return (vec![], sz, 0.0, 0.0);
+    }
+    // Hard defensive cap so pathological input never overflows canvas or stalls layout.
+    let clean_owned: String = trimmed
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(crate::film::schema::MAX_CAPTION_CHARS)
+        .collect();
+    let clean = clean_owned.as_str();
+    let chars: Vec<char> = clean.chars().collect();
+    if chars.is_empty() {
+        return (vec![], sz, 0.0, 0.0);
+    }
+
+    let lines = if force_two_lines && chars.len() >= 4 {
+        let pair = split_two_balanced_lines(&chars, clean);
+        while pair
+            .iter()
+            .map(|l| fonts.measure_line_width(style, sz, l))
+            .fold(0.0f32, f32::max)
+            > safe_maxw
+            && sz > 18.0
+        {
+            sz -= 2.0;
+        }
+        pair
+    } else {
+        // Try single line first by shrinking down to 65% of base size.
+        let min_single_sz = (sz * 0.65).max(36.0);
+        let mut single_sz = sz;
+        while fonts.measure_line_width(style, single_sz, clean) > safe_maxw
+            && single_sz > min_single_sz
+        {
+            single_sz -= 2.0;
+        }
+
+        if fonts.measure_line_width(style, single_sz, clean) <= safe_maxw || chars.len() <= 6 {
+            sz = single_sz;
+            while fonts.measure_line_width(style, sz, clean) > safe_maxw && sz > 18.0 {
+                sz -= 2.0;
+            }
+            vec![clean.to_string()]
+        } else {
+            let pair = split_two_balanced_lines(&chars, clean);
+            sz = (sz * 0.88).max(26.0);
+            while pair
+                .iter()
+                .map(|l| fonts.measure_line_width(style, sz, l))
+                .fold(0.0f32, f32::max)
+                > safe_maxw
+                && sz > 18.0
+            {
+                sz -= 2.0;
+            }
+            pair
+        }
+    };
+
+    let (sz, total_w, total_h) = measure_caption_box(fonts, &lines, style, sz);
+    (lines, sz, total_w, total_h)
+}
+
+fn fit_single_line_at_fixed_size(
+    fonts: &FontBank,
+    text: &str,
+    style: TextStyle,
+    fixed_sz: f32,
+) -> (Vec<String>, f32, f32, f32) {
+    let clean: String = text
+        .trim()
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(crate::film::schema::MAX_CAPTION_CHARS)
+        .collect();
+    if clean.is_empty() {
+        return (vec![], fixed_sz, 0.0, 0.0);
+    }
+    let lines = vec![clean];
+    let (sz, total_w, total_h) = measure_caption_box(fonts, &lines, style, fixed_sz);
     (lines, sz, total_w, total_h)
 }
 
@@ -1171,32 +1260,199 @@ pub struct PreparedCaption {
     pub stagger_speed: f32,
     pub placement: ResolvedPlacement,
     pub bubble_pixmap: Option<Arc<Pixmap>>,
+    /// Strengthens dark stroke/shadow when placed over bright backgrounds (beach/sky/white).
+    pub high_contrast: bool,
+}
+
+fn placement_obstacle_overlap(
+    placement: &ResolvedPlacement,
+    subj_rects: &[PixelRect],
+    text_rects: &[PixelRect],
+    occupied: &[PixelRect],
+) -> f32 {
+    let rect = placement.text_rect;
+    let area = rect.area().max(1.0);
+    let mut ov = 0.0f32;
+    for occ in occupied {
+        ov += rect.expanded(4.0).intersection_area(*occ) * 3.0;
+    }
+    for tr in text_rects {
+        ov += rect.expanded(4.0).intersection_area(*tr) * 2.0;
+    }
+    for sr in subj_rects {
+        ov += rect.expanded(2.0).intersection_area(*sr);
+    }
+    if let Some(dr) = placement.deco_rect {
+        for occ in occupied {
+            ov += dr.intersection_area(*occ) * 2.0;
+        }
+        for tr in text_rects {
+            ov += dr.intersection_area(*tr);
+        }
+    }
+    ov / area
+}
+
+fn is_burst_word_slot(cap: &crate::film::schema::PlanCaption) -> bool {
+    cap.font_size >= 200.0
+        && cap.id.starts_with('q')
+        && cap.id.len() >= 2
+        && cap.id[1..].bytes().all(|b| b.is_ascii_digit())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn eval_caption_placement(
+    fonts: &FontBank,
+    cap: &crate::film::schema::PlanCaption,
+    lines: Vec<String>,
+    sz: f32,
+    total_w: f32,
+    total_h: f32,
+    subj_rects: &[PixelRect],
+    text_rects: &[PixelRect],
+    empty_rects: &[PixelRect],
+    occupied: &[PixelRect],
+) -> (
+    f32,
+    Vec<String>,
+    f32,
+    ResolvedPlacement,
+    Option<Arc<Pixmap>>,
+) {
+    let deco_sz = if cap.deco != DecoKind::None {
+        Some((sz * 1.05).clamp(64.0, 124.0))
+    } else {
+        None
+    };
+    let bubble_pixmap = if cap.style == TextStyle::Bubble {
+        Some(Arc::new(build_bubble_pixmap(fonts, &lines, sz)))
+    } else {
+        None
+    };
+    let (place_w, place_h) = if let Some(ref pm) = bubble_pixmap {
+        let rw = pm.width() as f32;
+        let rh = pm.height() as f32;
+        let rad = (cap.tilt_deg.abs() + 1.5).to_radians();
+        let c = rad.cos().abs();
+        let s = rad.sin().abs();
+        (
+            (rw * c + rh * s).min(FILM_WIDTH as f32 - 88.0),
+            (rw * s + rh * c).min(FILM_HEIGHT as f32 - 192.0),
+        )
+    } else {
+        let rad = cap.tilt_deg.abs().to_radians();
+        let c = rad.cos().abs();
+        let s = rad.sin().abs();
+        (
+            (total_w * c + total_h * s).min(FILM_WIDTH as f32 - 88.0),
+            (total_w * s + total_h * c).min(FILM_HEIGHT as f32 - 192.0),
+        )
+    };
+
+    let placement = place_caption_and_deco(
+        cap.anchor_x,
+        cap.anchor_y,
+        place_w,
+        place_h,
+        deco_sz,
+        subj_rects,
+        text_rects,
+        empty_rects,
+        occupied,
+    );
+    let ov = placement_obstacle_overlap(&placement, subj_rects, text_rects, occupied);
+    (ov, lines, sz, placement, bubble_pixmap)
 }
 
 /// Prepares all captions with geometric avoidance against EVERY shot visible during each
-/// caption's `[start_secs, end_secs)` window and against concurrent captions, checking
-/// `cancel_flag` so preparation aborts immediately when cancelled.
+/// caption's `[start_secs, end_secs)` window and against concurrent captions.
+/// - Burst-word groups (`q0..q3`) share one unified font size (the largest readable size that
+///   fits all four words cleanly without overlapping obstacles).
+/// - Standard captions try 2-line wrapping and progressive font shrinking before accepting
+///   any overlap with subjects, photo text, frame borders, or Duo/Stack3 cell dividers.
 pub fn prepare_captions(
     fonts: &FontBank,
     captions: &[crate::film::schema::PlanCaption],
     cancel_flag: Option<&AtomicBool>,
     shot_boxes_in_window: &dyn Fn(f64, f64) -> (Vec<PixelRect>, Vec<PixelRect>, Vec<PixelRect>),
 ) -> Option<Vec<PreparedCaption>> {
-    let mut prepared: Vec<PreparedCaption> = Vec::with_capacity(captions.len());
+    // Pre-fetch shot obstacle boxes once per caption.
+    let mut cap_boxes: Vec<(Vec<PixelRect>, Vec<PixelRect>, Vec<PixelRect>)> =
+        Vec::with_capacity(captions.len());
     for cap in captions {
+        if cancel_flag.is_some_and(|f| f.load(Ordering::Relaxed)) {
+            return None;
+        }
+        if cap.text.trim().is_empty() {
+            cap_boxes.push((Vec::new(), Vec::new(), Vec::new()));
+        } else {
+            cap_boxes.push(shot_boxes_in_window(cap.start_secs, cap.end_secs));
+        }
+    }
+
+    // Compute unified font size for multi-word burst group (`q0..q3`) so all 4 burst words
+    // always render at the EXACT same size instead of shrinking individually.
+    let burst_indices: Vec<usize> = captions
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| !c.text.trim().is_empty() && is_burst_word_slot(c))
+        .map(|(i, _)| i)
+        .collect();
+    let unified_burst_sz: Option<f32> = if burst_indices.len() >= 2 {
+        let min_base_sz = 120.0f32;
+        let burst_scales: &[f32] = &[1.0, 0.85, 0.72, 0.62, 0.52, 0.44, 0.39];
+        let mut best_sz: Option<(f32, f32)> = None; // (max_ov, shared_sz)
+        for &sc in burst_scales {
+            if cancel_flag.is_some_and(|f| f.load(Ordering::Relaxed)) {
+                return None;
+            }
+            // Shared effective font size across ALL burst words at this scale step.
+            let mut shared_sz = f32::INFINITY;
+            for &bi in &burst_indices {
+                let c = &captions[bi];
+                let try_base = (c.font_size * sc).max(min_base_sz);
+                let (_, sz, _, _) =
+                    fit_caption_lines_mode(fonts, &c.text, c.style, try_base, c.max_width, false);
+                shared_sz = shared_sz.min(sz);
+            }
+            if !shared_sz.is_finite() {
+                continue;
+            }
+            let mut max_ov = 0.0f32;
+            for &bi in &burst_indices {
+                let c = &captions[bi];
+                let (ref sr, ref tr, ref er) = cap_boxes[bi];
+                let (lines, sz, tw, th) =
+                    fit_single_line_at_fixed_size(fonts, &c.text, c.style, shared_sz);
+                if lines.is_empty() {
+                    continue;
+                }
+                let (ov, _, _, _, _) =
+                    eval_caption_placement(fonts, c, lines, sz, tw, th, sr, tr, er, &[]);
+                max_ov = max_ov.max(ov);
+            }
+            if max_ov <= 0.005 {
+                best_sz = Some((max_ov, shared_sz));
+                break;
+            }
+            if best_sz.is_none_or(|(b_ov, _)| max_ov + 0.02 < b_ov) {
+                best_sz = Some((max_ov, shared_sz));
+            }
+        }
+        best_sz.map(|(_, sz)| sz)
+    } else {
+        None
+    };
+
+    let mut prepared: Vec<PreparedCaption> = Vec::with_capacity(captions.len());
+    for (idx, cap) in captions.iter().enumerate() {
         if cancel_flag.is_some_and(|f| f.load(Ordering::Relaxed)) {
             return None;
         }
         if cap.text.trim().is_empty() {
             continue;
         }
-        let (lines, sz, total_w, total_h) =
-            fit_caption_lines(fonts, &cap.text, cap.style, cap.font_size, cap.max_width);
-        if lines.is_empty() {
-            continue;
-        }
-        let (subj_rects, text_rects, empty_rects) =
-            shot_boxes_in_window(cap.start_secs, cap.end_secs);
+        let (ref subj_rects, ref text_rects, ref empty_rects) = cap_boxes[idx];
 
         // Gather bounding boxes of already-prepared captions whose time windows overlap this one.
         let mut occupied: Vec<PixelRect> = Vec::new();
@@ -1209,54 +1465,153 @@ pub fn prepare_captions(
             }
         }
 
-        let deco_sz = if cap.deco != DecoKind::None {
-            Some((sz * 1.05).clamp(76.0, 124.0))
+        // If this caption belongs to the unified burst group (`q0..q3`), place it using the
+        // group's shared font size so all 4 burst words stay visually consistent.
+        if let Some(shared_sz) = unified_burst_sz.filter(|_| is_burst_word_slot(cap)) {
+            let (lines, sz, total_w, total_h) =
+                fit_single_line_at_fixed_size(fonts, &cap.text, cap.style, shared_sz);
+            if !lines.is_empty() {
+                let (_, lines, sz, placement, bubble_pixmap) = eval_caption_placement(
+                    fonts,
+                    cap,
+                    lines,
+                    sz,
+                    total_w,
+                    total_h,
+                    subj_rects,
+                    text_rects,
+                    empty_rects,
+                    &occupied,
+                );
+                prepared.push(PreparedCaption {
+                    id: cap.id.clone(),
+                    lines,
+                    style: cap.style,
+                    color: cap.color,
+                    deco: cap.deco,
+                    start_secs: cap.start_secs,
+                    end_secs: cap.end_secs,
+                    font_size: sz,
+                    tilt_deg: cap.tilt_deg,
+                    stagger_speed: cap.stagger_speed,
+                    placement,
+                    bubble_pixmap,
+                    high_contrast: false,
+                });
+                continue;
+            }
+        }
+
+        // Try default single-line size first; if overlapping any subject/text/border/divider/occupied
+        // box, try wrapping into 2 balanced lines AND progressive font shrinking down to a readable
+        // minimum before accepting any overlap.
+        let min_base_sz: f32 = if cap.font_size >= 200.0 {
+            120.0
+        } else if cap.is_side_note {
+            40.0
         } else {
-            None
+            (cap.font_size * 0.48).max(42.0)
+        };
+        let char_count = cap.text.trim().chars().count();
+        let candidates: &[(f32, bool)] = if cap.font_size >= 200.0 {
+            &[
+                (1.0, false),
+                (0.85, false),
+                (0.72, false),
+                (0.62, false),
+                (0.52, false),
+                (0.44, false),
+            ]
+        } else {
+            &[
+                (1.0, false),
+                (0.95, true),
+                (0.88, false),
+                (0.85, true),
+                (0.78, false),
+                (0.74, true),
+                (0.68, false),
+                (0.64, true),
+                (0.58, false),
+                (0.58, true),
+                (0.50, true),
+            ]
         };
 
-        // Build Bubble pixmap BEFORE placement so avoidance uses the exact rendered outer box
-        // (rounded pill padding + speech tail + slight wobble rotation).
-        let bubble_pixmap = if cap.style == TextStyle::Bubble {
+        struct CaptionChoice {
+            ov: f32,
+            lines: Vec<String>,
+            sz: f32,
+            placement: ResolvedPlacement,
+            bubble_pixmap: Option<Arc<Pixmap>>,
+        }
+        let mut best_choice: Option<CaptionChoice> = None;
+
+        for &(sc, two_lines) in candidates {
             if cancel_flag.is_some_and(|f| f.load(Ordering::Relaxed)) {
                 return None;
             }
-            Some(Arc::new(build_bubble_pixmap(fonts, &lines, sz)))
-        } else {
-            None
-        };
+            if two_lines && char_count < 4 {
+                continue;
+            }
+            let try_base = (cap.font_size * sc).max(min_base_sz);
+            let (lines, sz, total_w, total_h) = fit_caption_lines_mode(
+                fonts,
+                &cap.text,
+                cap.style,
+                try_base,
+                cap.max_width,
+                two_lines,
+            );
+            if lines.is_empty() {
+                continue;
+            }
+            let (ov, lines, sz, placement, bubble_pixmap) = eval_caption_placement(
+                fonts,
+                cap,
+                lines,
+                sz,
+                total_w,
+                total_h,
+                subj_rects,
+                text_rects,
+                empty_rects,
+                &occupied,
+            );
 
-        let (place_w, place_h) = if let Some(ref pm) = bubble_pixmap {
-            let rw = pm.width() as f32;
-            let rh = pm.height() as f32;
-            let rad = (cap.tilt_deg.abs() + 1.5).to_radians();
-            let c = rad.cos().abs();
-            let s = rad.sin().abs();
-            (
-                (rw * c + rh * s).min(FILM_WIDTH as f32 - 88.0),
-                (rw * s + rh * c).min(FILM_HEIGHT as f32 - 192.0),
-            )
-        } else {
-            let rad = cap.tilt_deg.abs().to_radians();
-            let c = rad.cos().abs();
-            let s = rad.sin().abs();
-            (
-                (total_w * c + total_h * s).min(FILM_WIDTH as f32 - 88.0),
-                (total_w * s + total_h * c).min(FILM_HEIGHT as f32 - 192.0),
-            )
-        };
+            // Prefer the largest readable layout (1-line or 2-line) that achieves zero overlap;
+            // otherwise minimize overlap.
+            if ov <= 0.005 {
+                best_choice = Some(CaptionChoice {
+                    ov,
+                    lines,
+                    sz,
+                    placement,
+                    bubble_pixmap,
+                });
+                break;
+            }
+            if best_choice.as_ref().is_none_or(|b| ov + 0.02 < b.ov) {
+                best_choice = Some(CaptionChoice {
+                    ov,
+                    lines,
+                    sz,
+                    placement,
+                    bubble_pixmap,
+                });
+            }
+        }
 
-        let placement = place_caption_and_deco(
-            cap.anchor_x,
-            cap.anchor_y,
-            place_w,
-            place_h,
-            deco_sz,
-            &subj_rects,
-            &text_rects,
-            &empty_rects,
-            &occupied,
-        );
+        let Some(CaptionChoice {
+            lines,
+            sz,
+            placement,
+            bubble_pixmap,
+            ..
+        }) = best_choice
+        else {
+            continue;
+        };
 
         prepared.push(PreparedCaption {
             id: cap.id.clone(),
@@ -1271,6 +1626,7 @@ pub fn prepare_captions(
             stagger_speed: cap.stagger_speed,
             placement,
             bubble_pixmap,
+            high_contrast: false,
         });
     }
     Some(prepared)
@@ -1410,7 +1766,8 @@ pub fn render_prepared_caption(fonts: &FontBank, frame: &mut [u8], cap: &Prepare
             let line_cy = cy - total_h * 0.5 + (li as f32 + 0.5) * line_h;
 
             for ch in line.chars() {
-                let g = fonts.render_glyph(ch, cap.style, cap.color, sz);
+                let g =
+                    fonts.render_glyph_contrast(ch, cap.style, cap.color, sz, cap.high_contrast);
                 let rel_x = x + g.advance * 0.5 - cx;
                 let rel_y = line_cy - cy;
                 x += g.advance + sp;

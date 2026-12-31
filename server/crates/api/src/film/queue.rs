@@ -4,24 +4,32 @@
 //! panic-safe worker isolation, and non-destructive quota enforcement.
 use crate::auth::{now, Principal};
 use crate::error::{ApiError, ApiResult};
+use crate::film::ai::{run_ai_copy, run_ai_director, run_ai_vision};
 use crate::film::audio::check_ffmpeg_available;
-use crate::film::layout::{fill_missing_boxes, needs_frame_for_boxes};
-use crate::film::music::{resolve_track, ResolvedTrack};
+use crate::film::compose::{recover_stale_compositions, ComposeCoordinator};
+use crate::film::layout::{fill_missing_boxes, needs_frame_for_photo_boxes};
+use crate::film::music::{resolve_track_for_user, ResolvedTrack};
 use crate::film::picker::{
-    analyze_image_features, build_rule_plan, decode_embedding_blob, AnalyzedPhoto,
+    analyze_image_features, build_rule_plan, cap_fast_template_frames, decode_embedding_blob,
+    utc_to_local_wall_clock, ymd_to_unix, AnalyzedPhoto,
 };
 use crate::film::render::{render_plan_to_mp4, LoadedPhoto, RenderContext};
 use crate::film::schema::{
-    FilmPlan, FilmTemplate, LayoutKind, PhotoBoxes, FILM_FPS, FILM_SCHEMA_VERSION,
-    MAX_CAPTION_CHARS, MAX_DURATION_SECS, MIN_DURATION_SECS, MIN_PHOTOS_REQUIRED,
+    AiStageSource, FilmAiMeta, FilmPlan, FilmTemplate, LayoutKind, MusicProvenance, PhotoBoxes,
+    FILM_FPS, FILM_SCHEMA_VERSION, MAX_CAPTION_CHARS, MAX_DURATION_SECS, MIN_DURATION_SECS,
+    MIN_PHOTOS_REQUIRED,
 };
-use crate::gallery::media::{is_supported_image, parse_exif_and_orientation, ThumbSize};
+use crate::film::templates::find_builtin_template;
+use crate::gallery::ai::ResolvedAiConfig;
+use crate::gallery::media::{
+    is_supported_image, parse_exif_and_orientation, parse_exif_wall_clock_ts, ThumbSize,
+};
 use crate::mount_guard::{is_p115_kind, with_op_kind, OpKind};
 use crate::video_cover::fetch_trusted_thumbnail;
 use crate::AppState;
 use axum::http::StatusCode;
 use drivehub_core::acl::{DOWNLOAD, READ};
-use drivehub_storage::StorageError;
+use drivehub_storage::{ByteRange, StorageError};
 use futures::{stream, StreamExt, TryStreamExt};
 use image::metadata::Orientation;
 use serde::{Deserialize, Serialize};
@@ -147,12 +155,44 @@ pub enum StoredJobPlan {
         template: FilmTemplate,
         music_id: String,
         candidate_paths: Vec<String>,
+        /// Optional `"YYYY-MM"` wall-clock month filter applied after Phase-1 EXIF analysis so
+        /// `POST /api/films` never reads remote photo bytes synchronously during creation.
+        #[serde(default)]
+        month_filter: Option<String>,
         #[serde(default)]
         photo_boxes: HashMap<String, PhotoBoxes>,
         #[serde(default)]
         caption_overrides: HashMap<String, CaptionOverride>,
         #[serde(default)]
         explicit_order: bool,
+        /// `None` = auto (use AI when configured, fall back cleanly to rules); `Some(false)` = rule-only; `Some(true)` = attempt AI with fallback notice.
+        #[serde(default)]
+        use_ai: Option<bool>,
+        /// When true (e.g. `rerender_mode == selection_only`), preserve provided/existing captions instead of regenerating via AI.
+        #[serde(default)]
+        ai_skip_copy: bool,
+        /// Marks templates created via `POST /api/films/templates/design` for provenance tracking.
+        #[serde(default)]
+        template_is_ai: bool,
+        /// Preserved copywriting provenance when rerendering with existing captions (e.g. `selection_only`).
+        #[serde(default)]
+        inherited_copy_source: Option<AiStageSource>,
+        /// Preserved vision provenance when reusing existing AI vision boxes across rerenders.
+        #[serde(default)]
+        inherited_vision_source: Option<AiStageSource>,
+        /// Models recorded on the parent film when inheriting AI copy or vision results.
+        #[serde(default)]
+        inherited_models: Vec<String>,
+    },
+    /// Copy-only rerender (`rerender_mode == copy_only`): keeps exact selected photos, order,
+    /// boxes, template, and music while regenerating captions & fancy styles.
+    PendingCopyRegen {
+        base_plan: Box<FilmPlan>,
+        seed: u64,
+        #[serde(default)]
+        use_ai: Option<bool>,
+        #[serde(default)]
+        explicit_captions: HashMap<String, CaptionOverride>,
     },
     /// Complete deterministic plan (preserved after render so editing captions / swapping photos
     /// can re-render from the exact same recipe).
@@ -250,6 +290,8 @@ pub struct FilmEngine {
     active_cancels: Mutex<HashMap<i64, Arc<AtomicBool>>>,
     /// Strict 1-at-a-time decode gate so multiple huge (12MP/48MP) photos are never decoded in RAM simultaneously.
     decode_sem: Arc<Semaphore>,
+    /// Single-flight idempotency coordinator for on-demand AI music composition.
+    compose_coord: Arc<ComposeCoordinator>,
     /// Optional test hook pausing right after a job enters `running` (used for deterministic concurrency/cancel tests).
     test_hold_before_fetch: Mutex<Option<Duration>>,
 }
@@ -265,8 +307,13 @@ impl FilmEngine {
             notify: Notify::new(),
             active_cancels: Mutex::new(HashMap::new()),
             decode_sem: Arc::new(Semaphore::new(1)),
+            compose_coord: Arc::new(ComposeCoordinator::default()),
             test_hold_before_fetch: Mutex::new(None),
         })
+    }
+
+    pub fn compose_coord(&self) -> &Arc<ComposeCoordinator> {
+        &self.compose_coord
     }
 
     pub fn config(&self) -> FilmConfig {
@@ -290,6 +337,9 @@ impl FilmEngine {
         let _ = std::fs::create_dir_all(cfg.tmp_dir());
 
         let recovered = recover_interrupted_jobs(&st.db).await?;
+        if let Err(e) = recover_stale_compositions(&st.db).await {
+            tracing::warn!(error = %e, "recover_stale_compositions failed on startup");
+        }
         let me = Arc::clone(self);
         tokio::spawn(async move {
             me.worker_loop(st).await;
@@ -602,15 +652,44 @@ impl FilmEngine {
                 template,
                 music_id,
                 candidate_paths,
+                month_filter,
                 photo_boxes,
                 caption_overrides,
                 explicit_order,
+                use_ai,
+                ai_skip_copy,
+                template_is_ai,
+                inherited_copy_source,
+                inherited_vision_source,
+                inherited_models,
             } => {
                 validate_caption_overrides(&template, &caption_overrides)
                     .map_err(|m| FilmExecErr::fail("invalid_caption", m))?;
 
-                let track = resolve_track(&cfg.music_dir(), &cfg.music_cache_dir(), &music_id)
-                    .map_err(|m| FilmExecErr::fail("music_not_found", m))?;
+                let month_bounds = month_filter
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(parse_month_bounds)
+                    .transpose()
+                    .map_err(|e| FilmExecErr::fail("invalid_month", e.message))?;
+
+                let track = resolve_track_for_user(
+                    &cfg.music_dir(),
+                    &cfg.music_cache_dir(),
+                    &cfg.ffmpeg_bin,
+                    &music_id,
+                    Some(job.owner_id),
+                    owner_principal.is_admin(),
+                )
+                .map_err(|m| FilmExecErr::fail("music_not_found", m))?;
+
+                let ai_cfg = ResolvedAiConfig::load(&st.db, &st.crypto).await.ok();
+                let want_ai = match use_ai {
+                    Some(false) => false,
+                    Some(true) => true,
+                    None => ai_cfg.as_ref().is_some_and(|c| c.film_configured()),
+                };
 
                 // Phase 1: Analyze all candidates with 1-at-a-time decode semaphore; drops full-res
                 // immediately and caches remote raw bytes on disk so Phase 2 never re-downloads!
@@ -619,6 +698,7 @@ impl FilmEngine {
                     &owner_principal,
                     &cfg,
                     &candidate_paths,
+                    month_bounds,
                     &photo_boxes,
                     &src_cache_dir,
                     &self.decode_sem,
@@ -630,25 +710,302 @@ impl FilmEngine {
                     return Err(FilmExecErr::Cancelled);
                 }
 
-                let _ = update_job_stage(&st.db, job.id, "selecting", 0.14).await;
+                let _ = update_job_stage(&st.db, job.id, "selecting", 0.12).await;
 
-                let mut output = build_rule_plan(
-                    &fetched.analyzed,
-                    &template,
-                    &track.meta,
-                    seed,
-                    fetched.skipped_corrupt,
-                    explicit_order,
+                let mut ai_meta = build_initial_ai_meta(&template, &track.meta, template_is_ai);
+                let mut models_seen: HashSet<String> = HashSet::new();
+                let mut record_model = |m: &str, meta: &mut FilmAiMeta| {
+                    if !m.is_empty() && models_seen.insert(m.to_string()) {
+                        meta.models_used.push(m.to_string());
+                    }
+                };
+
+                // Stage A: AI Director (选片编排) with 1 repair round and graceful rule fallback.
+                let mut active_template = template.clone();
+                let mut output = if want_ai && !explicit_order {
+                    match ai_cfg.as_ref() {
+                        Some(acfg) => {
+                            match run_ai_director(
+                                &st.db,
+                                acfg,
+                                &fetched.analyzed,
+                                &template,
+                                &track.meta,
+                                seed,
+                            )
+                            .await
+                            {
+                                Ok(dir_res) => {
+                                    for st_item in &dir_res.stats {
+                                        ai_meta.total_estimated_cost_usd += st_item.cost_usd;
+                                        record_model(&st_item.model, &mut ai_meta);
+                                    }
+                                    ai_meta.director = AiStageSource::Ai;
+                                    active_template = dir_res.template;
+                                    let mut ordered_candidates: Vec<AnalyzedPhoto> = dir_res
+                                        .ordered_candidate_indices
+                                        .iter()
+                                        .map(|&ci| {
+                                            let mut p = fetched.analyzed[ci].clone();
+                                            if dir_res.framed_candidate_indices.contains(&ci) {
+                                                p.force_frame = true;
+                                            }
+                                            p
+                                        })
+                                        .collect();
+                                    // Preserve any remaining candidates at the end so `candidate_paths` keeps full pool.
+                                    let chosen_set: HashSet<usize> =
+                                        dir_res.ordered_candidate_indices.iter().copied().collect();
+                                    for (ci, ap) in fetched.analyzed.iter().enumerate() {
+                                        if !chosen_set.contains(&ci) {
+                                            ordered_candidates.push(ap.clone());
+                                        }
+                                    }
+                                    build_rule_plan(
+                                        &ordered_candidates,
+                                        &active_template,
+                                        &track.meta,
+                                        seed,
+                                        fetched.skipped_corrupt.clone(),
+                                        true,
+                                    )
+                                    .map_err(|m| FilmExecErr::fail("insufficient_photos", m))?
+                                }
+                                Err(err) => {
+                                    ai_meta.total_estimated_cost_usd += err.incurred_cost_usd;
+                                    for m in &err.models {
+                                        record_model(m, &mut ai_meta);
+                                    }
+                                    ai_meta.director = AiStageSource::RuleFallback;
+                                    ai_meta.notices.push(format!(
+                                        "AI 选片编排未成功（{}），已自动改用规则选片",
+                                        err.user_message()
+                                    ));
+                                    build_rule_plan(
+                                        &fetched.analyzed,
+                                        &template,
+                                        &track.meta,
+                                        seed,
+                                        fetched.skipped_corrupt.clone(),
+                                        false,
+                                    )
+                                    .map_err(|m| FilmExecErr::fail("insufficient_photos", m))?
+                                }
+                            }
+                        }
+                        None => {
+                            ai_meta.director = AiStageSource::RuleFallback;
+                            ai_meta
+                                .notices
+                                .push("未能读取 AI 配置，已自动改用规则选片".into());
+                            build_rule_plan(
+                                &fetched.analyzed,
+                                &template,
+                                &track.meta,
+                                seed,
+                                fetched.skipped_corrupt.clone(),
+                                false,
+                            )
+                            .map_err(|m| FilmExecErr::fail("insufficient_photos", m))?
+                        }
+                    }
+                } else {
+                    ai_meta.director = if explicit_order {
+                        AiStageSource::Manual
+                    } else {
+                        AiStageSource::RuleOnly
+                    };
+                    build_rule_plan(
+                        &fetched.analyzed,
+                        &template,
+                        &track.meta,
+                        seed,
+                        fetched.skipped_corrupt.clone(),
+                        explicit_order,
+                    )
+                    .map_err(|m| FilmExecErr::fail("insufficient_photos", m))?
+                };
+
+                // Preserve ALL candidate paths and only caller/inherited explicit boxes (never
+                // leaking heuristic Phase-1 boxes into `candidate_boxes`, so rerenders can tell
+                // which photos already have real AI/manual boxes vs still need AI vision).
+                output.plan.candidate_paths =
+                    fetched.analyzed.iter().map(|a| a.path.clone()).collect();
+                output.plan.candidate_boxes = photo_boxes.clone();
+
+                // Phase 2: Load ONLY the selected 16..27 photos sequentially (<= 1920px each).
+                let mut loaded = load_selected_photos(
+                    st,
+                    &owner_principal,
+                    &cfg,
+                    &mut output.plan,
+                    &fetched.cached_files,
+                    &self.decode_sem,
+                    &cancel_flag,
+                    false,
                 )
-                .map_err(|m| FilmExecErr::fail("insufficient_photos", m))?;
+                .await?;
 
-                // Preserve ALL user/AI-supplied candidate boxes (including unselected candidates)
-                // verbatim so rerendering with a new seed/template retains exact boxes.
-                if !photo_boxes.is_empty() {
-                    output.plan.candidate_boxes = photo_boxes;
+                if cancel_flag.load(Ordering::SeqCst) {
+                    return Err(FilmExecErr::Cancelled);
                 }
 
-                // Apply validated user-supplied caption overrides.
+                // Stage B: AI Vision (看图) on ONLY the selected photos that lack explicit caller boxes.
+                let vision_indices: Vec<usize> = output
+                    .plan
+                    .photos
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, p)| !photo_boxes.contains_key(&p.path))
+                    .map(|(i, _)| i)
+                    .collect();
+
+                if want_ai && !vision_indices.is_empty() {
+                    if let Some(acfg) = ai_cfg.as_ref() {
+                        let _ = update_job_stage(&st.db, job.id, "vision", 0.15).await;
+                        let vision_refs: Vec<(usize, &image::RgbImage)> = vision_indices
+                            .iter()
+                            .map(|&i| (i, &loaded[i].rgb))
+                            .collect();
+                        match run_ai_vision(&st.db, acfg, &vision_refs).await {
+                            Ok(vis) => {
+                                ai_meta.total_estimated_cost_usd += vis.stats.cost_usd;
+                                record_model(&vis.stats.model, &mut ai_meta);
+                                ai_meta.vision = AiStageSource::Ai;
+                                for (i, raw_boxes) in vis.boxes {
+                                    if let (Some(pp), Some(lp)) =
+                                        (output.plan.photos.get_mut(i), loaded.get_mut(i))
+                                    {
+                                        // Out-of-bounds or missing coordinates filled via heuristic estimation.
+                                        let merged = fill_missing_boxes(&lp.rgb, &raw_boxes);
+                                        pp.boxes = merged.clone();
+                                        lp.boxes = merged.clone();
+                                        output.plan.candidate_boxes.insert(pp.path.clone(), merged);
+                                    }
+                                }
+                                // Recompute shot framing with subject_type awareness + fast-beat 1/4 cap!
+                                recompute_plan_framing(&mut output.plan, &mut loaded);
+                            }
+                            Err(err) => {
+                                ai_meta.total_estimated_cost_usd += err.incurred_cost_usd;
+                                for m in &err.models {
+                                    record_model(m, &mut ai_meta);
+                                }
+                                ai_meta.vision = AiStageSource::RuleFallback;
+                                ai_meta.notices.push(format!(
+                                    "AI 看图认主体未成功（{}），已自动使用规则估算主体与空白区",
+                                    err.user_message()
+                                ));
+                            }
+                        }
+                    }
+                } else if !photo_boxes.is_empty() && vision_indices.is_empty() {
+                    ai_meta.vision = inherited_vision_source.unwrap_or(AiStageSource::Manual);
+                    if ai_meta.vision == AiStageSource::Ai {
+                        for m in &inherited_models {
+                            record_model(m, &mut ai_meta);
+                        }
+                    }
+                } else {
+                    ai_meta.vision = AiStageSource::RuleOnly;
+                }
+
+                if cancel_flag.load(Ordering::SeqCst) {
+                    return Err(FilmExecErr::Cancelled);
+                }
+
+                // Stage C: AI Copywriting (文案和花字) unless skipped or all slots manually provided.
+                let non_date_slot_count = active_template
+                    .caption_slots
+                    .iter()
+                    .filter(|s| s.default_text != "{DATE}")
+                    .count();
+                let all_overridden = non_date_slot_count > 0
+                    && active_template
+                        .caption_slots
+                        .iter()
+                        .filter(|s| s.default_text != "{DATE}")
+                        .all(|s| caption_overrides.contains_key(&s.id));
+
+                if want_ai && !ai_skip_copy && !all_overridden && non_date_slot_count > 0 {
+                    if let Some(acfg) = ai_cfg.as_ref() {
+                        let _ = update_job_stage(&st.db, job.id, "copywriting", 0.18).await;
+                        let hint_map: HashMap<String, String> = fetched
+                            .analyzed
+                            .iter()
+                            .map(|a| (a.path.clone(), a.text_hint.clone()))
+                            .collect();
+                        match run_ai_copy(
+                            &st.db,
+                            acfg,
+                            &active_template,
+                            &output.plan.photos,
+                            &output.plan.shots,
+                            &hint_map,
+                            output.plan.duration_secs,
+                            seed,
+                        )
+                        .await
+                        {
+                            Ok(copy_res) => {
+                                for st_item in &copy_res.stats {
+                                    ai_meta.total_estimated_cost_usd += st_item.cost_usd;
+                                    record_model(&st_item.model, &mut ai_meta);
+                                }
+                                for cap in &mut output.plan.captions {
+                                    if caption_overrides.contains_key(&cap.id) {
+                                        continue;
+                                    }
+                                    if let Some(gen) = copy_res.captions.get(&cap.id) {
+                                        cap.text = gen.text.clone();
+                                        cap.style = gen.style;
+                                        cap.color = gen.color;
+                                        cap.deco = gen.deco;
+                                    }
+                                }
+                                if copy_res.fallback_slots.is_empty() {
+                                    ai_meta.copy = AiStageSource::Ai;
+                                } else if copy_res.captions.is_empty() {
+                                    ai_meta.copy = AiStageSource::RuleFallback;
+                                    ai_meta
+                                        .notices
+                                        .push("AI 文案超长或格式不合规，已改用模板默认文案".into());
+                                } else {
+                                    ai_meta.copy = AiStageSource::PartialFallback;
+                                    ai_meta.notices.push(format!(
+                                        "部分 AI 文案超长未通过修正（{}），对应位置已回退默认文案",
+                                        copy_res.fallback_slots.join(", ")
+                                    ));
+                                }
+                            }
+                            Err(err) => {
+                                ai_meta.total_estimated_cost_usd += err.incurred_cost_usd;
+                                for m in &err.models {
+                                    record_model(m, &mut ai_meta);
+                                }
+                                ai_meta.copy = AiStageSource::RuleFallback;
+                                ai_meta.notices.push(format!(
+                                    "AI 文案生成未成功（{}），已自动使用默认文案",
+                                    err.user_message()
+                                ));
+                            }
+                        }
+                    }
+                } else if all_overridden || ai_skip_copy {
+                    ai_meta.copy = inherited_copy_source.unwrap_or(AiStageSource::Manual);
+                    if matches!(
+                        ai_meta.copy,
+                        AiStageSource::Ai | AiStageSource::PartialFallback
+                    ) {
+                        for m in &inherited_models {
+                            record_model(m, &mut ai_meta);
+                        }
+                    }
+                } else {
+                    ai_meta.copy = AiStageSource::RuleOnly;
+                }
+
+                // Apply validated user-supplied caption overrides on top.
                 for cap in &mut output.plan.captions {
                     if let Some(ov) = caption_overrides.get(&cap.id) {
                         if let Some(ref t) = ov.text {
@@ -666,24 +1023,190 @@ impl FilmEngine {
                     }
                 }
 
-                // Phase 2: Load ONLY the selected 16..27 photos sequentially (<= 1920px each).
+                finalize_ai_meta(&mut ai_meta);
+                output.plan.ai_meta = serde_json::to_value(&ai_meta).ok();
+                (output.plan, track, loaded)
+            }
+            StoredJobPlan::PendingCopyRegen {
+                base_plan,
+                seed,
+                use_ai,
+                explicit_captions,
+            } => {
+                let mut plan = *base_plan;
+                let track = resolve_track_for_user(
+                    &cfg.music_dir(),
+                    &cfg.music_cache_dir(),
+                    &cfg.ffmpeg_bin,
+                    &plan.music_id,
+                    Some(job.owner_id),
+                    owner_principal.is_admin(),
+                )
+                .map_err(|m| FilmExecErr::fail("music_not_found", m))?;
+
+                let empty_cache: HashMap<String, PathBuf> = HashMap::new();
                 let loaded = load_selected_photos(
                     st,
                     &owner_principal,
                     &cfg,
-                    &mut output.plan,
-                    &fetched.cached_files,
+                    &mut plan,
+                    &empty_cache,
                     &self.decode_sem,
                     &cancel_flag,
                     false,
                 )
                 .await?;
-                (output.plan, track, loaded)
+
+                let ai_cfg = ResolvedAiConfig::load(&st.db, &st.crypto).await.ok();
+                let want_ai = match use_ai {
+                    Some(false) => false,
+                    Some(true) => true,
+                    None => ai_cfg.as_ref().is_some_and(|c| c.film_configured()),
+                };
+
+                let mut ai_meta: FilmAiMeta = plan
+                    .ai_meta
+                    .as_ref()
+                    .and_then(|v| serde_json::from_value(v.clone()).ok())
+                    .unwrap_or_else(|| build_initial_ai_meta(&plan.template, &track.meta, false));
+                ai_meta.notices.clear();
+
+                if want_ai {
+                    if let Some(acfg) = ai_cfg.as_ref() {
+                        let _ = update_job_stage(&st.db, job.id, "copywriting", 0.16).await;
+                        let mut hint_map: HashMap<String, String> = HashMap::new();
+                        for p in &plan.photos {
+                            if let Ok(Some((ut, uc, at, ac))) = sqlx::query_as::<
+                                _,
+                                (
+                                    Option<String>,
+                                    Option<String>,
+                                    Option<String>,
+                                    Option<String>,
+                                ),
+                            >(
+                                "SELECT user_title, user_caption, ai_title, ai_caption FROM photo_meta WHERE path = ?",
+                            )
+                            .bind(&p.path)
+                            .fetch_optional(&st.db)
+                            .await
+                            {
+                                let h = [ut, uc, at, ac]
+                                    .into_iter()
+                                    .flatten()
+                                    .collect::<Vec<_>>()
+                                    .join(" ");
+                                hint_map.insert(p.path.clone(), h);
+                            }
+                        }
+
+                        match run_ai_copy(
+                            &st.db,
+                            acfg,
+                            &plan.template,
+                            &plan.photos,
+                            &plan.shots,
+                            &hint_map,
+                            plan.duration_secs,
+                            seed,
+                        )
+                        .await
+                        {
+                            Ok(copy_res) => {
+                                for st_item in &copy_res.stats {
+                                    ai_meta.total_estimated_cost_usd += st_item.cost_usd;
+                                    if !ai_meta.models_used.contains(&st_item.model) {
+                                        ai_meta.models_used.push(st_item.model.clone());
+                                    }
+                                }
+                                for cap in &mut plan.captions {
+                                    if let Some(gen) = copy_res.captions.get(&cap.id) {
+                                        cap.text = gen.text.clone();
+                                        cap.style = gen.style;
+                                        cap.color = gen.color;
+                                        cap.deco = gen.deco;
+                                    }
+                                }
+                                ai_meta.copy = if copy_res.fallback_slots.is_empty() {
+                                    AiStageSource::Ai
+                                } else if copy_res.captions.is_empty() {
+                                    ai_meta
+                                        .notices
+                                        .push("AI 换文案未通过校验，已保留原文案".into());
+                                    AiStageSource::RuleFallback
+                                } else {
+                                    ai_meta.notices.push(format!(
+                                        "部分 AI 文案超长（{}），对应位置保留原文案",
+                                        copy_res.fallback_slots.join(", ")
+                                    ));
+                                    AiStageSource::PartialFallback
+                                };
+                            }
+                            Err(err) => {
+                                ai_meta.total_estimated_cost_usd += err.incurred_cost_usd;
+                                for m in &err.models {
+                                    if !ai_meta.models_used.contains(m) {
+                                        ai_meta.models_used.push(m.clone());
+                                    }
+                                }
+                                ai_meta.copy = AiStageSource::RuleFallback;
+                                ai_meta.notices.push(format!(
+                                    "AI 换文案未成功（{}），已保留原文案",
+                                    err.user_message()
+                                ));
+                            }
+                        }
+                    }
+                } else {
+                    ai_meta.copy = AiStageSource::RuleOnly;
+                    // Reset to template defaults when explicitly running copy_only without AI.
+                    for cap in &mut plan.captions {
+                        if let Some(slot) =
+                            plan.template.caption_slots.iter().find(|s| s.id == cap.id)
+                        {
+                            if slot.default_text != "{DATE}" {
+                                cap.text = slot.default_text.clone();
+                                cap.style = slot.style;
+                                cap.color = slot.color;
+                                cap.deco = slot.deco;
+                            }
+                        }
+                    }
+                }
+
+                for cap in &mut plan.captions {
+                    if let Some(ov) = explicit_captions.get(&cap.id) {
+                        if let Some(ref t) = ov.text {
+                            cap.text = t.clone();
+                        }
+                        if let Some(s) = ov.style {
+                            cap.style = s;
+                        }
+                        if let Some(c) = ov.color {
+                            cap.color = c;
+                        }
+                        if let Some(d) = ov.deco {
+                            cap.deco = d;
+                        }
+                    }
+                }
+
+                plan.seed = seed;
+                finalize_ai_meta(&mut ai_meta);
+                plan.ai_meta = serde_json::to_value(&ai_meta).ok();
+                (plan, track, loaded)
             }
             StoredJobPlan::Materialized(plan_box) => {
                 let mut plan = *plan_box;
-                let track = resolve_track(&cfg.music_dir(), &cfg.music_cache_dir(), &plan.music_id)
-                    .map_err(|m| FilmExecErr::fail("music_not_found", m))?;
+                let track = resolve_track_for_user(
+                    &cfg.music_dir(),
+                    &cfg.music_cache_dir(),
+                    &cfg.ffmpeg_bin,
+                    &plan.music_id,
+                    Some(job.owner_id),
+                    owner_principal.is_admin(),
+                )
+                .map_err(|m| FilmExecErr::fail("music_not_found", m))?;
 
                 // Sequentially load ONLY the photos referenced by this plan, updating dims/boxes
                 // and recomputing `shot.framed` (e.g. when a photo was swapped to one with intact text).
@@ -699,6 +1222,11 @@ impl FilmEngine {
                     true,
                 )
                 .await?;
+                if plan.ai_meta.is_none() {
+                    let mut m = build_initial_ai_meta(&plan.template, &track.meta, false);
+                    finalize_ai_meta(&mut m);
+                    plan.ai_meta = serde_json::to_value(&m).ok();
+                }
                 (plan, track, loaded)
             }
         };
@@ -963,6 +1491,7 @@ async fn fetch_and_analyze_candidates(
     owner: &Principal,
     cfg: &FilmConfig,
     paths: &[String],
+    month_bounds: Option<(i64, i64)>,
     provided_boxes: &HashMap<String, PhotoBoxes>,
     src_cache_dir: &Path,
     decode_sem: &Arc<Semaphore>,
@@ -1177,18 +1706,41 @@ async fn fetch_and_analyze_candidates(
             .unwrap_or(usize::MAX)
     });
 
+    // Apply strict wall-clock month filtering AFTER Phase-1 EXIF analysis so boundary photos
+    // (kept ±1 day during `collect_dir_photos` with zero remote reads) are accurately kept or
+    // excluded based on their true shooting-location wall-clock time.
+    let mut excluded_out_of_month = 0usize;
+    if let Some((m_start, m_end)) = month_bounds {
+        let before = analyzed.len();
+        analyzed.retain(|ap| {
+            ap.taken_at
+                .or(ap.modified_unix)
+                .is_some_and(|ts| ts >= m_start && ts < m_end)
+        });
+        excluded_out_of_month = before.saturating_sub(analyzed.len());
+    }
+
     if analyzed.len() < MIN_PHOTOS_REQUIRED {
         let missing = MIN_PHOTOS_REQUIRED - analyzed.len();
-        return Err(FilmExecErr::fail(
-            "insufficient_photos",
+        let detail = if excluded_out_of_month > 0 {
+            format!(
+                "该月份有效照片数量不足：跳过 {} 张损坏/已删除文件并剔除 {} 张非目标月份边界照片后仅剩 {} 张，一键成片至少需要 {} 张（还差 {} 张）",
+                skipped_corrupt.len(),
+                excluded_out_of_month,
+                analyzed.len(),
+                MIN_PHOTOS_REQUIRED,
+                missing
+            )
+        } else {
             format!(
                 "有效照片数量不足：跳过 {} 张损坏或已删除文件后仅剩 {} 张，一键成片至少需要 {} 张（还差 {} 张）",
                 skipped_corrupt.len(),
                 analyzed.len(),
                 MIN_PHOTOS_REQUIRED,
                 missing
-            ),
-        ));
+            )
+        };
+        return Err(FilmExecErr::fail("insufficient_photos", detail));
     }
 
     Ok(FetchedCandidates {
@@ -1240,6 +1792,88 @@ struct RawPhotoFetch {
     bytes: Vec<u8>,
     modified_unix: Option<i64>,
     downloaded_from_remote: bool,
+    /// True when bytes came from a derived cache (local gallery WebP cache OR remote provider
+    /// thumbnail) that may have stripped EXIF headers, so background analysis should backfill
+    /// shooting-location wall-clock EXIF from the first 64 KiB of the original file.
+    needs_exif_backfill: bool,
+}
+
+/// Peeks at most the first 64 KiB of the original photo file to extract its EXIF shooting-location
+/// wall-clock timestamp (`DateTimeOriginal` / `DateTimeDigitized` / `DateTime` without applying
+/// `OffsetTimeOriginal`). Used during background analysis when a gallery WebP cache hit or
+/// remote provider thumbnail stripped EXIF. Enforces 115 pacing (`acquire_cover_slot`) and stops
+/// immediately on `RateLimited` / cooldown.
+async fn peek_exif_wall_clock_ts(
+    st: &AppState,
+    real_path: &str,
+) -> Result<Option<i64>, PhotoFetchErr> {
+    let real_no_slash = real_path.trim_start_matches('/');
+    let Ok((mount, rel)) = st.vfs.resolve_in(real_no_slash, false) else {
+        return Ok(None);
+    };
+    if mount.runtime.is_in_cooldown() {
+        let cd = mount.runtime.snapshot();
+        return Err(PhotoFetchErr::RateLimited(cd.message.unwrap_or_else(
+            || "网盘触发访问限流，已停止读取，请稍后再试".into(),
+        )));
+    }
+    let _pacing_permit = if is_p115_kind(&mount.cfg.kind) {
+        Some(
+            mount
+                .runtime
+                .acquire_cover_slot()
+                .await
+                .map_err(|e| match e {
+                    StorageError::RateLimited { message, .. } => PhotoFetchErr::RateLimited(
+                        format!("网盘触发访问限流，已停止读取且不自动重试：{message}"),
+                    ),
+                    other => {
+                        tracing::warn!(
+                            path = real_path,
+                            error = %other,
+                            "acquire_cover_slot failed during EXIF peek"
+                        );
+                        PhotoFetchErr::Other(format!("获取网盘读取配额失败：{real_path}"))
+                    }
+                })?,
+        )
+    } else {
+        None
+    };
+    let mut stream = match with_op_kind(
+        OpKind::Background,
+        mount.driver.read(
+            &rel,
+            Some(ByteRange {
+                start: 0,
+                end: Some(65_536),
+            }),
+        ),
+    )
+    .await
+    {
+        Ok(s) => s,
+        Err(StorageError::RateLimited { message, .. }) => {
+            return Err(PhotoFetchErr::RateLimited(format!(
+                "网盘触发访问限流，已停止读取且不自动重试：{message}"
+            )));
+        }
+        Err(_) => return Ok(None),
+    };
+    let mut buf = Vec::with_capacity(16 * 1024);
+    while let Some(chunk_res) = stream.next().await {
+        match chunk_res {
+            Ok(chunk) => {
+                let take = (65_536usize.saturating_sub(buf.len())).min(chunk.len());
+                buf.extend_from_slice(&chunk[..take]);
+                if buf.len() >= 65_536 {
+                    break;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    Ok(parse_exif_wall_clock_ts(&buf))
 }
 
 async fn read_photo_raw_bytes(
@@ -1304,6 +1938,7 @@ async fn read_photo_raw_bytes(
             bytes: cached,
             modified_unix: entry.modified_unix,
             downloaded_from_remote: false,
+            needs_exif_backfill: true,
         });
     }
 
@@ -1321,6 +1956,7 @@ async fn read_photo_raw_bytes(
                                     bytes: tbytes,
                                     modified_unix: entry.modified_unix,
                                     downloaded_from_remote: true,
+                                    needs_exif_backfill: true,
                                 });
                             }
                         }
@@ -1345,7 +1981,25 @@ async fn read_photo_raw_bytes(
         )));
     }
     let _pacing_permit = if is_p115_kind(&mount.cfg.kind) {
-        Some(mount.runtime.acquire_cover_slot().await)
+        Some(
+            mount
+                .runtime
+                .acquire_cover_slot()
+                .await
+                .map_err(|e| match e {
+                    StorageError::RateLimited { message, .. } => PhotoFetchErr::RateLimited(
+                        format!("网盘触发访问限流，已停止读取且不自动重试：{message}"),
+                    ),
+                    other => {
+                        tracing::warn!(
+                            path = real_path,
+                            error = %other,
+                            "acquire_cover_slot failed"
+                        );
+                        PhotoFetchErr::Other(format!("获取网盘读取配额失败：{real_path}"))
+                    }
+                })?,
+        )
     } else {
         None
     };
@@ -1380,6 +2034,7 @@ async fn read_photo_raw_bytes(
         bytes: buf,
         modified_unix: entry.modified_unix,
         downloaded_from_remote: is_remote,
+        needs_exif_backfill: false,
     })
 }
 
@@ -1425,6 +2080,20 @@ async fn analyze_one_candidate(
     let db_taken_at = cached_meta.and_then(|m| m.0);
     let real_path_owned = real_path.to_string();
 
+    // If bytes came from the gallery WebP cache or a remote provider thumbnail (which typically
+    // strip EXIF), first check if the fetched bytes themselves carry EXIF; if not, peek the first
+    // 64 KiB of the original file (enforcing 115 pacing & rate-limit stop) so photos with
+    // `OffsetTimeOriginal` still recover true shooting-location wall-clock time instead of using
+    // UTC `photo_meta.taken_at` or upload `modified_unix`.
+    let pre_exif_wall_ts = if fetched.needs_exif_backfill {
+        match parse_exif_wall_clock_ts(&bytes) {
+            Some(ts) => Some(ts),
+            None => peek_exif_wall_clock_ts(st, real_path).await?,
+        }
+    } else {
+        None
+    };
+
     // Acquire strict 1-at-a-time decode semaphore BEFORE decoding huge images!
     let _decode_permit = decode_sem
         .acquire()
@@ -1432,7 +2101,8 @@ async fn analyze_one_candidate(
         .map_err(|_| PhotoFetchErr::Other("解码队列不可用".into()))?;
 
     let ap = tokio::task::spawn_blocking(move || {
-        let (orientation, exif_meta) = parse_exif_and_orientation(&bytes);
+        let (orientation, _exif_meta) = parse_exif_and_orientation(&bytes);
+        let exif_wall_ts = pre_exif_wall_ts.or_else(|| parse_exif_wall_clock_ts(&bytes));
         let mut dyn_img = image::load_from_memory(&bytes)
             .map_err(|_| PhotoFetchErr::Corrupt("图片文件已损坏或格式不支持".into()))?;
         drop(bytes);
@@ -1463,12 +2133,17 @@ async fn analyze_one_candidate(
         let (quality_score, dhash, color_hist) =
             analyze_image_features(&tiny, featured, &text_hint);
         let boxes = fill_missing_boxes(&tiny, &provided_boxes);
-        let taken_at = db_taken_at.or(exif_meta.taken_at);
+        // Timestamp resolution rules (shooting-location wall-clock seconds):
+        // 1. EXIF DateTimeOriginal/Digitized/DateTime -> use wall-clock directly (NO +8h shift).
+        // 2. Fallback `photo_meta.taken_at` ONLY when EXIF header wasn't available.
+        // 3. No EXIF (screenshots / chat saves) -> convert UTC `modified_unix` to local wall-clock (+8h default).
+        let taken_at = exif_wall_ts.or(db_taken_at);
+        let wall_modified_unix = mod_unix.map(utc_to_local_wall_clock);
 
         Ok(AnalyzedPhoto {
             path: real_path_owned,
             taken_at,
-            modified_unix: mod_unix,
+            modified_unix: wall_modified_unix,
             width: w,
             height: h,
             quality_score,
@@ -1507,7 +2182,7 @@ async fn load_selected_photos(
 ) -> Result<Vec<LoadedPhoto>, FilmExecErr> {
     let mut need_frame_bg: HashSet<usize> = HashSet::new();
     for s in &plan.shots {
-        if s.framed || s.layout == LayoutKind::Frame {
+        if s.framed || matches!(s.layout, LayoutKind::Frame | LayoutKind::Stack3) {
             for &pi in &s.photo_indices {
                 need_frame_bg.insert(pi);
             }
@@ -1617,36 +2292,144 @@ async fn load_selected_photos(
 
     // Recompute `shot.framed` on rerender (including rewind shots!) after swapped photos have updated dims & boxes.
     if refresh_boxes_and_framing {
-        for s in &mut plan.shots {
-            if s.layout == LayoutKind::Single {
-                if let Some(&pi) = s.photo_indices.first() {
-                    if let Some(p) = plan.photos.get(pi) {
-                        let want_frame = p.force_frame
-                            || needs_frame_for_boxes(
-                                p.width,
-                                p.height,
-                                s.motion,
-                                s.transition,
-                                p.boxes.subject,
-                                p.boxes.text,
-                            );
-                        s.framed = want_frame;
-                        if want_frame && out[pi].frame_bg_small.is_none() {
-                            out[pi] =
-                                LoadedPhoto::from_rgb(out[pi].rgb.clone(), p.boxes.clone(), true);
-                        }
-                    }
-                }
-            }
-        }
+        recompute_plan_framing(plan, &mut out);
     }
 
     Ok(out)
 }
 
+fn recompute_plan_framing(plan: &mut FilmPlan, loaded: &mut [LoadedPhoto]) {
+    for s in &mut plan.shots {
+        if s.layout == LayoutKind::Single {
+            if let Some(&pi) = s.photo_indices.first() {
+                if let Some(p) = plan.photos.get(pi) {
+                    let want_frame = p.force_frame
+                        || needs_frame_for_photo_boxes(
+                            p.width,
+                            p.height,
+                            s.motion,
+                            s.transition,
+                            &p.boxes,
+                        );
+                    s.framed = want_frame;
+                }
+            }
+        }
+    }
+    cap_fast_template_frames(&plan.template, &plan.photos, &mut plan.shots);
+    for s in &plan.shots {
+        if s.framed {
+            for &pi in &s.photo_indices {
+                if let Some(lp) = loaded.get_mut(pi) {
+                    if lp.frame_bg_small.is_none() {
+                        *lp = LoadedPhoto::from_rgb(lp.rgb.clone(), lp.boxes.clone(), true);
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn build_initial_ai_meta(
+    template: &FilmTemplate,
+    music: &crate::film::schema::MusicTrack,
+    template_is_ai: bool,
+) -> FilmAiMeta {
+    let music_kind = if music.is_test {
+        "test_synth"
+    } else if music.id.starts_with("ai_music_") {
+        "composed_ai"
+    } else if music.is_ai_generated {
+        "library_ai"
+    } else {
+        "library"
+    };
+    FilmAiMeta {
+        used_ai: false,
+        director: AiStageSource::RuleOnly,
+        vision: AiStageSource::RuleOnly,
+        copy: AiStageSource::RuleOnly,
+        template: if template_is_ai || template.ai_designed {
+            AiStageSource::Ai
+        } else if find_builtin_template(&template.id).is_some() {
+            AiStageSource::Builtin
+        } else {
+            AiStageSource::Custom
+        },
+        music: MusicProvenance {
+            kind: music_kind.into(),
+            source_label: music.source.clone(),
+            model: music
+                .source
+                .as_deref()
+                .filter(|s| s.contains("lyria") || s.contains("AI"))
+                .map(String::from),
+            is_ai_generated: music.is_ai_generated,
+            synthid_watermarked: music.synthid_watermarked,
+            c2pa_in_source: music.has_c2pa,
+            // Re-encoding/loudnorm + H.264/AAC MP4 muxing does not preserve original ID3 C2PA signatures.
+            c2pa_preserved_in_mp4: false,
+        },
+        models_used: Vec::new(),
+        ai_components: Vec::new(),
+        notices: Vec::new(),
+        total_estimated_cost_usd: 0.0,
+    }
+}
+
+fn finalize_ai_meta(meta: &mut FilmAiMeta) {
+    let mut comps = Vec::new();
+    if meta.director == AiStageSource::Ai {
+        comps.push("选片编排".to_string());
+    }
+    if meta.vision == AiStageSource::Ai {
+        comps.push("看图认主体".to_string());
+    }
+    if matches!(
+        meta.copy,
+        AiStageSource::Ai | AiStageSource::PartialFallback
+    ) {
+        comps.push("文案与花字".to_string());
+    }
+    if meta.template == AiStageSource::Ai {
+        comps.push("模板设计".to_string());
+    }
+    if meta.music.is_ai_generated {
+        comps.push("AI 配乐".to_string());
+    }
+    meta.used_ai = !comps.is_empty();
+    meta.ai_components = comps;
+    meta.total_estimated_cost_usd =
+        (meta.total_estimated_cost_usd * 1_000_000.0).round() / 1_000_000.0;
+}
+
+/// Parses `"YYYY-MM"` into exact wall-clock bounds `[month_start, month_end)` in seconds.
+pub fn parse_month_bounds(month: &str) -> ApiResult<(i64, i64)> {
+    let s = month.trim();
+    let (ys, ms) = s
+        .split_once('-')
+        .ok_or_else(|| ApiError::bad("month 格式必须为 YYYY-MM"))?;
+    let y: i32 = ys
+        .parse()
+        .map_err(|_| ApiError::bad("month 年份格式无效"))?;
+    let m: u32 = ms
+        .parse()
+        .map_err(|_| ApiError::bad("month 月份格式无效"))?;
+    if !(1..=12).contains(&m) {
+        return Err(ApiError::bad("month 月份必须在 01–12 之间"));
+    }
+    let start = ymd_to_unix(y, m, 1);
+    let (ny, nm) = if m == 12 { (y + 1, 1) } else { (y, m + 1) };
+    let end = ymd_to_unix(ny, nm, 1);
+    Ok((start, end))
+}
+
 /// Collects candidate photos from a directory (optionally filtered by `"YYYY-MM"`).
-/// When the directory contains more than `max_candidates` readable images, sorts chronologically
-/// and samples evenly across the entire timeline instead of taking only the first 60 alphabetically.
+/// Never reads photo file contents synchronously during creation: when `month_filter` is set,
+/// filters using indexed `photo_meta.taken_at` or local-adjusted `modified_unix` widened by ±1 day
+/// so boundary files stay as candidates and are strictly filtered after background Phase-1 EXIF
+/// analysis. When more than `max_candidates` readable images match, sorts chronologically and
+/// samples evenly across the timeline.
 pub async fn collect_dir_photos(
     st: &AppState,
     p: &Principal,
@@ -1665,28 +2448,15 @@ pub async fn collect_dir_photos(
     let (mount, rel) = st.vfs.resolve_in(&real_dir, false)?;
     let entries = mount.driver.list(&rel).await?;
 
-    let target_ym = month_filter
+    let month_bounds = month_filter
         .map(|s| s.trim())
         .filter(|s| !s.is_empty())
-        .map(|s| -> ApiResult<(i32, u32)> {
-            let (ys, ms) = s
-                .split_once('-')
-                .ok_or_else(|| ApiError::bad("month 格式必须为 YYYY-MM"))?;
-            let y: i32 = ys
-                .parse()
-                .map_err(|_| ApiError::bad("month 年份格式无效"))?;
-            let m: u32 = ms
-                .parse()
-                .map_err(|_| ApiError::bad("month 月份格式无效"))?;
-            if !(1..=12).contains(&m) {
-                return Err(ApiError::bad("month 月份必须在 01–12 之间"));
-            }
-            Ok((y, m))
-        })
+        .map(parse_month_bounds)
         .transpose()?;
 
-    // Collect all readable image paths with their best-available timestamp.
-    let mut timed: Vec<(i64, String)> = Vec::new();
+    // Collect readable image paths using ONLY directory metadata + `photo_meta` (zero photo reads!).
+    let mut core_timed: Vec<(i64, String)> = Vec::new();
+    let mut boundary_timed: Vec<(i64, String)> = Vec::new();
     for e in entries {
         if e.is_dir || !is_supported_image(&e.name) {
             continue;
@@ -1701,22 +2471,58 @@ pub async fn collect_dir_photos(
                 .bind(&full)
                 .fetch_optional(&st.db)
                 .await?;
-        let ts = db_ts.flatten().or(e.modified_unix);
-        if let Some((ty, tm)) = target_ym {
-            let Some(t) = ts else { continue };
-            let (y, m, _) = crate::film::picker::unix_to_ymd(t + 8 * 3600);
-            if (y, m) != (ty, tm) {
+        let db_taken = db_ts.flatten();
+        let mod_wall = e.modified_unix.map(utc_to_local_wall_clock);
+
+        if let Some((m_start, m_end)) = month_bounds {
+            // Coarse pre-filter widened by ±1 day to cover any UTC/timezone offset difference
+            // (e.g. Beijing 2026-06-01 03:00 with UTC taken_at 2026-05-31 19:00, or Americas
+            // 2026-06-30 23:00 with UTC taken_at 2026-07-01 04:00). Strict wall-clock exclusion
+            // runs in background Phase 1 after EXIF is read.
+            let coarse_ts = db_taken.or(mod_wall);
+            let Some(ct) = coarse_ts else { continue };
+            if ct < m_start - 86_400 || ct >= m_end + 86_400 {
                 continue;
             }
+            if ct >= m_start && ct < m_end {
+                core_timed.push((ct, full));
+            } else {
+                boundary_timed.push((ct, full));
+            }
+        } else {
+            let ts = db_taken.or(mod_wall);
+            core_timed.push((ts.unwrap_or(i64::MAX), full));
         }
-        timed.push((ts.unwrap_or(i64::MAX), full));
     }
 
-    // Sort chronologically (tie-break deterministically by path).
-    timed.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    core_timed.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    boundary_timed.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
 
-    let paths: Vec<String> = timed.into_iter().map(|(_, path)| path).collect();
-    Ok(uniform_sample_paths(&paths, max_candidates))
+    if boundary_timed.is_empty() {
+        let paths: Vec<String> = core_timed.into_iter().map(|(_, path)| path).collect();
+        return Ok(uniform_sample_paths(&paths, max_candidates));
+    }
+
+    if core_timed.len() + boundary_timed.len() <= max_candidates || max_candidates == 0 {
+        let mut combined = core_timed;
+        combined.extend(boundary_timed);
+        combined.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        return Ok(combined.into_iter().map(|(_, path)| path).collect());
+    }
+
+    // Reserve up to 1/4 of candidate slots (or whatever core doesn't fill) for ±1-day boundary
+    // files so out-of-month neighbors never crowd out core-month photos while true timezone-shifted
+    // boundary photos still get a fair chance to enter Phase 1.
+    let boundary_cap = boundary_timed
+        .len()
+        .min((max_candidates / 4).max(max_candidates.saturating_sub(core_timed.len())));
+    let core_cap = max_candidates.saturating_sub(boundary_cap);
+
+    let core_paths: Vec<String> = core_timed.into_iter().map(|(_, path)| path).collect();
+    let boundary_paths: Vec<String> = boundary_timed.into_iter().map(|(_, path)| path).collect();
+    let mut out = uniform_sample_paths(&core_paths, core_cap);
+    out.extend(uniform_sample_paths(&boundary_paths, boundary_cap));
+    Ok(out)
 }
 
 /// Uniformly samples up to `max_count` items spanning the full ordered slice `[0..len-1]`.
@@ -1775,18 +2581,18 @@ pub fn apply_rerender_patches(
             if let Some(&pi) = s.photo_indices.first() {
                 if let Some(p) = plan.photos.get(pi) {
                     s.framed = p.force_frame
-                        || needs_frame_for_boxes(
+                        || needs_frame_for_photo_boxes(
                             p.width,
                             p.height,
                             s.motion,
                             s.transition,
-                            p.boxes.subject,
-                            p.boxes.text,
+                            &p.boxes,
                         );
                 }
             }
         }
     }
+    cap_fast_template_frames(&plan.template, &plan.photos, &mut plan.shots);
 
     // Apply validated caption edits.
     for cap in &mut plan.captions {

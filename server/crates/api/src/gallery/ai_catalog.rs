@@ -180,6 +180,12 @@ pub struct BuiltinPrice {
 pub const BUILTIN_MODEL_PRICES: &[BuiltinPrice] = &[
     // Google Gemini
     BuiltinPrice {
+        model: "gemini-4-helium",
+        provider: "gemini",
+        input_per_1m_usd: 0.30,
+        output_per_1m_usd: 2.50,
+    },
+    BuiltinPrice {
         model: "gemini-2.5-flash",
         provider: "gemini",
         input_per_1m_usd: 0.30,
@@ -421,6 +427,13 @@ type BuiltinModelSpec<'a> = (&'a str, &'a str, &'a [&'a str], bool, Option<u64>)
 pub fn builtin_models_for_provider(provider: &str, capability: &str) -> Vec<AiModelItem> {
     let raw: &[BuiltinModelSpec<'_>] = match provider {
         "gemini" => &[
+            (
+                "gemini-4-helium",
+                "Gemini 4 Helium",
+                &["vision"],
+                true,
+                Some(1_048_576),
+            ),
             (
                 "gemini-2.5-flash",
                 "Gemini 2.5 Flash",

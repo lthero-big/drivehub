@@ -3021,6 +3021,37 @@
         }
       }
     },
+    "/api/films/ai/config": {
+      "get": {
+        "tags": [
+          "film::api"
+        ],
+        "summary": "Returns non-sensitive film AI capability flags, active model names, budget status,\nand estimated per-call music composition cost for any authenticated user.",
+        "operationId": "get_film_ai_config",
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FilmAiConfigResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/films/music": {
       "get": {
         "tags": [
@@ -3035,6 +3066,148 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/FilmMusicListResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/films/music/compose": {
+      "post": {
+        "tags": [
+          "film::api"
+        ],
+        "summary": "Manually invokes AI music composition (`lyria-4`) with strict `(owner_id, idempotency_key)`\ndeduplication, real beat/climax alignment, and automatic library fallback on misalignment.",
+        "operationId": "compose_music",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ComposeMusicRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ComposeMusicResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "402": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "412": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "502": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "504": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/films/music/compose/estimate": {
+      "get": {
+        "tags": [
+          "film::api"
+        ],
+        "summary": "Returns estimated cost and budget availability before manually triggering AI music composition.",
+        "operationId": "estimate_compose_music",
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MusicComposeEstimateResponse"
                 }
               }
             }
@@ -3119,6 +3292,176 @@
             }
           }
         }
+      },
+      "post": {
+        "tags": [
+          "film::api"
+        ],
+        "summary": "Saves a validated custom film template owned by the current user.",
+        "operationId": "save_template",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SaveTemplateRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TemplateListItem"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/films/templates/design": {
+      "post": {
+        "tags": [
+          "film::api"
+        ],
+        "summary": "Uses the configured AI provider to design a new film template from a one-sentence description.\nStrictly validated against existing building blocks; not auto-saved (user can try or save it).",
+        "operationId": "design_template",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DesignTemplateRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DesignTemplateResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "402": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "412": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "502": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "504": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
       }
     },
     "/api/films/templates/validate": {
@@ -3160,6 +3503,151 @@
             }
           },
           "401": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/films/templates/{id}": {
+      "delete": {
+        "tags": [
+          "film::api"
+        ],
+        "summary": "Deletes a custom film template owned by the current user.",
+        "operationId": "delete_template",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Custom template ID",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Deleted"
+          },
+          "400": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      },
+      "patch": {
+        "tags": [
+          "film::api"
+        ],
+        "summary": "Renames or updates a custom film template owned by the current user.",
+        "operationId": "update_template",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Custom template ID",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpdateTemplateRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TemplateListItem"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
             "description": "",
             "content": {
               "application/json": {
@@ -8485,6 +8973,137 @@
           }
         }
       },
+      "AiFilmConfig": {
+        "type": "object",
+        "description": "Film AI & music composition settings (RHEA-987).\nModel names and per-call music pricing are runtime-configurable, never hardcoded.",
+        "required": [
+          "director_thinking_level",
+          "vision_thinking_level",
+          "copy_thinking_level",
+          "music_provider",
+          "music_model",
+          "music_api_revision",
+          "music_price_per_call_usd",
+          "configured",
+          "music_configured"
+        ],
+        "properties": {
+          "configured": {
+            "type": "boolean",
+            "description": "Whether film text/vision AI has a usable configured provider + credentials."
+          },
+          "copy_thinking_level": {
+            "type": "string",
+            "description": "Gemini thinkingLevel for copywriting (`none` | `low` | `medium` | `high`, default `medium`)."
+          },
+          "director_thinking_level": {
+            "type": "string",
+            "description": "Gemini thinkingLevel for director/arrangement (`none` | `low` | `medium` | `high`, default `low`)."
+          },
+          "model": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Optional model override for film director/vision/copy/template (defaults to active `vision_model`)."
+          },
+          "music_api_revision": {
+            "type": "string",
+            "description": "`Api-Revision` header for `/v1beta/interactions` (default `2026-05-20`)."
+          },
+          "music_configured": {
+            "type": "boolean",
+            "description": "Whether AI music composition has a usable configured provider + credentials."
+          },
+          "music_model": {
+            "type": "string",
+            "description": "Model for AI music composition (default `lyria-4`)."
+          },
+          "music_price_per_call_usd": {
+            "type": "number",
+            "format": "double",
+            "description": "Per-call USD price for AI music composition (default `0.10`)."
+          },
+          "music_provider": {
+            "type": "string",
+            "description": "Provider for AI music composition (default `gemini`)."
+          },
+          "provider": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Optional provider override for film director/vision/copy/template (defaults to active `vision_provider`)."
+          },
+          "vision_thinking_level": {
+            "type": "string",
+            "description": "Gemini thinkingLevel for vision box detection (`none` | `low` | `medium` | `high`, default `low`)."
+          }
+        }
+      },
+      "AiFilmPatch": {
+        "type": "object",
+        "description": "Patch payload for `AiSettingsPatch.film`.",
+        "properties": {
+          "copy_thinking_level": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "director_thinking_level": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "model": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Empty string clears override and inherits `vision_model`."
+          },
+          "music_api_revision": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "music_model": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "music_price_per_call_usd": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double"
+          },
+          "music_provider": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "provider": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Empty string clears override and inherits `vision_provider`."
+          },
+          "vision_thinking_level": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
       "AiJobStatus": {
         "type": "object",
         "description": "Progress snapshot for an asynchronous gallery AI batch job (caption or embed).",
@@ -8917,6 +9536,17 @@
               "null"
             ]
           },
+          "film": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/AiFilmPatch",
+                "description": "One-click film AI & music composition settings update."
+              }
+            ]
+          },
           "gemini_api_key": {
             "type": [
               "string",
@@ -9029,7 +9659,8 @@
           "providers",
           "budget",
           "model_prices",
-          "stale_embedding_count"
+          "stale_embedding_count",
+          "film"
         ],
         "properties": {
           "budget": {
@@ -9050,6 +9681,10 @@
           },
           "embedding_configured": {
             "type": "boolean"
+          },
+          "film": {
+            "$ref": "#/components/schemas/AiFilmConfig",
+            "description": "One-click film AI & music composition settings."
           },
           "gemini_base_url": {
             "type": "string"
@@ -9123,6 +9758,19 @@
             "description": "`editorial` | `diary` | `concise`"
           }
         }
+      },
+      "AiStageSource": {
+        "type": "string",
+        "description": "Per-stage AI provenance recorded on a film job for UI badges & auditability.",
+        "enum": [
+          "rule_only",
+          "ai",
+          "partial_fallback",
+          "rule_fallback",
+          "manual",
+          "builtin",
+          "custom"
+        ]
       },
       "AiTestResp": {
         "type": "object",
@@ -10050,6 +10698,105 @@
         ],
         "description": "Outcome of negotiating a client against this server."
       },
+      "ComposeMusicRequest": {
+        "type": "object",
+        "required": [
+          "idempotency_key"
+        ],
+        "properties": {
+          "film_job_id": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
+          },
+          "idempotency_key": {
+            "type": "string",
+            "description": "Client-generated idempotency key (1–128 safe ASCII chars) guaranteeing zero double-charge."
+          },
+          "prompt_hint": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Optional extra style/mood prompt cue."
+          },
+          "template": {},
+          "template_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "additionalProperties": false
+      },
+      "ComposeMusicResponse": {
+        "type": "object",
+        "required": [
+          "track",
+          "idempotency_key",
+          "reused_idempotency",
+          "alignment_ok",
+          "fallback_used",
+          "charged",
+          "charged_cost_usd",
+          "provider",
+          "model"
+        ],
+        "properties": {
+          "alignment_ok": {
+            "type": "boolean"
+          },
+          "charged": {
+            "type": "boolean"
+          },
+          "charged_cost_usd": {
+            "type": "number",
+            "format": "double"
+          },
+          "detected_bpm": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double"
+          },
+          "fallback_used": {
+            "type": "boolean"
+          },
+          "generated_track_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "ID of the composed audio asset (differs from `track.id` when alignment failed and fallback was used)."
+          },
+          "idempotency_key": {
+            "type": "string"
+          },
+          "model": {
+            "type": "string"
+          },
+          "notice": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "provider": {
+            "type": "string"
+          },
+          "reused_idempotency": {
+            "type": "boolean"
+          },
+          "track": {
+            "$ref": "#/components/schemas/MusicTrack",
+            "description": "Effective music track ready to use (either the newly composed track or fallback library track)."
+          }
+        }
+      },
       "CoverCacheReq": {
         "type": "object",
         "required": [
@@ -10216,11 +10963,25 @@
             ],
             "description": "Built-in or saved template id (default: `fast_beat`)."
           },
+          "template_is_ai": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "Marks inline template as AI-designed for provenance display."
+          },
           "title": {
             "type": [
               "string",
               "null"
             ]
+          },
+          "use_ai": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "Optional AI switch: `None` = auto (use AI when configured), `false` = rule-only, `true` = request AI with fallback notice."
           }
         }
       },
@@ -10347,6 +11108,59 @@
           "moon"
         ]
       },
+      "DesignTemplateRequest": {
+        "type": "object",
+        "required": [
+          "prompt"
+        ],
+        "properties": {
+          "music_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "preferred_bpm": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double"
+          },
+          "prompt": {
+            "type": "string",
+            "description": "One-sentence natural-language description of the desired film template."
+          }
+        }
+      },
+      "DesignTemplateResponse": {
+        "type": "object",
+        "required": [
+          "template",
+          "validation",
+          "model",
+          "estimated_cost_usd",
+          "ai_generated"
+        ],
+        "properties": {
+          "ai_generated": {
+            "type": "boolean"
+          },
+          "estimated_cost_usd": {
+            "type": "number",
+            "format": "double"
+          },
+          "model": {
+            "type": "string"
+          },
+          "template": {
+            "$ref": "#/components/schemas/FilmTemplate"
+          },
+          "validation": {
+            "$ref": "#/components/schemas/TemplateValidationSummary"
+          }
+        }
+      },
       "Effective": {
         "type": "object",
         "description": "Effective configuration (config file / env merged with admin settings).",
@@ -10444,6 +11258,100 @@
           }
         }
       },
+      "FilmAiConfigResponse": {
+        "type": "object",
+        "required": [
+          "ai_configured",
+          "provider",
+          "model",
+          "music_compose_configured",
+          "music_provider",
+          "music_model",
+          "music_estimated_cost_usd",
+          "budget"
+        ],
+        "properties": {
+          "ai_configured": {
+            "type": "boolean"
+          },
+          "budget": {
+            "$ref": "#/components/schemas/AiBudgetStatus"
+          },
+          "model": {
+            "type": "string"
+          },
+          "music_compose_configured": {
+            "type": "boolean"
+          },
+          "music_estimated_cost_usd": {
+            "type": "number",
+            "format": "double"
+          },
+          "music_model": {
+            "type": "string"
+          },
+          "music_provider": {
+            "type": "string"
+          },
+          "provider": {
+            "type": "string"
+          }
+        }
+      },
+      "FilmAiMeta": {
+        "type": "object",
+        "description": "Structured AI provenance & fallback metadata persisted in `FilmPlan::ai_meta`.",
+        "required": [
+          "used_ai",
+          "director",
+          "vision",
+          "copy",
+          "template",
+          "music"
+        ],
+        "properties": {
+          "ai_components": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "copy": {
+            "$ref": "#/components/schemas/AiStageSource"
+          },
+          "director": {
+            "$ref": "#/components/schemas/AiStageSource"
+          },
+          "models_used": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "music": {
+            "$ref": "#/components/schemas/MusicProvenance"
+          },
+          "notices": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "template": {
+            "$ref": "#/components/schemas/AiStageSource"
+          },
+          "total_estimated_cost_usd": {
+            "type": "number",
+            "format": "double"
+          },
+          "used_ai": {
+            "type": "boolean"
+          },
+          "vision": {
+            "$ref": "#/components/schemas/AiStageSource"
+          }
+        }
+      },
       "FilmJobDetail": {
         "allOf": [
           {
@@ -10481,6 +11389,17 @@
           "updated_at"
         ],
         "properties": {
+          "ai_meta": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/FilmAiMeta",
+                "description": "Structured AI generation provenance & notices (when available)."
+              }
+            ]
+          },
           "created_at": {
             "type": "integer",
             "format": "int64"
@@ -10755,6 +11674,10 @@
           "shots"
         ],
         "properties": {
+          "ai_designed": {
+            "type": "boolean",
+            "description": "True when this template was generated via AI template design (`POST /api/films/templates/design`),\npersisted across save / reuse / rerender so provenance stays `ai`."
+          },
           "bpm": {
             "type": "number",
             "format": "double"
@@ -11710,6 +12633,90 @@
           }
         }
       },
+      "MusicComposeEstimateResponse": {
+        "type": "object",
+        "required": [
+          "configured",
+          "provider",
+          "model",
+          "api_revision",
+          "estimated_cost_usd",
+          "currency",
+          "budget",
+          "would_exceed_budget"
+        ],
+        "properties": {
+          "api_revision": {
+            "type": "string"
+          },
+          "budget": {
+            "$ref": "#/components/schemas/AiBudgetStatus"
+          },
+          "configured": {
+            "type": "boolean"
+          },
+          "currency": {
+            "type": "string"
+          },
+          "estimated_cost_usd": {
+            "type": "number",
+            "format": "double"
+          },
+          "model": {
+            "type": "string"
+          },
+          "provider": {
+            "type": "string"
+          },
+          "warning": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "would_exceed_budget": {
+            "type": "boolean"
+          }
+        }
+      },
+      "MusicProvenance": {
+        "type": "object",
+        "required": [
+          "kind"
+        ],
+        "properties": {
+          "c2pa_in_source": {
+            "type": "boolean",
+            "description": "Whether the original audio asset contained C2PA Content Credentials."
+          },
+          "c2pa_preserved_in_mp4": {
+            "type": "boolean",
+            "description": "Mixing/loudnorm + AAC re-encoding into MP4 invalidates/strips source ID3/C2PA; reported honestly."
+          },
+          "is_ai_generated": {
+            "type": "boolean"
+          },
+          "kind": {
+            "type": "string",
+            "description": "`library_ai` | `composed_ai` | `library` | `test_synth`"
+          },
+          "model": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "source_label": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "synthid_watermarked": {
+            "type": "boolean"
+          }
+        }
+      },
       "MusicSection": {
         "type": "object",
         "required": [
@@ -11763,18 +12770,44 @@
             "type": "number",
             "format": "double"
           },
+          "has_c2pa": {
+            "type": "boolean",
+            "description": "True when C2PA Content Credentials were detected in the raw source audio file."
+          },
           "id": {
             "type": "string"
           },
+          "is_ai_generated": {
+            "type": "boolean",
+            "description": "True when generated by an AI music model (used for provenance badge)."
+          },
           "is_test": {
             "type": "boolean",
-            "description": "True for synthesized Stage 1 test audio tracks; false for official music library tracks."
+            "description": "True for synthesized Stage 1 test audio tracks; false for official/composed tracks."
           },
           "sections": {
             "type": "array",
             "items": {
               "$ref": "#/components/schemas/MusicSection"
             }
+          },
+          "source": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Human-readable origin label (e.g. `AI 生成（Google lyria-4）`)."
+          },
+          "suggested_template": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Suggested template ID (`fast_beat` | `daily_film` | `travel_epic` | custom)."
+          },
+          "synthid_watermarked": {
+            "type": "boolean",
+            "description": "True when the audio carries an imperceptible SynthID watermark."
           },
           "title": {
             "type": "string"
@@ -12658,7 +13691,7 @@
       },
       "PhotoBoxes": {
         "type": "object",
-        "description": "Optional semantic boxes for smart cropping & caption avoidance.",
+        "description": "Optional semantic boxes for smart cropping & caption avoidance.\nBackward-compatible with Stage 1 payloads (`subject`, `text`, `empty`); Stage 2 extends\nwith `subject_type` and `what`.",
         "properties": {
           "empty": {
             "oneOf": [
@@ -12680,6 +13713,16 @@
               }
             ]
           },
+          "subject_type": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/SubjectKind"
+              }
+            ]
+          },
           "text": {
             "oneOf": [
               {
@@ -12688,6 +13731,12 @@
               {
                 "$ref": "#/components/schemas/NormBox"
               }
+            ]
+          },
+          "what": {
+            "type": [
+              "string",
+              "null"
             ]
           }
         },
@@ -13476,6 +14525,17 @@
               "type": "string"
             }
           },
+          "mode": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/RerenderMode",
+                "description": "Rerender mode: `patch` (default), `copy_only` (只换文案), `selection_only` (只换选片), `all` (全部重来)."
+              }
+            ]
+          },
           "music_id": {
             "type": [
               "string",
@@ -13490,6 +14550,13 @@
             "items": {
               "$ref": "#/components/schemas/PhotoSwap"
             }
+          },
+          "rotate_music": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "When true (or in `all` mode without explicit `music_id`), rotates to another matching library track."
           },
           "seed": {
             "type": [
@@ -13510,9 +14577,26 @@
               "string",
               "null"
             ]
+          },
+          "use_ai": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "Optional AI switch for regeneration modes (`None` = auto, `false` = rule-only)."
           }
         },
         "additionalProperties": false
+      },
+      "RerenderMode": {
+        "type": "string",
+        "description": "Rerender mode for `POST /api/films/{id}/rerender` (\"换一版\").",
+        "enum": [
+          "patch",
+          "copy_only",
+          "selection_only",
+          "all"
+        ]
       },
       "ResetBody": {
         "type": "object",
@@ -13609,6 +14693,22 @@
             ],
             "format": "int64"
           }
+        }
+      },
+      "SaveTemplateRequest": {
+        "type": "object",
+        "required": [
+          "template"
+        ],
+        "properties": {
+          "name": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Optional explicit display name override."
+          },
+          "template": {}
         }
       },
       "SearchCapabilities": {
@@ -13814,6 +14914,17 @@
             "type": "string"
           }
         }
+      },
+      "SubjectKind": {
+        "type": "string",
+        "description": "Semantic subject category returned by AI vision (`see`) so cropping strictly preserves\npeople and intact text while allowing normal crops on large architecture/landscape boxes.",
+        "enum": [
+          "person",
+          "text",
+          "architecture",
+          "landscape",
+          "object"
+        ]
       },
       "TagBody": {
         "type": "object",
@@ -14392,6 +15503,25 @@
             "format": "int64"
           }
         }
+      },
+      "UpdateTemplateRequest": {
+        "type": "object",
+        "properties": {
+          "description": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "template": {}
+        },
+        "additionalProperties": false
       },
       "UploadSession": {
         "type": "object",

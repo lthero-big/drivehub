@@ -8,13 +8,14 @@
 //!   directly into `ffmpeg` stdin.
 use crate::film::audio::{
     is_disk_full_stderr, is_disk_nearly_full, kill_child_group, measure_mp4_loudness,
-    prepare_normalized_audio, spawn_video_mux_encoder, AudioLoudnessStats,
+    prepare_normalized_audio, spawn_video_mux_encoder_with_comment, AudioLoudnessStats,
 };
 use crate::film::fancy::{
     global_fonts, prepare_captions, render_prepared_caption, FontBank, PreparedCaption,
 };
 use crate::film::layout::{
-    contain_fit_in_cell, map_box_in_contain_cell, protected_fits_cover, solve_cover_crop, PixelRect,
+    contain_fit_in_cell, crop_subject_box, map_box_in_contain_cell, protected_fits_cover,
+    solve_cover_crop, PixelRect,
 };
 use crate::film::schema::{
     FilmPlan, GradeKind, LayoutKind, MotionKind, OverlayKind, PlanShot, SectionKind, TextColor,
@@ -120,7 +121,7 @@ impl RenderContext {
 
         // Collect motion-swept mapped (subject, text, empty) boxes across EVERY shot overlapping
         // each caption window (using the exact shot motion transforms across all 4 layouts!).
-        let captions = {
+        let mut captions = {
             let plan_ref = &plan;
             let photos_ref = &photos;
             prepare_captions(&fonts, &plan.captions, cancel_flag, &|a, b| {
@@ -129,6 +130,26 @@ impl RenderContext {
         };
         if cancel_flag.is_some_and(|f| f.load(Ordering::Relaxed)) {
             return None;
+        }
+
+        // Evaluate underlying background luminance behind each caption to strengthen strokes/shadows
+        // on bright scenes (beach, sky, snow, white margins).
+        for cap in &mut captions {
+            if matches!(
+                cap.style,
+                TextStyle::Serif | TextStyle::Hand | TextStyle::Brush
+            ) {
+                let avg_luma = estimate_caption_bg_luma(
+                    &plan,
+                    &photos,
+                    cap.start_secs,
+                    cap.end_secs,
+                    cap.placement.text_rect,
+                );
+                if avg_luma > 0.56 {
+                    cap.high_contrast = true;
+                }
+            }
         }
 
         let lut = build_grade_lut(plan.template.grade);
@@ -458,7 +479,7 @@ impl RenderContext {
 
     fn render_stack3(&self, s: &PlanShot, elapsed: f64) -> Vec<u8> {
         let mut out = vec![0u8; FRAME_BYTES];
-        // Deep charcoal background (8, 9, 14) matching `ref/render3.py`.
+        // Deep charcoal fallback background (8, 9, 14).
         for px in out.as_chunks_mut::<3>().0 {
             px[0] = 8;
             px[1] = 9;
@@ -467,23 +488,47 @@ impl RenderContext {
         let gap = 8usize;
         let ph = (H - 2 * gap) / 3;
         let dur = (s.end_secs - s.start_secs).max(0.5);
+        // Slow templates (e.g. daily_film @75BPM) use a crisp 0.28s stagger instead of waiting
+        // >1.6s with 2/3 black screen, and unrevealed slots are softly padded with blurred photo
+        // backdrops before sliding into place.
+        let stagger = if self.plan.music_bpm < 95.0 {
+            0.28
+        } else {
+            self.beat_dur.min(0.45)
+        };
+
+        // Pre-fill each slot with a darkened blurred backdrop so slots are never stark black voids.
         for (n, &pi) in s.photo_indices.iter().take(3).enumerate() {
-            let s0 = n as f64 * self.beat_dur;
+            let photo = &self.photos[pi];
+            let bg_small = photo
+                .frame_bg_small
+                .as_ref()
+                .cloned()
+                .unwrap_or_else(|| build_blurred_backdrop_small(&photo.rgb));
+            let bg =
+                image::imageops::resize(&bg_small, W as u32, (ph + 2) as u32, FilterType::Triangle);
+            let oy = (n * (ph + gap)) as i32;
+            blit_rect(&mut out, W, H, bg.as_raw(), W, ph + 2, 0, oy);
+        }
+
+        for (n, &pi) in s.photo_indices.iter().take(3).enumerate() {
+            let s0 = n as f64 * stagger;
             if elapsed < s0 {
                 continue;
             }
-            let e = ease_out_4(((elapsed - s0) / 0.30) as f32);
+            let e = ease_out_4(((elapsed - s0) / 0.28) as f32);
             let z = 1.03 + 0.05 * (elapsed / dur) as f32;
             let photo = &self.photos[pi];
             let (sw, sh) = photo.rgb.dimensions();
             let mut strip = vec![0u8; W * (ph + 2) * 3];
+            let strict_subj = crop_subject_box(&photo.boxes);
             if protected_fits_cover(
                 sw,
                 sh,
                 W as u32,
                 (ph + 2) as u32,
                 1.0,
-                photo.boxes.subject,
+                strict_subj,
                 photo.boxes.text,
             ) {
                 draw_cover_affine(&mut strip, W, ph + 2, photo, z, 0.0, 0.0, 0.0);
@@ -511,13 +556,14 @@ impl RenderContext {
             let photo = &self.photos[pi];
             let (sw, sh) = photo.rgb.dimensions();
             let mut half = vec![0u8; W * ph * 3];
+            let strict_subj = crop_subject_box(&photo.boxes);
             if protected_fits_cover(
                 sw,
                 sh,
                 W as u32,
                 ph as u32,
                 1.0,
-                photo.boxes.subject,
+                strict_subj,
                 photo.boxes.text,
             ) {
                 draw_cover_affine(&mut half, W, ph, photo, z, px, py, 0.0);
@@ -720,8 +766,48 @@ pub async fn render_plan_to_mp4(
     on_progress(0.08);
 
     // 2. Spawn ffmpeg video encoder receiving RGB24 frames via stdin (explicit duration, no `-shortest`).
+    // Embed a pure-ASCII provenance comment whenever AI content was used.
+    let provenance_comment = ctx.plan.ai_meta.as_ref().and_then(|v| {
+        let mut comps: Vec<&'static str> = Vec::new();
+        if v.get("director").and_then(|x| x.as_str()) == Some("ai") {
+            comps.push("director");
+        }
+        if v.get("vision").and_then(|x| x.as_str()) == Some("ai") {
+            comps.push("vision");
+        }
+        if matches!(
+            v.get("copy").and_then(|x| x.as_str()),
+            Some("ai" | "partial_fallback")
+        ) {
+            comps.push("copy");
+        }
+        if v.get("template").and_then(|x| x.as_str()) == Some("ai") {
+            comps.push("template");
+        }
+        let music_ai = v
+            .get("music")
+            .and_then(|m| m.get("is_ai_generated"))
+            .and_then(|x| x.as_bool())
+            .unwrap_or(false);
+        if music_ai {
+            comps.push("music");
+        }
+        let used = v.get("used_ai").and_then(|x| x.as_bool()).unwrap_or(false);
+        if used || !comps.is_empty() {
+            Some(format!(
+                "AI-assisted film (DriveHub); components={}",
+                if comps.is_empty() {
+                    "ai".to_string()
+                } else {
+                    comps.join(",")
+                }
+            ))
+        } else {
+            None
+        }
+    });
     let tmp_mp4 = temp_dir.join("output_tmp.mp4");
-    let mut child = spawn_video_mux_encoder(
+    let mut child = spawn_video_mux_encoder_with_comment(
         ffmpeg_bin,
         FILM_WIDTH,
         FILM_HEIGHT,
@@ -730,6 +816,7 @@ pub async fn render_plan_to_mp4(
         &norm_m4a,
         &tmp_mp4,
         threads,
+        provenance_comment.as_deref(),
     )?;
     let mut stdin = child
         .stdin
@@ -962,7 +1049,7 @@ fn draw_cover_affine(
         z,
         px,
         py,
-        photo.boxes.subject,
+        crop_subject_box(&photo.boxes),
         photo.boxes.text,
     );
     let raw = photo.rgb.as_raw();
@@ -1509,14 +1596,20 @@ fn mapped_boxes_for_shot_at(
             };
             let (sw, sh) = photo.rgb.dimensions();
             if s.framed || s.layout == LayoutKind::Frame {
+                // Push Polaroid cream frame border strips FIRST so their indices stay fixed across
+                // motion samples and captions NEVER straddle from outside to inside the white border.
+                let (border_avoid, outer_empties) = frame_border_zones_at(sw, sh, u);
+                texts.extend(border_avoid);
+                empties.extend(outer_empties);
                 if let Some(b) = photo.boxes.subject {
                     subjects.push(map_box_in_frame_at(b, sw, sh, u));
                 }
                 if let Some(b) = photo.boxes.text {
                     texts.push(map_box_in_frame_at(b, sw, sh, u));
                 }
-                empties.push(PixelRect::new(80.0, 1480.0, 1000.0, 1800.0));
-                empties.push(PixelRect::new(80.0, 120.0, 1000.0, 420.0));
+                if let Some(b) = photo.boxes.empty {
+                    empties.push(map_box_in_frame_at(b, sw, sh, u));
+                }
             } else {
                 let (z, px, py, rot) = shot_motion_transform(plan, beat_dur, k, s, t, u);
                 let vp = solve_cover_crop(
@@ -1527,7 +1620,7 @@ fn mapped_boxes_for_shot_at(
                     z,
                     px,
                     py,
-                    photo.boxes.subject,
+                    crop_subject_box(&photo.boxes),
                     photo.boxes.text,
                 );
                 let map_b = |b| {
@@ -1555,6 +1648,9 @@ fn mapped_boxes_for_shot_at(
             }
         }
         LayoutKind::Duo => {
+            // Treat the horizontal split line between cell 0 and cell 1 as a hard avoidance zone
+            // so captions stay cleanly inside a single cell.
+            texts.extend(duo_divider_zones());
             let gap = 10usize;
             let ph = (H - gap) / 2;
             for (n, &pi) in s.photo_indices.iter().take(2).enumerate() {
@@ -1570,7 +1666,7 @@ fn mapped_boxes_for_shot_at(
                     W as u32,
                     ph as u32,
                     1.0,
-                    photo.boxes.subject,
+                    crop_subject_box(&photo.boxes),
                     photo.boxes.text,
                 ) {
                     let vp = solve_cover_crop(
@@ -1581,7 +1677,7 @@ fn mapped_boxes_for_shot_at(
                         z,
                         px,
                         py,
-                        photo.boxes.subject,
+                        crop_subject_box(&photo.boxes),
                         photo.boxes.text,
                     );
                     if let Some(r) = photo
@@ -1612,17 +1708,28 @@ fn mapped_boxes_for_shot_at(
                     if let Some(b) = photo.boxes.text {
                         texts.push(map_box_in_contain_cell(b, sw, sh, W, ph, 12, oy));
                     }
+                    if let Some(b) = photo.boxes.empty {
+                        empties.push(map_box_in_contain_cell(b, sw, sh, W, ph, 12, oy));
+                    }
                 }
             }
         }
         LayoutKind::Stack3 => {
+            // Treat BOTH horizontal split lines between the 3 stacked cells as hard avoidance zones
+            // so captions stay completely within one cell and never straddle a divider.
+            texts.extend(stack3_divider_zones());
             let gap = 8usize;
             let ph = (H - 2 * gap) / 3;
             let elapsed = (t - s.start_secs).max(0.0);
             let s_dur = (s.end_secs - s.start_secs).max(0.5);
             let z = 1.03 + 0.05 * (elapsed / s_dur) as f32;
+            let stagger = if plan.music_bpm < 95.0 {
+                0.28
+            } else {
+                beat_dur.min(0.45)
+            };
             for (n, &pi) in s.photo_indices.iter().take(3).enumerate() {
-                let s0 = n as f64 * beat_dur;
+                let s0 = n as f64 * stagger;
                 if elapsed + 1e-4 < s0 {
                     continue;
                 }
@@ -1637,7 +1744,7 @@ fn mapped_boxes_for_shot_at(
                     W as u32,
                     (ph + 2) as u32,
                     1.0,
-                    photo.boxes.subject,
+                    crop_subject_box(&photo.boxes),
                     photo.boxes.text,
                 ) {
                     let vp = solve_cover_crop(
@@ -1648,7 +1755,7 @@ fn mapped_boxes_for_shot_at(
                         z,
                         0.0,
                         0.0,
-                        photo.boxes.subject,
+                        crop_subject_box(&photo.boxes),
                         photo.boxes.text,
                     );
                     if let Some(r) = photo
@@ -1678,6 +1785,9 @@ fn mapped_boxes_for_shot_at(
                     }
                     if let Some(b) = photo.boxes.text {
                         texts.push(map_box_in_contain_cell(b, sw, sh, W, ph + 2, 10, oy));
+                    }
+                    if let Some(b) = photo.boxes.empty {
+                        empties.push(map_box_in_contain_cell(b, sw, sh, W, ph + 2, 10, oy));
                     }
                 }
             }
@@ -1753,4 +1863,178 @@ fn shots_mapped_boxes_in_window(
     }
 
     (subjects, texts, empties)
+}
+
+/// Returns the horizontal cell-divider avoidance strip for `LayoutKind::Duo`.
+pub fn duo_divider_zones() -> Vec<PixelRect> {
+    let gap = 10usize;
+    let ph = (H - gap) / 2;
+    vec![PixelRect::new(
+        0.0,
+        (ph as f32 - 14.0).max(0.0),
+        W as f32,
+        ((ph + gap) as f32 + 14.0).min(H as f32),
+    )]
+}
+
+/// Returns both horizontal cell-divider avoidance strips for `LayoutKind::Stack3`.
+pub fn stack3_divider_zones() -> Vec<PixelRect> {
+    let gap = 8usize;
+    let ph = (H - 2 * gap) / 3;
+    let d1_y0 = ph as f32;
+    let d2_y0 = (2 * ph + gap) as f32;
+    vec![
+        PixelRect::new(
+            0.0,
+            (d1_y0 - 14.0).max(0.0),
+            W as f32,
+            d1_y0 + gap as f32 + 14.0,
+        ),
+        PixelRect::new(
+            0.0,
+            (d2_y0 - 14.0).max(0.0),
+            W as f32,
+            d2_y0 + gap as f32 + 14.0,
+        ),
+    ]
+}
+
+/// Computes the 4 Polaroid cream frame-border avoidance strips (`border_avoid`) and
+/// safe exterior margin `empty` bands (`outer_empties`) at normalized shot progress `u`.
+/// Treating the frame edges as avoidance zones guarantees captions sit completely outside
+/// the card or cleanly inside the photo rather than straddling the white border.
+pub fn frame_border_zones_at(src_w: u32, src_h: u32, u: f32) -> (Vec<PixelRect>, Vec<PixelRect>) {
+    let w_ratio = if src_h > src_w { 0.80 } else { 0.94 };
+    let card_iw = (W as f32 * w_ratio).round();
+    let card_ih = (card_iw * src_h.max(1) as f32 / src_w.max(1) as f32)
+        .round()
+        .min((H - 180) as f32);
+    let border = 26.0f32;
+    let card_w = card_iw + 2.0 * border;
+    let card_h = card_ih + 2.0 * border;
+
+    let e = ease_out_4(u / 0.50);
+    let rot_deg = -7.0 + 4.5 * e + 1.2 * u;
+    let scale = 0.90 + 0.05 * u + 0.10 * (1.0 - e);
+    let rad = rot_deg.to_radians();
+    let cos = rad.cos().abs();
+    let sin = rad.sin().abs();
+
+    let cx = W as f32 * 0.5;
+    let cy = H as f32 * 0.5;
+    let outer_hw = (card_w * 0.5 * cos + card_h * 0.5 * sin) * scale;
+    let outer_hh = (card_w * 0.5 * sin + card_h * 0.5 * cos) * scale;
+    let ox0 = (cx - outer_hw).clamp(0.0, W as f32);
+    let ox1 = (cx + outer_hw).clamp(0.0, W as f32);
+    let oy0 = (cy - outer_hh).clamp(0.0, H as f32);
+    let oy1 = (cy + outer_hh).clamp(0.0, H as f32);
+
+    // Band width covers cream border + rotation tilt edge + safety padding.
+    let band_y = (border * scale + card_w * 0.5 * sin * scale + 18.0).clamp(36.0, 120.0);
+    let band_x = (border * scale + card_h * 0.5 * sin * scale + 16.0).clamp(32.0, 110.0);
+
+    let border_avoid = vec![
+        // Top border band
+        PixelRect::new(
+            ox0,
+            (oy0 - 10.0).max(0.0),
+            ox1,
+            (oy0 + band_y).min(H as f32),
+        ),
+        // Bottom border band
+        PixelRect::new(
+            ox0,
+            (oy1 - band_y).max(0.0),
+            ox1,
+            (oy1 + 10.0).min(H as f32),
+        ),
+        // Left border band
+        PixelRect::new(
+            (ox0 - 10.0).max(0.0),
+            oy0,
+            (ox0 + band_x).min(W as f32),
+            oy1,
+        ),
+        // Right border band
+        PixelRect::new(
+            (ox1 - band_x).max(0.0),
+            oy0,
+            (ox1 + 10.0).min(W as f32),
+            oy1,
+        ),
+    ];
+
+    let mut outer_empties = Vec::new();
+    if oy0 - 110.0 >= 140.0 {
+        outer_empties.push(PixelRect::new(64.0, 108.0, W as f32 - 64.0, oy0 - 18.0));
+    }
+    if (H as f32 - 110.0) - oy1 >= 140.0 {
+        outer_empties.push(PixelRect::new(
+            64.0,
+            oy1 + 18.0,
+            W as f32 - 64.0,
+            H as f32 - 108.0,
+        ));
+    }
+
+    (border_avoid, outer_empties)
+}
+
+/// Estimates average normalized pixel luminance (`0.0..=1.0`) behind `rect` across the shots
+/// active during `[start_secs, end_secs)` so bright backgrounds (sky/beach/snow) get stronger
+/// dark outlines and shadows.
+fn estimate_caption_bg_luma(
+    plan: &FilmPlan,
+    photos: &[LoadedPhoto],
+    start_secs: f64,
+    end_secs: f64,
+    rect: PixelRect,
+) -> f32 {
+    let mut sum = 0.0f64;
+    let mut cnt = 0usize;
+
+    let nx0 = (rect.x0 / W as f32).clamp(0.0, 0.99);
+    let nx1 = (rect.x1 / W as f32).clamp(nx0 + 0.01, 1.0);
+    let ny0 = (rect.y0 / H as f32).clamp(0.0, 0.99);
+    let ny1 = (rect.y1 / H as f32).clamp(ny0 + 0.01, 1.0);
+
+    for s in &plan.shots {
+        if s.end_secs <= start_secs + 1e-4 || s.start_secs >= end_secs - 1e-4 {
+            continue;
+        }
+        for &pi in &s.photo_indices {
+            let Some(photo) = photos.get(pi) else {
+                continue;
+            };
+            let (pw, ph) = photo.rgb.dimensions();
+            if pw < 4 || ph < 4 {
+                continue;
+            }
+            let x0 = (nx0 * pw as f32) as u32;
+            let x1 = ((nx1 * pw as f32) as u32).clamp(x0 + 1, pw);
+            let y0 = (ny0 * ph as f32) as u32;
+            let y1 = ((ny1 * ph as f32) as u32).clamp(y0 + 1, ph);
+            let sx = ((x1 - x0) / 10).max(1);
+            let sy = ((y1 - y0) / 8).max(1);
+            let mut y = y0;
+            while y < y1 {
+                let mut x = x0;
+                while x < x1 {
+                    let p = photo.rgb.get_pixel(x, y);
+                    let luma =
+                        (0.299 * p[0] as f64 + 0.587 * p[1] as f64 + 0.114 * p[2] as f64) / 255.0;
+                    sum += luma;
+                    cnt += 1;
+                    x += sx;
+                }
+                y += sy;
+            }
+        }
+    }
+
+    if cnt == 0 {
+        0.0
+    } else {
+        (sum / cnt as f64) as f32
+    }
 }

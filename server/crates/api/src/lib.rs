@@ -441,10 +441,17 @@ impl AppState {
         gallery::api::admin_ai_caption_batch,
         gallery::api::admin_ai_embed_batch,
         gallery::api::admin_ai_jobs,
+        film::api::get_film_ai_config,
         film::api::list_templates,
+        film::api::save_template,
+        film::api::update_template,
+        film::api::delete_template,
+        film::api::design_template,
         film::api::validate_template_endpoint,
         film::api::list_music,
         film::api::stream_music_audio,
+        film::api::estimate_compose_music,
+        film::api::compose_music,
         film::api::list_films,
         film::api::create_film,
         film::api::get_film,
@@ -555,6 +562,8 @@ impl AppState {
         gallery::types::AiBudgetPatch,
         gallery::types::AiModelPriceOverride,
         gallery::types::AiModelPriceEntry,
+        gallery::types::AiFilmConfig,
+        gallery::types::AiFilmPatch,
         gallery::types::AiSettingsView,
         gallery::types::AiSettingsPatch,
         gallery::types::AiModelsReq,
@@ -920,13 +929,27 @@ pub fn router(mut state: AppState, web_dir: Option<PathBuf>) -> Router {
             post(gallery::api::admin_ai_embed_batch),
         )
         .route("/galleries/{id}/ai/jobs", get(gallery::api::admin_ai_jobs))
-        // One-click short-film engine (RHEA-986)
-        .route("/films/templates", get(film::api::list_templates))
+        // One-click short-film engine (RHEA-986 & RHEA-987)
+        .route("/films/ai/config", get(film::api::get_film_ai_config))
+        .route(
+            "/films/templates",
+            get(film::api::list_templates).post(film::api::save_template),
+        )
+        .route("/films/templates/design", post(film::api::design_template))
         .route(
             "/films/templates/validate",
             post(film::api::validate_template_endpoint),
         )
+        .route(
+            "/films/templates/{id}",
+            axum::routing::patch(film::api::update_template).delete(film::api::delete_template),
+        )
         .route("/films/music", get(film::api::list_music))
+        .route(
+            "/films/music/compose/estimate",
+            get(film::api::estimate_compose_music),
+        )
+        .route("/films/music/compose", post(film::api::compose_music))
         .route(
             "/films/music/{id}/audio",
             get(film::api::stream_music_audio),

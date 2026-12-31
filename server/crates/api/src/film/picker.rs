@@ -7,7 +7,61 @@ use crate::film::schema::{
 use image::{imageops::FilterType, RgbImage};
 use rand::{rngs::StdRng, Rng, SeedableRng};
 
+/// Returns the configured local wall-clock timezone offset in seconds (default UTC+8 = +28800s,
+/// overridable via `DRIVEHUB_FILM_TZ_OFFSET_MINS`) for converting UTC timestamps such as
+/// filesystem `modified_unix` into shooting-location wall-clock seconds.
+pub fn local_tz_offset_secs() -> i64 {
+    std::env::var("DRIVEHUB_FILM_TZ_OFFSET_MINS")
+        .ok()
+        .and_then(|v| v.trim().parse::<i64>().ok())
+        .map(|mins| mins.clamp(-12 * 60, 14 * 60) * 60)
+        .unwrap_or(8 * 3600)
+}
+
+/// Converts a UTC Unix timestamp (e.g. file mtime) into local wall-clock seconds.
+pub fn utc_to_local_wall_clock(utc_ts: i64) -> i64 {
+    utc_ts.saturating_add(local_tz_offset_secs())
+}
+
+/// Converts civil date `(year, month 1..=12, day 1..=31)` to Unix midnight seconds.
+pub fn ymd_to_unix(y: i32, m: u32, d: u32) -> i64 {
+    let y = y as i64 - i64::from(m <= 2);
+    let era = y.div_euclid(400);
+    let yoe = (y - era * 400) as u64;
+    let m = m as u64;
+    let d = d as u64;
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    (era * 146_097 + doe as i64 - 719_468) * 86_400
+}
+
+/// Daylight/dusk/nighttime bucket derived from shooting-location wall-clock time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DayNightPhase {
+    Day,
+    Dusk,
+    Night,
+    Unknown,
+}
+
+/// Classifies a wall-clock timestamp into `Day` (05:00–17:00), `Dusk` (17:00–19:30),
+/// `Night` (19:30–05:00), or `Unknown` (missing/invalid timestamp).
+pub fn classify_day_night(wall_clock_ts: Option<i64>) -> DayNightPhase {
+    let Some(t) = wall_clock_ts.filter(|&x| x > 946_684_800) else {
+        return DayNightPhase::Unknown;
+    };
+    let sec = t.rem_euclid(86_400);
+    if (5 * 3600..17 * 3600).contains(&sec) {
+        DayNightPhase::Day
+    } else if (17 * 3600..(19 * 3600 + 1800)).contains(&sec) {
+        DayNightPhase::Dusk
+    } else {
+        DayNightPhase::Night
+    }
+}
+
 /// Analyzed candidate photo ready for rule-based selection.
+/// Both `taken_at` and `modified_unix` are stored in shooting-location wall-clock seconds.
 #[derive(Debug, Clone)]
 pub struct AnalyzedPhoto {
     pub path: String,
@@ -351,9 +405,25 @@ pub fn build_rule_plan(
     }
 
     // 4b. Prefer placing photos whose protected subject/text cannot fit in Duo/Stack3 cells
-    // into Single/Frame slots (where Polaroid frame renders them intact).
+    // into nearby same-phase Single/Frame slots (or spare fitting candidates) without breaking
+    // Day -> Night chronological progression, then enforce strict Day -> Night and collage-purity
+    // invariants (matching `check_director_day_night_order`).
     if !explicit_order {
-        swap_unfit_multi_cell_photos(template, &plan_photos, &mut base_sequence);
+        swap_unfit_multi_cell_photos(template, candidates, &mut plan_photos, &mut base_sequence);
+        enforce_rule_day_night_order(template, candidates, &mut plan_photos, &mut base_sequence);
+        // Compact `plan_photos` so any photo substituted out during multi-cell/day-night repair
+        // is not left orphaned in `plan.photos`.
+        let mut remap: std::collections::HashMap<usize, usize> = std::collections::HashMap::new();
+        let mut compact_photos: Vec<PlanPhoto> = Vec::with_capacity(plan_photos.len());
+        for pidx in &mut base_sequence {
+            let new_idx = *remap.entry(*pidx).or_insert_with(|| {
+                let id = compact_photos.len();
+                compact_photos.push(plan_photos[*pidx].clone());
+                id
+            });
+            *pidx = new_idx;
+        }
+        plan_photos = compact_photos;
     }
 
     // Track which photo index has already been assigned to a non-rewind shot so we accurately
@@ -430,19 +500,20 @@ pub fn build_rule_plan(
         };
 
         // Effective frame mode: explicit Frame layout, OR auto-switch ANY single shot (including
-        // rewind shots, matching `render3.py`) when subject or intact text box cannot fit cover crop.
+        // rewind shots, matching `render3.py`) when strictly-protected subject (`Person`/`Text`/unspecified)
+        // or intact `text` box cannot fit cover crop. Large `Architecture`/`Landscape`/`Object` boxes
+        // are allowed to cover-crop around their center.
         let framed = tshot.layout == crate::film::schema::LayoutKind::Frame
             || (tshot.layout == crate::film::schema::LayoutKind::Single
                 && photo_indices.first().is_some_and(|&pi| {
                     let p = &plan_photos[pi];
                     p.force_frame
-                        || crate::film::layout::needs_frame_for_boxes(
+                        || crate::film::layout::needs_frame_for_photo_boxes(
                             p.width,
                             p.height,
                             tshot.motion,
                             tshot.transition,
-                            p.boxes.subject,
-                            p.boxes.text,
+                            &p.boxes,
                         )
                 }));
 
@@ -464,6 +535,11 @@ pub fn build_rule_plan(
             framed,
         });
     }
+
+    // Cap auto-framed single shots on fast-beat templates (BPM >= 110) to <= 1/4 of non-rewind
+    // shots unless photos genuinely carry explicit intact `text` boxes or strict `Person` boxes
+    // (group photos / storefront signs) that physically cannot fit cover crop.
+    cap_fast_template_frames(template, &plan_photos, &mut shots);
 
     // Ensure contiguous frame boundaries (`shots[k].end_frame == shots[k+1].start_frame`).
     for k in 0..shots.len().saturating_sub(1) {
@@ -544,15 +620,109 @@ pub fn build_rule_plan(
     })
 }
 
-/// Swaps photos that would be clipped in `Duo`/`Stack3` cells with `Single`-slot photos that fit
-/// cleanly in those cells, keeping wide-subject/text photos in `Single` (which auto-frames them).
-fn swap_unfit_multi_cell_photos(
+/// Checks that non-rewind rule-picked shots obey the exact same Day -> Night and collage-purity
+/// rules as `check_director_day_night_order`:
+/// 1. Once a `Night` photo appears, no subsequent non-rewind shot may contain a `Day` photo.
+/// 2. No non-rewind collage (`Duo` / `Stack3`, `photos >= 2`) may mix `Day` and `Night` photos.
+///
+/// Intentional `rewind` shots are exempt.
+pub fn check_rule_day_night_order(
     template: &FilmTemplate,
     plan_photos: &[PlanPhoto],
-    seq: &mut [usize],
-) {
+    seq: &[usize],
+) -> Vec<String> {
+    let mut errs = Vec::new();
+    let mut cursor = 0usize;
+    let mut entered_night = false;
+
+    for (shot_idx, shot) in template.shots.iter().enumerate() {
+        if shot.rewind {
+            continue;
+        }
+        let end = (cursor + shot.photos).min(seq.len());
+        let slice = &seq[cursor..end];
+        cursor = end;
+        if slice.is_empty() {
+            continue;
+        }
+        let mut has_day = false;
+        let mut has_night = false;
+        for &pidx in slice {
+            if let Some(p) = plan_photos.get(pidx) {
+                match classify_day_night(p.taken_at) {
+                    DayNightPhase::Day => has_day = true,
+                    DayNightPhase::Night => has_night = true,
+                    DayNightPhase::Dusk | DayNightPhase::Unknown => {}
+                }
+            }
+        }
+        if shot.photos >= 2 && has_day && has_night {
+            errs.push(format!(
+                "第 {} 镜（拼图）混放了白天与夜景照片",
+                shot_idx + 1
+            ));
+        }
+        if entered_night && has_day {
+            errs.push(format!(
+                "第 {} 镜在进入夜景后又出现了白天照片",
+                shot_idx + 1
+            ));
+        }
+        if has_night {
+            entered_night = true;
+        }
+    }
+    errs
+}
+
+fn fits_multi_cell_layout(p: &PlanPhoto, layout: crate::film::schema::LayoutKind) -> bool {
     use crate::film::layout::protected_fits_cover;
     use crate::film::schema::{LayoutKind, FILM_HEIGHT, FILM_WIDTH};
+    match layout {
+        LayoutKind::Duo => protected_fits_cover(
+            p.width,
+            p.height,
+            FILM_WIDTH,
+            (FILM_HEIGHT - 10) / 2,
+            1.04,
+            p.boxes.subject,
+            p.boxes.text,
+        ),
+        LayoutKind::Stack3 => protected_fits_cover(
+            p.width,
+            p.height,
+            FILM_WIDTH,
+            (FILM_HEIGHT - 16) / 3,
+            1.04,
+            p.boxes.subject,
+            p.boxes.text,
+        ),
+        _ => true,
+    }
+}
+
+fn candidate_to_plan_photo(c: &AnalyzedPhoto) -> PlanPhoto {
+    PlanPhoto {
+        path: c.path.clone(),
+        taken_at: c.taken_at.or(c.modified_unix),
+        width: c.width,
+        height: c.height,
+        quality_score: c.quality_score,
+        boxes: c.boxes.clone(),
+        force_frame: c.force_frame,
+    }
+}
+
+/// Swaps photos that would be clipped in `Duo`/`Stack3` cells with nearby same-phase (or
+/// chronology-preserving) `Single`/`Frame` photos, or substitutes a fitting unused spare candidate
+/// from the same time period, without ever violating Day -> Night order or collage purity.
+fn swap_unfit_multi_cell_photos(
+    template: &FilmTemplate,
+    candidates: &[AnalyzedPhoto],
+    plan_photos: &mut Vec<PlanPhoto>,
+    seq: &mut [usize],
+) {
+    use crate::film::schema::LayoutKind;
 
     let mut slot_layouts: Vec<LayoutKind> = Vec::with_capacity(seq.len());
     for s in &template.shots {
@@ -563,46 +733,280 @@ fn swap_unfit_multi_cell_photos(
         }
     }
     let n = seq.len().min(slot_layouts.len());
-    let fits_layout = |pidx: usize, layout: LayoutKind| -> bool {
-        let p = &plan_photos[pidx];
-        match layout {
-            LayoutKind::Duo => protected_fits_cover(
-                p.width,
-                p.height,
-                FILM_WIDTH,
-                (FILM_HEIGHT - 10) / 2,
-                1.04,
-                p.boxes.subject,
-                p.boxes.text,
-            ),
-            LayoutKind::Stack3 => protected_fits_cover(
-                p.width,
-                p.height,
-                FILM_WIDTH,
-                (FILM_HEIGHT - 16) / 3,
-                1.04,
-                p.boxes.subject,
-                p.boxes.text,
-            ),
-            _ => true,
-        }
-    };
+
+    let mut used_paths: std::collections::HashSet<String> = seq
+        .iter()
+        .filter_map(|&pidx| plan_photos.get(pidx).map(|p| p.path.clone()))
+        .collect();
 
     for i in 0..n {
         let lay = slot_layouts[i];
         if !matches!(lay, LayoutKind::Duo | LayoutKind::Stack3) {
             continue;
         }
-        if fits_layout(seq[i], lay) {
+        if fits_multi_cell_layout(&plan_photos[seq[i]], lay) {
             continue;
         }
+
+        let phase_i = classify_day_night(plan_photos[seq[i]].taken_at);
+        let base_errs = check_rule_day_night_order(template, plan_photos, seq).len();
+
+        // Priority 1: closest Single/Frame slot with the SAME DayNightPhase that fits `lay`
+        // and does not introduce any Day -> Night or collage-mixing violation.
+        let mut best_same_phase: Option<(usize, usize)> = None; // (dist, j)
+                                                                // Priority 2: closest compatible Single/Frame slot (still zero new violations).
+        let mut best_compat: Option<(usize, usize)> = None;
+
         for j in 0..n {
             if !matches!(slot_layouts[j], LayoutKind::Single | LayoutKind::Frame) {
                 continue;
             }
-            if fits_layout(seq[j], lay) && seq[j] != seq[i] {
-                seq.swap(i, j);
-                break;
+            if seq[j] == seq[i] || !fits_multi_cell_layout(&plan_photos[seq[j]], lay) {
+                continue;
+            }
+            let phase_j = classify_day_night(plan_photos[seq[j]].taken_at);
+            seq.swap(i, j);
+            let new_errs = check_rule_day_night_order(template, plan_photos, seq).len();
+            seq.swap(i, j);
+            if new_errs > base_errs {
+                continue;
+            }
+            let dist = i.abs_diff(j);
+            if phase_j == phase_i {
+                if best_same_phase.is_none_or(|(d, _)| dist < d) {
+                    best_same_phase = Some((dist, j));
+                }
+            } else if best_compat.is_none_or(|(d, _)| dist < d) {
+                best_compat = Some((dist, j));
+            }
+        }
+
+        if let Some((_, j)) = best_same_phase.or(best_compat) {
+            seq.swap(i, j);
+            continue;
+        }
+
+        // Priority 3: substitute an unused spare candidate from the same (or non-conflicting)
+        // time period that fits `lay` cleanly without violating Day -> Night ordering.
+        let mut best_spare: Option<(u8, f32, usize)> = None; // (tier: 0 same phase else 1, quality, cand_idx)
+        for (ci, c) in candidates.iter().enumerate() {
+            if used_paths.contains(&c.path) {
+                continue;
+            }
+            let pp = candidate_to_plan_photo(c);
+            if !fits_multi_cell_layout(&pp, lay) {
+                continue;
+            }
+            let c_phase = classify_day_night(pp.taken_at);
+            let tier = if c_phase == phase_i {
+                0u8
+            } else if matches!(c_phase, DayNightPhase::Dusk | DayNightPhase::Unknown) {
+                1u8
+            } else {
+                continue;
+            };
+            let cand_pidx = plan_photos.len();
+            plan_photos.push(pp);
+            let old_pidx = seq[i];
+            seq[i] = cand_pidx;
+            let new_errs = check_rule_day_night_order(template, plan_photos, seq).len();
+            seq[i] = old_pidx;
+            plan_photos.pop();
+            if new_errs > base_errs {
+                continue;
+            }
+            let better = match best_spare {
+                None => true,
+                Some((bt, bq, _)) => tier < bt || (tier == bt && c.quality_score > bq),
+            };
+            if better {
+                best_spare = Some((tier, c.quality_score, ci));
+            }
+        }
+
+        if let Some((_, _, ci)) = best_spare {
+            let old_path = plan_photos[seq[i]].path.clone();
+            let pp = candidate_to_plan_photo(&candidates[ci]);
+            used_paths.insert(pp.path.clone());
+            let new_pidx = plan_photos.len();
+            plan_photos.push(pp);
+            seq[i] = new_pidx;
+            if !seq.iter().any(|&idx| plan_photos[idx].path == old_path) {
+                used_paths.remove(&old_path);
+            }
+        }
+        // Priority 4: leave in place; renderer contain-fits unfit Duo/Stack3 cells with a blurred
+        // background frame so protected subjects/text are never cropped and chronology stays intact.
+    }
+}
+
+/// Final Day -> Night & collage-purity enforcement for rule-picked plans, matching
+/// `check_director_day_night_order`. Guarantees:
+/// - No `Day` photo appears in any non-rewind shot after entering `Night`;
+/// - No non-rewind collage (`Duo` / `Stack3`) mixes `Day` and `Night` photos.
+fn enforce_rule_day_night_order(
+    template: &FilmTemplate,
+    candidates: &[AnalyzedPhoto],
+    plan_photos: &mut Vec<PlanPhoto>,
+    seq: &mut [usize],
+) {
+    if check_rule_day_night_order(template, plan_photos, seq).is_empty() {
+        return;
+    }
+
+    // 1. Stable-partition known-phase slots into Day -> Dusk -> Night while keeping `Unknown` in place.
+    let mut known_positions = Vec::new();
+    let mut day_vals = Vec::new();
+    let mut dusk_vals = Vec::new();
+    let mut night_vals = Vec::new();
+    for (pos, &pidx) in seq.iter().enumerate() {
+        match classify_day_night(plan_photos[pidx].taken_at) {
+            DayNightPhase::Day => {
+                known_positions.push(pos);
+                day_vals.push(pidx);
+            }
+            DayNightPhase::Dusk => {
+                known_positions.push(pos);
+                dusk_vals.push(pidx);
+            }
+            DayNightPhase::Night => {
+                known_positions.push(pos);
+                night_vals.push(pidx);
+            }
+            DayNightPhase::Unknown => {}
+        }
+    }
+    let ordered_known: Vec<usize> = day_vals
+        .into_iter()
+        .chain(dusk_vals)
+        .chain(night_vals)
+        .collect();
+    for (pos, pidx) in known_positions.into_iter().zip(ordered_known) {
+        seq[pos] = pidx;
+    }
+
+    if check_rule_day_night_order(template, plan_photos, seq).is_empty() {
+        return;
+    }
+
+    // 2. Resolve any boundary collage (`Duo` / `Stack3`) that still straddles Day and Night.
+    let mut cursor = 0usize;
+    let mut shot_ranges: Vec<(usize, usize, crate::film::schema::LayoutKind)> = Vec::new();
+    for s in &template.shots {
+        if s.rewind {
+            continue;
+        }
+        let start = cursor;
+        let end = (cursor + s.photos).min(seq.len());
+        shot_ranges.push((start, end, s.layout));
+        cursor = end;
+    }
+
+    let mut used_paths: std::collections::HashSet<String> = seq
+        .iter()
+        .filter_map(|&pidx| plan_photos.get(pidx).map(|p| p.path.clone()))
+        .collect();
+
+    for &(start, end, lay) in &shot_ranges {
+        if end.saturating_sub(start) < 2 {
+            continue;
+        }
+        let phases: Vec<DayNightPhase> = (start..end)
+            .map(|k| classify_day_night(plan_photos[seq[k]].taken_at))
+            .collect();
+        let day_cnt = phases.iter().filter(|&&p| p == DayNightPhase::Day).count();
+        let night_cnt = phases
+            .iter()
+            .filter(|&&p| p == DayNightPhase::Night)
+            .count();
+        if day_cnt == 0 || night_cnt == 0 {
+            continue;
+        }
+        let (target_phase, remove_phase) = if day_cnt >= night_cnt {
+            (DayNightPhase::Day, DayNightPhase::Night)
+        } else {
+            (DayNightPhase::Night, DayNightPhase::Day)
+        };
+
+        for k in start..end {
+            if classify_day_night(plan_photos[seq[k]].taken_at) != remove_phase {
+                continue;
+            }
+            // (a) Try an unused spare candidate matching `target_phase` (preferring one that fits `lay`),
+            //     falling back to unused `Dusk`/`Unknown` spares.
+            let spare_ci = candidates
+                .iter()
+                .enumerate()
+                .filter(|(_, c)| !used_paths.contains(&c.path))
+                .filter(|(_, c)| {
+                    let ph = classify_day_night(c.taken_at.or(c.modified_unix));
+                    ph == target_phase || matches!(ph, DayNightPhase::Dusk | DayNightPhase::Unknown)
+                })
+                .max_by(|(_, a), (_, b)| {
+                    let pa = candidate_to_plan_photo(a);
+                    let pb = candidate_to_plan_photo(b);
+                    let ka = (
+                        u8::from(classify_day_night(pa.taken_at) == target_phase),
+                        u8::from(fits_multi_cell_layout(&pa, lay)),
+                    );
+                    let kb = (
+                        u8::from(classify_day_night(pb.taken_at) == target_phase),
+                        u8::from(fits_multi_cell_layout(&pb, lay)),
+                    );
+                    ka.cmp(&kb)
+                        .then_with(|| a.quality_score.total_cmp(&b.quality_score))
+                })
+                .map(|(ci, _)| ci);
+
+            if let Some(ci) = spare_ci {
+                let pp = candidate_to_plan_photo(&candidates[ci]);
+                used_paths.insert(pp.path.clone());
+                let new_pidx = plan_photos.len();
+                plan_photos.push(pp);
+                seq[k] = new_pidx;
+                continue;
+            }
+
+            // (b) Try swapping with a Dusk/Unknown slot on the matching side of the partition
+            //     (after `end` if removing Night; before `start` if removing Day) so no Day ever
+            //     moves past Night.
+            let swap_candidate = if remove_phase == DayNightPhase::Night {
+                (end..seq.len()).find(|&j| {
+                    matches!(
+                        classify_day_night(plan_photos[seq[j]].taken_at),
+                        DayNightPhase::Dusk | DayNightPhase::Unknown
+                    )
+                })
+            } else {
+                (0..start).rev().find(|&j| {
+                    matches!(
+                        classify_day_night(plan_photos[seq[j]].taken_at),
+                        DayNightPhase::Dusk | DayNightPhase::Unknown
+                    )
+                })
+            };
+            if let Some(j) = swap_candidate {
+                seq.swap(k, j);
+                continue;
+            }
+
+            // (c) Fallback when no spares or Dusk/Unknown slots exist: reuse the best non-adjacent
+            //     photo already in `plan_photos` matching `target_phase`.
+            let collage_set: std::collections::HashSet<usize> =
+                seq[start..end].iter().copied().collect();
+            if let Some(rep_pidx) = (0..plan_photos.len())
+                .filter(|&pidx| classify_day_night(plan_photos[pidx].taken_at) == target_phase)
+                .max_by(|&a, &b| {
+                    let not_in_a = u8::from(!collage_set.contains(&a));
+                    let not_in_b = u8::from(!collage_set.contains(&b));
+                    not_in_a.cmp(&not_in_b).then_with(|| {
+                        plan_photos[a]
+                            .quality_score
+                            .total_cmp(&plan_photos[b].quality_score)
+                    })
+                })
+            {
+                seq[k] = rep_pidx;
             }
         }
     }
@@ -699,8 +1103,72 @@ fn select_diverse_stratified(
     chosen
 }
 
-/// Orders selected photos broadly in chronological order while greedily avoiding placing
-/// visually similar photos next to each other.
+/// Caps discretionary auto-framed single shots on fast templates (BPM >= 110, e.g. `fast_beat`)
+/// to at most `non_rewind_shots / 4`, while always preserving explicit `Frame` layouts,
+/// explicit `force_frame`, photos with intact `text` boxes (signs/posters), and wide `Person`
+/// group photos that physically cannot fit cover crop.
+pub fn cap_fast_template_frames(
+    template: &FilmTemplate,
+    plan_photos: &[PlanPhoto],
+    shots: &mut [PlanShot],
+) {
+    use crate::film::schema::{LayoutKind, SubjectKind};
+    if template.bpm < 110.0 {
+        return;
+    }
+    let non_rewind_total = shots.iter().filter(|s| !s.rewind).count();
+    let max_frames = (non_rewind_total / 4).max(1);
+
+    let mut essential_frames = 0usize;
+    let mut discretionary_indices: Vec<usize> = Vec::new();
+    for (idx, s) in shots.iter().enumerate() {
+        if s.rewind || !s.framed {
+            continue;
+        }
+        if s.layout == LayoutKind::Frame {
+            essential_frames += 1;
+            continue;
+        }
+        let is_essential = s.photo_indices.first().is_some_and(|&pi| {
+            let p = &plan_photos[pi];
+            p.force_frame
+                || p.boxes.text.is_some()
+                || matches!(
+                    p.boxes.subject_type,
+                    Some(SubjectKind::Person | SubjectKind::Text)
+                )
+        });
+        if is_essential {
+            essential_frames += 1;
+        } else {
+            discretionary_indices.push(idx);
+        }
+    }
+
+    let allowed_discretionary = max_frames.saturating_sub(essential_frames);
+    if discretionary_indices.len() > allowed_discretionary {
+        for &idx in &discretionary_indices[allowed_discretionary..] {
+            shots[idx].framed = false;
+        }
+    }
+}
+
+/// Computes shooting-location wall-clock time-of-day ordering key in seconds so multi-day
+/// shoots progress naturally from morning/daytime (05:00–16:30) -> sunset (16:30–19:30) ->
+/// night (19:30–05:00) instead of bouncing daytime -> night -> daytime across calendar days.
+pub fn time_of_day_phase_secs(wall_clock_ts: i64) -> i64 {
+    let sec = wall_clock_ts.rem_euclid(86_400);
+    // Treat 00:00..05:00 as late night after 24:00 so night scenes stay grouped at the end.
+    if sec < 5 * 3600 {
+        sec + 86_400
+    } else {
+        sec
+    }
+}
+
+/// Orders selected photos along a natural visual progression (daytime -> sunset -> night,
+/// mapping 00:00–05:00 as late night after 24:00 so late-night photos never precede daytime)
+/// while greedily avoiding placing visually similar photos next to each other.
 fn order_with_adjacent_diversity(
     candidates: &[AnalyzedPhoto],
     mut selected: Vec<usize>,
@@ -709,17 +1177,37 @@ fn order_with_adjacent_diversity(
     if selected.len() <= 2 {
         return selected;
     }
-    selected.sort_by_key(|&i| (candidates[i].sort_time(), i));
 
-    // Local sliding-window greedy ordering: keeps global time arc while breaking adjacent similarity.
+    selected.sort_by_key(|&i| {
+        let t = candidates[i].sort_time();
+        let phase = if t > 946_684_800 {
+            time_of_day_phase_secs(t)
+        } else {
+            12 * 3600 // undated photos default to mid-day slot
+        };
+        (phase, t, i)
+    });
+
+    let cand_phase =
+        |ci: usize| classify_day_night(candidates[ci].taken_at.or(candidates[ci].modified_unix));
+
+    // Local sliding-window greedy ordering: keeps global Day -> Dusk -> Night arc while breaking
+    // adjacent visual similarity, and never lets a Night photo jump ahead of remaining Day photos.
     let mut remaining = selected;
     let mut out = Vec::with_capacity(remaining.len());
 
-    // Pick opening photo from the first 4 candidates with highest quality (+ slight seed jitter).
+    // Pick opening photo from the first 4 candidates with highest quality (+ slight seed jitter),
+    // skipping Night photos whenever Day photos remain.
     let open_window = 4.min(remaining.len());
+    let any_day_open = remaining
+        .iter()
+        .any(|&ci| cand_phase(ci) == DayNightPhase::Day);
     let mut best_open = 0usize;
     let mut best_score = f32::NEG_INFINITY;
     for (pos, &ci) in remaining.iter().take(open_window).enumerate() {
+        if any_day_open && cand_phase(ci) == DayNightPhase::Night {
+            continue;
+        }
         let s = candidates[ci].quality_score + rng.gen_range(-0.08..0.08);
         if s > best_score {
             best_score = s;
@@ -731,9 +1219,15 @@ fn order_with_adjacent_diversity(
     while !remaining.is_empty() {
         let prev = *out.last().unwrap();
         let window = 5.min(remaining.len());
+        let any_day_left = remaining
+            .iter()
+            .any(|&ci| cand_phase(ci) == DayNightPhase::Day);
         let mut best_pos = 0usize;
         let mut best_cost = f32::INFINITY;
         for (pos, &ci) in remaining.iter().take(window).enumerate() {
+            if any_day_left && cand_phase(ci) == DayNightPhase::Night {
+                continue;
+            }
             let sim = photo_similarity(&candidates[prev], &candidates[ci]);
             let same_orient_pen =
                 if candidates[prev].is_landscape() == candidates[ci].is_landscape() {
@@ -774,10 +1268,10 @@ fn format_date_label(photos: &[PlanPhoto]) -> String {
         .filter_map(|p| p.taken_at)
         .filter(|&t| t > 946_684_800) // > 2000-01-01
         .min();
-    let Some(unix) = ts else {
+    let Some(wall_ts) = ts else {
         return "2026.01.01".into();
     };
-    let (y, m, d) = unix_to_ymd(unix + 8 * 3600);
+    let (y, m, d) = unix_to_ymd(wall_ts);
     format!("{y:04}.{m:02}.{d:02}")
 }
 

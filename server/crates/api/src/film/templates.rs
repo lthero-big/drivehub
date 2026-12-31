@@ -588,6 +588,7 @@ pub fn fast_beat_template() -> FilmTemplate {
         shots,
         caption_slots,
         why: Some("严格沿用已确认原型的 120 BPM 62 拍（31.0 秒）卡点结构，包含 27 个主镜头槽位与 8 格倒带闪回。".into()),
+        ai_designed: false,
     }
 }
 
@@ -739,6 +740,7 @@ pub fn daily_film_template() -> FilmTemplate {
         shots,
         caption_slots,
         why: Some("75 BPM 慢节奏 39 拍（31.2 秒）、16 张照片，淡入淡出与轻缓运镜营造呼吸感十足的胶片叙事。".into()),
+        ai_designed: false,
     }
 }
 
@@ -966,6 +968,7 @@ pub fn travel_epic_template() -> FilmTemplate {
         shots,
         caption_slots,
         why: Some("96 BPM 48 拍（30.0 秒）、19 张照片，宽阔舒展的开场与收尾搭配高潮快推与青橙调色。".into()),
+        ai_designed: false,
     }
 }
 
@@ -1075,4 +1078,26 @@ pub async fn save_custom_template(
     .execute(db)
     .await?;
     Ok(())
+}
+
+/// Returns `(owner_id, definition_json)` for a saved custom template.
+pub async fn get_custom_template_row(
+    db: &SqlitePool,
+    template_id: &str,
+) -> ApiResult<Option<(i64, String)>> {
+    let row: Option<(i64, String)> =
+        sqlx::query_as("SELECT owner_id, definition_json FROM film_templates WHERE id = ?")
+            .bind(template_id)
+            .fetch_optional(db)
+            .await?;
+    Ok(row)
+}
+
+/// Deletes a user-owned custom template by ID.
+pub async fn delete_custom_template(db: &SqlitePool, template_id: &str) -> ApiResult<bool> {
+    let res = sqlx::query("DELETE FROM film_templates WHERE id = ?")
+        .bind(template_id)
+        .execute(db)
+        .await?;
+    Ok(res.rows_affected() > 0)
 }

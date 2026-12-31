@@ -1015,6 +1015,20 @@ fn parse_exif_datetime(raw: &str, offset: Option<&str>) -> Option<i64> {
     Some(ts)
 }
 
+/// Parses the shooting-location wall-clock timestamp from EXIF (`DateTimeOriginal` /
+/// `DateTimeDigitized` / `DateTime`) WITHOUT applying `OffsetTimeOriginal` timezone shifts.
+/// Used by one-click film ordering, captions, and date labels so photos with or without EXIF
+/// timezone offsets consistently reflect local clock time at the shooting location.
+pub(crate) fn parse_exif_wall_clock_ts(raw: &[u8]) -> Option<i64> {
+    let ex = exif::Reader::new()
+        .read_from_container(&mut Cursor::new(raw))
+        .ok()?;
+    let dt_str = exif_ascii(&ex, exif::Tag::DateTimeOriginal)
+        .or_else(|| exif_ascii(&ex, exif::Tag::DateTimeDigitized))
+        .or_else(|| exif_ascii(&ex, exif::Tag::DateTime))?;
+    parse_exif_datetime(&dt_str, None)
+}
+
 pub(crate) fn parse_exif_and_orientation(
     raw: &[u8],
 ) -> (Option<image::metadata::Orientation>, ExtractedMeta) {

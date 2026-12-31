@@ -273,6 +273,7 @@ pub async fn prepare_normalized_audio(
 
 /// Spawns `ffmpeg` reading raw `1080x1920` RGB24 frames from `stdin` and muxing with the
 /// pre-normalized AAC track into an H.264 + AAC + `faststart` MP4 with exact duration (no `-shortest` truncation).
+/// Optionally writes a safe internal AI provenance comment into MP4 container metadata.
 #[allow(clippy::too_many_arguments)]
 pub fn spawn_video_mux_encoder(
     ffmpeg_bin: &str,
@@ -283,6 +284,31 @@ pub fn spawn_video_mux_encoder(
     norm_audio_m4a: &Path,
     dst_mp4: &Path,
     threads: usize,
+) -> Result<Child, String> {
+    spawn_video_mux_encoder_with_comment(
+        ffmpeg_bin,
+        width,
+        height,
+        fps,
+        duration_secs,
+        norm_audio_m4a,
+        dst_mp4,
+        threads,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn spawn_video_mux_encoder_with_comment(
+    ffmpeg_bin: &str,
+    width: u32,
+    height: u32,
+    fps: u32,
+    duration_secs: f64,
+    norm_audio_m4a: &Path,
+    dst_mp4: &Path,
+    threads: usize,
+    safe_comment: Option<&str>,
 ) -> Result<Child, String> {
     let size_arg = format!("{width}x{height}");
     let fps_arg = fps.to_string();
@@ -333,11 +359,22 @@ pub fn spawn_video_mux_encoder(
         "+faststart",
         "-threads",
         &threads_arg,
-    ])
-    .arg(dst_mp4)
-    .stdin(Stdio::piped())
-    .stdout(Stdio::null())
-    .stderr(Stdio::piped());
+    ]);
+    if let Some(comment) = safe_comment.filter(|s| !s.is_empty()) {
+        // Only internal sanitized ASCII provenance string ever reaches ffmpeg metadata.
+        let clean: String = comment
+            .chars()
+            .filter(|c| c.is_ascii() && !c.is_control())
+            .take(160)
+            .collect();
+        if !clean.is_empty() {
+            cmd.args(["-metadata", &format!("comment={clean}")]);
+        }
+    }
+    cmd.arg(dst_mp4)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
     configure_low_priority(&mut cmd);
 
     cmd.spawn().map_err(|e| {

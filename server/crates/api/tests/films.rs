@@ -377,6 +377,11 @@ fn beat_alignment_tracks_variable_tempo_within_one_frame() {
         bpm: 100.0,
         duration_secs: t,
         is_test: true,
+        suggested_template: None,
+        source: None,
+        is_ai_generated: false,
+        has_c2pa: false,
+        synthid_watermarked: false,
         beats,
         sections: vec![MusicSection {
             name: "all".into(),
@@ -1152,9 +1157,16 @@ async fn film_restart_recovery_requeues_or_fails_running_jobs() {
         template: daily_film_template(),
         music_id: "test_lofi_75".into(),
         candidate_paths: vec![],
+        month_filter: None,
         photo_boxes: Default::default(),
         caption_overrides: Default::default(),
         explicit_order: false,
+        use_ai: Some(false),
+        ai_skip_copy: false,
+        template_is_ai: false,
+        inherited_copy_source: None,
+        inherited_vision_source: None,
+        inherited_models: vec![],
     })
     .unwrap();
 
@@ -1813,8 +1825,7 @@ fn captions_avoid_faces_in_duo_stack3_and_across_multi_shot_windows() {
             quality_score: 1.0,
             boxes: PhotoBoxes {
                 subject: Some(face_top),
-                text: None,
-                empty: None,
+                ..Default::default()
             },
             force_frame: false,
         },
@@ -1826,8 +1837,7 @@ fn captions_avoid_faces_in_duo_stack3_and_across_multi_shot_windows() {
             quality_score: 1.0,
             boxes: PhotoBoxes {
                 subject: Some(face_mid),
-                text: None,
-                empty: None,
+                ..Default::default()
             },
             force_frame: false,
         },
@@ -1839,8 +1849,7 @@ fn captions_avoid_faces_in_duo_stack3_and_across_multi_shot_windows() {
             quality_score: 1.0,
             boxes: PhotoBoxes {
                 subject: Some(NormBox::new(620.0, 220.0, 920.0, 780.0)),
-                text: None,
-                empty: None,
+                ..Default::default()
             },
             force_frame: false,
         },
@@ -2207,7 +2216,7 @@ async fn rerender_fixes_rewind_music_alias_sampling_and_disk_full_detection() {
             Some(PhotoBoxes {
                 subject: None,
                 text: Some(NormBox::new(150.0, 40.0, 320.0, 960.0)),
-                empty: None,
+                ..Default::default()
             }),
         )],
     )
@@ -2426,14 +2435,13 @@ fn rewind_shots_auto_frame_for_wide_subject_and_intact_text_including_rerender()
             let boxes = if is_wide_group {
                 PhotoBoxes {
                     subject: Some(NormBox::new(240.0, 200.0, 820.0, 800.0)),
-                    text: None,
-                    empty: None,
+                    ..Default::default()
                 }
             } else {
                 PhotoBoxes {
                     subject: Some(NormBox::new(420.0, 320.0, 860.0, 680.0)),
                     text: Some(NormBox::new(140.0, 40.0, 290.0, 960.0)),
-                    empty: None,
+                    ..Default::default()
                 }
             };
             AnalyzedPhoto {
@@ -2483,8 +2491,7 @@ fn rewind_shots_auto_frame_for_wide_subject_and_intact_text_including_rerender()
                 embedding: None,
                 boxes: PhotoBoxes {
                     subject: Some(NormBox::new(350.0, 350.0, 650.0, 650.0)),
-                    text: None,
-                    empty: None,
+                    ..Default::default()
                 },
                 force_frame: false,
                 featured: false,
@@ -2507,7 +2514,7 @@ fn rewind_shots_auto_frame_for_wide_subject_and_intact_text_including_rerender()
             Some(PhotoBoxes {
                 subject: None,
                 text: Some(NormBox::new(150.0, 40.0, 300.0, 960.0)),
-                empty: None,
+                ..Default::default()
             }),
         )],
     )
@@ -2536,7 +2543,7 @@ fn captions_and_bubbles_avoid_moving_boxes_across_all_six_motions_start_mid_end(
     let p_boxes = PhotoBoxes {
         subject: Some(NormBox::new(180.0, 260.0, 440.0, 740.0)),
         text: Some(NormBox::new(620.0, 160.0, 780.0, 840.0)),
-        empty: None,
+        ..Default::default()
     };
 
     let all_motions = [
@@ -2749,6 +2756,7 @@ async fn rerender_template_and_seed_preserve_all_candidate_boxes_and_explicit_or
             subject: Some(subj),
             text: Some(txt),
             empty: Some(NormBox::new(720.0, 100.0, 920.0, 900.0)),
+            ..Default::default()
         };
         all_paths.push(path.clone());
         expected_boxes.insert(path.clone(), pb.clone());

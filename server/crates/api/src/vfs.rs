@@ -671,6 +671,37 @@ impl Vfs {
         Ok(())
     }
 
+    /// Registers an in-memory custom [`StorageDriver`] wrapped in [`GuardedDriver`] +
+    /// [`MountRuntime`] for integration tests (e.g., counting remote reads / mock thumbnails).
+    #[doc(hidden)]
+    pub fn insert_mount_for_test(
+        &self,
+        cfg: MountConfig,
+        driver: Arc<dyn StorageDriver>,
+    ) -> Arc<Mount> {
+        let runtime = Arc::new(MountRuntime::new(
+            &cfg.kind,
+            &cfg.options,
+            Some(cooldown_callback(
+                self.db.clone(),
+                self.health.clone(),
+                cfg.name.clone(),
+            )),
+        ));
+        let guarded: Arc<dyn StorageDriver> = Arc::new(GuardedDriver::new(driver, runtime.clone()));
+        let mount = Arc::new(Mount {
+            cfg: cfg.clone(),
+            driver: guarded,
+            runtime,
+        });
+        self.invalidate(&cfg.name);
+        self.mounts
+            .write()
+            .unwrap()
+            .insert(cfg.name.clone(), Arc::clone(&mount));
+        mount
+    }
+
     pub async fn remove(&self, name: &str) -> ApiResult<bool> {
         let r = sqlx::query("DELETE FROM mounts WHERE name = ?")
             .bind(name)

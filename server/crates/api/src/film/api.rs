@@ -2,18 +2,29 @@
 //! task management, editing/rerendering, and Range-capable MP4 video streaming.
 use crate::auth::{now, Principal, CH_API};
 use crate::error::{ApiError, ApiResult, ErrorBody};
-use crate::film::music::{default_music_for_template, list_tracks, resolve_track};
+use crate::film::ai::{run_ai_design_template, FilmAiError};
+use crate::film::compose::{
+    compose_music_idempotent, estimate_music_compose, ComposeMusicResponse,
+    MusicComposeEstimateResponse,
+};
+use crate::film::music::{list_tracks_with_cache, resolve_track_for_user, select_default_music};
 use crate::film::queue::{
     apply_rerender_patches, collect_dir_photos, validate_caption_overrides, CaptionOverride,
     FilmJobRow, StoredJobPlan,
 };
 use crate::film::schema::{
-    parse_and_validate_template, validate_template, FilmPlan, MusicTrack, PhotoBoxes,
-    TemplateValidationSummary, MAX_PHOTO_BOXES_ENTRIES, MIN_PHOTOS_REQUIRED,
+    parse_and_validate_template, validate_template, AiStageSource, FilmAiMeta, FilmPlan,
+    FilmTemplate, MusicTrack, PhotoBoxes, RerenderMode, TemplateValidationSummary,
+    MAX_PHOTO_BOXES_ENTRIES, MIN_PHOTOS_REQUIRED,
 };
 use crate::film::templates::{
-    list_templates_for_user, load_template_for_user, TemplateListItem, TEMPLATE_FAST_BEAT,
+    delete_custom_template, find_builtin_template, get_custom_template_row,
+    list_templates_for_user, load_template_for_user, save_custom_template, to_list_item,
+    TemplateListItem, TEMPLATE_FAST_BEAT,
 };
+use crate::gallery::ai::ResolvedAiConfig;
+use crate::gallery::ai_usage::compute_budget_status;
+use crate::gallery::types::AiBudgetStatus;
 use crate::AppState;
 use axum::{
     body::Body,
@@ -46,9 +57,88 @@ fn can_access_job(p: &Principal, owner_id: i64) -> bool {
     p.is_admin() || p.uid() == Some(owner_id) || (p.setup && owner_id == 0)
 }
 
+fn map_film_ai_err(e: FilmAiError) -> ApiError {
+    let status = match &e {
+        FilmAiError::NotConfigured(_) => StatusCode::PRECONDITION_FAILED,
+        FilmAiError::BudgetExceeded(_) => StatusCode::PAYMENT_REQUIRED,
+        FilmAiError::RateLimited(_) => StatusCode::TOO_MANY_REQUESTS,
+        FilmAiError::Timeout(_) => StatusCode::GATEWAY_TIMEOUT,
+        FilmAiError::ContentBlocked(_) => StatusCode::UNPROCESSABLE_ENTITY,
+        FilmAiError::InvalidFormat(_) => StatusCode::BAD_GATEWAY,
+        FilmAiError::Upstream(_) => StatusCode::BAD_GATEWAY,
+    };
+    ApiError(status, e.user_message().to_string())
+}
+
 // =========================================================================
 // Request / Response DTOs
 // =========================================================================
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct FilmAiConfigResponse {
+    pub ai_configured: bool,
+    pub provider: String,
+    pub model: String,
+    pub music_compose_configured: bool,
+    pub music_provider: String,
+    pub music_model: String,
+    pub music_estimated_cost_usd: f64,
+    pub budget: AiBudgetStatus,
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct DesignTemplateRequest {
+    /// One-sentence natural-language description of the desired film template.
+    pub prompt: String,
+    #[serde(default)]
+    pub preferred_bpm: Option<f64>,
+    #[serde(default)]
+    pub music_id: Option<String>,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct DesignTemplateResponse {
+    pub template: FilmTemplate,
+    pub validation: TemplateValidationSummary,
+    pub model: String,
+    pub estimated_cost_usd: f64,
+    pub ai_generated: bool,
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct SaveTemplateRequest {
+    pub template: serde_json::Value,
+    /// Optional explicit display name override.
+    #[serde(default)]
+    pub name: Option<String>,
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct UpdateTemplateRequest {
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub template: Option<serde_json::Value>,
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ComposeMusicRequest {
+    /// Client-generated idempotency key (1–128 safe ASCII chars) guaranteeing zero double-charge.
+    pub idempotency_key: String,
+    #[serde(default)]
+    pub template_id: Option<String>,
+    #[serde(default)]
+    pub template: Option<serde_json::Value>,
+    /// Optional extra style/mood prompt cue.
+    #[serde(default)]
+    pub prompt_hint: Option<String>,
+    #[serde(default)]
+    pub film_job_id: Option<i64>,
+}
 
 #[derive(Debug, Serialize, ToSchema)]
 pub struct FilmTemplatesResponse {
@@ -100,6 +190,12 @@ pub struct CreateFilmRequest {
     /// Preserve exact input order instead of rule-based reordering (useful for custom/AI order).
     #[serde(default)]
     pub explicit_order: Option<bool>,
+    /// Optional AI switch: `None` = auto (use AI when configured), `false` = rule-only, `true` = request AI with fallback notice.
+    #[serde(default)]
+    pub use_ai: Option<bool>,
+    /// Marks inline template as AI-designed for provenance display.
+    #[serde(default)]
+    pub template_is_ai: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, ToSchema)]
@@ -128,6 +224,15 @@ pub struct RerenderFilmRequest {
     pub captions: Option<HashMap<String, CaptionOverride>>,
     #[serde(default)]
     pub photo_swaps: Option<Vec<PhotoSwap>>,
+    /// Rerender mode: `patch` (default), `copy_only` (只换文案), `selection_only` (只换选片), `all` (全部重来).
+    #[serde(default)]
+    pub mode: Option<RerenderMode>,
+    /// Optional AI switch for regeneration modes (`None` = auto, `false` = rule-only).
+    #[serde(default)]
+    pub use_ai: Option<bool>,
+    /// When true (or in `all` mode without explicit `music_id`), rotates to another matching library track.
+    #[serde(default)]
+    pub rotate_music: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, IntoParams)]
@@ -173,6 +278,9 @@ pub struct FilmJobSummary {
     pub error_message: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub video_url: Option<String>,
+    /// Structured AI generation provenance & notices (when available).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ai_meta: Option<FilmAiMeta>,
     pub created_at: i64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub started_at: Option<i64>,
@@ -205,6 +313,12 @@ async fn to_summary(st: &AppState, row: &FilmJobRow) -> FilmJobSummary {
     let qpos = st.films.queue_position(&st.db, row.id, &row.status).await;
     let video_url = (row.status == "done" && row.output_path.is_some())
         .then(|| format!("/api/films/{}/video", row.id));
+    let ai_meta = match serde_json::from_str::<StoredJobPlan>(&row.plan_json) {
+        Ok(StoredJobPlan::Materialized(fp)) => fp
+            .ai_meta
+            .and_then(|v| serde_json::from_value::<FilmAiMeta>(v).ok()),
+        _ => None,
+    };
     FilmJobSummary {
         id: row.id,
         owner_id: row.owner_id,
@@ -226,6 +340,7 @@ async fn to_summary(st: &AppState, row: &FilmJobRow) -> FilmJobSummary {
         error_code: row.error_code.clone(),
         error_message: row.error_message.clone(),
         video_url,
+        ai_meta,
         created_at: row.created_at,
         started_at: row.started_at,
         finished_at: row.finished_at,
@@ -236,6 +351,358 @@ async fn to_summary(st: &AppState, row: &FilmJobRow) -> FilmJobSummary {
 // =========================================================================
 // Handlers
 // =========================================================================
+
+/// Returns non-sensitive film AI capability flags, active model names, budget status,
+/// and estimated per-call music composition cost for any authenticated user.
+#[utoipa::path(
+    get,
+    path = "/api/films/ai/config",
+    responses(
+        (status = 200, body = FilmAiConfigResponse),
+        (status = 401, body = ErrorBody)
+    )
+)]
+pub async fn get_film_ai_config(
+    State(st): State<AppState>,
+    Extension(p): Extension<Principal>,
+) -> ApiResult<Json<FilmAiConfigResponse>> {
+    let _ = require_film_actor(&p)?;
+    let cfg = ResolvedAiConfig::load(&st.db, &st.crypto).await?;
+    let budget = compute_budget_status(&st.db, &cfg.budget).await?;
+    Ok(Json(FilmAiConfigResponse {
+        ai_configured: cfg.film_configured(),
+        provider: cfg.active_film_provider().to_string(),
+        model: cfg.active_film_model().to_string(),
+        music_compose_configured: cfg.film_music_configured(),
+        music_provider: cfg.film.music_provider.clone(),
+        music_model: cfg.film.music_model.clone(),
+        music_estimated_cost_usd: cfg.film.music_price_per_call_usd,
+        budget,
+    }))
+}
+
+/// Uses the configured AI provider to design a new film template from a one-sentence description.
+/// Strictly validated against existing building blocks; not auto-saved (user can try or save it).
+#[utoipa::path(
+    post,
+    path = "/api/films/templates/design",
+    request_body = DesignTemplateRequest,
+    responses(
+        (status = 200, body = DesignTemplateResponse),
+        (status = 400, body = ErrorBody),
+        (status = 401, body = ErrorBody),
+        (status = 402, body = ErrorBody),
+        (status = 412, body = ErrorBody),
+        (status = 422, body = ErrorBody),
+        (status = 429, body = ErrorBody),
+        (status = 502, body = ErrorBody),
+        (status = 504, body = ErrorBody)
+    )
+)]
+pub async fn design_template(
+    State(st): State<AppState>,
+    Extension(p): Extension<Principal>,
+    Json(req): Json<DesignTemplateRequest>,
+) -> ApiResult<Json<DesignTemplateResponse>> {
+    let uid = require_film_actor(&p)?;
+    if req.prompt.trim().is_empty() {
+        return Err(ApiError::bad("请填写一句话风格描述"));
+    }
+    let film_cfg = st.films.config();
+    let track = if let Some(ref mid) = req.music_id {
+        Some(
+            resolve_track_for_user(
+                &film_cfg.music_dir(),
+                &film_cfg.music_cache_dir(),
+                &film_cfg.ffmpeg_bin,
+                mid,
+                Some(uid),
+                p.is_admin(),
+            )
+            .map_err(ApiError::bad)?
+            .meta,
+        )
+    } else {
+        None
+    };
+
+    let ai_cfg = ResolvedAiConfig::load(&st.db, &st.crypto).await?;
+    let res = run_ai_design_template(
+        &st.db,
+        &ai_cfg,
+        &req.prompt,
+        req.preferred_bpm,
+        track.as_ref(),
+    )
+    .await
+    .map_err(map_film_ai_err)?;
+
+    let cost: f64 = res.stats.iter().map(|s| s.cost_usd).sum();
+    let model = res
+        .stats
+        .last()
+        .map(|s| s.model.clone())
+        .unwrap_or_else(|| ai_cfg.active_film_model().to_string());
+
+    Ok(Json(DesignTemplateResponse {
+        template: res.template,
+        validation: res.validation,
+        model,
+        estimated_cost_usd: (cost * 1_000_000.0).round() / 1_000_000.0,
+        ai_generated: true,
+    }))
+}
+
+/// Saves a validated custom film template owned by the current user.
+#[utoipa::path(
+    post,
+    path = "/api/films/templates",
+    request_body = SaveTemplateRequest,
+    responses(
+        (status = 201, body = TemplateListItem),
+        (status = 400, body = ErrorBody),
+        (status = 401, body = ErrorBody),
+        (status = 409, body = ErrorBody)
+    )
+)]
+pub async fn save_template(
+    State(st): State<AppState>,
+    Extension(p): Extension<Principal>,
+    Json(req): Json<SaveTemplateRequest>,
+) -> ApiResult<(StatusCode, Json<TemplateListItem>)> {
+    let uid = require_film_actor(&p)?;
+    let mut raw = req.template;
+    if let Some(obj) = raw.as_object_mut() {
+        if let Some(ref name) = req.name {
+            let trimmed = name.trim();
+            if !trimmed.is_empty() {
+                obj.insert("name".into(), serde_json::json!(trimmed));
+            }
+        }
+        let assign_new_id = obj
+            .get("id")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .is_none_or(str::is_empty);
+        if assign_new_id {
+            obj.insert(
+                "id".into(),
+                serde_json::json!(format!(
+                    "tpl_{}_{:06x}",
+                    now(),
+                    rand::random::<u32>() & 0xffffff
+                )),
+            );
+        }
+    }
+
+    let (tpl, _) = parse_and_validate_template(&raw, None)
+        .map_err(|errs| ApiError::bad(format!("模板校验未通过：{}", errs.join("；"))))?;
+
+    if !tpl
+        .id
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        return Err(ApiError::bad("模板 id 只能包含字母、数字、下划线或短横线"));
+    }
+    if find_builtin_template(&tpl.id).is_some() {
+        return Err(ApiError(
+            StatusCode::CONFLICT,
+            format!("模板 id `{}` 为内置模板保留标识，请使用其他 id", tpl.id),
+        ));
+    }
+    if let Some((existing_owner, _)) = get_custom_template_row(&st.db, &tpl.id).await? {
+        if existing_owner != uid && !p.is_admin() {
+            return Err(ApiError(
+                StatusCode::CONFLICT,
+                format!("模板 id `{}` 已被其他用户使用", tpl.id),
+            ));
+        }
+    }
+
+    save_custom_template(&st.db, uid, &tpl).await?;
+    Ok((StatusCode::CREATED, Json(to_list_item(tpl, false))))
+}
+
+/// Renames or updates a custom film template owned by the current user.
+#[utoipa::path(
+    patch,
+    path = "/api/films/templates/{id}",
+    params(("id" = String, Path, description = "Custom template ID")),
+    request_body = UpdateTemplateRequest,
+    responses(
+        (status = 200, body = TemplateListItem),
+        (status = 400, body = ErrorBody),
+        (status = 401, body = ErrorBody),
+        (status = 403, body = ErrorBody),
+        (status = 404, body = ErrorBody)
+    )
+)]
+pub async fn update_template(
+    State(st): State<AppState>,
+    Extension(p): Extension<Principal>,
+    AxumPath(id): AxumPath<String>,
+    Json(req): Json<UpdateTemplateRequest>,
+) -> ApiResult<Json<TemplateListItem>> {
+    let uid = require_film_actor(&p)?;
+    if find_builtin_template(&id).is_some() {
+        return Err(ApiError::bad("内置模板不可修改"));
+    }
+    let Some((owner_id, raw_existing)) = get_custom_template_row(&st.db, &id).await? else {
+        return Err(ApiError(StatusCode::NOT_FOUND, "未找到该自定义模板".into()));
+    };
+    if owner_id != uid && !p.is_admin() {
+        return Err(ApiError::forbidden("无权修改其他用户的自定义模板"));
+    }
+
+    let existing_tpl: FilmTemplate = serde_json::from_str(&raw_existing)
+        .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    let mut tpl: FilmTemplate = if let Some(raw_new) = req.template {
+        let mut v = raw_new;
+        let explicit_ai_flag = v.get("ai_designed").is_some();
+        if let Some(obj) = v.as_object_mut() {
+            obj.insert("id".into(), serde_json::json!(&id));
+        }
+        let mut parsed = parse_and_validate_template(&v, None)
+            .map_err(|errs| ApiError::bad(format!("模板校验未通过：{}", errs.join("；"))))?
+            .0;
+        if !explicit_ai_flag {
+            parsed.ai_designed = existing_tpl.ai_designed;
+        }
+        parsed
+    } else {
+        existing_tpl
+    };
+
+    if let Some(ref name) = req.name {
+        let trimmed = name.trim();
+        if trimmed.is_empty() || trimmed.chars().count() > 64 {
+            return Err(ApiError::bad("模板名称必须为 1–64 字"));
+        }
+        tpl.name = trimmed.to_string();
+    }
+    if let Some(ref desc) = req.description {
+        tpl.description = desc.trim().chars().take(240).collect();
+    }
+
+    let vsum = validate_template(&tpl, None);
+    if !vsum.valid {
+        return Err(ApiError::bad(format!(
+            "模板校验未通过：{}",
+            vsum.errors.join("；")
+        )));
+    }
+
+    save_custom_template(&st.db, owner_id, &tpl).await?;
+    Ok(Json(to_list_item(tpl, false)))
+}
+
+/// Deletes a custom film template owned by the current user.
+#[utoipa::path(
+    delete,
+    path = "/api/films/templates/{id}",
+    params(("id" = String, Path, description = "Custom template ID")),
+    responses(
+        (status = 204, description = "Deleted"),
+        (status = 400, body = ErrorBody),
+        (status = 401, body = ErrorBody),
+        (status = 403, body = ErrorBody),
+        (status = 404, body = ErrorBody)
+    )
+)]
+pub async fn delete_template(
+    State(st): State<AppState>,
+    Extension(p): Extension<Principal>,
+    AxumPath(id): AxumPath<String>,
+) -> ApiResult<StatusCode> {
+    let uid = require_film_actor(&p)?;
+    if find_builtin_template(&id).is_some() {
+        return Err(ApiError::bad("内置模板不可删除"));
+    }
+    let Some((owner_id, _)) = get_custom_template_row(&st.db, &id).await? else {
+        return Err(ApiError(StatusCode::NOT_FOUND, "未找到该自定义模板".into()));
+    };
+    if owner_id != uid && !p.is_admin() {
+        return Err(ApiError::forbidden("无权删除其他用户的自定义模板"));
+    }
+    delete_custom_template(&st.db, &id).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Returns estimated cost and budget availability before manually triggering AI music composition.
+#[utoipa::path(
+    get,
+    path = "/api/films/music/compose/estimate",
+    responses(
+        (status = 200, body = MusicComposeEstimateResponse),
+        (status = 401, body = ErrorBody)
+    )
+)]
+pub async fn estimate_compose_music(
+    State(st): State<AppState>,
+    Extension(p): Extension<Principal>,
+) -> ApiResult<Json<MusicComposeEstimateResponse>> {
+    let _ = require_film_actor(&p)?;
+    let ai_cfg = ResolvedAiConfig::load(&st.db, &st.crypto).await?;
+    let est = estimate_music_compose(&st.db, &ai_cfg).await?;
+    Ok(Json(est))
+}
+
+/// Manually invokes AI music composition (`lyria-4`) with strict `(owner_id, idempotency_key)`
+/// deduplication, real beat/climax alignment, and automatic library fallback on misalignment.
+#[utoipa::path(
+    post,
+    path = "/api/films/music/compose",
+    request_body = ComposeMusicRequest,
+    responses(
+        (status = 200, body = ComposeMusicResponse),
+        (status = 400, body = ErrorBody),
+        (status = 401, body = ErrorBody),
+        (status = 402, body = ErrorBody),
+        (status = 412, body = ErrorBody),
+        (status = 422, body = ErrorBody),
+        (status = 429, body = ErrorBody),
+        (status = 502, body = ErrorBody),
+        (status = 504, body = ErrorBody)
+    )
+)]
+pub async fn compose_music(
+    State(st): State<AppState>,
+    Extension(p): Extension<Principal>,
+    Json(req): Json<ComposeMusicRequest>,
+) -> ApiResult<Json<ComposeMusicResponse>> {
+    let uid = require_film_actor(&p)?;
+    let template = if let Some(ref raw_tpl) = req.template {
+        parse_and_validate_template(raw_tpl, None)
+            .map_err(|errs| ApiError::bad(format!("模板校验未通过：{}", errs.join("；"))))?
+            .0
+    } else {
+        let tid = req.template_id.as_deref().unwrap_or(TEMPLATE_FAST_BEAT);
+        load_template_for_user(&st.db, uid, p.is_admin(), tid)
+            .await?
+            .ok_or_else(|| ApiError::bad(format!("未找到指定模板：{tid}")))?
+    };
+
+    let film_cfg = st.films.config();
+    let ai_cfg = ResolvedAiConfig::load(&st.db, &st.crypto).await?;
+    let res = compose_music_idempotent(
+        &st.db,
+        st.films.compose_coord(),
+        &film_cfg,
+        &ai_cfg,
+        uid,
+        &req.idempotency_key,
+        &template,
+        req.prompt_hint.as_deref(),
+        req.film_job_id,
+    )
+    .await
+    .map_err(map_film_ai_err)?;
+
+    Ok(Json(res))
+}
 
 /// Lists built-in film templates and the current user's saved custom templates.
 #[utoipa::path(
@@ -272,13 +739,20 @@ pub async fn validate_template_endpoint(
     Extension(p): Extension<Principal>,
     Json(req): Json<ValidateTemplateRequest>,
 ) -> ApiResult<(StatusCode, Json<TemplateValidationSummary>)> {
-    let _ = require_film_actor(&p)?;
+    let uid = require_film_actor(&p)?;
     let cfg = st.films.config();
     let track = if let Some(ref mid) = req.music_id {
         Some(
-            resolve_track(&cfg.music_dir(), &cfg.music_cache_dir(), mid)
-                .map_err(ApiError::bad)?
-                .meta,
+            resolve_track_for_user(
+                &cfg.music_dir(),
+                &cfg.music_cache_dir(),
+                &cfg.ffmpeg_bin,
+                mid,
+                Some(uid),
+                p.is_admin(),
+            )
+            .map_err(ApiError::bad)?
+            .meta,
         )
     } else {
         None
@@ -312,9 +786,18 @@ pub async fn list_music(
     State(st): State<AppState>,
     Extension(p): Extension<Principal>,
 ) -> ApiResult<Json<FilmMusicListResponse>> {
-    let _ = require_film_actor(&p)?;
+    let uid = require_film_actor(&p)?;
     let cfg = st.films.config();
-    let tracks = list_tracks(&cfg.music_dir());
+    let tracks = tokio::task::spawn_blocking(move || {
+        list_tracks_with_cache(
+            &cfg.music_dir(),
+            &cfg.music_cache_dir(),
+            &cfg.ffmpeg_bin,
+            Some(uid),
+        )
+    })
+    .await
+    .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     Ok(Json(FilmMusicListResponse { tracks }))
 }
 
@@ -335,10 +818,22 @@ pub async fn stream_music_audio(
     headers: HeaderMap,
     AxumPath(id): AxumPath<String>,
 ) -> ApiResult<Response> {
-    let _ = require_film_actor(&p)?;
+    let uid = require_film_actor(&p)?;
     let cfg = st.films.config();
-    let resolved = resolve_track(&cfg.music_dir(), &cfg.music_cache_dir(), &id)
-        .map_err(|m| ApiError(StatusCode::NOT_FOUND, m))?;
+    let is_admin = p.is_admin();
+    let resolved = tokio::task::spawn_blocking(move || {
+        resolve_track_for_user(
+            &cfg.music_dir(),
+            &cfg.music_cache_dir(),
+            &cfg.ffmpeg_bin,
+            &id,
+            Some(uid),
+            is_admin,
+        )
+    })
+    .await
+    .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+    .map_err(|m| ApiError(StatusCode::NOT_FOUND, m))?;
     let mime = match resolved
         .audio_path
         .extension()
@@ -430,12 +925,34 @@ pub async fn create_film(
             .ok_or_else(|| ApiError::bad(format!("未找到指定模板：{tid}")))?
     };
 
-    let music_id = req
-        .music_id
-        .clone()
-        .unwrap_or_else(|| default_music_for_template(&template.id).to_string());
-    let resolved_music = resolve_track(&cfg.music_dir(), &cfg.music_cache_dir(), &music_id)
-        .map_err(ApiError::bad)?;
+    let seed = req.seed.unwrap_or_else(rand::random::<u64>);
+
+    let music_id = if let Some(mid) = req.music_id.clone() {
+        mid
+    } else {
+        let mdir = cfg.music_dir();
+        let cdir = cfg.music_cache_dir();
+        let fbin = cfg.ffmpeg_bin.clone();
+        let tpl_for_music = template.clone();
+        tokio::task::spawn_blocking(move || {
+            select_default_music(&mdir, &cdir, &fbin, &tpl_for_music, seed, None)
+        })
+        .await
+        .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+    };
+    let resolved_music = {
+        let mdir = cfg.music_dir();
+        let cdir = cfg.music_cache_dir();
+        let fbin = cfg.ffmpeg_bin.clone();
+        let mid = music_id.clone();
+        let is_admin = p.is_admin();
+        tokio::task::spawn_blocking(move || {
+            resolve_track_for_user(&mdir, &cdir, &fbin, &mid, Some(uid), is_admin)
+        })
+        .await
+        .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .map_err(ApiError::bad)?
+    };
 
     let vsum = validate_template(&template, Some(&resolved_music.meta));
     if !vsum.valid {
@@ -532,7 +1049,6 @@ pub async fn create_film(
         )));
     }
 
-    let seed = req.seed.unwrap_or_else(rand::random::<u64>);
     let title = req
         .title
         .as_deref()
@@ -543,14 +1059,28 @@ pub async fn create_film(
         .take(64)
         .collect::<String>();
 
+    let normalized_month = req
+        .month
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+
     let stored_plan = StoredJobPlan::PendingAutoPick {
         seed,
         template: template.clone(),
         music_id: resolved_music.meta.id.clone(),
         candidate_paths,
+        month_filter: normalized_month,
         photo_boxes: normalized_boxes,
         caption_overrides,
         explicit_order: req.explicit_order.unwrap_or(false),
+        use_ai: req.use_ai,
+        ai_skip_copy: false,
+        template_is_ai: req.template_is_ai.unwrap_or(false) || template.ai_designed,
+        inherited_copy_source: None,
+        inherited_vision_source: None,
+        inherited_models: Vec::new(),
     };
     let plan_json = serde_json::to_string(&stored_plan)
         .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
@@ -743,11 +1273,26 @@ pub async fn rerender_film(
     };
 
     let cfg = st.films.config();
+    let mode = req.mode.unwrap_or(RerenderMode::Patch);
     let template_changed = req
         .template_id
         .as_deref()
         .is_some_and(|tid| tid != base_plan.template_id);
     let seed_changed = req.seed.is_some_and(|s| s != base_plan.seed);
+    let new_seed = req.seed.unwrap_or_else(|| {
+        if matches!(
+            mode,
+            RerenderMode::CopyOnly | RerenderMode::SelectionOnly | RerenderMode::All
+        ) {
+            base_plan
+                .seed
+                .wrapping_add(1)
+                .wrapping_mul(6364136223846793005)
+                ^ (now() as u64)
+        } else {
+            base_plan.seed
+        }
+    });
 
     let target_template = if let Some(ref tid) = req.template_id {
         load_template_for_user(&st.db, uid, p.is_admin(), tid)
@@ -757,29 +1302,63 @@ pub async fn rerender_film(
         base_plan.template.clone()
     };
 
+    let want_rotate_music = req
+        .rotate_music
+        .unwrap_or(matches!(mode, RerenderMode::All));
     let target_music_id = if let Some(ref mid) = req.music_id {
         mid.clone()
+    } else if want_rotate_music {
+        let mdir = cfg.music_dir();
+        let cdir = cfg.music_cache_dir();
+        let fbin = cfg.ffmpeg_bin.clone();
+        let tpl_for_music = target_template.clone();
+        let prev = base_plan.music_id.clone();
+        tokio::task::spawn_blocking(move || {
+            select_default_music(&mdir, &cdir, &fbin, &tpl_for_music, new_seed, Some(&prev))
+        })
+        .await
+        .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
     } else if template_changed {
-        // When switching templates without specifying music_id, keep old music only if compatible,
-        // otherwise pick the new template's default track.
-        let base_ok = resolve_track(
+        let base_ok = resolve_track_for_user(
             &cfg.music_dir(),
             &cfg.music_cache_dir(),
+            &cfg.ffmpeg_bin,
             &base_plan.music_id,
+            Some(uid),
+            p.is_admin(),
         )
         .ok()
         .is_some_and(|t| validate_template(&target_template, Some(&t.meta)).valid);
         if base_ok {
             base_plan.music_id.clone()
         } else {
-            default_music_for_template(&target_template.id).to_string()
+            let mdir = cfg.music_dir();
+            let cdir = cfg.music_cache_dir();
+            let fbin = cfg.ffmpeg_bin.clone();
+            let tpl_for_music = target_template.clone();
+            tokio::task::spawn_blocking(move || {
+                select_default_music(&mdir, &cdir, &fbin, &tpl_for_music, new_seed, None)
+            })
+            .await
+            .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
         }
     } else {
         base_plan.music_id.clone()
     };
 
-    let resolved_music = resolve_track(&cfg.music_dir(), &cfg.music_cache_dir(), &target_music_id)
-        .map_err(ApiError::bad)?;
+    let resolved_music = {
+        let mdir = cfg.music_dir();
+        let cdir = cfg.music_cache_dir();
+        let fbin = cfg.ffmpeg_bin.clone();
+        let mid = target_music_id.clone();
+        let is_admin = p.is_admin();
+        tokio::task::spawn_blocking(move || {
+            resolve_track_for_user(&mdir, &cdir, &fbin, &mid, Some(uid), is_admin)
+        })
+        .await
+        .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .map_err(ApiError::bad)?
+    };
 
     // Validate template + music duration consistency BEFORE enqueuing.
     let vsum = validate_template(&target_template, Some(&resolved_music.meta));
@@ -824,10 +1403,38 @@ pub async fn rerender_film(
         .take(64)
         .collect::<String>();
 
-    let (stored_plan, final_template_id, final_music_id) = if template_changed || seed_changed {
+    let (stored_plan, final_template_id, final_music_id) = if mode == RerenderMode::CopyOnly {
+        if template_changed || !raw_swaps.is_empty() {
+            return Err(ApiError::bad(
+                "仅换文案模式（copy_only）不支持同时更换模板或替换照片",
+            ));
+        }
+        let music_opt = (target_music_id != base_plan.music_id).then_some(&resolved_music);
+        let patched_base = apply_rerender_patches(&base_plan, music_opt, &HashMap::new(), &[])
+            .map_err(ApiError::bad)?;
+        for pp in &patched_base.photos {
+            let real_no_slash = pp.path.trim_start_matches('/');
+            st.authorize(&p, real_no_slash, READ | DOWNLOAD, CH_API, "film_rerender")?;
+        }
+        let tid = patched_base.template_id.clone();
+        let mid = patched_base.music_id.clone();
+        (
+            StoredJobPlan::PendingCopyRegen {
+                base_plan: Box::new(patched_base),
+                seed: new_seed,
+                use_ai: req.use_ai,
+                explicit_captions: req_captions,
+            },
+            tid,
+            mid,
+        )
+    } else if template_changed
+        || seed_changed
+        || matches!(mode, RerenderMode::SelectionOnly | RerenderMode::All)
+    {
         if !raw_swaps.is_empty() {
             return Err(ApiError::bad(
-                "更换模板或随机种子会重新选片和排布镜头，不支持同时按旧索引使用 photo_swaps；请先切换模板或种子后再替换单张照片",
+                "更换模板、随机种子或重选照片会重新排布镜头，不支持同时按旧索引使用 photo_swaps；请先完成选片后再替换单张照片",
             ));
         }
 
@@ -855,19 +1462,42 @@ pub async fn rerender_film(
             st.authorize(&p, real_no_slash, READ | DOWNLOAD, CH_API, "film_rerender")?;
         }
 
-        // Preserve ALL candidate photos' semantic boxes (including photos NOT picked in the
-        // previous render!) so newly selected photos retain their exact subject/text/empty boxes.
-        let mut photo_boxes: HashMap<String, PhotoBoxes> = base_plan.candidate_boxes.clone();
-        for pp in &base_plan.photos {
-            photo_boxes
-                .entry(pp.path.clone())
-                .or_insert_with(|| pp.boxes.clone());
+        let base_ai_meta: Option<FilmAiMeta> = base_plan
+            .ai_meta
+            .as_ref()
+            .and_then(|v| serde_json::from_value(v.clone()).ok());
+        let base_vision = base_ai_meta.as_ref().map(|m| m.vision.clone());
+
+        // Preserve caller-provided or AI-detected semantic boxes without polluting `photo_boxes`
+        // with heuristic fallback boxes from rule-only runs.
+        let mut photo_boxes: HashMap<String, PhotoBoxes> = if matches!(
+            base_vision,
+            Some(AiStageSource::RuleOnly | AiStageSource::RuleFallback)
+        ) {
+            HashMap::new()
+        } else {
+            base_plan.candidate_boxes.clone()
+        };
+        if matches!(
+            base_vision,
+            Some(AiStageSource::Manual | AiStageSource::Ai) | None
+        ) {
+            for pp in &base_plan.photos {
+                if pp.boxes.subject.is_some() || pp.boxes.text.is_some() || pp.boxes.empty.is_some()
+                {
+                    photo_boxes
+                        .entry(pp.path.clone())
+                        .or_insert_with(|| pp.boxes.clone());
+                }
+            }
         }
 
-        // When only seed changed (same template), carry over existing caption customizations
-        // and layer any newly provided caption patches on top.
+        // Keep existing captions when only seed changed or `selection_only` (same template),
+        // but regenerate all captions fresh in `all` mode!
         let mut merged_captions: HashMap<String, CaptionOverride> = HashMap::new();
-        if !template_changed {
+        let keep_old_captions = !template_changed && mode != RerenderMode::All;
+        let has_req_captions = !req_captions.is_empty();
+        if keep_old_captions {
             for c in &base_plan.captions {
                 merged_captions.insert(
                     c.id.clone(),
@@ -897,18 +1527,60 @@ pub async fn rerender_film(
         }
         validate_caption_overrides(&target_template, &merged_captions).map_err(ApiError::bad)?;
 
-        let new_seed = req.seed.unwrap_or(base_plan.seed);
+        let inherited_copy_source = if keep_old_captions {
+            let base_copy = base_ai_meta.as_ref().map(|m| m.copy.clone());
+            if !has_req_captions {
+                base_copy
+            } else if matches!(
+                base_copy,
+                Some(AiStageSource::Ai | AiStageSource::PartialFallback)
+            ) {
+                Some(AiStageSource::PartialFallback)
+            } else {
+                Some(AiStageSource::Manual)
+            }
+        } else {
+            None
+        };
+        let inherited_vision_source = if !photo_boxes.is_empty() {
+            base_vision
+        } else {
+            None
+        };
+        let inherited_models = base_ai_meta
+            .as_ref()
+            .map(|m| m.models_used.clone())
+            .unwrap_or_default();
+        let template_is_ai = target_template.ai_designed
+            || (!template_changed
+                && base_ai_meta
+                    .as_ref()
+                    .is_some_and(|m| m.template == AiStageSource::Ai));
+
         let tid = target_template.id.clone();
         let mid = resolved_music.meta.id.clone();
+        let ai_skip_copy = mode == RerenderMode::SelectionOnly && keep_old_captions;
+        let explicit_order = if matches!(mode, RerenderMode::SelectionOnly | RerenderMode::All) {
+            false
+        } else {
+            base_plan.explicit_order
+        };
         (
             StoredJobPlan::PendingAutoPick {
                 seed: new_seed,
                 template: target_template,
                 music_id: mid.clone(),
                 candidate_paths: pool,
+                month_filter: None,
                 photo_boxes,
                 caption_overrides: merged_captions,
-                explicit_order: base_plan.explicit_order,
+                explicit_order,
+                use_ai: req.use_ai,
+                ai_skip_copy,
+                template_is_ai,
+                inherited_copy_source,
+                inherited_vision_source,
+                inherited_models,
             },
             tid,
             mid,

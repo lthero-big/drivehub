@@ -400,6 +400,70 @@ pub struct AiModelPriceEntry {
     pub is_override: bool,
 }
 
+/// Film AI & music composition settings (RHEA-987).
+/// Model names and per-call music pricing are runtime-configurable, never hardcoded.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct AiFilmConfig {
+    /// Optional provider override for film director/vision/copy/template (defaults to active `vision_provider`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
+    /// Optional model override for film director/vision/copy/template (defaults to active `vision_model`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// Gemini thinkingLevel for director/arrangement (`none` | `low` | `medium` | `high`, default `low`).
+    pub director_thinking_level: String,
+    /// Gemini thinkingLevel for vision box detection (`none` | `low` | `medium` | `high`, default `low`).
+    pub vision_thinking_level: String,
+    /// Gemini thinkingLevel for copywriting (`none` | `low` | `medium` | `high`, default `medium`).
+    pub copy_thinking_level: String,
+    /// Provider for AI music composition (default `gemini`).
+    pub music_provider: String,
+    /// Model for AI music composition (default `lyria-4`).
+    pub music_model: String,
+    /// `Api-Revision` header for `/v1beta/interactions` (default `2026-05-20`).
+    pub music_api_revision: String,
+    /// Per-call USD price for AI music composition (default `0.10`).
+    pub music_price_per_call_usd: f64,
+    /// Whether film text/vision AI has a usable configured provider + credentials.
+    pub configured: bool,
+    /// Whether AI music composition has a usable configured provider + credentials.
+    pub music_configured: bool,
+}
+
+impl Default for AiFilmConfig {
+    fn default() -> Self {
+        Self {
+            provider: None,
+            model: None,
+            director_thinking_level: "low".into(),
+            vision_thinking_level: "low".into(),
+            copy_thinking_level: "medium".into(),
+            music_provider: "gemini".into(),
+            music_model: "lyria-4".into(),
+            music_api_revision: "2026-05-20".into(),
+            music_price_per_call_usd: 0.10,
+            configured: false,
+            music_configured: false,
+        }
+    }
+}
+
+/// Patch payload for `AiSettingsPatch.film`.
+#[derive(Debug, Clone, Default, Deserialize, ToSchema)]
+pub struct AiFilmPatch {
+    /// Empty string clears override and inherits `vision_provider`.
+    pub provider: Option<String>,
+    /// Empty string clears override and inherits `vision_model`.
+    pub model: Option<String>,
+    pub director_thinking_level: Option<String>,
+    pub vision_thinking_level: Option<String>,
+    pub copy_thinking_level: Option<String>,
+    pub music_provider: Option<String>,
+    pub music_model: Option<String>,
+    pub music_api_revision: Option<String>,
+    pub music_price_per_call_usd: Option<f64>,
+}
+
 /// Masked AI runtime settings view returned by `GET/PUT /api/admin/ai/settings`.
 /// Never contains raw API keys.
 #[derive(Debug, Clone, Serialize, ToSchema)]
@@ -435,6 +499,8 @@ pub struct AiSettingsView {
     pub model_prices: Vec<AiModelPriceEntry>,
     /// Number of stored `photo_embeddings` rows whose `(model, dim)` no longer matches current config.
     pub stale_embedding_count: usize,
+    /// One-click film AI & music composition settings.
+    pub film: AiFilmConfig,
 }
 
 /// Request body for `PUT /api/admin/ai/settings`.
@@ -463,6 +529,8 @@ pub struct AiSettingsPatch {
     pub model_price_overrides: Option<std::collections::HashMap<String, AiModelPriceOverride>>,
     /// When true, clears all custom pricing overrides and restores built-in reference prices.
     pub reset_model_price_overrides: Option<bool>,
+    /// One-click film AI & music composition settings update.
+    pub film: Option<AiFilmPatch>,
 }
 
 /// Request body for `POST /api/admin/ai/models`.

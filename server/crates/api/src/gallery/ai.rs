@@ -95,6 +95,22 @@ const K_BUDGET_ALERT_PCT: &str = "ai.budget_alert_pct";
 const K_BUDGET_HARD_STOP: &str = "ai.budget_hard_stop";
 const K_MODEL_PRICES_JSON: &str = "ai.model_prices_json";
 
+const K_FILM_PROVIDER: &str = "ai.film.provider";
+const K_FILM_MODEL: &str = "ai.film.model";
+const K_FILM_DIRECTOR_THINKING: &str = "ai.film.director_thinking_level";
+const K_FILM_VISION_THINKING: &str = "ai.film.vision_thinking_level";
+const K_FILM_COPY_THINKING: &str = "ai.film.copy_thinking_level";
+const K_FILM_MUSIC_PROVIDER: &str = "ai.film.music_provider";
+const K_FILM_MUSIC_MODEL: &str = "ai.film.music_model";
+const K_FILM_MUSIC_API_REVISION: &str = "ai.film.music_api_revision";
+const K_FILM_MUSIC_PRICE_USD: &str = "ai.film.music_price_per_call_usd";
+
+pub const ALLOWED_THINKING_LEVELS: &[&str] = &["none", "low", "medium", "high"];
+pub const DEFAULT_FILM_MUSIC_PROVIDER: &str = "gemini";
+pub const DEFAULT_FILM_MUSIC_MODEL: &str = "lyria-4";
+pub const DEFAULT_FILM_MUSIC_API_REVISION: &str = "2026-05-20";
+pub const DEFAULT_FILM_MUSIC_PRICE_USD: f64 = 0.10;
+
 fn provider_key_meta(id: &str) -> String {
     match id {
         "gemini" => K_GEMINI_API_KEY.to_string(),
@@ -149,6 +165,7 @@ pub struct ResolvedAiConfig {
     pub providers: HashMap<String, ResolvedProviderCred>,
     pub budget: AiBudgetConfig,
     pub price_overrides: HashMap<String, AiModelPriceOverride>,
+    pub film: AiFilmConfig,
 }
 
 impl fmt::Debug for ResolvedAiConfig {
@@ -387,7 +404,52 @@ impl ResolvedAiConfig {
                 .and_then(|s| serde_json::from_str(&s).ok())
                 .unwrap_or_default();
 
-        Ok(Self {
+        // Load film AI & music composition configuration.
+        let film_provider = get_meta(db, K_FILM_PROVIDER)
+            .await?
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty() && is_valid_vision_provider(s));
+        let film_model = get_meta(db, K_FILM_MODEL)
+            .await?
+            .map(|s| s.trim().trim_start_matches("models/").to_string())
+            .filter(|s| !s.is_empty());
+        let director_thinking_level = get_meta(db, K_FILM_DIRECTOR_THINKING)
+            .await?
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| ALLOWED_THINKING_LEVELS.contains(&s.as_str()))
+            .unwrap_or_else(|| "low".to_string());
+        let vision_thinking_level = get_meta(db, K_FILM_VISION_THINKING)
+            .await?
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| ALLOWED_THINKING_LEVELS.contains(&s.as_str()))
+            .unwrap_or_else(|| "low".to_string());
+        let copy_thinking_level = get_meta(db, K_FILM_COPY_THINKING)
+            .await?
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| ALLOWED_THINKING_LEVELS.contains(&s.as_str()))
+            .unwrap_or_else(|| "medium".to_string());
+        let music_provider = get_meta(db, K_FILM_MUSIC_PROVIDER)
+            .await?
+            .map(|s| s.trim().to_string())
+            .filter(|s| find_provider(s).is_some())
+            .unwrap_or_else(|| DEFAULT_FILM_MUSIC_PROVIDER.to_string());
+        let music_model = get_meta(db, K_FILM_MUSIC_MODEL)
+            .await?
+            .map(|s| s.trim().trim_start_matches("models/").to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| DEFAULT_FILM_MUSIC_MODEL.to_string());
+        let music_api_revision = get_meta(db, K_FILM_MUSIC_API_REVISION)
+            .await?
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| DEFAULT_FILM_MUSIC_API_REVISION.to_string());
+        let music_price_per_call_usd = get_meta(db, K_FILM_MUSIC_PRICE_USD)
+            .await?
+            .and_then(|s| s.trim().parse::<f64>().ok())
+            .filter(|v| v.is_finite() && *v >= 0.0)
+            .unwrap_or(DEFAULT_FILM_MUSIC_PRICE_USD);
+
+        let mut cfg = Self {
             vision_provider,
             gemini_api_key,
             gemini_key_source,
@@ -405,7 +467,23 @@ impl ResolvedAiConfig {
             providers,
             budget,
             price_overrides,
-        })
+            film: AiFilmConfig {
+                provider: film_provider,
+                model: film_model,
+                director_thinking_level,
+                vision_thinking_level,
+                copy_thinking_level,
+                music_provider,
+                music_model,
+                music_api_revision,
+                music_price_per_call_usd,
+                configured: false,
+                music_configured: false,
+            },
+        };
+        cfg.film.configured = cfg.film_configured();
+        cfg.film.music_configured = cfg.film_music_configured();
+        Ok(cfg)
     }
 
     pub async fn apply(
@@ -625,6 +703,92 @@ impl ResolvedAiConfig {
             set_meta(db, K_MODEL_PRICES_JSON, &encoded).await?;
         }
 
+        // Film AI & music composition config patch.
+        if let Some(fp) = &p.film {
+            if let Some(prov) = &fp.provider {
+                let v = prov.trim();
+                if v.is_empty() {
+                    delete_meta(db, K_FILM_PROVIDER).await?;
+                } else {
+                    if !is_valid_vision_provider(v) {
+                        return Err(ApiError::bad(format!(
+                            "film.provider must be one of {}",
+                            ALLOWED_VISION_PROVIDERS.join("|")
+                        )));
+                    }
+                    set_meta(db, K_FILM_PROVIDER, v).await?;
+                }
+            }
+            if let Some(m) = &fp.model {
+                let v = m.trim();
+                if v.is_empty() {
+                    delete_meta(db, K_FILM_MODEL).await?;
+                } else {
+                    let valid = clean_model_name(v)?;
+                    set_meta(db, K_FILM_MODEL, &valid).await?;
+                }
+            }
+            for (field, key, val) in [
+                (
+                    "film.director_thinking_level",
+                    K_FILM_DIRECTOR_THINKING,
+                    &fp.director_thinking_level,
+                ),
+                (
+                    "film.vision_thinking_level",
+                    K_FILM_VISION_THINKING,
+                    &fp.vision_thinking_level,
+                ),
+                (
+                    "film.copy_thinking_level",
+                    K_FILM_COPY_THINKING,
+                    &fp.copy_thinking_level,
+                ),
+            ] {
+                if let Some(lvl) = val {
+                    let norm = lvl.trim().to_ascii_lowercase();
+                    if !ALLOWED_THINKING_LEVELS.contains(&norm.as_str()) {
+                        return Err(ApiError::bad(format!(
+                            "{field} must be one of {}",
+                            ALLOWED_THINKING_LEVELS.join("|")
+                        )));
+                    }
+                    set_meta(db, key, &norm).await?;
+                }
+            }
+            if let Some(mp) = &fp.music_provider {
+                let v = mp.trim();
+                if find_provider(v).is_none() {
+                    return Err(ApiError::bad(format!("unknown film.music_provider '{v}'")));
+                }
+                set_meta(db, K_FILM_MUSIC_PROVIDER, v).await?;
+            }
+            if let Some(mm) = &fp.music_model {
+                let valid = clean_model_name(mm)?;
+                set_meta(db, K_FILM_MUSIC_MODEL, &valid).await?;
+            }
+            if let Some(rev) = &fp.music_api_revision {
+                let v = rev.trim();
+                if v.is_empty()
+                    || v.len() > 32
+                    || v.chars().any(|c| c.is_control() || c.is_whitespace())
+                {
+                    return Err(ApiError::bad(
+                        "film.music_api_revision must be 1–32 non-whitespace characters",
+                    ));
+                }
+                set_meta(db, K_FILM_MUSIC_API_REVISION, v).await?;
+            }
+            if let Some(price) = fp.music_price_per_call_usd {
+                if !price.is_finite() || !(0.0..=100.0).contains(&price) {
+                    return Err(ApiError::bad(
+                        "film.music_price_per_call_usd must be between 0 and 100",
+                    ));
+                }
+                set_meta(db, K_FILM_MUSIC_PRICE_USD, &format!("{price:.6}")).await?;
+            }
+        }
+
         Self::load(db, crypto).await
     }
 
@@ -638,6 +802,63 @@ impl ResolvedAiConfig {
         } else {
             &self.vision_model
         }
+    }
+
+    pub fn active_film_provider(&self) -> &str {
+        self.film
+            .provider
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&self.vision_provider)
+    }
+
+    pub fn active_film_model(&self) -> &str {
+        self.film
+            .model
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| self.active_vision_model())
+    }
+
+    pub fn film_configured(&self) -> bool {
+        let provider = self.active_film_provider();
+        let model = self.active_film_model();
+        if model.is_empty() {
+            return false;
+        }
+        let Some(tmpl) = find_provider(provider) else {
+            return false;
+        };
+        let Some(cred) = self.providers.get(provider) else {
+            return false;
+        };
+        if cred.base_url.is_empty() {
+            return false;
+        }
+        if tmpl.requires_api_key && cred.api_key.is_none() {
+            return false;
+        }
+        true
+    }
+
+    pub fn film_music_configured(&self) -> bool {
+        let provider = self.film.music_provider.as_str();
+        if self.film.music_model.trim().is_empty() {
+            return false;
+        }
+        let Some(tmpl) = find_provider(provider) else {
+            return false;
+        };
+        let Some(cred) = self.providers.get(provider) else {
+            return false;
+        };
+        if cred.base_url.is_empty() {
+            return false;
+        }
+        if tmpl.requires_api_key && cred.api_key.is_none() {
+            return false;
+        }
+        true
     }
 
     pub fn vision_configured(&self) -> bool {
@@ -735,6 +956,7 @@ impl ResolvedAiConfig {
             budget: self.budget.clone(),
             model_prices: build_price_table_view(&self.price_overrides),
             stale_embedding_count,
+            film: self.film.clone(),
         }
     }
 }
