@@ -1,12 +1,13 @@
 //! On-demand AI Music Composition (`lyria-4` via `/v1beta/interactions`) with:
-//! - Explicit pre-call cost estimation (never triggered automatically during film creation)
-//! - Strict `(owner_id, idempotency_key)` deduplication in SQLite + in-flight single-flight lock
-//!   so rapid clicks, page refreshes, or network disconnects NEVER double-charge
-//! - Per-call usage logging & budget enforcement in `ai_usage_logs`
-//! - Real beat/climax detection & alignment after generation; automatic fallback to matching
-//!   library track with explicit cost notice when generated audio cannot align to the template
-//! - Raw audio bytes persisted untouched so SynthID & original C2PA credentials remain intact
-//!   on the source track file.
+//! - Official Interactions API `steps[]` (`type=model_output` -> `content[]` -> `type=audio`)
+//!   parsing (with legacy `outputs[]` fallback) and raw-response preservation on parse failure
+//! - Detached background task execution so client disconnect / page refresh NEVER cancels
+//!   in-flight generation or loses paid results; polling with the same `idempotency_key`
+//!   retrieves the completed track with zero double-charging
+//! - Startup recovery marking stale `pending` compositions as failed ("可能已扣费") and
+//!   conservatively logging uncertain/timed-out charges to `ai_usage_logs` & budget
+//! - Real beat & climax alignment (climax deviation <= 1 beat) with automatic compliant
+//!   library fallback + explicit cost notice.
 use crate::auth::now;
 use crate::film::ai::{redact_secret, sanitize_untrusted_text, FilmAiError};
 use crate::film::beat::{align_analysis_to_template, analyze_audio_file, detect_audio_c2pa};
@@ -87,7 +88,8 @@ struct CompositionRow {
 }
 
 /// In-memory single-flight coordinator preventing concurrent identical `(owner_id, idempotency_key)`
-/// requests from racing or firing duplicate upstream billing calls.
+/// requests from racing or firing duplicate upstream billing calls, while allowing detached
+/// background tasks to notify waiting HTTP handlers upon completion.
 #[derive(Default)]
 pub struct ComposeCoordinator {
     in_flight: Mutex<HashMap<(i64, String), Arc<Notify>>>,
@@ -123,16 +125,76 @@ impl ComposeCoordinator {
     }
 }
 
-struct InFlightGuard<'a> {
-    coord: &'a ComposeCoordinator,
+struct OwnedInFlightGuard {
+    coord: Arc<ComposeCoordinator>,
     owner_id: i64,
     key: String,
 }
 
-impl Drop for InFlightGuard<'_> {
+impl Drop for OwnedInFlightGuard {
     fn drop(&mut self) {
         self.coord.finish(self.owner_id, &self.key);
     }
+}
+
+/// Recovers any compositions left in `pending` after an abrupt server restart:
+/// marks them `failed` with `charged = 1` and a clear "可能已扣费" notice, and records
+/// conservative `uncertain` usage entries in `ai_usage_logs` so budget accounting never undercounts.
+pub async fn recover_stale_compositions(db: &SqlitePool) -> sqlx::Result<u64> {
+    #[derive(sqlx::FromRow)]
+    struct StaleRow {
+        id: i64,
+        provider: String,
+        model: String,
+        cost_usd: f64,
+        charged: i64,
+    }
+
+    let stale: Vec<StaleRow> = sqlx::query_as(
+        "SELECT id, provider, model, cost_usd, charged FROM film_music_compositions WHERE status = 'pending'",
+    )
+    .fetch_all(db)
+    .await?;
+
+    if stale.is_empty() {
+        return Ok(0);
+    }
+
+    let ts = now();
+    let msg = "服务重启导致作曲中断，本次可能已扣费，请检查账单与用量记录后再决定是否重新生成";
+    for row in &stale {
+        if row.charged == 0 && row.cost_usd > 0.0 {
+            let _ = record_usage_log(
+                db,
+                NewUsageLog {
+                    provider: &row.provider,
+                    model: &row.model,
+                    task_type: "film_music",
+                    gallery_id: None,
+                    photo_rel: None,
+                    usage: TokenUsage::default(),
+                    image_count: 0,
+                    latency_ms: 0,
+                    estimated_cost_usd: row.cost_usd,
+                    status: "uncertain",
+                    error_msg: Some(msg),
+                },
+            )
+            .await;
+        }
+        let _ = sqlx::query(
+            "UPDATE film_music_compositions
+             SET status = 'failed', charged = 1, error_message = ?, updated_at = ?
+             WHERE id = ? AND status = 'pending'",
+        )
+        .bind(msg)
+        .bind(ts)
+        .bind(row.id)
+        .execute(db)
+        .await;
+    }
+
+    Ok(stale.len() as u64)
 }
 
 /// Computes pre-click cost estimate for "为这条片作曲".
@@ -231,56 +293,92 @@ fn is_loopback_url(url: &str) -> bool {
     )
 }
 
-fn extract_audio_from_interactions_response(resp: &Value) -> Result<(Vec<u8>, String), String> {
-    // Official `/v1beta/interactions` schema: `outputs: [{ type: "audio", mime_type: "audio/mp3", data: "<b64>" }]`
-    if let Some(outputs) = resp.get("outputs").and_then(|v| v.as_array()) {
-        for item in outputs {
-            let is_audio = item.get("type").and_then(|v| v.as_str()) == Some("audio")
-                || item
-                    .get("mime_type")
-                    .or_else(|| item.get("mimeType"))
-                    .and_then(|v| v.as_str())
-                    .is_some_and(|m| m.starts_with("audio/"));
-            if !is_audio {
-                continue;
-            }
-            let data_str = item
-                .get("data")
-                .and_then(|v| v.as_str())
-                .or_else(|| item["inline_data"]["data"].as_str())
-                .or_else(|| item["inlineData"]["data"].as_str());
-            if let Some(b64) = data_str {
-                let mime = item
-                    .get("mime_type")
-                    .or_else(|| item.get("mimeType"))
-                    .and_then(|v| v.as_str())
-                    .or_else(|| item["inline_data"]["mime_type"].as_str())
-                    .or_else(|| item["inlineData"]["mimeType"].as_str())
-                    .unwrap_or("audio/mp3")
-                    .to_string();
-                let bytes = base64::engine::general_purpose::STANDARD
-                    .decode(b64.trim())
-                    .map_err(|e| format!("作曲返回的 base64 音频解码失败: {e}"))?;
-                if !bytes.is_empty() {
-                    return Ok((bytes, mime));
+fn extract_audio_from_block(item: &Value) -> Result<Option<(Vec<u8>, String)>, String> {
+    let is_audio = item.get("type").and_then(|v| v.as_str()) == Some("audio")
+        || item
+            .get("mime_type")
+            .or_else(|| item.get("mimeType"))
+            .and_then(|v| v.as_str())
+            .is_some_and(|m| m.starts_with("audio/"))
+        || item.get("audio").and_then(|v| v.as_str()).is_some();
+    if !is_audio {
+        return Ok(None);
+    }
+    let data_str = item
+        .get("data")
+        .and_then(|v| v.as_str())
+        .or_else(|| item.get("audio").and_then(|v| v.as_str()))
+        .or_else(|| item["audio"]["data"].as_str())
+        .or_else(|| item["inline_data"]["data"].as_str())
+        .or_else(|| item["inlineData"]["data"].as_str());
+    let Some(b64) = data_str else {
+        return Ok(None);
+    };
+    let mime = item
+        .get("mime_type")
+        .or_else(|| item.get("mimeType"))
+        .and_then(|v| v.as_str())
+        .or_else(|| item["audio"]["mime_type"].as_str())
+        .or_else(|| item["audio"]["mimeType"].as_str())
+        .or_else(|| item["inline_data"]["mime_type"].as_str())
+        .or_else(|| item["inlineData"]["mimeType"].as_str())
+        .unwrap_or("audio/mp3")
+        .to_string();
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(b64.trim())
+        .map_err(|e| format!("作曲返回的 base64 音频解码失败: {e}"))?;
+    if bytes.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some((bytes, mime)))
+}
+
+/// Extracts base64 audio from Google Gemini Interactions API response:
+/// 1. Official 2026-05-20+ schema: `steps[]` (`type == "model_output"` -> `content[]` -> `type == "audio"`)
+/// 2. Secondary compatibility fallback: legacy `outputs[]` and top-level `output_audio` / `audio`.
+pub fn extract_audio_from_interactions_response(resp: &Value) -> Result<(Vec<u8>, String), String> {
+    // 1. Official `steps[]` schema (preferred).
+    if let Some(steps) = resp.get("steps").and_then(|v| v.as_array()) {
+        // Prefer `model_output` steps first, then scan any step carrying `content[]`.
+        for pass_model_only in [true, false] {
+            for step in steps {
+                let stype = step.get("type").and_then(|v| v.as_str()).unwrap_or("");
+                if pass_model_only && stype != "model_output" {
+                    continue;
+                }
+                if let Some(contents) = step.get("content").and_then(|v| v.as_array()) {
+                    for block in contents {
+                        if let Some(found) = extract_audio_from_block(block)? {
+                            return Ok(found);
+                        }
+                    }
+                }
+                if let Some(found) = extract_audio_from_block(step)? {
+                    return Ok(found);
                 }
             }
         }
     }
-    // Fallback shape: `audio: { data, mime_type }`
-    if let Some(b64) = resp["audio"]["data"].as_str() {
-        let mime = resp["audio"]["mime_type"]
-            .as_str()
-            .unwrap_or("audio/mp3")
-            .to_string();
-        let bytes = base64::engine::general_purpose::STANDARD
-            .decode(b64.trim())
-            .map_err(|e| format!("作曲返回的 base64 音频解码失败: {e}"))?;
-        if !bytes.is_empty() {
-            return Ok((bytes, mime));
+
+    // 2. Convenience shortcut `output_audio` / `audio`.
+    for key in ["output_audio", "audio"] {
+        if let Some(obj) = resp.get(key) {
+            if let Some(found) = extract_audio_from_block(obj)? {
+                return Ok(found);
+            }
         }
     }
-    Err("作曲接口响应中缺少音频数据".into())
+
+    // 3. Legacy `outputs[]` compatibility fallback.
+    if let Some(outputs) = resp.get("outputs").and_then(|v| v.as_array()) {
+        for item in outputs {
+            if let Some(found) = extract_audio_from_block(item)? {
+                return Ok(found);
+            }
+        }
+    }
+
+    Err("作曲接口响应中缺少音频数据（未在 steps[].content[] 中找到 audio 块）".into())
 }
 
 fn ext_from_mime(mime: &str) -> &'static str {
@@ -298,13 +396,43 @@ fn ext_from_mime(mime: &str) -> &'static str {
     }
 }
 
-/// Runs strictly idempotent on-demand AI music composition.
-/// Guarantees that rapid double-clicks, page refreshes, and network disconnects for the
-/// same `(owner_id, idempotency_key)` NEVER trigger a second upstream billing call.
+/// Persists raw upstream response bytes when a paid 200 OK response fails parsing so the
+/// paid audio payload is NEVER lost and can be inspected/recovered.
+fn preserve_raw_paid_response(
+    film_cfg: &FilmConfig,
+    owner_id: i64,
+    track_id: &str,
+    raw_body: &str,
+    secret: Option<&str>,
+) -> Option<String> {
+    let user_dir = composed_dir_for_user(&film_cfg.music_dir(), owner_id);
+    if std::fs::create_dir_all(&user_dir).is_err() {
+        return None;
+    }
+    let filename = format!("{track_id}.raw_response.json");
+    let path = user_dir.join(&filename);
+    let sanitized = if let Some(sec) = secret.filter(|k| !k.is_empty()) {
+        raw_body.replace(sec, "[REDACTED]")
+    } else {
+        raw_body.to_string()
+    };
+    if std::fs::write(&path, sanitized.as_bytes()).is_ok() {
+        Some(filename)
+    } else {
+        None
+    }
+}
+
+/// Runs strictly idempotent on-demand AI music composition inside a detached background task.
+/// Guarantees that:
+/// - Rapid clicks, page refreshes, and client disconnects NEVER cancel in-flight generation
+///   or trigger a second upstream billing call
+/// - Re-querying with the same `idempotency_key` after disconnect/refresh retrieves the result
+/// - Timeouts / uncertain failures record conservative `uncertain` cost into `ai_usage_logs`.
 #[allow(clippy::too_many_arguments)]
 pub async fn compose_music_idempotent(
     db: &SqlitePool,
-    coord: &ComposeCoordinator,
+    coord: &Arc<ComposeCoordinator>,
     film_cfg: &FilmConfig,
     ai_cfg: &ResolvedAiConfig,
     owner_id: i64,
@@ -355,33 +483,97 @@ pub async fn compose_music_idempotent(
     .map_err(|e| FilmAiError::Upstream(format!("写入作曲幂等记录失败: {e}")))?;
 
     if inserted.rows_affected() == 0 {
-        // Another request already owns `(owner_id, key)`. If still in-flight in this process, wait once.
+        // Another request already owns `(owner_id, key)`. If its background task is still running,
+        // wait for completion; then load the persisted result (reused_idempotency = true).
         if let Some(notify) = coord.get(owner_id, key) {
-            let _ = tokio::time::timeout(Duration::from_secs(125), notify.notified()).await;
+            let _ = tokio::time::timeout(Duration::from_secs(130), notify.notified()).await;
         }
-        return load_existing_composition(db, film_cfg, owner_id, key).await;
+        return load_existing_composition(db, film_cfg, owner_id, key, true).await;
     }
 
-    // We own this idempotency key; register in-flight notifier with Drop guard.
-    let _notify = coord.register(owner_id, key);
-    let _guard = InFlightGuard {
-        coord,
-        owner_id,
-        key: key.to_string(),
-    };
+    // 2. Register in-flight notifier and spawn DETACHED background task so client disconnect
+    //    NEVER cancels the upstream call or abandons a paid response!
+    let notify = coord.register(owner_id, key);
+    let bg_db = db.clone();
+    let bg_coord = Arc::clone(coord);
+    let bg_film_cfg = film_cfg.clone();
+    let bg_ai_cfg = ai_cfg.clone();
+    let bg_key = key.to_string();
+    let bg_track_id = track_id.clone();
+    let bg_template = template.clone();
+    let bg_prompt = prompt.clone();
 
-    // 2. Validate configuration & budget BEFORE calling upstream (charged remains 0 on reject).
+    tokio::spawn(async move {
+        let _guard = OwnedInFlightGuard {
+            coord: bg_coord,
+            owner_id,
+            key: bg_key.clone(),
+        };
+        execute_compose_background(
+            &bg_db,
+            &bg_film_cfg,
+            &bg_ai_cfg,
+            owner_id,
+            &bg_key,
+            &bg_track_id,
+            &bg_template,
+            &bg_prompt,
+        )
+        .await;
+    });
+
+    // Wait for our background task to finish (if client disconnects here, background task continues!).
+    let _ = tokio::time::timeout(Duration::from_secs(130), notify.notified()).await;
+    load_existing_composition(db, film_cfg, owner_id, key, false).await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn execute_compose_background(
+    db: &SqlitePool,
+    film_cfg: &FilmConfig,
+    ai_cfg: &ResolvedAiConfig,
+    owner_id: i64,
+    key: &str,
+    track_id: &str,
+    template: &FilmTemplate,
+    prompt: &str,
+) {
+    let provider = ai_cfg.film.music_provider.clone();
+    let model = ai_cfg.film.music_model.clone();
+    let price_usd = ai_cfg.film.music_price_per_call_usd.max(0.0);
+
+    // 1. Validate configuration & budget BEFORE calling upstream (charged remains 0 on reject).
     if !ai_cfg.film_music_configured() {
-        let msg = "尚未在 AI 中心配置作曲服务商或 API 密钥".to_string();
-        mark_compose_failed(db, owner_id, key, false, 0.0, &msg).await;
-        return Err(FilmAiError::NotConfigured(msg));
+        let msg = "尚未在 AI 中心配置作曲服务商或 API 密钥";
+        mark_compose_failed(
+            db,
+            owner_id,
+            key,
+            false,
+            0.0,
+            &format!("not_configured:{msg}"),
+        )
+        .await;
+        return;
     }
 
-    let tmpl = find_provider(&provider)
-        .ok_or_else(|| FilmAiError::NotConfigured(format!("未知的作曲服务商: {provider}")))?;
-    let cred = ai_cfg
-        .provider_cred(&provider)
-        .ok_or_else(|| FilmAiError::NotConfigured("未找到作曲服务商凭据配置".into()))?;
+    let Some(tmpl) = find_provider(&provider) else {
+        let msg = format!("not_configured:未知的作曲服务商: {provider}");
+        mark_compose_failed(db, owner_id, key, false, 0.0, &msg).await;
+        return;
+    };
+    let Some(cred) = ai_cfg.provider_cred(&provider) else {
+        mark_compose_failed(
+            db,
+            owner_id,
+            key,
+            false,
+            0.0,
+            "not_configured:未找到作曲服务商凭据配置",
+        )
+        .await;
+        return;
+    };
     let secret = cred.api_key.as_deref();
 
     if let Ok(Some(reason)) = check_budget_block_reason(db, &ai_cfg.budget).await {
@@ -402,10 +594,9 @@ pub async fn compose_music_idempotent(
             },
         )
         .await;
-        mark_compose_failed(db, owner_id, key, false, 0.0, &reason).await;
-        return Err(FilmAiError::BudgetExceeded(reason));
+        mark_compose_failed(db, owner_id, key, false, 0.0, &format!("budget:{reason}")).await;
+        return;
     }
-    // Also check if THIS call's per-call price would exceed remaining hard-stop budget.
     if ai_cfg.budget.hard_stop {
         if let Ok(st) = compute_budget_status(db, &ai_cfg.budget).await {
             let over_daily = st.daily_remaining_usd.is_some_and(|rem| price_usd > rem);
@@ -430,13 +621,14 @@ pub async fn compose_music_idempotent(
                     },
                 )
                 .await;
-                mark_compose_failed(db, owner_id, key, false, 0.0, &reason).await;
-                return Err(FilmAiError::BudgetExceeded(reason));
+                mark_compose_failed(db, owner_id, key, false, 0.0, &format!("budget:{reason}"))
+                    .await;
+                return;
             }
         }
     }
 
-    // 3. Call upstream `POST /v1beta/interactions` ONCE (NO automatic retry to prevent double-charge!).
+    // 2. Call upstream `POST /v1beta/interactions` ONCE (NO automatic retry to prevent double-charge!).
     let url = format!(
         "{}/v1beta/interactions",
         cred.base_url.trim_end_matches('/')
@@ -465,7 +657,8 @@ pub async fn compose_music_idempotent(
     }
     let body = json!({
         "model": model,
-        "input": prompt
+        "input": prompt,
+        "response_modalities": ["audio", "text"]
     });
 
     let t0 = Instant::now();
@@ -475,14 +668,23 @@ pub async fn compose_music_idempotent(
     let resp = match send_res {
         Ok(r) => r,
         Err(e) => {
-            let err = if e.is_timeout() {
-                FilmAiError::Timeout(
-                    "作曲请求超时或网络中断，为避免重复扣费已锁定本次请求，请确认账单或使用新请求重试"
-                        .into(),
+            // Timeout or network interruption AFTER request dispatch: upstream may have already
+            // generated and billed! Conservatively record `uncertain` cost into usage & budget!
+            let (prefix, msg) = if e.is_timeout() {
+                (
+                    "timeout",
+                    format!(
+                        "作曲请求超时（本次可能已扣费约 ${price_usd:.2}，已计入用量与预算；为避免重复扣费已锁定本次请求）"
+                    ),
                 )
             } else {
                 let clean = redact_secret(&e.to_string(), secret);
-                FilmAiError::Upstream(format!("作曲网络请求中断：{clean}"))
+                (
+                    "upstream",
+                    format!(
+                        "作曲网络请求中断（本次可能已扣费约 ${price_usd:.2}，已计入用量与预算）：{clean}"
+                    ),
+                )
             };
             let _ = record_usage_log(
                 db,
@@ -495,14 +697,22 @@ pub async fn compose_music_idempotent(
                     usage: TokenUsage::default(),
                     image_count: 0,
                     latency_ms,
-                    estimated_cost_usd: 0.0,
-                    status: "error",
-                    error_msg: Some(err.user_message()),
+                    estimated_cost_usd: price_usd,
+                    status: "uncertain",
+                    error_msg: Some(&msg),
                 },
             )
             .await;
-            mark_compose_failed(db, owner_id, key, false, 0.0, err.user_message()).await;
-            return Err(err);
+            mark_compose_failed(
+                db,
+                owner_id,
+                key,
+                true,
+                price_usd,
+                &format!("{prefix}:{msg}"),
+            )
+            .await;
+            return;
         }
     };
 
@@ -511,20 +721,37 @@ pub async fn compose_music_idempotent(
     if !status.is_success() {
         let snippet = redact_secret(&resp_text, secret);
         let lower = snippet.to_ascii_lowercase();
-        let err = if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
-            FilmAiError::RateLimited("作曲服务商触发限流（HTTP 429），请稍后再试".into())
+        let (prefix, msg) = if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+            (
+                "rate_limit",
+                "作曲服务商触发限流（HTTP 429），请稍后再试".to_string(),
+            )
+        } else if status == reqwest::StatusCode::GATEWAY_TIMEOUT
+            || status == reqwest::StatusCode::REQUEST_TIMEOUT
+        {
+            (
+                "timeout",
+                format!(
+                    "作曲服务商超时（HTTP {}，本次可能已扣费约 ${price_usd:.2}，已计入用量与预算）",
+                    status.as_u16()
+                ),
+            )
         } else if lower.contains("safety")
             || lower.contains("blocked")
             || lower.contains("prohibited")
         {
-            FilmAiError::ContentBlocked("作曲提示词被服务商安全策略拦截".into())
+            ("blocked", "作曲提示词被服务商安全策略拦截".to_string())
         } else {
-            FilmAiError::Upstream(format!(
-                "作曲服务商返回错误（HTTP {}）：{}",
-                status.as_u16(),
-                snippet
-            ))
+            (
+                "upstream",
+                format!(
+                    "作曲服务商返回错误（HTTP {}）：{}",
+                    status.as_u16(),
+                    snippet
+                ),
+            )
         };
+        let uncertain_charge = prefix == "timeout";
         let _ = record_usage_log(
             db,
             NewUsageLog {
@@ -536,43 +763,29 @@ pub async fn compose_music_idempotent(
                 usage: TokenUsage::default(),
                 image_count: 0,
                 latency_ms,
-                estimated_cost_usd: 0.0,
-                status: "error",
-                error_msg: Some(err.user_message()),
+                estimated_cost_usd: if uncertain_charge { price_usd } else { 0.0 },
+                status: if uncertain_charge {
+                    "uncertain"
+                } else {
+                    "error"
+                },
+                error_msg: Some(&msg),
             },
         )
         .await;
-        mark_compose_failed(db, owner_id, key, false, 0.0, err.user_message()).await;
-        return Err(err);
+        mark_compose_failed(
+            db,
+            owner_id,
+            key,
+            uncertain_charge,
+            if uncertain_charge { price_usd } else { 0.0 },
+            &format!("{prefix}:{msg}"),
+        )
+        .await;
+        return;
     }
 
-    let resp_json: Value = match serde_json::from_str(&resp_text) {
-        Ok(v) => v,
-        Err(e) => {
-            let msg = format!("作曲接口返回非 JSON 数据：{e}");
-            mark_compose_failed(db, owner_id, key, true, price_usd, &msg).await;
-            let _ = record_usage_log(
-                db,
-                NewUsageLog {
-                    provider: &provider,
-                    model: &model,
-                    task_type: "film_music",
-                    gallery_id: None,
-                    photo_rel: None,
-                    usage: TokenUsage::default(),
-                    image_count: 0,
-                    latency_ms,
-                    estimated_cost_usd: price_usd,
-                    status: "error",
-                    error_msg: Some(&msg),
-                },
-            )
-            .await;
-            return Err(FilmAiError::InvalidFormat(msg));
-        }
-    };
-
-    // Upstream returned 200 OK -> record per-call usage & mark charged=1 immediately!
+    // Upstream returned 200 OK -> record per-call usage immediately!
     let _ = record_usage_log(
         db,
         NewUsageLog {
@@ -591,46 +804,96 @@ pub async fn compose_music_idempotent(
     )
     .await;
 
-    let (audio_bytes, mime) = match extract_audio_from_interactions_response(&resp_json) {
-        Ok(pair) => pair,
+    let resp_json: Value = match serde_json::from_str(&resp_text) {
+        Ok(v) => v,
         Err(e) => {
-            // Audio missing even after 200 OK -> fallback to library and tell user cost was incurred.
-            return fallback_after_charge(
-                db, film_cfg, owner_id, key, &track_id, template, &provider, &model, price_usd,
-                None, &e,
+            let saved_raw =
+                preserve_raw_paid_response(film_cfg, owner_id, track_id, &resp_text, secret);
+            let reason = match saved_raw {
+                Some(ref f) => format!("返回非 JSON 数据（原始返回已保留至 {f}）：{e}"),
+                None => format!("返回非 JSON 数据：{e}"),
+            };
+            fallback_after_charge_bg(
+                db,
+                film_cfg,
+                owner_id,
+                key,
+                track_id,
+                template,
+                price_usd,
+                None,
+                saved_raw.as_deref(),
+                &reason,
             )
             .await;
+            return;
         }
     };
 
-    // 4. Persist raw audio bytes untouched (preserving SynthID & original C2PA credentials).
+    let (audio_bytes, mime) = match extract_audio_from_interactions_response(&resp_json) {
+        Ok(pair) => pair,
+        Err(e) => {
+            // Preserve the raw paid response so audio is NEVER lost!
+            let saved_raw =
+                preserve_raw_paid_response(film_cfg, owner_id, track_id, &resp_text, secret);
+            let reason = match saved_raw {
+                Some(ref f) => format!("{e}（已保存原始返回 {f}，避免丢失已付费内容）"),
+                None => e,
+            };
+            fallback_after_charge_bg(
+                db,
+                film_cfg,
+                owner_id,
+                key,
+                track_id,
+                template,
+                price_usd,
+                None,
+                saved_raw.as_deref(),
+                &reason,
+            )
+            .await;
+            return;
+        }
+    };
+
+    // 3. Persist raw audio bytes untouched (preserving SynthID & original C2PA credentials).
     let ext = ext_from_mime(&mime);
     let audio_filename = format!("{track_id}.{ext}");
     let user_dir = composed_dir_for_user(&film_cfg.music_dir(), owner_id);
     if let Err(e) = std::fs::create_dir_all(&user_dir) {
-        let msg = format!("创建作曲存储目录失败: {e}");
+        let msg = format!("upstream:创建作曲存储目录失败: {e}");
         mark_compose_failed(db, owner_id, key, true, price_usd, &msg).await;
-        return Err(FilmAiError::Upstream(msg));
+        return;
     }
     let audio_path = user_dir.join(&audio_filename);
     if let Err(e) = std::fs::write(&audio_path, &audio_bytes) {
-        let msg = format!("写入作曲音频文件失败: {e}");
+        let msg = format!("upstream:写入作曲音频文件失败: {e}");
         mark_compose_failed(db, owner_id, key, true, price_usd, &msg).await;
-        return Err(FilmAiError::Upstream(msg));
+        return;
     }
 
     let has_c2pa = detect_audio_c2pa(&audio_bytes);
 
-    // 5. Run real beat & section detection and align to template!
+    // 4. Run real beat & climax detection and align to template!
     let analysis_res = analyze_audio_file(&film_cfg.ffmpeg_bin, &audio_path, Some(template.bpm));
     let analysis = match analysis_res {
         Ok(a) => a,
         Err(e) => {
-            return fallback_after_charge(
-                db, film_cfg, owner_id, key, &track_id, template, &provider, &model, price_usd,
-                None, &e,
+            fallback_after_charge_bg(
+                db,
+                film_cfg,
+                owner_id,
+                key,
+                track_id,
+                template,
+                price_usd,
+                None,
+                Some(&audio_filename),
+                &e,
             )
             .await;
+            return;
         }
     };
 
@@ -638,27 +901,27 @@ pub async fn compose_music_idempotent(
     if !alignment.aligned {
         let reason = alignment
             .reason
-            .unwrap_or_else(|| "实测节拍或段落与模板不匹配".into());
-        return fallback_after_charge(
+            .unwrap_or_else(|| "实测节拍或高潮段落与模板无法对齐".into());
+        fallback_after_charge_bg(
             db,
             film_cfg,
             owner_id,
             key,
-            &track_id,
+            track_id,
             template,
-            &provider,
-            &model,
             price_usd,
             Some(analysis.bpm),
+            Some(&audio_filename),
             &reason,
         )
         .await;
+        return;
     }
 
-    // 6. Save aligned sidecar JSON so `resolve_track_for_user` serves it immediately for preview & render!
+    // 5. Save aligned sidecar JSON so `resolve_track_for_user` serves it immediately for preview & render!
     let source_label = format!("AI 作曲（{model}）");
     let sidecar = ExternalTrackSidecar {
-        id: track_id.clone(),
+        id: track_id.to_string(),
         title: format!("AI 专属配乐 · {}", template.name),
         description: format!(
             "{source_label} · 实测 {:.1} BPM（已裁剪对齐至 {:.2}s）",
@@ -670,13 +933,13 @@ pub async fn compose_music_idempotent(
         bpm_requested: Some(template.bpm),
         duration_secs: Some(analysis.duration_secs),
         is_test: false,
-        source: Some(source_label.clone()),
+        source: Some(source_label),
         is_ai_generated: Some(true),
         has_c2pa: Some(has_c2pa),
         synthid_watermarked: Some(true),
         sha256: None,
-        beats: alignment.beats.clone(),
-        sections: analysis.sections.clone(),
+        beats: alignment.beats,
+        sections: analysis.sections,
         audio_file: audio_filename.clone(),
     };
     let sidecar_path = user_dir.join(format!("{track_id}.json"));
@@ -700,57 +963,30 @@ pub async fn compose_music_idempotent(
     .bind(key)
     .execute(db)
     .await;
-
-    let resolved = resolve_track_for_user(
-        &film_cfg.music_dir(),
-        &film_cfg.music_cache_dir(),
-        &film_cfg.ffmpeg_bin,
-        &track_id,
-        Some(owner_id),
-        false,
-    )
-    .map_err(FilmAiError::Upstream)?;
-
-    Ok(ComposeMusicResponse {
-        track: resolved.meta,
-        generated_track_id: Some(track_id),
-        idempotency_key: key.to_string(),
-        reused_idempotency: false,
-        alignment_ok: true,
-        fallback_used: false,
-        charged: true,
-        charged_cost_usd: price_usd,
-        provider,
-        model,
-        detected_bpm: Some(analysis.bpm),
-        notice: Some(notice),
-    })
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn fallback_after_charge(
+async fn fallback_after_charge_bg(
     db: &SqlitePool,
     film_cfg: &FilmConfig,
     owner_id: i64,
     key: &str,
-    track_id: &str,
+    _track_id: &str,
     template: &FilmTemplate,
-    provider: &str,
-    model: &str,
     price_usd: f64,
     detected_bpm: Option<f64>,
+    saved_file: Option<&str>,
     reason: &str,
-) -> Result<ComposeMusicResponse, FilmAiError> {
+) {
     let fallback_id = select_default_music(
         &film_cfg.music_dir(),
         &film_cfg.music_cache_dir(),
         &film_cfg.ffmpeg_bin,
-        &template.id,
-        template.bpm,
+        template,
         rand::random::<u64>(),
         None,
     );
-    let fallback_resolved = resolve_track_for_user(
+    let fallback_title = resolve_track_for_user(
         &film_cfg.music_dir(),
         &film_cfg.music_cache_dir(),
         &film_cfg.ffmpeg_bin,
@@ -758,18 +994,19 @@ async fn fallback_after_charge(
         Some(owner_id),
         false,
     )
-    .map_err(FilmAiError::Upstream)?;
+    .map(|r| r.meta.title)
+    .unwrap_or_else(|_| fallback_id.clone());
 
     let notice = format!(
-        "AI 作曲已完成并已产生本次费用（约 ${price_usd:.2}），但生成音频与模板无法对齐（{reason}），已自动改用曲库配乐「{}」",
-        fallback_resolved.meta.title
+        "AI 作曲已完成并已产生本次费用（约 ${price_usd:.2}），但生成音频与模板无法对齐（{reason}），已自动改用曲库配乐「{fallback_title}」"
     );
 
     let _ = sqlx::query(
         "UPDATE film_music_compositions
-         SET status='fallback', charged=1, detected_bpm=?, alignment_ok=0, fallback_music_id=?, notice=?, updated_at=?
+         SET status='fallback', charged=1, audio_file=?, detected_bpm=?, alignment_ok=0, fallback_music_id=?, notice=?, updated_at=?
          WHERE owner_id=? AND idempotency_key=?",
     )
+    .bind(saved_file)
     .bind(detected_bpm)
     .bind(&fallback_id)
     .bind(&notice)
@@ -778,21 +1015,6 @@ async fn fallback_after_charge(
     .bind(key)
     .execute(db)
     .await;
-
-    Ok(ComposeMusicResponse {
-        track: fallback_resolved.meta,
-        generated_track_id: Some(track_id.to_string()),
-        idempotency_key: key.to_string(),
-        reused_idempotency: false,
-        alignment_ok: false,
-        fallback_used: true,
-        charged: true,
-        charged_cost_usd: price_usd,
-        provider: provider.to_string(),
-        model: model.to_string(),
-        detected_bpm,
-        notice: Some(notice),
-    })
 }
 
 async fn mark_compose_failed(
@@ -823,6 +1045,7 @@ async fn load_existing_composition(
     film_cfg: &FilmConfig,
     owner_id: i64,
     key: &str,
+    reused_idempotency: bool,
 ) -> Result<ComposeMusicResponse, FilmAiError> {
     let row: CompositionRow = sqlx::query_as(
         "SELECT track_id, owner_id, idempotency_key, template_id, status, provider, model,
@@ -852,7 +1075,7 @@ async fn load_existing_composition(
                 track: resolved.meta,
                 generated_track_id: Some(row.track_id),
                 idempotency_key: row.idempotency_key,
-                reused_idempotency: true,
+                reused_idempotency,
                 alignment_ok: row.alignment_ok != 0,
                 fallback_used: false,
                 charged: row.charged != 0,
@@ -881,7 +1104,7 @@ async fn load_existing_composition(
                 track: resolved.meta,
                 generated_track_id: Some(row.track_id),
                 idempotency_key: row.idempotency_key,
-                reused_idempotency: true,
+                reused_idempotency,
                 alignment_ok: false,
                 fallback_used: true,
                 charged: row.charged != 0,
@@ -893,14 +1116,22 @@ async fn load_existing_composition(
             })
         }
         "pending" => Err(FilmAiError::Timeout(
-            "该作曲请求仍在处理中或上次连接中断，为防止重复扣费不会重复发起，请稍后刷新查看结果"
-                .into(),
+            "该作曲请求仍在后台处理中，为防止重复扣费不会重复发起，请稍后用同一请求再次查询".into(),
         )),
         _ => {
-            let msg = row
+            let raw = row
                 .error_message
-                .unwrap_or_else(|| "该作曲请求已失败（未重复扣费）".into());
-            Err(FilmAiError::Upstream(msg))
+                .unwrap_or_else(|| "upstream:该作曲请求已失败（未重复扣费）".into());
+            let (kind, msg) = raw.split_once(':').unwrap_or(("upstream", raw.as_str()));
+            let err = match kind {
+                "not_configured" => FilmAiError::NotConfigured(msg.into()),
+                "budget" => FilmAiError::BudgetExceeded(msg.into()),
+                "rate_limit" => FilmAiError::RateLimited(msg.into()),
+                "timeout" => FilmAiError::Timeout(msg.into()),
+                "blocked" => FilmAiError::ContentBlocked(msg.into()),
+                _ => FilmAiError::Upstream(msg.into()),
+            };
+            Err(err)
         }
     }
 }

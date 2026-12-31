@@ -10,7 +10,7 @@
 //! Tracks that lack an explicit `beats` array automatically run beat & section detection via
 //! `film::beat` and cache the computed beat table under `<cache_dir>/beats_cache/`.
 use crate::film::beat::{analyze_audio_file, detect_audio_c2pa, BeatAnalysis};
-use crate::film::schema::{MusicSection, MusicTrack};
+use crate::film::schema::{validate_template, FilmTemplate, MusicSection, MusicTrack};
 use serde::{Deserialize, Serialize};
 use std::f64::consts::PI;
 use std::path::{Path, PathBuf};
@@ -231,62 +231,170 @@ pub fn default_music_for_template(template_id: &str) -> &'static str {
     }
 }
 
-/// Selects the best default track ID for `template_id` (and `template_bpm`):
-/// - When official tracks exist in `music_dir`, NEVER defaults to built-in test tracks.
-/// - Prefers official tracks whose `suggested_template == Some(template_id)`, else closest BPM.
-/// - Supports `seed` and optional `exclude_id` so "换一版" can rotate among matching tracks.
-/// - Falls back cleanly to built-in test tracks when `music_dir` has no official tracks.
-#[allow(clippy::too_many_arguments)]
+/// Returns the deterministic ID for a tempo-matched procedural test track when no library or
+/// fixed built-in track passes `validate_template` (e.g. 62 / 100 / 140 BPM custom templates).
+pub fn dynamic_test_track_id(bpm: f64) -> String {
+    let clamped = bpm.clamp(50.0, 180.0);
+    let x10 = (clamped * 10.0).round() as u32;
+    format!("test_synth_{x10}")
+}
+
+fn build_dynamic_test_track(id: &str) -> Option<MusicTrack> {
+    let suffix = id.strip_prefix("test_synth_")?;
+    let x10: u32 = suffix.parse().ok()?;
+    let bpm = x10 as f64 / 10.0;
+    if !(50.0..=180.0).contains(&bpm) {
+        return None;
+    }
+    let duration_secs = 36.0;
+    let beat_count = ((duration_secs * bpm / 60.0).ceil() as usize).max(16);
+    Some(MusicTrack {
+        id: id.to_string(),
+        title: format!("节拍测试音 {:.1} BPM（测试用途）", bpm),
+        description: format!(
+            "按模板速度（{:.1} BPM）动态合成的兜底测试配乐，用于曲库无兼容时长曲目时确保成片正常生成。",
+            bpm
+        ),
+        bpm,
+        duration_secs,
+        is_test: true,
+        suggested_template: None,
+        source: Some("内置测试音".into()),
+        is_ai_generated: false,
+        has_c2pa: false,
+        synthid_watermarked: false,
+        beats: uniform_beats(bpm, beat_count, 0.0),
+        sections: vec![
+            MusicSection {
+                name: "intro".into(),
+                start_secs: 0.0,
+                end_secs: 4.0,
+            },
+            MusicSection {
+                name: "verse".into(),
+                start_secs: 4.0,
+                end_secs: 12.0,
+            },
+            MusicSection {
+                name: "hero".into(),
+                start_secs: 12.0,
+                end_secs: 20.0,
+            },
+            MusicSection {
+                name: "calm".into(),
+                start_secs: 20.0,
+                end_secs: 26.0,
+            },
+            MusicSection {
+                name: "ending".into(),
+                start_secs: 26.0,
+                end_secs: 33.0,
+            },
+        ],
+    })
+}
+
+/// Selects the best default track ID for `template`, strictly filtering to tracks that pass
+/// `validate_template(template, Some(track)).valid`:
+/// 1. Official (non-test) tracks that pass `validate_template` — preferring `suggested_template`,
+///    then within ±15% BPM, then closest BPM.
+/// 2. If no official track fits the template's duration/tempo constraints, built-in test tracks
+///    that pass `validate_template`.
+/// 3. If still none fits (e.g. custom 62 / 100 / 140 BPM templates), returns a tempo-matched
+///    dynamic test track ID (`test_synth_<bpm_x10>`) synthesized on demand.
 pub fn select_default_music(
     music_dir: &Path,
     cache_dir: &Path,
     ffmpeg_bin: &str,
-    template_id: &str,
-    template_bpm: f64,
+    template: &FilmTemplate,
     seed: u64,
     exclude_id: Option<&str>,
 ) -> String {
     let tracks = list_tracks_with_cache(music_dir, cache_dir, ffmpeg_bin, None);
-    let official: Vec<&MusicTrack> = tracks.iter().filter(|t| !t.is_test).collect();
-    if official.is_empty() {
-        return default_music_for_template(template_id).to_string();
-    }
-
-    // 1. Prefer official tracks tagged for this template.
-    let mut matching: Vec<&MusicTrack> = official
+    let official_valid: Vec<&MusicTrack> = tracks
         .iter()
-        .copied()
-        .filter(|t| t.suggested_template.as_deref() == Some(template_id))
+        .filter(|t| !t.is_test && validate_template(template, Some(t)).valid)
         .collect();
 
-    // 2. If custom template (or no exact tag), prefer official tracks within ±15% BPM, else closest BPM.
-    if matching.is_empty() {
-        matching = official
+    if !official_valid.is_empty() {
+        // 1. Prefer compatible official tracks tagged for this template.
+        let mut matching: Vec<&MusicTrack> = official_valid
             .iter()
             .copied()
-            .filter(|t| (t.bpm - template_bpm).abs() / template_bpm.max(1.0) <= 0.15)
+            .filter(|t| t.suggested_template.as_deref() == Some(template.id.as_str()))
             .collect();
-    }
-    if matching.is_empty() {
-        let mut by_bpm = official.clone();
-        by_bpm.sort_by(|a, b| {
-            (a.bpm - template_bpm)
-                .abs()
-                .total_cmp(&(b.bpm - template_bpm).abs())
-        });
-        matching.push(by_bpm[0]);
-    }
 
-    // 3. When rotating ("换一版"), exclude previous track if another matching track exists.
-    if let Some(ex) = exclude_id {
-        let filtered: Vec<&MusicTrack> = matching.iter().copied().filter(|t| t.id != ex).collect();
-        if !filtered.is_empty() {
-            matching = filtered;
+        // 2. Otherwise prefer compatible official tracks within ±15% BPM.
+        if matching.is_empty() {
+            matching = official_valid
+                .iter()
+                .copied()
+                .filter(|t| (t.bpm - template.bpm).abs() / template.bpm.max(1.0) <= 0.15)
+                .collect();
         }
+
+        // 3. Otherwise take compatible official tracks closest in BPM.
+        if matching.is_empty() {
+            let mut by_bpm = official_valid;
+            by_bpm.sort_by(|a, b| {
+                (a.bpm - template.bpm)
+                    .abs()
+                    .total_cmp(&(b.bpm - template.bpm).abs())
+            });
+            let best_diff = (by_bpm[0].bpm - template.bpm).abs();
+            matching = by_bpm
+                .into_iter()
+                .filter(|t| (t.bpm - template.bpm).abs() <= best_diff + 5.0)
+                .collect();
+        }
+
+        // 4. When rotating ("换一版"), exclude previous track if another compatible track exists.
+        if let Some(ex) = exclude_id {
+            let filtered: Vec<&MusicTrack> =
+                matching.iter().copied().filter(|t| t.id != ex).collect();
+            if !filtered.is_empty() {
+                matching = filtered;
+            }
+        }
+
+        let idx = (seed as usize) % matching.len();
+        return matching[idx].id.clone();
     }
 
-    let idx = (seed as usize) % matching.len();
-    matching[idx].id.clone()
+    // Fallback: compatible built-in test tracks (preferring exact template tag, then closest BPM).
+    let builtins = builtin_test_tracks();
+    let valid_builtins: Vec<&MusicTrack> = builtins
+        .iter()
+        .filter(|t| validate_template(template, Some(t)).valid)
+        .collect();
+    if !valid_builtins.is_empty() {
+        let mut matching: Vec<&MusicTrack> = valid_builtins
+            .iter()
+            .copied()
+            .filter(|t| t.suggested_template.as_deref() == Some(template.id.as_str()))
+            .collect();
+        if matching.is_empty() {
+            let mut by_bpm = valid_builtins;
+            by_bpm.sort_by(|a, b| {
+                (a.bpm - template.bpm)
+                    .abs()
+                    .total_cmp(&(b.bpm - template.bpm).abs())
+            });
+            matching.push(by_bpm[0]);
+        }
+        if let Some(ex) = exclude_id {
+            let filtered: Vec<&MusicTrack> =
+                matching.iter().copied().filter(|t| t.id != ex).collect();
+            if !filtered.is_empty() {
+                matching = filtered;
+            }
+        }
+        let idx = (seed as usize) % matching.len();
+        return matching[idx].id.clone();
+    }
+
+    // Final guaranteed-valid fallback: tempo-matched synthesized test track.
+    dynamic_test_track_id(template.bpm)
 }
 
 pub fn composed_dir_for_user(music_dir: &Path, owner_id: i64) -> PathBuf {
@@ -621,8 +729,12 @@ pub fn resolve_track_for_user(
         }
     }
 
-    // 2. Check built-in test tracks (synthesized deterministically as 48kHz stereo WAV).
-    if let Some(meta) = builtin_test_tracks().into_iter().find(|t| t.id == id) {
+    // 2. Check built-in test tracks and dynamic tempo-matched synth tracks (`test_synth_<bpm_x10>`).
+    if let Some(meta) = builtin_test_tracks()
+        .into_iter()
+        .find(|t| t.id == id)
+        .or_else(|| build_dynamic_test_track(id))
+    {
         let wav_path = cache_dir.join(format!("{}.wav", meta.id));
         if !wav_path.is_file() {
             std::fs::create_dir_all(cache_dir).map_err(|e| format!("创建测试音频目录失败: {e}"))?;

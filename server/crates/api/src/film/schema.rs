@@ -325,6 +325,10 @@ fn default_schema_version() -> u32 {
     FILM_SCHEMA_VERSION
 }
 
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct FilmTemplate {
@@ -348,6 +352,10 @@ pub struct FilmTemplate {
     pub caption_slots: Vec<CaptionSlotSpec>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub why: Option<String>,
+    /// True when this template was generated via AI template design (`POST /api/films/templates/design`),
+    /// persisted across save / reuse / rerender so provenance stays `ai`.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub ai_designed: bool,
 }
 
 impl FilmTemplate {

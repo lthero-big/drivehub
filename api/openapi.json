@@ -11674,6 +11674,10 @@
           "shots"
         ],
         "properties": {
+          "ai_designed": {
+            "type": "boolean",
+            "description": "True when this template was generated via AI template design (`POST /api/films/templates/design`),\npersisted across save / reuse / rerender so provenance stays `ai`."
+          },
           "bpm": {
             "type": "number",
             "format": "double"

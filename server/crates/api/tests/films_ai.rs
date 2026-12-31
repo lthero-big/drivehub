@@ -23,18 +23,20 @@ use drivehub_api::{
     film::{
         ai::prepare_vision_jpeg,
         beat::{align_analysis_to_template, analyze_audio_file, detect_audio_c2pa},
+        compose::recover_stale_compositions,
         fancy::{global_fonts, prepare_captions},
         layout::{needs_frame_for_photo_boxes, PixelRect},
         music::{
-            builtin_test_tracks, list_tracks_with_cache, select_default_music, synthesize_test_wav,
-            TEST_TRACK_FAST_120, TEST_TRACK_FILM_75, TEST_TRACK_TRAVEL_96,
+            builtin_test_tracks, list_tracks_with_cache, resolve_track_for_user,
+            select_default_music, synthesize_test_wav, TEST_TRACK_FAST_120, TEST_TRACK_FILM_75,
+            TEST_TRACK_TRAVEL_96,
         },
         picker::{analyze_image_features, build_rule_plan, time_of_day_phase_secs, AnalyzedPhoto},
-        render::{frame_border_zones_at, LoadedPhoto, RenderContext},
+        render::{frame_border_zones_at, render_plan_to_mp4, LoadedPhoto, RenderContext},
         schema::{
-            DecoKind, LayoutKind, MotionKind, MusicTrack, NormBox, PhotoBoxes, PlanCaption,
-            PlanPhoto, PlanShot, SectionKind, SubjectKind, TextColor, TextStyle, TransitionKind,
-            FILM_HEIGHT, FILM_WIDTH,
+            validate_template, DecoKind, LayoutKind, MotionKind, MusicTrack, NormBox, PhotoBoxes,
+            PlanCaption, PlanPhoto, PlanShot, SectionKind, SubjectKind, TextColor, TextStyle,
+            TransitionKind, FILM_HEIGHT, FILM_WIDTH,
         },
         templates::{
             daily_film_template, fast_beat_template, travel_epic_template, TEMPLATE_DAILY_FILM,
@@ -305,16 +307,23 @@ struct CapturedReq {
 enum MockMode {
     Normal,
     DirectorBadIdsThenRepair,
+    DirectorBrokenJsonThenRepair,
     DirectorFormatErrorAlways,
+    DirectorManyDupsAlways,
     CopyOverlongThenRepair,
+    CopyBrokenJsonThenRepair,
     CopyOverlongAlways,
     RateLimited429,
     ContentBlockedSafety,
     TimeoutSlow,
     EchoSecretError,
     TemplateBadThenRepair,
+    TemplateBrokenJsonThenRepair,
     ComposeAligned120,
+    ComposeSlowSuccess,
     ComposeMisalignedSilent,
+    ComposeMisalignedClimax,
+    ComposeUnparseablePayload,
     ComposeTimeout,
 }
 
@@ -325,6 +334,176 @@ struct MockAiState {
     compose_calls: AtomicUsize,
     composed_wav_b64: String,
     silent_wav_b64: String,
+    climax_25s_wav_b64: String,
+}
+
+/// Synthesizes a 48kHz stereo WAV with a non-zero downbeat offset (`offset_secs`),
+/// punchy kick on every beat, and optional crisp off-beat hi-hat on the half-beat.
+fn synthesize_offset_kick_hihat_wav(
+    bpm: f64,
+    offset_secs: f64,
+    with_hihat: bool,
+    duration_secs: f64,
+    dst: &Path,
+) {
+    let sr = 48_000u32;
+    let total = (duration_secs * sr as f64).ceil() as usize;
+    let period = 60.0 / bpm;
+    let mut pcm = Vec::with_capacity(total * 4);
+    let mut nstate = 0x1234_5678_9ABC_DEF0u64;
+    let mut next_noise = || -> f64 {
+        nstate = nstate
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        ((nstate >> 33) as i32) as f64 / (i32::MAX as f64)
+    };
+    for i in 0..total {
+        let t = i as f64 / sr as f64;
+        let mut s = 0.0f64;
+        if t >= offset_secs {
+            let rel = t - offset_secs;
+            let bt = rel % period;
+            if bt < 0.14 {
+                let pitch = 135.0 * (-bt * 30.0).exp() + 48.0;
+                s += (2.0 * std::f64::consts::PI * pitch * bt).sin() * (-bt * 22.0).exp() * 0.72;
+            }
+            if with_hihat {
+                let off_rel = rel - period * 0.5;
+                if off_rel >= 0.0 {
+                    let ht = off_rel % period;
+                    if ht < 0.045 {
+                        let n = next_noise();
+                        s += n * (-ht * 75.0).exp() * 0.42;
+                    }
+                }
+            }
+        }
+        let v = (s.clamp(-0.98, 0.98) * 32767.0).round() as i16;
+        pcm.extend_from_slice(&v.to_le_bytes());
+        pcm.extend_from_slice(&v.to_le_bytes());
+    }
+    let data_len = pcm.len() as u32;
+    let mut out = Vec::with_capacity(44 + pcm.len());
+    out.extend_from_slice(b"RIFF");
+    out.extend_from_slice(&(36 + data_len).to_le_bytes());
+    out.extend_from_slice(b"WAVEfmt ");
+    out.extend_from_slice(&16u32.to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&2u16.to_le_bytes());
+    out.extend_from_slice(&sr.to_le_bytes());
+    out.extend_from_slice(&(sr * 4).to_le_bytes());
+    out.extend_from_slice(&4u16.to_le_bytes());
+    out.extend_from_slice(&16u16.to_le_bytes());
+    out.extend_from_slice(b"data");
+    out.extend_from_slice(&data_len.to_le_bytes());
+    out.extend_from_slice(&pcm);
+    std::fs::write(dst, out).unwrap();
+}
+
+/// Synthesizes a 120 BPM WAV whose loud climax drop starts cleanly at `climax_at_secs`.
+fn synthesize_climax_wav(bpm: f64, climax_at_secs: f64, duration_secs: f64, dst: &Path) {
+    let sr = 48_000u32;
+    let total = (duration_secs * sr as f64).ceil() as usize;
+    let period = 60.0 / bpm;
+    let mut pcm = Vec::with_capacity(total * 4);
+    for i in 0..total {
+        let t = i as f64 / sr as f64;
+        let bt = t % period;
+        let gain = if t >= climax_at_secs { 0.85 } else { 0.14 };
+        let kick = if bt < 0.14 {
+            let pitch = 135.0 * (-bt * 30.0).exp() + 48.0;
+            (2.0 * std::f64::consts::PI * pitch * bt).sin() * (-bt * 20.0).exp() * 0.70
+        } else {
+            0.0
+        };
+        let pad = (2.0 * std::f64::consts::PI * 220.0 * t).sin() * 0.25
+            + (2.0 * std::f64::consts::PI * 330.0 * t).sin() * 0.18;
+        let s = ((kick + pad) * gain).clamp(-0.98, 0.98);
+        let v = (s * 32767.0).round() as i16;
+        pcm.extend_from_slice(&v.to_le_bytes());
+        pcm.extend_from_slice(&v.to_le_bytes());
+    }
+    let data_len = pcm.len() as u32;
+    let mut out = Vec::with_capacity(44 + pcm.len());
+    out.extend_from_slice(b"RIFF");
+    out.extend_from_slice(&(36 + data_len).to_le_bytes());
+    out.extend_from_slice(b"WAVEfmt ");
+    out.extend_from_slice(&16u32.to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&2u16.to_le_bytes());
+    out.extend_from_slice(&sr.to_le_bytes());
+    out.extend_from_slice(&(sr * 4).to_le_bytes());
+    out.extend_from_slice(&4u16.to_le_bytes());
+    out.extend_from_slice(&16u16.to_le_bytes());
+    out.extend_from_slice(b"data");
+    out.extend_from_slice(&data_len.to_le_bytes());
+    out.extend_from_slice(&pcm);
+    std::fs::write(dst, out).unwrap();
+}
+
+/// Writes a JPEG containing real EXIF `DateTimeOriginal` (and optional `OffsetTimeOriginal`).
+fn write_jpeg_with_exif_datetime(
+    path: &Path,
+    img: &RgbImage,
+    dt_str: &str,
+    offset_opt: Option<&str>,
+) {
+    let mut raw = Vec::new();
+    let mut cursor = std::io::Cursor::new(&mut raw);
+    img.write_to(&mut cursor, image::ImageFormat::Jpeg).unwrap();
+
+    // Build minimal valid TIFF (little-endian) with IFD0 -> ExifIFD pointer (0x8769)
+    // and ExifIFD containing DateTimeOriginal (0x9003) and optional OffsetTimeOriginal (0x9011).
+    let mut tiff = Vec::new();
+    tiff.extend_from_slice(b"II");
+    tiff.extend_from_slice(&42u16.to_le_bytes());
+    tiff.extend_from_slice(&8u32.to_le_bytes()); // IFD0 offset = 8
+                                                 // IFD0: 1 entry (ExifIFDPointer) -> 2 + 12 + 4 = 18 bytes -> ends at offset 26
+    let exif_ifd_off: u32 = 26;
+    tiff.extend_from_slice(&1u16.to_le_bytes());
+    tiff.extend_from_slice(&0x8769u16.to_le_bytes());
+    tiff.extend_from_slice(&4u16.to_le_bytes()); // LONG
+    tiff.extend_from_slice(&1u32.to_le_bytes());
+    tiff.extend_from_slice(&exif_ifd_off.to_le_bytes());
+    tiff.extend_from_slice(&0u32.to_le_bytes()); // next IFD = 0
+
+    let dt_bytes = format!("{dt_str}\0").into_bytes();
+    let off_bytes = offset_opt.map(|o| format!("{o}\0").into_bytes());
+    let num_entries: u16 = if off_bytes.is_some() { 2 } else { 1 };
+    let data_start: u32 = exif_ifd_off + 2 + (num_entries as u32) * 12 + 4;
+    let dt_off = data_start;
+    let off_off = dt_off + dt_bytes.len() as u32;
+
+    tiff.extend_from_slice(&num_entries.to_le_bytes());
+    // DateTimeOriginal (0x9003) ASCII
+    tiff.extend_from_slice(&0x9003u16.to_le_bytes());
+    tiff.extend_from_slice(&2u16.to_le_bytes()); // ASCII
+    tiff.extend_from_slice(&(dt_bytes.len() as u32).to_le_bytes());
+    tiff.extend_from_slice(&dt_off.to_le_bytes());
+    if let Some(ref ob) = off_bytes {
+        // OffsetTimeOriginal (0x9011) ASCII
+        tiff.extend_from_slice(&0x9011u16.to_le_bytes());
+        tiff.extend_from_slice(&2u16.to_le_bytes()); // ASCII
+        tiff.extend_from_slice(&(ob.len() as u32).to_le_bytes());
+        tiff.extend_from_slice(&off_off.to_le_bytes());
+    }
+    tiff.extend_from_slice(&0u32.to_le_bytes()); // next IFD = 0
+    tiff.extend_from_slice(&dt_bytes);
+    if let Some(ref ob) = off_bytes {
+        tiff.extend_from_slice(ob);
+    }
+
+    let mut app1 = Vec::with_capacity(6 + tiff.len());
+    app1.extend_from_slice(b"Exif\0\0");
+    app1.extend_from_slice(&tiff);
+
+    let mut out = Vec::with_capacity(raw.len() + app1.len() + 4);
+    out.extend_from_slice(&raw[..2]);
+    out.extend_from_slice(&[0xFF, 0xE1]);
+    out.extend_from_slice(&((app1.len() + 2) as u16).to_be_bytes());
+    out.extend_from_slice(&app1);
+    out.extend_from_slice(&raw[2..]);
+    std::fs::write(path, out).unwrap();
 }
 
 fn make_silent_wav_bytes(duration_secs: f64) -> Vec<u8> {
@@ -361,6 +540,10 @@ async fn start_mock_ai_server(mode: MockMode) -> (String, Arc<MockAiState>) {
     let composed_wav_b64 = base64::engine::general_purpose::STANDARD.encode(&wav_bytes);
     let silent_wav_b64 =
         base64::engine::general_purpose::STANDARD.encode(make_silent_wav_bytes(15.0));
+    let climax_path = tmp.path().join("mock_climax_25s.wav");
+    synthesize_climax_wav(120.0, 25.0, 35.0, &climax_path);
+    let climax_25s_wav_b64 =
+        base64::engine::general_purpose::STANDARD.encode(std::fs::read(&climax_path).unwrap());
 
     let state = Arc::new(MockAiState {
         mode: Mutex::new(mode),
@@ -369,6 +552,7 @@ async fn start_mock_ai_server(mode: MockMode) -> (String, Arc<MockAiState>) {
         compose_calls: AtomicUsize::new(0),
         composed_wav_b64,
         silent_wav_b64,
+        climax_25s_wav_b64,
     });
 
     async fn handle_generate(
@@ -472,6 +656,18 @@ async fn start_mock_ai_server(mode: MockMode) -> (String, Arc<MockAiState>) {
 
         // 2. Template Design (`模板设计师`)
         if prompt_text.contains("模板设计师") {
+            if mode == MockMode::TemplateBrokenJsonThenRepair && !is_repair_turn {
+                return (
+                    StatusCode::OK,
+                    Json(json!({
+                        "candidates": [{
+                            "finishReason": "STOP",
+                            "content": { "parts": [{ "text": "{\"schema_version\": 1, BROKEN_JSON!!!" }] }
+                        }],
+                        "usageMetadata": { "promptTokenCount": 500, "candidatesTokenCount": 60, "totalTokenCount": 560 }
+                    })),
+                );
+            }
             if mode == MockMode::TemplateBadThenRepair && !is_repair_turn {
                 // Unknown layout / transition -> must fail validation & trigger repair turn!
                 let bad = json!({
@@ -580,6 +776,18 @@ async fn start_mock_ai_server(mode: MockMode) -> (String, Arc<MockAiState>) {
 
         // 3. Copywriting (`写整套字幕`)
         if prompt_text.contains("写整套字幕") {
+            if mode == MockMode::CopyBrokenJsonThenRepair && !is_repair_turn {
+                return (
+                    StatusCode::OK,
+                    Json(json!({
+                        "candidates": [{
+                            "finishReason": "STOP",
+                            "content": { "parts": [{ "text": "{\"title\": {\"t\": \"未闭合" }] }
+                        }],
+                        "usageMetadata": { "promptTokenCount": 900, "candidatesTokenCount": 40, "totalTokenCount": 940 }
+                    })),
+                );
+            }
             let overlong = (mode == MockMode::CopyOverlongThenRepair && !is_repair_turn)
                 || mode == MockMode::CopyOverlongAlways;
             let title_text = if overlong {
@@ -645,6 +853,47 @@ async fn start_mock_ai_server(mode: MockMode) -> (String, Arc<MockAiState>) {
                         "content": { "parts": [{ "text": "NOT VALID JSON AT ALL" }] }
                     }],
                     "usageMetadata": { "promptTokenCount": 400, "candidatesTokenCount": 20, "totalTokenCount": 420 }
+                })),
+            );
+        }
+        if mode == MockMode::DirectorBrokenJsonThenRepair && !is_repair_turn {
+            return (
+                StatusCode::OK,
+                Json(json!({
+                    "candidates": [{
+                        "finishReason": "STOP",
+                        "content": { "parts": [{ "text": "{\"shots\": [broken" }] }
+                    }],
+                    "usageMetadata": { "promptTokenCount": 700, "candidatesTokenCount": 30, "totalTokenCount": 730 }
+                })),
+            );
+        }
+        if mode == MockMode::DirectorManyDupsAlways {
+            // Return 16 duplicate/out-of-range IDs on every attempt to test concise error notice.
+            let bad = json!({
+                "shots": [
+                    {"shot_index": 0, "photos": [0], "transition": "none", "framed": false},
+                    {"shot_index": 1, "photos": [0], "transition": "fade", "framed": false},
+                    {"shot_index": 2, "photos": [0, 0], "transition": "fade", "framed": false},
+                    {"shot_index": 3, "photos": [99], "transition": "fade", "framed": false},
+                    {"shot_index": 4, "photos": [98, 97, 96], "transition": "fade", "framed": false},
+                    {"shot_index": 5, "photos": [95], "transition": "flash", "framed": false},
+                    {"shot_index": 6, "photos": [94, 93], "transition": "fade", "framed": false},
+                    {"shot_index": 7, "photos": [92], "transition": "fade", "framed": false},
+                    {"shot_index": 8, "photos": [91, 90, 89], "transition": "fade", "framed": false},
+                    {"shot_index": 9, "photos": [88], "transition": "fade", "framed": false}
+                ],
+                "title_pos": "top",
+                "why": "always invalid"
+            });
+            return (
+                StatusCode::OK,
+                Json(json!({
+                    "candidates": [{
+                        "finishReason": "STOP",
+                        "content": { "parts": [{ "text": bad.to_string() }] }
+                    }],
+                    "usageMetadata": { "promptTokenCount": 700, "candidatesTokenCount": 180, "totalTokenCount": 880 }
                 })),
             );
         }
@@ -735,22 +984,49 @@ async fn start_mock_ai_server(mode: MockMode) -> (String, Arc<MockAiState>) {
                 Json(json!({"error": "timeout"})),
             );
         }
-        // Small delay so concurrent double-click test genuinely overlaps in flight!
-        tokio::time::sleep(Duration::from_millis(120)).await;
-        let data = if mode == MockMode::ComposeMisalignedSilent {
-            ms.silent_wav_b64.clone()
+        if mode == MockMode::ComposeUnparseablePayload {
+            return (
+                StatusCode::OK,
+                Json(json!({
+                    "id": "interaction_mock_no_audio",
+                    "steps": [{
+                        "type": "model_output",
+                        "content": [
+                            { "type": "text", "text": "Track generated with unexpected structure" }
+                        ]
+                    }]
+                })),
+            );
+        }
+        let delay_ms = if mode == MockMode::ComposeSlowSuccess {
+            350
         } else {
-            ms.composed_wav_b64.clone()
+            120
         };
+        tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+        let data = match mode {
+            MockMode::ComposeMisalignedSilent => ms.silent_wav_b64.clone(),
+            MockMode::ComposeMisalignedClimax => ms.climax_25s_wav_b64.clone(),
+            _ => ms.composed_wav_b64.clone(),
+        };
+        // Official 2026 Google Interactions API schema (`steps[].content[]`, NO legacy `outputs`).
         (
             StatusCode::OK,
             Json(json!({
                 "id": "interaction_mock_1",
-                "outputs": [{
-                    "type": "audio",
-                    "mime_type": "audio/wav",
-                    "data": data
-                }]
+                "steps": [
+                    {
+                        "type": "model_output",
+                        "content": [
+                            { "type": "text", "text": "Instrumental track generated" },
+                            {
+                                "type": "audio",
+                                "mime_type": "audio/wav",
+                                "data": data
+                            }
+                        ]
+                    }
+                ]
             })),
         )
     }
@@ -812,15 +1088,8 @@ fn beat_detection_within_30ms_across_three_tempos_and_manifest_library() {
     std::fs::create_dir_all(&cache_dir).unwrap();
 
     // 1. Empty music dir falls back cleanly to built-in test tracks without error.
-    let empty_default = select_default_music(
-        &music_dir,
-        &cache_dir,
-        "ffmpeg",
-        TEMPLATE_FAST_BEAT,
-        120.0,
-        1,
-        None,
-    );
+    let fb_tpl = fast_beat_template();
+    let empty_default = select_default_music(&music_dir, &cache_dir, "ffmpeg", &fb_tpl, 1, None);
     assert_eq!(empty_default, TEST_TRACK_FAST_120);
 
     // 2. Test beat detection accuracy on 3 distinct tempos: 75 BPM, 96 BPM, 120 BPM.
@@ -911,28 +1180,13 @@ fn beat_detection_within_30ms_across_three_tempos_and_manifest_library() {
         .is_file());
 
     // 4. Default selection MUST choose official tracks, NEVER test tracks!
-    let picked1 = select_default_music(
-        &music_dir,
-        &cache_dir,
-        "ffmpeg",
-        TEMPLATE_FAST_BEAT,
-        120.0,
-        0,
-        None,
-    );
+    let picked1 = select_default_music(&music_dir, &cache_dir, "ffmpeg", &fb_tpl, 0, None);
     assert!(
         picked1.starts_with("lib_"),
         "must pick official track, got {picked1}"
     );
-    let picked2 = select_default_music(
-        &music_dir,
-        &cache_dir,
-        "ffmpeg",
-        TEMPLATE_FAST_BEAT,
-        120.0,
-        0,
-        Some(&picked1),
-    );
+    let picked2 =
+        select_default_music(&music_dir, &cache_dir, "ffmpeg", &fb_tpl, 0, Some(&picked1));
     assert_ne!(
         picked1, picked2,
         "rerender rotation must switch to another official track"
@@ -980,6 +1234,200 @@ fn beat_detection_within_30ms_across_three_tempos_and_manifest_library() {
         let f3 = ext_official.iter().find(|t| t.id == "film-3").unwrap();
         assert!((f2.bpm - 80.9).abs() <= 0.5, "film-2 bpm={}", f2.bpm);
         assert!((f3.bpm - 70.93).abs() <= 0.5, "film-3 bpm={}", f3.bpm);
+
+        // Item 4 regression: verify ALL 10 official tracks (especially `film-1.mp3`, previously
+        // ~150 ms early) align within 30 ms of actual drum attack peaks!
+        for t in &ext_official {
+            let track_path = ext_music_dir.join(format!("{}.mp3", t.id));
+            let pcm_out = std::process::Command::new("ffmpeg")
+                .args(["-v", "error", "-i"])
+                .arg(&track_path)
+                .args(["-ac", "1", "-ar", "22050", "-f", "f32le", "pipe:1"])
+                .output()
+                .expect("ffmpeg decode official track");
+            assert!(pcm_out.status.success());
+            let samples: Vec<f32> = pcm_out
+                .stdout
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|c| f32::from_le_bytes(*c))
+                .collect();
+            let hop = 220usize; // ~10 ms
+            let win = 441usize; // ~20 ms
+            let rms: Vec<f64> = (0..samples.len().saturating_sub(win) / hop)
+                .map(|i| {
+                    let s = &samples[i * hop..i * hop + win];
+                    (s.iter().map(|&x| (x as f64) * (x as f64)).sum::<f64>() / win as f64).sqrt()
+                })
+                .collect();
+            let mut attack_diffs_ms = Vec::new();
+            for &bt in &t.beats {
+                if !(2.0..=28.0).contains(&bt) {
+                    continue;
+                }
+                let center = ((bt * 22050.0 - win as f64 * 0.5) / hop as f64).round() as isize;
+                let lo = (center - 20).max(1) as usize;
+                let hi = (center + 20).min(rms.len() as isize - 1) as usize;
+                if hi <= lo {
+                    continue;
+                }
+                let mut best_i = lo;
+                let mut best_jump = f64::NEG_INFINITY;
+                for i in lo..=hi {
+                    let jump = rms[i] - rms[i - 1];
+                    if jump > best_jump {
+                        best_jump = jump;
+                        best_i = i;
+                    }
+                }
+                let onset_t = (best_i as f64 * hop as f64 + win as f64 * 0.5) / 22050.0;
+                attack_diffs_ms.push((bt - onset_t) * 1000.0);
+            }
+            attack_diffs_ms.sort_by(|a, b| a.total_cmp(b));
+            let med_diff_ms = attack_diffs_ms[attack_diffs_ms.len() / 2];
+            eprintln!(
+                "  official {:7} beat-vs-drum-attack median signed offset = {:+.1} ms",
+                t.id, med_diff_ms
+            );
+            assert!(
+                med_diff_ms.abs() <= 30.0,
+                "official {} beats drifted from actual drum attacks by {:+.1} ms (> 30 ms)",
+                t.id,
+                med_diff_ms
+            );
+        }
+
+        // Item 3 regression: across 12 seeds on all 3 built-in templates, default selection must
+        // ALWAYS pass `validate_template` (never picking `fast-3` for `fast_beat` or `trip-3` for `travel_epic`)!
+        for tpl in [
+            fast_beat_template(),
+            travel_epic_template(),
+            daily_film_template(),
+        ] {
+            for seed in 0u64..12 {
+                let mid =
+                    select_default_music(&ext_music_dir, &ext_cache, "ffmpeg", &tpl, seed, None);
+                let resolved =
+                    resolve_track_for_user(&ext_music_dir, &ext_cache, "ffmpeg", &mid, None, false)
+                        .expect("default music must resolve");
+                let v = validate_template(&tpl, Some(&resolved.meta));
+                assert!(
+                    v.valid,
+                    "default music {} failed validate_template for {} (seed {}): {:?}",
+                    mid, tpl.id, seed, v.errors
+                );
+                assert!(
+                    !resolved.meta.is_test,
+                    "built-in template {} should pick compatible official track, got {}",
+                    tpl.id, mid
+                );
+            }
+        }
+    }
+}
+
+// =========================================================================
+// Test 1b: Item 4 & Item 5 — Non-Zero Offset + Off-Beat Hi-Hat Max Error <= 30ms & Climax Alignment Gate
+// =========================================================================
+
+#[test]
+fn beat_detection_nonzero_offset_offbeat_hihat_and_climax_gate() {
+    let tmp = TempDir::new().unwrap();
+    let offset_secs = 0.237f64;
+
+    for bpm in [75.0f64, 96.0, 110.0, 120.0] {
+        for with_hihat in [false, true] {
+            let wav_path = tmp.path().join(format!(
+                "synth_{:.0}_{}.wav",
+                bpm,
+                if with_hihat { "hh" } else { "kick" }
+            ));
+            synthesize_offset_kick_hihat_wav(bpm, offset_secs, with_hihat, 34.0, &wav_path);
+            let period = 60.0 / bpm;
+
+            for hint in [None, Some(bpm)] {
+                let an = analyze_audio_file("ffmpeg", &wav_path, hint)
+                    .expect("beat detection must succeed");
+                assert!(
+                    (an.bpm - bpm).abs() <= 0.6,
+                    "BPM error for {bpm} (hihat={with_hihat}, hint={hint:?}): got {:.2}",
+                    an.bpm
+                );
+                // Measure MAX absolute error against ground-truth beat grid (offset_secs + k * period).
+                let mut max_err_ms = 0.0f64;
+                for &bt in an.beats.iter().skip(1) {
+                    if bt > 32.0 {
+                        break;
+                    }
+                    let k = ((bt - offset_secs) / period).round();
+                    let expected = offset_secs + k * period;
+                    let err_ms = (bt - expected).abs() * 1000.0;
+                    if err_ms > max_err_ms {
+                        max_err_ms = err_ms;
+                    }
+                }
+                assert!(
+                    max_err_ms <= 30.0,
+                    "MAX beat error for {bpm} BPM (hihat={with_hihat}, hint={hint:?}) = {max_err_ms:.1} ms (> 30 ms)"
+                );
+                eprintln!(
+                    "  synth beat check: bpm={bpm:.0} hihat={with_hihat} hint={hint:?} -> detected={:.2} max_err={max_err_ms:.1}ms",
+                    an.bpm
+                );
+            }
+        }
+    }
+
+    // Item 5: Track with clear climax at 25s (6s+ away from fast_beat hero at 12s) MUST fail alignment!
+    let climax_wav = tmp.path().join("climax_25s.wav");
+    synthesize_climax_wav(120.0, 25.0, 35.0, &climax_wav);
+    let an_climax = analyze_audio_file("ffmpeg", &climax_wav, Some(120.0)).unwrap();
+    assert!(
+        an_climax.has_clear_climax,
+        "climax_25s.wav must detect has_clear_climax=true"
+    );
+    let align_res = align_analysis_to_template(&an_climax, &fast_beat_template());
+    assert!(
+        !align_res.aligned,
+        "climax at 25s vs hero at 12s must NOT report aligned=true! got: {:?}",
+        align_res
+    );
+
+    // Item 3: Custom 62 / 100 / 140 BPM templates (even with empty library or incompatible library)
+    // MUST pick a track that passes `validate_template` via tempo-matched synth fallback!
+    let empty_dir = tmp.path().join("empty_music");
+    let cache_dir = tmp.path().join("empty_cache");
+    std::fs::create_dir_all(&empty_dir).unwrap();
+    std::fs::create_dir_all(&cache_dir).unwrap();
+    for custom_bpm in [62.0f64, 100.0, 140.0] {
+        let mut tpl = daily_film_template();
+        tpl.id = format!("custom_{:.0}", custom_bpm);
+        tpl.bpm = custom_bpm;
+        let total_beats = (custom_bpm * 30.0 / 60.0).round();
+        let per_shot = total_beats / tpl.shots.len() as f64;
+        tpl.sections.clear();
+        for s in &mut tpl.shots {
+            s.beats = per_shot;
+        }
+        tpl.caption_slots.clear();
+        assert!(
+            validate_template(&tpl, None).valid,
+            "custom {custom_bpm} BPM template must be nominally valid"
+        );
+        for seed in 0u64..4 {
+            let mid = select_default_music(&empty_dir, &cache_dir, "ffmpeg", &tpl, seed, None);
+            let resolved =
+                resolve_track_for_user(&empty_dir, &cache_dir, "ffmpeg", &mid, None, false)
+                    .expect("dynamic synth fallback track must resolve");
+            let v = validate_template(&tpl, Some(&resolved.meta));
+            assert!(
+                v.valid,
+                "custom {custom_bpm} BPM fallback track {mid} failed validate_template: {:?}",
+                v.errors
+            );
+            assert!(resolved.audio_path.is_file());
+        }
     }
 }
 
@@ -1071,8 +1519,8 @@ fn real_photo_improvements_framing_timeofday_stack3_shrink_border_contrast() {
 
     // (2) Multi-day time-of-day ordering: Day1 morning, Day1 night, Day2 morning, Day2 night
     //     must be ordered daytime -> sunset -> night without bouncing back to daytime!
-    // Base UTC midnight of 2026-06-01 minus 8h so local UTC+8 hours are exact.
-    let day1_base = 1_780_272_000i64 - 8 * 3600;
+    // Base wall-clock midnight of 2026-06-01 (no artificial -8h offset needed!).
+    let day1_base = 1_780_272_000i64;
     let day2_base = day1_base + 86_400;
     let multi_day_hours = [
         (day1_base, 9),
@@ -1607,6 +2055,9 @@ async fn ai_pipeline_normal_privacy_injection_usage_and_rerender_modes() {
     );
 
     // 6. Verify `rerender` mode = `selection_only` (只换选片) & `all` (全部重来).
+    // Item 7 regression: `selection_only` preserves original AI captions & AI vision boxes ->
+    // `ai_meta.copy` MUST stay `"ai"`, `ai_meta.vision` MUST stay `"ai"`, and `ai_components`
+    // MUST still include `"文案与花字"` and `"看图认主体"` (NOT downgraded to `"manual"`!).
     let (s, rr_sel) = req(
         &app,
         Method::POST,
@@ -1619,6 +2070,25 @@ async fn ai_pipeline_normal_privacy_injection_usage_and_rerender_modes() {
     let sel_detail =
         wait_job_plan_and_cancel_render(&app, &admin_tok, rr_sel["id"].as_i64().unwrap()).await;
     assert!(sel_detail["plan"].is_object());
+    assert_eq!(
+        sel_detail["ai_meta"]["copy"], "ai",
+        "selection_only keeping AI captions must preserve copy=ai, got: {}",
+        sel_detail["ai_meta"]
+    );
+    assert!(
+        sel_detail["ai_meta"]["ai_components"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == "文案与花字"),
+        "selection_only ai_components must still list 文案与花字: {}",
+        sel_detail["ai_meta"]
+    );
+    assert_ne!(
+        sel_detail["ai_meta"]["vision"], "manual",
+        "selection_only must not mislabel AI vision as manual: {}",
+        sel_detail["ai_meta"]
+    );
 
     let (s, rr_all) = req(
         &app,
@@ -1633,6 +2103,7 @@ async fn ai_pipeline_normal_privacy_injection_usage_and_rerender_modes() {
         wait_job_plan_and_cancel_render(&app, &admin_tok, rr_all["id"].as_i64().unwrap()).await;
     assert_eq!(all_detail["ai_meta"]["director"], "ai");
     assert_eq!(all_detail["ai_meta"]["copy"], "ai");
+    assert_eq!(all_detail["ai_meta"]["vision"], "ai");
 }
 
 // =========================================================================
@@ -1699,7 +2170,22 @@ async fn ai_error_matrix_repair_fallback_budget_unconfigured_and_redaction() {
         "director must succeed after 1 repair round"
     );
 
-    // Scenario C: Persistent format error -> falls back cleanly to rule picker with notice.
+    // Scenario C: Persistent broken JSON -> triggers 1 repair retry, then falls back cleanly,
+    // AND failed AI call cost MUST still be counted in `ai_meta.total_estimated_cost_usd`!
+    let (_, logs_before_c) = req(
+        &app,
+        Method::GET,
+        "/api/admin/ai/logs?limit=200",
+        Some(&admin_tok),
+        None,
+    )
+    .await;
+    let cost_before_c: f64 = logs_before_c["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|x| x["estimated_cost_usd"].as_f64())
+        .sum();
     *mock_state.mode.lock().unwrap() = MockMode::DirectorFormatErrorAlways;
     let (s, j_fmt) = req(
         &app,
@@ -1717,6 +2203,122 @@ async fn ai_error_matrix_repair_fallback_budget_unconfigured_and_redaction() {
     let d_fmt =
         wait_job_plan_and_cancel_render(&app, &admin_tok, j_fmt["id"].as_i64().unwrap()).await;
     assert_eq!(d_fmt["ai_meta"]["director"], "rule_fallback");
+    let (_, logs_after_c) = req(
+        &app,
+        Method::GET,
+        "/api/admin/ai/logs?limit=200",
+        Some(&admin_tok),
+        None,
+    )
+    .await;
+    let cost_after_c: f64 = logs_after_c["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|x| x["estimated_cost_usd"].as_f64())
+        .sum();
+    let delta_logs_cost = cost_after_c - cost_before_c;
+    let reported_job_cost = d_fmt["ai_meta"]["total_estimated_cost_usd"]
+        .as_f64()
+        .unwrap();
+    assert!(
+        (reported_job_cost - delta_logs_cost).abs() <= 1e-5,
+        "failed AI calls must be included in total_estimated_cost_usd: job={reported_job_cost}, logs_delta={delta_logs_cost}"
+    );
+
+    // Scenario C2 (Item 8): Broken JSON on Round 1 MUST be sent back to model for 1 repair turn
+    // and SUCCEED on Round 2 for Director, Copy, AND Template Design!
+    *mock_state.mode.lock().unwrap() = MockMode::DirectorBrokenJsonThenRepair;
+    let (s, j_dir_json) = req(
+        &app,
+        Method::POST,
+        "/api/films",
+        Some(&admin_tok),
+        Some(json!({
+            "template_id": TEMPLATE_DAILY_FILM,
+            "photo_paths": paths,
+            "use_ai": true
+        })),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED);
+    let d_dir_json =
+        wait_job_plan_and_cancel_render(&app, &admin_tok, j_dir_json["id"].as_i64().unwrap()).await;
+    assert_eq!(
+        d_dir_json["ai_meta"]["director"], "ai",
+        "director broken JSON on round 1 must repair on round 2: {}",
+        d_dir_json["ai_meta"]
+    );
+
+    *mock_state.mode.lock().unwrap() = MockMode::CopyBrokenJsonThenRepair;
+    let (s, j_copy_json) = req(
+        &app,
+        Method::POST,
+        "/api/films",
+        Some(&admin_tok),
+        Some(json!({
+            "template_id": TEMPLATE_DAILY_FILM,
+            "photo_paths": paths,
+            "use_ai": true
+        })),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED);
+    let d_copy_json =
+        wait_job_plan_and_cancel_render(&app, &admin_tok, j_copy_json["id"].as_i64().unwrap())
+            .await;
+    assert_eq!(
+        d_copy_json["ai_meta"]["copy"], "ai",
+        "copy broken JSON on round 1 must repair on round 2: {}",
+        d_copy_json["ai_meta"]
+    );
+
+    *mock_state.mode.lock().unwrap() = MockMode::TemplateBrokenJsonThenRepair;
+    let (s, tpl_json_rep) = req(
+        &app,
+        Method::POST,
+        "/api/films/templates/design",
+        Some(&admin_tok),
+        Some(json!({ "prompt": "晴天海边轻快短片" })),
+    )
+    .await;
+    assert_eq!(
+        s,
+        StatusCode::OK,
+        "template design broken JSON on round 1 must repair on round 2: {tpl_json_rep}"
+    );
+    assert_eq!(tpl_json_rep["validation"]["valid"], true);
+
+    // Scenario C3 (Item 8): Director returning many duplicate/invalid IDs must give ONE concise
+    // user-readable notice instead of dumping all 16+ error details!
+    *mock_state.mode.lock().unwrap() = MockMode::DirectorManyDupsAlways;
+    let (s, j_many) = req(
+        &app,
+        Method::POST,
+        "/api/films",
+        Some(&admin_tok),
+        Some(json!({
+            "template_id": TEMPLATE_DAILY_FILM,
+            "photo_paths": paths,
+            "use_ai": true
+        })),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED);
+    let d_many =
+        wait_job_plan_and_cancel_render(&app, &admin_tok, j_many["id"].as_i64().unwrap()).await;
+    assert_eq!(d_many["ai_meta"]["director"], "rule_fallback");
+    let dir_notice = d_many["ai_meta"]["notices"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .find(|s| s.contains("选片编排"))
+        .unwrap();
+    assert!(
+        dir_notice.chars().count() < 100 && !dir_notice.contains("99"),
+        "director failure notice must be concise (no raw ID dump), got: {dir_notice}"
+    );
 
     // Scenario D: Over-length caption -> never truncated mid-sentence; falls back to template default!
     *mock_state.mode.lock().unwrap() = MockMode::CopyOverlongAlways;
@@ -1882,7 +2484,7 @@ async fn ai_template_design_and_custom_template_crud() {
     let tpl_json = designed["template"].clone();
     let tpl_id = tpl_json["id"].as_str().unwrap().to_string();
 
-    // 2. Save custom template as `bob`.
+    // 2. Save custom template as `bob` (Item 7: must preserve `ai_designed: true`!).
     let (s, saved) = req(
         &app,
         Method::POST,
@@ -1894,8 +2496,9 @@ async fn ai_template_design_and_custom_template_crud() {
     assert_eq!(s, StatusCode::CREATED, "save failed: {saved}");
     assert_eq!(saved["name"], "我的海风模板");
     assert_eq!(saved["builtin"], false);
+    assert_eq!(saved["definition"]["ai_designed"], true);
 
-    // 3. Rename custom template as `bob`.
+    // 3. Rename custom template as `bob` (must still keep `ai_designed: true`).
     let (s, renamed) = req(
         &app,
         Method::PATCH,
@@ -1906,6 +2509,59 @@ async fn ai_template_design_and_custom_template_crud() {
     .await;
     assert_eq!(s, StatusCode::OK);
     assert_eq!(renamed["name"], "夏日海风改名版");
+    assert_eq!(renamed["definition"]["ai_designed"], true);
+
+    // 3b. Item 7 + Item 3 regression: using the saved 100 BPM AI-designed template to create a film
+    //     WITHOUT specifying music_id succeeds (via dynamic 100 BPM synth fallback!) AND records
+    //     `ai_meta.template == "ai"` both on initial create AND after `mode: "all"` rerender!
+    let mut paths = Vec::new();
+    for i in 0..20 {
+        let p = _photos_dir.join(format!("tpl_p_{i:02}.jpg"));
+        make_photo(320, 420, i as u32 + 50)
+            .save_with_format(&p, image::ImageFormat::Jpeg)
+            .unwrap();
+        paths.push(format!("/local/tpl_p_{i:02}.jpg"));
+    }
+    let (s, created_ai_tpl) = req(
+        &app,
+        Method::POST,
+        "/api/films",
+        Some(&admin_tok),
+        Some(json!({
+            "template_id": tpl_id,
+            "photo_paths": paths,
+            "use_ai": false
+        })),
+    )
+    .await;
+    assert_eq!(
+        s,
+        StatusCode::CREATED,
+        "creating film with saved 100 BPM AI template must succeed without 400: {created_ai_tpl}"
+    );
+    let ai_tpl_job_id = created_ai_tpl["id"].as_i64().unwrap();
+    let d_ai_tpl = wait_job_plan_and_cancel_render(&app, &admin_tok, ai_tpl_job_id).await;
+    assert_eq!(
+        d_ai_tpl["ai_meta"]["template"], "ai",
+        "saved AI template must keep template=ai: {}",
+        d_ai_tpl["ai_meta"]
+    );
+    let (s, rr_ai_tpl) = req(
+        &app,
+        Method::POST,
+        &format!("/api/films/{ai_tpl_job_id}/rerender"),
+        Some(&admin_tok),
+        Some(json!({ "mode": "all", "use_ai": false })),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "all rerender failed: {rr_ai_tpl}");
+    let d_rr_ai_tpl =
+        wait_job_plan_and_cancel_render(&app, &admin_tok, rr_ai_tpl["id"].as_i64().unwrap()).await;
+    assert_eq!(
+        d_rr_ai_tpl["ai_meta"]["template"], "ai",
+        "all rerender on AI template must keep template=ai, NOT custom: {}",
+        d_rr_ai_tpl["ai_meta"]
+    );
 
     // 4. Built-in templates cannot be modified or deleted.
     let (s, _) = req(
@@ -2061,7 +2717,7 @@ async fn ai_music_compose_idempotency_billing_and_alignment_fallback() {
     assert_eq!(logs["items"].as_array().unwrap().len(), 1);
     assert!((logs["items"][0]["estimated_cost_usd"].as_f64().unwrap() - 0.12).abs() < 1e-6);
 
-    // 4. Misaligned audio (silent/unalignable) -> falls back to library track & warns cost incurred!
+    // 4. Misaligned audio (silent/unalignable & climax mismatch) -> falls back to library track & warns cost incurred!
     *mock_state.mode.lock().unwrap() = MockMode::ComposeMisalignedSilent;
     let (s, fb) = req(
         &app,
@@ -2084,7 +2740,127 @@ async fn ai_music_compose_idempotency_billing_and_alignment_fallback() {
     );
     assert_eq!(fb["track"]["id"], TEST_TRACK_FAST_120);
 
-    // 5. Network timeout/disconnect on a new key -> locked on that key, replay does NOT re-call upstream!
+    // 4b. Item 5: Climax at 25s vs hero at 12s -> alignment_ok=false, fallback_used=true, charged=true!
+    *mock_state.mode.lock().unwrap() = MockMode::ComposeMisalignedClimax;
+    let (s, fb_climax) = req(
+        &app,
+        Method::POST,
+        "/api/films/music/compose",
+        Some(&admin_tok),
+        Some(json!({
+            "idempotency_key": "click_key_climax_002b",
+            "template_id": TEMPLATE_FAST_BEAT
+        })),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "climax fallback failed: {fb_climax}");
+    assert_eq!(fb_climax["alignment_ok"], false);
+    assert_eq!(fb_climax["fallback_used"], true);
+    assert_eq!(fb_climax["charged"], true);
+
+    // 4c. Item 1: Unparseable HTTP 200 payload -> preserves raw response on disk so paid content isn't lost!
+    *mock_state.mode.lock().unwrap() = MockMode::ComposeUnparseablePayload;
+    let (s, fb_raw) = req(
+        &app,
+        Method::POST,
+        "/api/films/music/compose",
+        Some(&admin_tok),
+        Some(json!({
+            "idempotency_key": "click_key_raw_002c",
+            "template_id": TEMPLATE_FAST_BEAT
+        })),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "raw parse fallback failed: {fb_raw}");
+    assert_eq!(fb_raw["fallback_used"], true);
+    assert_eq!(fb_raw["charged"], true);
+    let composed_dir = _st.films.config().music_dir().join("composed").join("1");
+    let has_raw_file = std::fs::read_dir(&composed_dir)
+        .ok()
+        .into_iter()
+        .flatten()
+        .flatten()
+        .any(|e| {
+            e.file_name()
+                .to_string_lossy()
+                .ends_with(".raw_response.json")
+        });
+    assert!(
+        has_raw_file,
+        "raw paid response must be preserved on disk under {:?}",
+        composed_dir
+    );
+
+    // 4d. Item 2: Client disconnect mid-compose -> detached background task finishes, records cost,
+    //     and re-querying with the SAME idempotency_key retrieves the finished composed track!
+    *mock_state.mode.lock().unwrap() = MockMode::ComposeSlowSuccess;
+    let calls_before_drop = mock_state.compose_calls.load(Ordering::SeqCst);
+    let app_drop = app.clone();
+    let tok_drop = admin_tok.clone();
+    let client_handle = tokio::spawn(async move {
+        let _ = req(
+            &app_drop,
+            Method::POST,
+            "/api/films/music/compose",
+            Some(&tok_drop),
+            Some(json!({
+                "idempotency_key": "disconnect_key_004",
+                "template_id": TEMPLATE_FAST_BEAT
+            })),
+        )
+        .await;
+    });
+    // Wait deterministically until the upstream call is actually in flight before aborting client!
+    for _ in 0..200 {
+        if mock_state.compose_calls.load(Ordering::SeqCst) > calls_before_drop {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(
+        mock_state.compose_calls.load(Ordering::SeqCst),
+        calls_before_drop + 1,
+        "upstream compose call must be in flight before simulating disconnect"
+    );
+    client_handle.abort(); // Simulate browser refresh / network drop mid-request!
+    tokio::time::sleep(Duration::from_millis(550)).await;
+    let (s_after_drop, recovered_compose) = req(
+        &app,
+        Method::POST,
+        "/api/films/music/compose",
+        Some(&admin_tok),
+        Some(json!({
+            "idempotency_key": "disconnect_key_004",
+            "template_id": TEMPLATE_FAST_BEAT
+        })),
+    )
+    .await;
+    assert_eq!(
+        s_after_drop,
+        StatusCode::OK,
+        "re-query after client disconnect must retrieve finished track: {recovered_compose}"
+    );
+    assert_eq!(recovered_compose["reused_idempotency"], true);
+    assert_eq!(recovered_compose["alignment_ok"], true);
+    assert_eq!(recovered_compose["charged"], true);
+    assert_eq!(
+        mock_state.compose_calls.load(Ordering::SeqCst),
+        calls_before_drop + 1,
+        "re-query after client disconnect must NOT trigger a second upstream call"
+    );
+
+    // 5. Network timeout/disconnect on a new key -> locked on that key, replay does NOT re-call upstream,
+    //    AND uncertain cost is recorded in `ai_usage_logs` and counted in budget spend!
+    let (_, cfg_before_to) = req(
+        &app,
+        Method::GET,
+        "/api/films/ai/config",
+        Some(&admin_tok),
+        None,
+    )
+    .await;
+    let spent_before_to = cfg_before_to["budget"]["daily_spent_usd"].as_f64().unwrap();
+
     std::env::set_var("DRIVEHUB_FILM_MUSIC_TIMEOUT_SECS", "3");
     *mock_state.mode.lock().unwrap() = MockMode::ComposeTimeout;
     let calls_before = mock_state.compose_calls.load(Ordering::SeqCst);
@@ -2105,6 +2881,20 @@ async fn ai_music_compose_idempotency_billing_and_alignment_fallback() {
         calls_before + 1
     );
 
+    let (_, cfg_after_to) = req(
+        &app,
+        Method::GET,
+        "/api/films/ai/config",
+        Some(&admin_tok),
+        None,
+    )
+    .await;
+    let spent_after_to = cfg_after_to["budget"]["daily_spent_usd"].as_f64().unwrap();
+    assert!(
+        spent_after_to >= spent_before_to + 0.11,
+        "timed-out compose uncertain cost must count in budget spend: before={spent_before_to}, after={spent_after_to}"
+    );
+
     // Replay same key after network disconnect -> MUST NOT fire a second upstream call!
     let (s2, _) = req(
         &app,
@@ -2118,11 +2908,37 @@ async fn ai_music_compose_idempotency_billing_and_alignment_fallback() {
     )
     .await;
     std::env::remove_var("DRIVEHUB_FILM_MUSIC_TIMEOUT_SECS");
-    assert_eq!(s2, StatusCode::BAD_GATEWAY);
+    assert_eq!(s2, StatusCode::GATEWAY_TIMEOUT);
     assert_eq!(
         mock_state.compose_calls.load(Ordering::SeqCst),
         calls_before + 1,
         "network-interrupted key must NOT trigger duplicate upstream billing on retry!"
+    );
+
+    // 5b. Item 2: Startup recovery marks leftover `pending` compositions as `failed` ("可能已扣费")
+    //     and logs uncertain usage counted in budget!
+    sqlx::query(
+        "INSERT INTO film_music_compositions
+         (track_id, owner_id, idempotency_key, template_id, status, provider, model, prompt, cost_usd, charged, created_at, updated_at)
+         VALUES ('ai_music_stale_005', 1, 'stale_restart_key_005', 'fast_beat', 'pending', 'gemini', 'lyria-4', 'prompt', 0.12, 0, 1700000000, 1700000000)",
+    )
+    .execute(&_st.db)
+    .await
+    .unwrap();
+    let recovered_n = recover_stale_compositions(&_st.db).await.unwrap();
+    assert_eq!(recovered_n, 1);
+    let (st_str, ch_flag, err_msg): (String, i64, Option<String>) = sqlx::query_as(
+        "SELECT status, charged, error_message FROM film_music_compositions WHERE idempotency_key = 'stale_restart_key_005'",
+    )
+    .fetch_one(&_st.db)
+    .await
+    .unwrap();
+    assert_eq!(st_str, "failed");
+    assert_eq!(ch_flag, 1);
+    assert!(
+        err_msg.as_deref().unwrap_or("").contains("可能已扣费"),
+        "recovered pending row must warn 可能已扣费, got: {:?}",
+        err_msg
     );
 
     // Verify `align_analysis_to_template` also rejects huge tempo mismatch directly.
@@ -2139,4 +2955,253 @@ async fn ai_music_compose_idempotency_billing_and_alignment_fallback() {
         !mismatch.aligned,
         "120 BPM audio must fail alignment against 75 BPM daily_film template"
     );
+}
+
+// =========================================================================
+// Test 8: Item 6 & Item 7 — EXIF Wall-Clock Time (No +8h Shift) & Pure ASCII MP4 Provenance Comment
+// =========================================================================
+
+#[tokio::test]
+async fn exif_wall_clock_without_timezone_and_ascii_mp4_provenance() {
+    let (_tmp, _st, app, admin_tok, _bob_tok, photos_dir) = setup_app().await;
+    let (mock_url, mock_state) = start_mock_ai_server(MockMode::Normal).await;
+    configure_ai_center(&app, &admin_tok, &mock_url, "EXIF_TEST_KEY").await;
+
+    // Create 20 JPEG photos across 2 days (08:00, 10:00, 21:00, 23:00) WITHOUT OffsetTimeOriginal!
+    let schedule = [
+        ("2026:06:01 08:00:00", 8),
+        ("2026:06:01 08:30:00", 8),
+        ("2026:06:01 10:00:00", 10),
+        ("2026:06:01 10:30:00", 10),
+        ("2026:06:01 11:00:00", 11),
+        ("2026:06:01 21:00:00", 21),
+        ("2026:06:01 21:30:00", 21),
+        ("2026:06:01 22:00:00", 22),
+        ("2026:06:01 23:00:00", 23),
+        ("2026:06:01 23:30:00", 23),
+        ("2026:06:02 08:00:00", 8),
+        ("2026:06:02 08:30:00", 8),
+        ("2026:06:02 10:00:00", 10),
+        ("2026:06:02 10:30:00", 10),
+        ("2026:06:02 11:00:00", 11),
+        ("2026:06:02 21:00:00", 21),
+        ("2026:06:02 21:30:00", 21),
+        ("2026:06:02 22:00:00", 22),
+        ("2026:06:02 23:00:00", 23),
+        ("2026:06:02 23:30:00", 23),
+    ];
+    let mut paths_no_tz = Vec::new();
+    let mut paths_with_tz = Vec::new();
+    for (i, &(dt, _)) in schedule.iter().enumerate() {
+        let img = make_photo(320, 420, i as u32 + 11);
+        let p_no = photos_dir.join(format!("notz_{i:02}.jpg"));
+        write_jpeg_with_exif_datetime(&p_no, &img, dt, None);
+        paths_no_tz.push(format!("/local/notz_{i:02}.jpg"));
+
+        let p_tz = photos_dir.join(format!("withtz_{i:02}.jpg"));
+        write_jpeg_with_exif_datetime(&p_tz, &img, dt, Some("+08:00"));
+        paths_with_tz.push(format!("/local/withtz_{i:02}.jpg"));
+    }
+
+    // 1. Rule-only ordering on timezone-less EXIF photos: daytime (8..11) MUST come before night (21..23)
+    //    without oscillating 8, 21, 8, 23!
+    let (s, j_rule) = req(
+        &app,
+        Method::POST,
+        "/api/films",
+        Some(&admin_tok),
+        Some(json!({
+            "template_id": TEMPLATE_DAILY_FILM,
+            "photo_paths": paths_no_tz,
+            "seed": 42,
+            "use_ai": false
+        })),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED);
+    let d_rule =
+        wait_job_plan_and_cancel_render(&app, &admin_tok, j_rule["id"].as_i64().unwrap()).await;
+    let hours_rule: Vec<i64> = d_rule["plan"]["photos"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p["taken_at"].as_i64().unwrap().rem_euclid(86_400) / 3600)
+        .collect();
+    let first_half_h = hours_rule[..hours_rule.len() / 2].iter().sum::<i64>() as f64
+        / (hours_rule.len() / 2) as f64;
+    let second_half_h = hours_rule[hours_rule.len() / 2..].iter().sum::<i64>() as f64
+        / (hours_rule.len() - hours_rule.len() / 2) as f64;
+    assert!(
+        first_half_h < 12.0 && second_half_h > 20.0,
+        "timezone-less EXIF photos must order daytime before night, got hours={:?}",
+        hours_rule
+    );
+
+    // 2. AI pipeline prompts on timezone-less EXIF photos: MUST send "08:00" / "08:00拍", NEVER "16:00拍"!
+    mock_state.requests.lock().unwrap().clear();
+    let (s, j_ai_notz) = req(
+        &app,
+        Method::POST,
+        "/api/films",
+        Some(&admin_tok),
+        Some(json!({
+            "template_id": TEMPLATE_DAILY_FILM,
+            "photo_paths": paths_no_tz,
+            "seed": 42,
+            "use_ai": true
+        })),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED);
+    let _ =
+        wait_job_plan_and_cancel_render(&app, &admin_tok, j_ai_notz["id"].as_i64().unwrap()).await;
+    let captured_notz: String = mock_state
+        .requests
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|r| r.body.to_string())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        captured_notz.contains("08:00拍"),
+        "AI copy prompt must receive 08:00拍 for EXIF 08:00 without TZ"
+    );
+    assert!(
+        !captured_notz.contains("16:00拍"),
+        "AI copy prompt must NOT shift EXIF 08:00 to 16:00拍"
+    );
+
+    // 3. Same EXIF photos WITH "+08:00" MUST ALSO send "08:00拍" (shooting-location wall-clock)!
+    mock_state.requests.lock().unwrap().clear();
+    let (s, j_ai_tz) = req(
+        &app,
+        Method::POST,
+        "/api/films",
+        Some(&admin_tok),
+        Some(json!({
+            "template_id": TEMPLATE_DAILY_FILM,
+            "photo_paths": paths_with_tz,
+            "seed": 42,
+            "use_ai": true
+        })),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED);
+    let _ =
+        wait_job_plan_and_cancel_render(&app, &admin_tok, j_ai_tz["id"].as_i64().unwrap()).await;
+    let captured_tz: String = mock_state
+        .requests
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|r| r.body.to_string())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        captured_tz.contains("08:00拍"),
+        "AI copy prompt must receive 08:00拍 for EXIF 08:00 +08:00"
+    );
+
+    // 4. Item 7: Verify rendered MP4 `comment` metadata tag is pure ASCII English identifiers
+    //    (e.g. `components=director,vision,copy,music`, NEVER garbled `,AI`)!
+    let mp4_tmp = TempDir::new().unwrap();
+    let wav_path = mp4_tmp.path().join("short.wav");
+    let t75 = builtin_test_tracks()
+        .into_iter()
+        .find(|t| t.id == TEST_TRACK_FILM_75)
+        .unwrap();
+    synthesize_test_wav(&t75, &wav_path).unwrap();
+    let mut mini_plan = drivehub_api::film::schema::FilmPlan {
+        schema_version: 1,
+        seed: 1,
+        template_id: TEMPLATE_DAILY_FILM.into(),
+        template: daily_film_template(),
+        music_id: TEST_TRACK_FILM_75.into(),
+        music_bpm: 75.0,
+        music_is_test: true,
+        music_beat0_secs: 0.0,
+        total_frames: 45, // 1.5s fast encode (> 1.0s min audio target) to verify MP4 container metadata!
+        duration_secs: 1.5,
+        date_label: "2026.06.01".into(),
+        photos: vec![PlanPhoto {
+            path: "/a.jpg".into(),
+            taken_at: None,
+            width: 320,
+            height: 480,
+            quality_score: 1.0,
+            boxes: PhotoBoxes::default(),
+            force_frame: false,
+        }],
+        candidate_paths: vec![],
+        candidate_boxes: Default::default(),
+        explicit_order: true,
+        shots: vec![PlanShot {
+            index: 0,
+            section: SectionKind::Intro,
+            layout: LayoutKind::Single,
+            photo_indices: vec![0],
+            start_beat: 0.0,
+            end_beat: 2.0,
+            start_secs: 0.0,
+            end_secs: 1.5,
+            start_frame: 0,
+            end_frame: 45,
+            transition: TransitionKind::None,
+            motion: MotionKind::Still,
+            beat_pulse: false,
+            rewind: false,
+            framed: false,
+        }],
+        captions: vec![],
+        reused_photos: vec![],
+        skipped_corrupt_photos: vec![],
+        ai_meta: Some(json!({
+            "used_ai": true,
+            "director": "ai",
+            "vision": "ai",
+            "copy": "ai",
+            "template": "ai",
+            "music": { "kind": "library_ai", "is_ai_generated": true },
+            "ai_components": ["选片编排", "看图认主体", "文案与花字", "模板设计", "AI 配乐"]
+        })),
+    };
+    let loaded = vec![LoadedPhoto::from_rgb(
+        make_photo(320, 480, 1),
+        PhotoBoxes::default(),
+        false,
+    )];
+    let ctx = Arc::new(RenderContext::new(mini_plan.clone(), loaded));
+    let out_mp4 = mp4_tmp.path().join("meta_check.mp4");
+    let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    render_plan_to_mp4(
+        ctx,
+        "ffmpeg",
+        &wav_path,
+        mp4_tmp.path(),
+        &out_mp4,
+        2,
+        cancel,
+        |_| {},
+    )
+    .await
+    .expect("mini mp4 render must succeed");
+    let probe = std::process::Command::new("ffprobe")
+        .args([
+            "-v",
+            "quiet",
+            "-show_entries",
+            "format_tags=comment",
+            "-of",
+            "default=nw=1:nk=1",
+        ])
+        .arg(&out_mp4)
+        .output()
+        .expect("ffprobe must run");
+    let comment = String::from_utf8_lossy(&probe.stdout).trim().to_string();
+    assert_eq!(
+        comment, "AI-assisted film (DriveHub); components=director,vision,copy,template,music",
+        "MP4 comment tag must use clean ASCII component identifiers"
+    );
+    let _ = &mut mini_plan;
 }

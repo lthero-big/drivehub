@@ -6,7 +6,7 @@ use crate::auth::{now, Principal};
 use crate::error::{ApiError, ApiResult};
 use crate::film::ai::{run_ai_copy, run_ai_director, run_ai_vision};
 use crate::film::audio::check_ffmpeg_available;
-use crate::film::compose::ComposeCoordinator;
+use crate::film::compose::{recover_stale_compositions, ComposeCoordinator};
 use crate::film::layout::{fill_missing_boxes, needs_frame_for_photo_boxes};
 use crate::film::music::{resolve_track_for_user, ResolvedTrack};
 use crate::film::picker::{
@@ -21,7 +21,9 @@ use crate::film::schema::{
 };
 use crate::film::templates::find_builtin_template;
 use crate::gallery::ai::ResolvedAiConfig;
-use crate::gallery::media::{is_supported_image, parse_exif_and_orientation, ThumbSize};
+use crate::gallery::media::{
+    is_supported_image, parse_exif_and_orientation, parse_exif_wall_clock_ts, ThumbSize,
+};
 use crate::mount_guard::{is_p115_kind, with_op_kind, OpKind};
 use crate::video_cover::fetch_trusted_thumbnail;
 use crate::AppState;
@@ -168,6 +170,15 @@ pub enum StoredJobPlan {
         /// Marks templates created via `POST /api/films/templates/design` for provenance tracking.
         #[serde(default)]
         template_is_ai: bool,
+        /// Preserved copywriting provenance when rerendering with existing captions (e.g. `selection_only`).
+        #[serde(default)]
+        inherited_copy_source: Option<AiStageSource>,
+        /// Preserved vision provenance when reusing existing AI vision boxes across rerenders.
+        #[serde(default)]
+        inherited_vision_source: Option<AiStageSource>,
+        /// Models recorded on the parent film when inheriting AI copy or vision results.
+        #[serde(default)]
+        inherited_models: Vec<String>,
     },
     /// Copy-only rerender (`rerender_mode == copy_only`): keeps exact selected photos, order,
     /// boxes, template, and music while regenerating captions & fancy styles.
@@ -276,7 +287,7 @@ pub struct FilmEngine {
     /// Strict 1-at-a-time decode gate so multiple huge (12MP/48MP) photos are never decoded in RAM simultaneously.
     decode_sem: Arc<Semaphore>,
     /// Single-flight idempotency coordinator for on-demand AI music composition.
-    compose_coord: ComposeCoordinator,
+    compose_coord: Arc<ComposeCoordinator>,
     /// Optional test hook pausing right after a job enters `running` (used for deterministic concurrency/cancel tests).
     test_hold_before_fetch: Mutex<Option<Duration>>,
 }
@@ -292,12 +303,12 @@ impl FilmEngine {
             notify: Notify::new(),
             active_cancels: Mutex::new(HashMap::new()),
             decode_sem: Arc::new(Semaphore::new(1)),
-            compose_coord: ComposeCoordinator::default(),
+            compose_coord: Arc::new(ComposeCoordinator::default()),
             test_hold_before_fetch: Mutex::new(None),
         })
     }
 
-    pub fn compose_coord(&self) -> &ComposeCoordinator {
+    pub fn compose_coord(&self) -> &Arc<ComposeCoordinator> {
         &self.compose_coord
     }
 
@@ -322,6 +333,9 @@ impl FilmEngine {
         let _ = std::fs::create_dir_all(cfg.tmp_dir());
 
         let recovered = recover_interrupted_jobs(&st.db).await?;
+        if let Err(e) = recover_stale_compositions(&st.db).await {
+            tracing::warn!(error = %e, "recover_stale_compositions failed on startup");
+        }
         let me = Arc::clone(self);
         tokio::spawn(async move {
             me.worker_loop(st).await;
@@ -640,6 +654,9 @@ impl FilmEngine {
                 use_ai,
                 ai_skip_copy,
                 template_is_ai,
+                inherited_copy_source,
+                inherited_vision_source,
+                inherited_models,
             } => {
                 validate_caption_overrides(&template, &caption_overrides)
                     .map_err(|m| FilmExecErr::fail("invalid_caption", m))?;
@@ -741,6 +758,10 @@ impl FilmEngine {
                                     .map_err(|m| FilmExecErr::fail("insufficient_photos", m))?
                                 }
                                 Err(err) => {
+                                    ai_meta.total_estimated_cost_usd += err.incurred_cost_usd;
+                                    for m in &err.models {
+                                        record_model(m, &mut ai_meta);
+                                    }
                                     ai_meta.director = AiStageSource::RuleFallback;
                                     ai_meta.notices.push(format!(
                                         "AI 选片编排未成功（{}），已自动改用规则选片",
@@ -791,12 +812,12 @@ impl FilmEngine {
                     .map_err(|m| FilmExecErr::fail("insufficient_photos", m))?
                 };
 
-                // Preserve ALL candidate paths & user-supplied candidate boxes verbatim.
+                // Preserve ALL candidate paths and only caller/inherited explicit boxes (never
+                // leaking heuristic Phase-1 boxes into `candidate_boxes`, so rerenders can tell
+                // which photos already have real AI/manual boxes vs still need AI vision).
                 output.plan.candidate_paths =
                     fetched.analyzed.iter().map(|a| a.path.clone()).collect();
-                if !photo_boxes.is_empty() {
-                    output.plan.candidate_boxes = photo_boxes.clone();
-                }
+                output.plan.candidate_boxes = photo_boxes.clone();
 
                 // Phase 2: Load ONLY the selected 16..27 photos sequentially (<= 1920px each).
                 let mut loaded = load_selected_photos(
@@ -852,6 +873,10 @@ impl FilmEngine {
                                 recompute_plan_framing(&mut output.plan, &mut loaded);
                             }
                             Err(err) => {
+                                ai_meta.total_estimated_cost_usd += err.incurred_cost_usd;
+                                for m in &err.models {
+                                    record_model(m, &mut ai_meta);
+                                }
                                 ai_meta.vision = AiStageSource::RuleFallback;
                                 ai_meta.notices.push(format!(
                                     "AI 看图认主体未成功（{}），已自动使用规则估算主体与空白区",
@@ -861,7 +886,12 @@ impl FilmEngine {
                         }
                     }
                 } else if !photo_boxes.is_empty() && vision_indices.is_empty() {
-                    ai_meta.vision = AiStageSource::Manual;
+                    ai_meta.vision = inherited_vision_source.unwrap_or(AiStageSource::Manual);
+                    if ai_meta.vision == AiStageSource::Ai {
+                        for m in &inherited_models {
+                            record_model(m, &mut ai_meta);
+                        }
+                    }
                 } else {
                     ai_meta.vision = AiStageSource::RuleOnly;
                 }
@@ -935,6 +965,10 @@ impl FilmEngine {
                                 }
                             }
                             Err(err) => {
+                                ai_meta.total_estimated_cost_usd += err.incurred_cost_usd;
+                                for m in &err.models {
+                                    record_model(m, &mut ai_meta);
+                                }
                                 ai_meta.copy = AiStageSource::RuleFallback;
                                 ai_meta.notices.push(format!(
                                     "AI 文案生成未成功（{}），已自动使用默认文案",
@@ -944,7 +978,15 @@ impl FilmEngine {
                         }
                     }
                 } else if all_overridden || ai_skip_copy {
-                    ai_meta.copy = AiStageSource::Manual;
+                    ai_meta.copy = inherited_copy_source.unwrap_or(AiStageSource::Manual);
+                    if matches!(
+                        ai_meta.copy,
+                        AiStageSource::Ai | AiStageSource::PartialFallback
+                    ) {
+                        for m in &inherited_models {
+                            record_model(m, &mut ai_meta);
+                        }
+                    }
                 } else {
                     ai_meta.copy = AiStageSource::RuleOnly;
                 }
@@ -1087,6 +1129,12 @@ impl FilmEngine {
                                 };
                             }
                             Err(err) => {
+                                ai_meta.total_estimated_cost_usd += err.incurred_cost_usd;
+                                for m in &err.models {
+                                    if !ai_meta.models_used.contains(m) {
+                                        ai_meta.models_used.push(m.clone());
+                                    }
+                                }
                                 ai_meta.copy = AiStageSource::RuleFallback;
                                 ai_meta.notices.push(format!(
                                     "AI 换文案未成功（{}），已保留原文案",
@@ -1899,6 +1947,7 @@ async fn analyze_one_candidate(
 
     let ap = tokio::task::spawn_blocking(move || {
         let (orientation, exif_meta) = parse_exif_and_orientation(&bytes);
+        let exif_wall_ts = parse_exif_wall_clock_ts(&bytes);
         let mut dyn_img = image::load_from_memory(&bytes)
             .map_err(|_| PhotoFetchErr::Corrupt("图片文件已损坏或格式不支持".into()))?;
         drop(bytes);
@@ -1929,7 +1978,9 @@ async fn analyze_one_candidate(
         let (quality_score, dhash, color_hist) =
             analyze_image_features(&tiny, featured, &text_hint);
         let boxes = fill_missing_boxes(&tiny, &provided_boxes);
-        let taken_at = db_taken_at.or(exif_meta.taken_at);
+        // Prefer shooting-location EXIF wall-clock timestamp directly (both with and without
+        // OffsetTimeOriginal) so timestamps never drift by +8 hours.
+        let taken_at = exif_wall_ts.or(db_taken_at).or(exif_meta.taken_at);
 
         Ok(AnalyzedPhoto {
             path: real_path_owned,
@@ -2140,7 +2191,7 @@ fn build_initial_ai_meta(
         director: AiStageSource::RuleOnly,
         vision: AiStageSource::RuleOnly,
         copy: AiStageSource::RuleOnly,
-        template: if template_is_ai {
+        template: if template_is_ai || template.ai_designed {
             AiStageSource::Ai
         } else if find_builtin_template(&template.id).is_some() {
             AiStageSource::Builtin
@@ -2254,7 +2305,7 @@ pub async fn collect_dir_photos(
         let ts = db_ts.flatten().or(e.modified_unix);
         if let Some((ty, tm)) = target_ym {
             let Some(t) = ts else { continue };
-            let (y, m, _) = crate::film::picker::unix_to_ymd(t + 8 * 3600);
+            let (y, m, _) = crate::film::picker::unix_to_ymd(t);
             if (y, m) != (ty, tm) {
                 continue;
             }

@@ -70,6 +70,43 @@ impl FilmAiError {
     }
 }
 
+/// Stage-level AI failure carrying any upstream token cost already incurred before failing
+/// (e.g. Round-1 tokens before Round-2 failure, safety-blocked completions, or broken JSON),
+/// so `FilmAiMeta::total_estimated_cost_usd` stays strictly consistent with `ai_usage_logs`.
+#[derive(Debug, Clone)]
+pub struct FilmAiStageError {
+    pub err: FilmAiError,
+    pub incurred_cost_usd: f64,
+    pub models: Vec<String>,
+}
+
+impl FilmAiStageError {
+    pub fn from_err(err: FilmAiError, stats: &[AiCallStats]) -> Self {
+        let incurred_cost_usd = stats.iter().map(|s| s.cost_usd).sum();
+        let mut models = Vec::new();
+        for s in stats {
+            if !s.model.is_empty() && !models.contains(&s.model) {
+                models.push(s.model.clone());
+            }
+        }
+        Self {
+            err,
+            incurred_cost_usd,
+            models,
+        }
+    }
+
+    pub fn user_message(&self) -> &str {
+        self.err.user_message()
+    }
+}
+
+struct RawJsonCallOutcome {
+    raw_text: String,
+    parsed: Result<Value, String>,
+    stats: AiCallStats,
+}
+
 /// Redacts any configured secret from strings before logging or returning to callers.
 pub fn redact_secret(text: &str, secret: Option<&str>) -> String {
     let mut s = text.trim().replace(['\n', '\r'], " ");
@@ -264,8 +301,12 @@ fn is_content_blocked_reason(reason: &str) -> bool {
 /// Executes one logged JSON-response AI call across any configured AI Center provider.
 /// Enforces budget BEFORE calling upstream, redacts API keys from all logs/errors,
 /// and records exact usage & cost into `ai_usage_logs`.
+///
+/// Unlike `invoke_film_json_call`, this preserves broken JSON text AND incurred token cost
+/// so callers (`run_ai_director`, `run_ai_copy`, `run_ai_design_template`) can send broken
+/// JSON back to the model for one repair round and account for every billed call.
 #[allow(clippy::too_many_arguments)]
-pub async fn invoke_film_json_call(
+async fn invoke_film_raw_json_call(
     db: &SqlitePool,
     cfg: &ResolvedAiConfig,
     task_type: &str,
@@ -273,25 +314,33 @@ pub async fn invoke_film_json_call(
     temperature: f32,
     thinking_level: &str,
     image_count: u32,
-) -> Result<(String, Value, AiCallStats), FilmAiError> {
+) -> Result<RawJsonCallOutcome, (FilmAiError, Option<AiCallStats>)> {
     if !cfg.film_configured() {
-        return Err(FilmAiError::NotConfigured(
-            "未配置 AI 服务商或 API 密钥，已自动使用规则模式".into(),
+        return Err((
+            FilmAiError::NotConfigured("未配置 AI 服务商或 API 密钥，已自动使用规则模式".into()),
+            None,
         ));
     }
 
     let provider = cfg.active_film_provider();
     let model = cfg.active_film_model();
-    let tmpl = find_provider(provider)
-        .ok_or_else(|| FilmAiError::NotConfigured(format!("未知的 AI 服务商: {provider}")))?;
-    let cred = cfg
-        .provider_cred(provider)
-        .ok_or_else(|| FilmAiError::NotConfigured("未找到 AI 服务商凭据配置".into()))?;
+    let tmpl = find_provider(provider).ok_or_else(|| {
+        (
+            FilmAiError::NotConfigured(format!("未知的 AI 服务商: {provider}")),
+            None,
+        )
+    })?;
+    let cred = cfg.provider_cred(provider).ok_or_else(|| {
+        (
+            FilmAiError::NotConfigured("未找到 AI 服务商凭据配置".into()),
+            None,
+        )
+    })?;
     if tmpl.requires_api_key && cred.api_key.is_none() {
-        return Err(FilmAiError::NotConfigured(format!(
-            "{} 尚未配置 API 密钥",
-            tmpl.display_name
-        )));
+        return Err((
+            FilmAiError::NotConfigured(format!("{} 尚未配置 API 密钥", tmpl.display_name)),
+            None,
+        ));
     }
 
     // Check daily/monthly budget hard-stop BEFORE hitting upstream!
@@ -313,7 +362,7 @@ pub async fn invoke_film_json_call(
             },
         )
         .await;
-        return Err(FilmAiError::BudgetExceeded(reason));
+        return Err((FilmAiError::BudgetExceeded(reason), None));
     }
 
     let (http, http_local) = build_http_clients();
@@ -485,7 +534,7 @@ pub async fn invoke_film_json_call(
                 },
             )
             .await;
-            return Err(err);
+            return Err((err, None));
         }
     };
 
@@ -531,7 +580,7 @@ pub async fn invoke_film_json_call(
             },
         )
         .await;
-        return Err(err);
+        return Err((err, None));
     }
 
     let resp_json: Value = match serde_json::from_str(&resp_text) {
@@ -555,7 +604,7 @@ pub async fn invoke_film_json_call(
                 },
             )
             .await;
-            return Err(err);
+            return Err((err, None));
         }
     };
 
@@ -634,6 +683,12 @@ pub async fn invoke_film_json_call(
         usage.output_tokens,
         &cfg.price_overrides,
     );
+    let call_stats = AiCallStats {
+        provider: provider.to_string(),
+        model: model.to_string(),
+        usage: usage.clone(),
+        cost_usd,
+    };
 
     if let Some(br) = block_reason {
         let msg = format!("内容被 AI 服务商安全策略拦截（{br}）");
@@ -654,33 +709,14 @@ pub async fn invoke_film_json_call(
             },
         )
         .await;
-        return Err(FilmAiError::ContentBlocked(msg));
+        return Err((FilmAiError::ContentBlocked(msg), Some(call_stats)));
     }
 
-    let parsed = match extract_json_object(&raw_text) {
-        Ok(v) => v,
-        Err(e) => {
-            let _ = record_usage_log(
-                db,
-                NewUsageLog {
-                    provider,
-                    model,
-                    task_type,
-                    gallery_id: None,
-                    photo_rel: None,
-                    usage,
-                    image_count,
-                    latency_ms,
-                    estimated_cost_usd: cost_usd,
-                    status: "error",
-                    error_msg: Some(&e),
-                },
-            )
-            .await;
-            return Err(FilmAiError::InvalidFormat(e));
-        }
+    let parsed = extract_json_object(&raw_text);
+    let (log_status, log_err) = match &parsed {
+        Ok(_) => ("ok", None),
+        Err(e) => ("error", Some(e.as_str())),
     };
-
     let _ = record_usage_log(
         db,
         NewUsageLog {
@@ -689,26 +725,47 @@ pub async fn invoke_film_json_call(
             task_type,
             gallery_id: None,
             photo_rel: None,
-            usage: usage.clone(),
+            usage,
             image_count,
             latency_ms,
             estimated_cost_usd: cost_usd,
-            status: "ok",
-            error_msg: None,
+            status: log_status,
+            error_msg: log_err,
         },
     )
     .await;
 
-    Ok((
+    Ok(RawJsonCallOutcome {
         raw_text,
         parsed,
-        AiCallStats {
-            provider: provider.to_string(),
-            model: model.to_string(),
-            usage,
-            cost_usd,
-        },
-    ))
+        stats: call_stats,
+    })
+}
+
+/// Convenience wrapper for callers that only need a single parsed JSON object.
+#[allow(clippy::too_many_arguments)]
+pub async fn invoke_film_json_call(
+    db: &SqlitePool,
+    cfg: &ResolvedAiConfig,
+    task_type: &str,
+    messages: &[ChatMessage],
+    temperature: f32,
+    thinking_level: &str,
+    image_count: u32,
+) -> Result<(String, Value, AiCallStats), FilmAiError> {
+    let outcome = invoke_film_raw_json_call(
+        db,
+        cfg,
+        task_type,
+        messages,
+        temperature,
+        thinking_level,
+        image_count,
+    )
+    .await
+    .map_err(|(e, _)| e)?;
+    let val = outcome.parsed.map_err(FilmAiError::InvalidFormat)?;
+    Ok((outcome.raw_text, val, outcome.stats))
 }
 
 // =========================================================================
@@ -733,9 +790,8 @@ fn format_candidate_time(ts: Option<i64>) -> String {
     let Some(t) = ts.filter(|&x| x > 946_684_800) else {
         return "时间未知".into();
     };
-    let local = t + 8 * 3600;
-    let (_, _, d) = unix_to_ymd(local);
-    let sec = local.rem_euclid(86_400);
+    let (_, _, d) = unix_to_ymd(t);
+    let sec = t.rem_euclid(86_400);
     let h = sec / 3600;
     let m = (sec % 3600) / 60;
     format!("{d:02}日{h:02}:{m:02}")
@@ -745,11 +801,39 @@ fn format_hhmm(ts: Option<i64>) -> String {
     let Some(t) = ts.filter(|&x| x > 946_684_800) else {
         return String::new();
     };
-    let local = t + 8 * 3600;
-    let sec = local.rem_euclid(86_400);
+    let sec = t.rem_euclid(86_400);
     let h = sec / 3600;
     let m = (sec % 3600) / 60;
     format!("{h:02}:{m:02}拍 ")
+}
+
+fn summarize_director_failure(errors: &[String]) -> String {
+    let has_json = errors.iter().any(|e| e.contains("JSON"));
+    let has_oob = errors
+        .iter()
+        .any(|e| e.contains("不存在的照片编号") || e.contains("不存在的编号"));
+    let has_dup_id = errors.iter().any(|e| e.contains("重复照片编号"));
+    let has_near_dup = errors.iter().any(|e| e.contains("画面几乎重复"));
+    let has_count = errors
+        .iter()
+        .any(|e| e.contains("应为") || e.contains("缺少"));
+    let has_tr = errors
+        .iter()
+        .any(|e| e.contains("转场") || e.contains("transitions"));
+    let reason = if has_json {
+        "模型返回的 JSON 格式损坏"
+    } else if has_oob || has_dup_id {
+        "模型返回的照片编号无效或重复"
+    } else if has_near_dup {
+        "模型同时选中了多组雷同照片"
+    } else if has_count {
+        "模型返回的镜头数量或字段不完整"
+    } else if has_tr {
+        "模型返回的转场规则不合规"
+    } else {
+        "模型返回的编排方案未通过校验"
+    };
+    format!("AI 选片编排两次校验均未通过（{reason}，详情已记入服务日志）")
 }
 
 fn compute_dup_pairs(candidates: &[AnalyzedPhoto]) -> Vec<(usize, usize)> {
@@ -787,7 +871,8 @@ fn is_fast_beat_canonical(template: &FilmTemplate) -> bool {
 }
 
 /// Calls AI to select & arrange candidate photos for `template`.
-/// Validates against Stage 1's `validate_template` and runs at most ONE repair round if invalid.
+/// Validates against Stage 1's `validate_template` and runs at most ONE repair round if invalid
+/// (including broken JSON responses).
 pub async fn run_ai_director(
     db: &SqlitePool,
     cfg: &ResolvedAiConfig,
@@ -795,7 +880,7 @@ pub async fn run_ai_director(
     template: &FilmTemplate,
     music: &MusicTrack,
     seed: u64,
-) -> Result<DirectorResult, FilmAiError> {
+) -> Result<DirectorResult, FilmAiStageError> {
     let dup_pairs = compute_dup_pairs(candidates);
     let mut list_lines = Vec::with_capacity(candidates.len());
     for (i, c) in candidates.iter().enumerate() {
@@ -895,7 +980,7 @@ pub async fn run_ai_director(
     let mut last_errors: Vec<String> = Vec::new();
 
     for attempt in 0..2 {
-        let (raw_text, val, st) = invoke_film_json_call(
+        let outcome = match invoke_film_raw_json_call(
             db,
             cfg,
             "film_direct",
@@ -904,8 +989,43 @@ pub async fn run_ai_director(
             &cfg.film.director_thinking_level,
             0,
         )
-        .await?;
-        stats.push(st);
+        .await
+        {
+            Ok(o) => o,
+            Err((err, opt_st)) => {
+                if let Some(st) = opt_st {
+                    stats.push(st);
+                }
+                return Err(FilmAiStageError::from_err(err, &stats));
+            }
+        };
+        stats.push(outcome.stats);
+
+        let val = match outcome.parsed {
+            Ok(v) => v,
+            Err(parse_err) => {
+                last_errors = vec![parse_err];
+                if attempt == 0 {
+                    tracing::warn!(
+                        details = %last_errors[0],
+                        "AI director returned malformed JSON on attempt 1; requesting one repair"
+                    );
+                    messages.push(ChatMessage {
+                        role: "model",
+                        parts: vec![ChatPart::Text(
+                            outcome.raw_text.chars().take(3000).collect(),
+                        )],
+                    });
+                    messages.push(ChatMessage {
+                        role: "user",
+                        parts: vec![ChatPart::Text(
+                            "你刚才输出的 JSON 格式损坏无法解析，请不要附带任何解释文字，直接重新输出完整合法的 JSON 对象。".into(),
+                        )],
+                    });
+                }
+                continue;
+            }
+        };
 
         let check_res = if fast_canonical {
             validate_fast_beat_director(
@@ -937,7 +1057,7 @@ pub async fn run_ai_director(
                 if attempt == 0 {
                     messages.push(ChatMessage {
                         role: "model",
-                        parts: vec![ChatPart::Text(raw_text)],
+                        parts: vec![ChatPart::Text(outcome.raw_text)],
                     });
                     messages.push(ChatMessage {
                         role: "user",
@@ -951,10 +1071,15 @@ pub async fn run_ai_director(
         }
     }
 
-    Err(FilmAiError::InvalidFormat(format!(
-        "AI 选片编排两次校验均未通过：{}",
-        last_errors.join("；")
-    )))
+    tracing::warn!(
+        error_count = last_errors.len(),
+        details = %last_errors.join("；"),
+        "AI director failed validation after repair round"
+    );
+    Err(FilmAiStageError::from_err(
+        FilmAiError::InvalidFormat(summarize_director_failure(&last_errors)),
+        &stats,
+    ))
 }
 
 fn validate_fast_beat_director(
@@ -1351,9 +1476,12 @@ pub async fn run_ai_vision(
     db: &SqlitePool,
     cfg: &ResolvedAiConfig,
     selected_photos: &[(usize, &RgbImage)],
-) -> Result<VisionBoxesResult, FilmAiError> {
+) -> Result<VisionBoxesResult, FilmAiStageError> {
     if selected_photos.is_empty() {
-        return Err(FilmAiError::InvalidFormat("没有需要看图的照片".into()));
+        return Err(FilmAiStageError::from_err(
+            FilmAiError::InvalidFormat("没有需要看图的照片".into()),
+            &[],
+        ));
     }
 
     let mut parts = Vec::with_capacity(selected_photos.len() * 2 + 1);
@@ -1370,7 +1498,8 @@ pub async fn run_ai_vision(
     ));
 
     for &(idx, rgb) in selected_photos {
-        let jpeg = prepare_vision_jpeg(rgb).map_err(FilmAiError::InvalidFormat)?;
+        let jpeg = prepare_vision_jpeg(rgb)
+            .map_err(|e| FilmAiStageError::from_err(FilmAiError::InvalidFormat(e), &[]))?;
         parts.push(ChatPart::Text(format!("[{idx}]")));
         parts.push(ChatPart::Jpeg(jpeg));
     }
@@ -1379,7 +1508,7 @@ pub async fn run_ai_vision(
         role: "user",
         parts,
     }];
-    let (_, val, stats) = invoke_film_json_call(
+    let outcome = invoke_film_raw_json_call(
         db,
         cfg,
         "film_vision",
@@ -1388,7 +1517,16 @@ pub async fn run_ai_vision(
         &cfg.film.vision_thinking_level,
         selected_photos.len() as u32,
     )
-    .await?;
+    .await
+    .map_err(|(err, opt_st)| {
+        let st_slice = opt_st.map(|s| vec![s]).unwrap_or_default();
+        FilmAiStageError::from_err(err, &st_slice)
+    })?;
+
+    let stats = outcome.stats;
+    let val = outcome.parsed.map_err(|e| {
+        FilmAiStageError::from_err(FilmAiError::InvalidFormat(e), std::slice::from_ref(&stats))
+    })?;
 
     let mut out = HashMap::new();
     if let Some(obj) = val.as_object() {
@@ -1482,9 +1620,9 @@ fn parse_deco_kind(raw: &str) -> Option<DecoKind> {
 }
 
 /// Generates full captions & fancy styles matching `ref/script2.py`.
-/// If any slot is over-length or invalid, sends the exact errors back ONCE for rewriting.
-/// Never truncates over-length output into half a sentence — any slot still over-length
-/// after repair falls back cleanly to the template's default caption.
+/// If any slot is over-length or invalid — OR if the returned JSON is broken — sends the exact
+/// error back ONCE for rewriting. Never truncates over-length output into half a sentence:
+/// any slot still over-length after repair falls back cleanly to the template's default caption.
 #[allow(clippy::too_many_arguments)]
 pub async fn run_ai_copy(
     db: &SqlitePool,
@@ -1495,7 +1633,7 @@ pub async fn run_ai_copy(
     photo_hints: &HashMap<String, String>,
     duration_secs: f64,
     variation_seed: u64,
-) -> Result<CopywritingResult, FilmAiError> {
+) -> Result<CopywritingResult, FilmAiStageError> {
     // Helper describing a photo without leaking any filename/path.
     let describe_photo = |pidx: usize| -> String {
         let Some(p) = photos.get(pidx) else {
@@ -1649,9 +1787,10 @@ pub async fn run_ai_copy(
     }];
     let mut stats = Vec::new();
     let mut latest_parsed: Option<Value> = None;
+    let mut last_parse_err: Option<String> = None;
 
     for attempt in 0..2 {
-        let (raw_text, val, st) = invoke_film_json_call(
+        let outcome = match invoke_film_raw_json_call(
             db,
             cfg,
             "film_copy",
@@ -1660,8 +1799,46 @@ pub async fn run_ai_copy(
             &cfg.film.copy_thinking_level,
             0,
         )
-        .await?;
-        stats.push(st);
+        .await
+        {
+            Ok(o) => o,
+            Err((err, opt_st)) => {
+                if let Some(st) = opt_st {
+                    stats.push(st);
+                }
+                return Err(FilmAiStageError::from_err(err, &stats));
+            }
+        };
+        stats.push(outcome.stats);
+
+        let val = match outcome.parsed {
+            Ok(v) => {
+                last_parse_err = None;
+                v
+            }
+            Err(parse_err) => {
+                last_parse_err = Some(parse_err);
+                if attempt == 0 {
+                    tracing::warn!(
+                        details = ?last_parse_err,
+                        "AI copy returned malformed JSON on attempt 1; requesting one repair"
+                    );
+                    messages.push(ChatMessage {
+                        role: "model",
+                        parts: vec![ChatPart::Text(
+                            outcome.raw_text.chars().take(3000).collect(),
+                        )],
+                    });
+                    messages.push(ChatMessage {
+                        role: "user",
+                        parts: vec![ChatPart::Text(
+                            "你刚才输出的 JSON 格式损坏无法解析，请不要附带任何解释文字，直接重新输出完整合法的 JSON 对象。".into(),
+                        )],
+                    });
+                }
+                continue;
+            }
+        };
 
         let errs = validate_copy_json(&val, &expected_keys, &slot_limits, has_q_burst);
         latest_parsed = Some(val);
@@ -1671,7 +1848,7 @@ pub async fn run_ai_copy(
         if attempt == 0 {
             messages.push(ChatMessage {
                 role: "model",
-                parts: vec![ChatPart::Text(raw_text)],
+                parts: vec![ChatPart::Text(outcome.raw_text)],
             });
             messages.push(ChatMessage {
                 role: "user",
@@ -1683,11 +1860,19 @@ pub async fn run_ai_copy(
         }
     }
 
+    let Some(val) = latest_parsed else {
+        return Err(FilmAiStageError::from_err(
+            FilmAiError::InvalidFormat(
+                last_parse_err.unwrap_or_else(|| "AI 文案两次返回的 JSON 格式均损坏".into()),
+            ),
+            &stats,
+        ));
+    };
+
     // Extract every valid slot; any slot STILL over-length or malformed after repair falls back
     // to template default (NEVER chopped into a half-sentence!).
     let mut captions = HashMap::new();
     let mut fallback_slots = Vec::new();
-    let val = latest_parsed.unwrap_or(Value::Null);
 
     for key in &expected_keys {
         let max_c = slot_limits[key];
@@ -1913,7 +2098,7 @@ pub async fn run_ai_design_template(
     let mut last_errs: Vec<String> = Vec::new();
 
     for attempt in 0..2 {
-        let (raw_text, mut val, st) = invoke_film_json_call(
+        let outcome = invoke_film_raw_json_call(
             db,
             cfg,
             "film_template",
@@ -1922,8 +2107,35 @@ pub async fn run_ai_design_template(
             &cfg.film.director_thinking_level,
             0,
         )
-        .await?;
-        stats.push(st);
+        .await
+        .map_err(|(e, _)| e)?;
+        stats.push(outcome.stats);
+
+        let mut val = match outcome.parsed {
+            Ok(v) => v,
+            Err(parse_err) => {
+                last_errs = vec![parse_err];
+                if attempt == 0 {
+                    tracing::warn!(
+                        details = %last_errs[0],
+                        "AI template design returned malformed JSON on attempt 1; requesting one repair"
+                    );
+                    messages.push(ChatMessage {
+                        role: "model",
+                        parts: vec![ChatPart::Text(
+                            outcome.raw_text.chars().take(3000).collect(),
+                        )],
+                    });
+                    messages.push(ChatMessage {
+                        role: "user",
+                        parts: vec![ChatPart::Text(
+                            "你刚才输出的模板 JSON 格式损坏无法解析，请不要附带任何解释文字，直接重新输出完整合法的模板 JSON 对象。".into(),
+                        )],
+                    });
+                }
+                continue;
+            }
+        };
 
         // Assign safe default schema_version & unique id if omitted (never mutating building blocks!).
         if let Some(obj) = val.as_object_mut() {
@@ -1949,7 +2161,8 @@ pub async fn run_ai_design_template(
         }
 
         match parse_and_validate_template(&val, music) {
-            Ok((tpl, validation)) => {
+            Ok((mut tpl, validation)) => {
+                tpl.ai_designed = true;
                 return Ok(DesignedTemplateResult {
                     template: tpl,
                     validation,
@@ -1961,7 +2174,7 @@ pub async fn run_ai_design_template(
                 if attempt == 0 {
                     messages.push(ChatMessage {
                         role: "model",
-                        parts: vec![ChatPart::Text(raw_text)],
+                        parts: vec![ChatPart::Text(outcome.raw_text)],
                     });
                     messages.push(ChatMessage {
                         role: "user",
@@ -1975,8 +2188,21 @@ pub async fn run_ai_design_template(
         }
     }
 
-    Err(FilmAiError::InvalidFormat(format!(
-        "AI 生成的模板两次校验均未通过：{}",
+    tracing::warn!(
+        error_count = last_errs.len(),
+        details = %last_errs.join("；"),
+        "AI template design failed validation after repair round"
+    );
+    let summary = if last_errs.len() <= 3 {
         last_errs.join("；")
+    } else {
+        format!(
+            "{} 等 {} 项校验问题（详情已记入服务日志）",
+            last_errs[0],
+            last_errs.len()
+        )
+    };
+    Err(FilmAiError::InvalidFormat(format!(
+        "AI 生成的模板两次校验均未通过：{summary}"
     )))
 }

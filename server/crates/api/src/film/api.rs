@@ -13,9 +13,9 @@ use crate::film::queue::{
     FilmJobRow, StoredJobPlan,
 };
 use crate::film::schema::{
-    parse_and_validate_template, validate_template, FilmAiMeta, FilmPlan, FilmTemplate, MusicTrack,
-    PhotoBoxes, RerenderMode, TemplateValidationSummary, MAX_PHOTO_BOXES_ENTRIES,
-    MIN_PHOTOS_REQUIRED,
+    parse_and_validate_template, validate_template, AiStageSource, FilmAiMeta, FilmPlan,
+    FilmTemplate, MusicTrack, PhotoBoxes, RerenderMode, TemplateValidationSummary,
+    MAX_PHOTO_BOXES_ENTRIES, MIN_PHOTOS_REQUIRED,
 };
 use crate::film::templates::{
     delete_custom_template, find_builtin_template, get_custom_template_row,
@@ -556,17 +556,24 @@ pub async fn update_template(
         return Err(ApiError::forbidden("无权修改其他用户的自定义模板"));
     }
 
+    let existing_tpl: FilmTemplate = serde_json::from_str(&raw_existing)
+        .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
     let mut tpl: FilmTemplate = if let Some(raw_new) = req.template {
         let mut v = raw_new;
+        let explicit_ai_flag = v.get("ai_designed").is_some();
         if let Some(obj) = v.as_object_mut() {
             obj.insert("id".into(), serde_json::json!(&id));
         }
-        parse_and_validate_template(&v, None)
+        let mut parsed = parse_and_validate_template(&v, None)
             .map_err(|errs| ApiError::bad(format!("模板校验未通过：{}", errs.join("；"))))?
-            .0
+            .0;
+        if !explicit_ai_flag {
+            parsed.ai_designed = existing_tpl.ai_designed;
+        }
+        parsed
     } else {
-        serde_json::from_str(&raw_existing)
-            .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        existing_tpl
     };
 
     if let Some(ref name) = req.name {
@@ -926,10 +933,9 @@ pub async fn create_film(
         let mdir = cfg.music_dir();
         let cdir = cfg.music_cache_dir();
         let fbin = cfg.ffmpeg_bin.clone();
-        let tid = template.id.clone();
-        let tbpm = template.bpm;
+        let tpl_for_music = template.clone();
         tokio::task::spawn_blocking(move || {
-            select_default_music(&mdir, &cdir, &fbin, &tid, tbpm, seed, None)
+            select_default_music(&mdir, &cdir, &fbin, &tpl_for_music, seed, None)
         })
         .await
         .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
@@ -1063,7 +1069,10 @@ pub async fn create_film(
         explicit_order: req.explicit_order.unwrap_or(false),
         use_ai: req.use_ai,
         ai_skip_copy: false,
-        template_is_ai: req.template_is_ai.unwrap_or(false),
+        template_is_ai: req.template_is_ai.unwrap_or(false) || template.ai_designed,
+        inherited_copy_source: None,
+        inherited_vision_source: None,
+        inherited_models: Vec::new(),
     };
     let plan_json = serde_json::to_string(&stored_plan)
         .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
@@ -1294,11 +1303,10 @@ pub async fn rerender_film(
         let mdir = cfg.music_dir();
         let cdir = cfg.music_cache_dir();
         let fbin = cfg.ffmpeg_bin.clone();
-        let tid = target_template.id.clone();
-        let tbpm = target_template.bpm;
+        let tpl_for_music = target_template.clone();
         let prev = base_plan.music_id.clone();
         tokio::task::spawn_blocking(move || {
-            select_default_music(&mdir, &cdir, &fbin, &tid, tbpm, new_seed, Some(&prev))
+            select_default_music(&mdir, &cdir, &fbin, &tpl_for_music, new_seed, Some(&prev))
         })
         .await
         .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
@@ -1316,15 +1324,15 @@ pub async fn rerender_film(
         if base_ok {
             base_plan.music_id.clone()
         } else {
-            select_default_music(
-                &cfg.music_dir(),
-                &cfg.music_cache_dir(),
-                &cfg.ffmpeg_bin,
-                &target_template.id,
-                target_template.bpm,
-                new_seed,
-                None,
-            )
+            let mdir = cfg.music_dir();
+            let cdir = cfg.music_cache_dir();
+            let fbin = cfg.ffmpeg_bin.clone();
+            let tpl_for_music = target_template.clone();
+            tokio::task::spawn_blocking(move || {
+                select_default_music(&mdir, &cdir, &fbin, &tpl_for_music, new_seed, None)
+            })
+            .await
+            .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
         }
     } else {
         base_plan.music_id.clone()
@@ -1446,19 +1454,41 @@ pub async fn rerender_film(
             st.authorize(&p, real_no_slash, READ | DOWNLOAD, CH_API, "film_rerender")?;
         }
 
-        // Preserve ALL candidate photos' semantic boxes (including photos NOT picked in the
-        // previous render!) so newly selected photos retain their exact subject/text/empty boxes.
-        let mut photo_boxes: HashMap<String, PhotoBoxes> = base_plan.candidate_boxes.clone();
-        for pp in &base_plan.photos {
-            photo_boxes
-                .entry(pp.path.clone())
-                .or_insert_with(|| pp.boxes.clone());
+        let base_ai_meta: Option<FilmAiMeta> = base_plan
+            .ai_meta
+            .as_ref()
+            .and_then(|v| serde_json::from_value(v.clone()).ok());
+        let base_vision = base_ai_meta.as_ref().map(|m| m.vision.clone());
+
+        // Preserve caller-provided or AI-detected semantic boxes without polluting `photo_boxes`
+        // with heuristic fallback boxes from rule-only runs.
+        let mut photo_boxes: HashMap<String, PhotoBoxes> = if matches!(
+            base_vision,
+            Some(AiStageSource::RuleOnly | AiStageSource::RuleFallback)
+        ) {
+            HashMap::new()
+        } else {
+            base_plan.candidate_boxes.clone()
+        };
+        if matches!(
+            base_vision,
+            Some(AiStageSource::Manual | AiStageSource::Ai) | None
+        ) {
+            for pp in &base_plan.photos {
+                if pp.boxes.subject.is_some() || pp.boxes.text.is_some() || pp.boxes.empty.is_some()
+                {
+                    photo_boxes
+                        .entry(pp.path.clone())
+                        .or_insert_with(|| pp.boxes.clone());
+                }
+            }
         }
 
         // Keep existing captions when only seed changed or `selection_only` (same template),
         // but regenerate all captions fresh in `all` mode!
         let mut merged_captions: HashMap<String, CaptionOverride> = HashMap::new();
         let keep_old_captions = !template_changed && mode != RerenderMode::All;
+        let has_req_captions = !req_captions.is_empty();
         if keep_old_captions {
             for c in &base_plan.captions {
                 merged_captions.insert(
@@ -1489,6 +1519,36 @@ pub async fn rerender_film(
         }
         validate_caption_overrides(&target_template, &merged_captions).map_err(ApiError::bad)?;
 
+        let inherited_copy_source = if keep_old_captions {
+            let base_copy = base_ai_meta.as_ref().map(|m| m.copy.clone());
+            if !has_req_captions {
+                base_copy
+            } else if matches!(
+                base_copy,
+                Some(AiStageSource::Ai | AiStageSource::PartialFallback)
+            ) {
+                Some(AiStageSource::PartialFallback)
+            } else {
+                Some(AiStageSource::Manual)
+            }
+        } else {
+            None
+        };
+        let inherited_vision_source = if !photo_boxes.is_empty() {
+            base_vision
+        } else {
+            None
+        };
+        let inherited_models = base_ai_meta
+            .as_ref()
+            .map(|m| m.models_used.clone())
+            .unwrap_or_default();
+        let template_is_ai = target_template.ai_designed
+            || (!template_changed
+                && base_ai_meta
+                    .as_ref()
+                    .is_some_and(|m| m.template == AiStageSource::Ai));
+
         let tid = target_template.id.clone();
         let mid = resolved_music.meta.id.clone();
         let ai_skip_copy = mode == RerenderMode::SelectionOnly && keep_old_captions;
@@ -1508,7 +1568,10 @@ pub async fn rerender_film(
                 explicit_order,
                 use_ai: req.use_ai,
                 ai_skip_copy,
-                template_is_ai: false,
+                template_is_ai,
+                inherited_copy_source,
+                inherited_vision_source,
+                inherited_models,
             },
             tid,
             mid,

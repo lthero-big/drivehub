@@ -117,8 +117,10 @@ pub fn start_of_month_utc(now_ts: i64) -> i64 {
 }
 
 pub async fn spend_since(db: &SqlitePool, since_ts: i64) -> Result<f64, sqlx::Error> {
+    // Include `ok`, `uncertain` (timed-out or restart-interrupted paid music calls), and any
+    // failed call that still consumed upstream tokens/cost, excluding only pre-call budget blocks.
     let sum: f64 = sqlx::query_scalar(
-        "SELECT COALESCE(SUM(estimated_cost_usd), 0.0) FROM ai_usage_logs WHERE ts >= ? AND status = 'ok'",
+        "SELECT COALESCE(SUM(estimated_cost_usd), 0.0) FROM ai_usage_logs WHERE ts >= ? AND status != 'budget_blocked'",
     )
     .bind(since_ts)
     .fetch_one(db)

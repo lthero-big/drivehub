@@ -765,24 +765,38 @@ pub async fn render_plan_to_mp4(
     on_progress(0.08);
 
     // 2. Spawn ffmpeg video encoder receiving RGB24 frames via stdin (explicit duration, no `-shortest`).
-    // Embed a safe internal ASCII provenance comment if AI content was used.
+    // Embed a pure-ASCII provenance comment whenever AI content was used.
     let provenance_comment = ctx.plan.ai_meta.as_ref().and_then(|v| {
-        let used = v.get("used_ai").and_then(|x| x.as_bool()).unwrap_or(false);
+        let mut comps: Vec<&'static str> = Vec::new();
+        if v.get("director").and_then(|x| x.as_str()) == Some("ai") {
+            comps.push("director");
+        }
+        if v.get("vision").and_then(|x| x.as_str()) == Some("ai") {
+            comps.push("vision");
+        }
+        if matches!(
+            v.get("copy").and_then(|x| x.as_str()),
+            Some("ai" | "partial_fallback")
+        ) {
+            comps.push("copy");
+        }
+        if v.get("template").and_then(|x| x.as_str()) == Some("ai") {
+            comps.push("template");
+        }
         let music_ai = v
             .get("music")
             .and_then(|m| m.get("is_ai_generated"))
             .and_then(|x| x.as_bool())
             .unwrap_or(false);
-        if used || music_ai {
-            let comps: Vec<&str> = v
-                .get("ai_components")
-                .and_then(|a| a.as_array())
-                .map(|arr| arr.iter().filter_map(|x| x.as_str()).collect())
-                .unwrap_or_default();
+        if music_ai {
+            comps.push("music");
+        }
+        let used = v.get("used_ai").and_then(|x| x.as_bool()).unwrap_or(false);
+        if used || !comps.is_empty() {
             Some(format!(
                 "AI-assisted film (DriveHub); components={}",
                 if comps.is_empty() {
-                    "music".to_string()
+                    "ai".to_string()
                 } else {
                     comps.join(",")
                 }

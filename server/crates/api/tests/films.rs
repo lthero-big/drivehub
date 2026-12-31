@@ -1163,6 +1163,9 @@ async fn film_restart_recovery_requeues_or_fails_running_jobs() {
         use_ai: Some(false),
         ai_skip_copy: false,
         template_is_ai: false,
+        inherited_copy_source: None,
+        inherited_vision_source: None,
+        inherited_models: vec![],
     })
     .unwrap();
 

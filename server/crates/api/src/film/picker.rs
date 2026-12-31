@@ -755,11 +755,11 @@ pub fn cap_fast_template_frames(
     }
 }
 
-/// Computes local (UTC+8) time-of-day ordering key in seconds so multi-day shoots progress
-/// naturally from morning/daytime (05:00–16:30) -> sunset (16:30–19:30) -> night (19:30–05:00)
-/// instead of bouncing daytime -> night -> daytime across calendar days.
-pub fn time_of_day_phase_secs(unix_ts: i64) -> i64 {
-    let sec = (unix_ts + 8 * 3600).rem_euclid(86_400);
+/// Computes shooting-location wall-clock time-of-day ordering key in seconds so multi-day
+/// shoots progress naturally from morning/daytime (05:00–16:30) -> sunset (16:30–19:30) ->
+/// night (19:30–05:00) instead of bouncing daytime -> night -> daytime across calendar days.
+pub fn time_of_day_phase_secs(wall_clock_ts: i64) -> i64 {
+    let sec = wall_clock_ts.rem_euclid(86_400);
     // Treat 00:00..05:00 as late night after 24:00 so night scenes stay grouped at the end.
     if sec < 5 * 3600 {
         sec + 86_400
@@ -780,12 +780,12 @@ fn order_with_adjacent_diversity(
         return selected;
     }
 
-    // Detect whether valid timestamps span multiple local calendar days.
+    // Detect whether valid wall-clock timestamps span multiple calendar days.
     let valid_days: Vec<i64> = selected
         .iter()
         .map(|&i| candidates[i].sort_time())
         .filter(|&t| t > 946_684_800)
-        .map(|t| (t + 8 * 3600).div_euclid(86_400))
+        .map(|t| t.div_euclid(86_400))
         .collect();
     let multi_day = valid_days
         .iter()
@@ -870,10 +870,10 @@ fn format_date_label(photos: &[PlanPhoto]) -> String {
         .filter_map(|p| p.taken_at)
         .filter(|&t| t > 946_684_800) // > 2000-01-01
         .min();
-    let Some(unix) = ts else {
+    let Some(wall_ts) = ts else {
         return "2026.01.01".into();
     };
-    let (y, m, d) = unix_to_ymd(unix + 8 * 3600);
+    let (y, m, d) = unix_to_ymd(wall_ts);
     format!("{y:04}.{m:02}.{d:02}")
 }
 
