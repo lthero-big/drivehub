@@ -1559,15 +1559,73 @@ pub fn prepare_captions_rich(
 
         // If this caption belongs to the unified burst group (`q0..q3`), place it using the
         // group's shared font size (`>= 60%` of original) and soft-overlap policy.
+        // Never stamp over faces (`strict_subjects`) or photo signage/text (`photo_texts`):
+        // if the default anchor collides with either, search alternative frame positions first,
+        // and skip this individual burst word if no clean position exists at `>= 60%` size.
         if let Some((shared_sz, allow_soft)) =
             unified_burst_plan.filter(|_| is_burst_word_slot(cap))
         {
             let (lines, sz, total_w, total_h) =
                 fit_single_line_at_fixed_size(fonts, &cap.text, cap.style, shared_sz);
             if !lines.is_empty() {
-                let (_, lines, sz, placement, bubble_pixmap) = eval_caption_placement_rich(
+                let (_, lines, sz, mut placement, bubble_pixmap) = eval_caption_placement_rich(
                     fonts, cap, lines, sz, total_w, total_h, boxes, allow_soft, &occupied,
                 );
+                let mut hard_ov = placement_obstacle_overlap(
+                    &placement,
+                    &boxes.strict_subjects,
+                    &boxes.photo_texts,
+                    &[],
+                    &occupied,
+                );
+                if hard_ov > 0.01 {
+                    // Search alternative anchor positions across the frame + detected empty pockets.
+                    let mut alt_anchors: Vec<(f32, f32)> = Vec::new();
+                    for er in &boxes.empty_rects {
+                        alt_anchors.push(((er.x0 + er.x1) * 0.5, (er.y0 + er.y1) * 0.5));
+                    }
+                    for &ay in &[220.0f32, 420.0, 960.0, 1480.0, 1680.0] {
+                        for &ax in &[270.0f32, 540.0, 810.0] {
+                            alt_anchors.push((ax, ay));
+                        }
+                    }
+                    let mut best_alt = (hard_ov, placement);
+                    for (ax, ay) in alt_anchors {
+                        let mut alt_cap = cap.clone();
+                        alt_cap.anchor_x = ax;
+                        alt_cap.anchor_y = ay;
+                        let (_, _, _, alt_place, _) = eval_caption_placement_rich(
+                            fonts,
+                            &alt_cap,
+                            lines.clone(),
+                            sz,
+                            total_w,
+                            total_h,
+                            boxes,
+                            true,
+                            &occupied,
+                        );
+                        let ov = placement_obstacle_overlap(
+                            &alt_place,
+                            &boxes.strict_subjects,
+                            &boxes.photo_texts,
+                            &[],
+                            &occupied,
+                        );
+                        if ov + 0.001 < best_alt.0 {
+                            best_alt = (ov, alt_place);
+                            if ov <= 0.01 {
+                                break;
+                            }
+                        }
+                    }
+                    hard_ov = best_alt.0;
+                    placement = best_alt.1;
+                }
+                if hard_ov > 0.01 {
+                    // Still colliding with a face or photo signage at >= 60% size: skip this word cleanly.
+                    continue;
+                }
                 prepared.push(PreparedCaption {
                     id: cap.id.clone(),
                     lines,

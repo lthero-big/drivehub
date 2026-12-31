@@ -11,7 +11,7 @@ use crate::film::music::{list_tracks_with_cache, resolve_track_for_user, select_
 use crate::film::picker::{unix_to_ymd, utc_to_local_wall_clock};
 use crate::film::queue::{
     apply_rerender_patches, collect_dir_photos, validate_caption_overrides, CaptionOverride,
-    FilmJobRow, StoredJobPlan,
+    CreateIdemSlot, FilmDirIndexStatus, FilmJobRow, StoredJobPlan,
 };
 use crate::film::schema::{
     parse_and_validate_template, validate_template, AiStageSource, FilmAiMeta, FilmPlan,
@@ -25,7 +25,7 @@ use crate::film::templates::{
 };
 use crate::gallery::ai::ResolvedAiConfig;
 use crate::gallery::ai_usage::compute_budget_status;
-use crate::gallery::media::is_supported_image;
+use crate::gallery::media::{is_supported_image, ThumbSize};
 use crate::gallery::types::AiBudgetStatus;
 use crate::AppState;
 use axum::{
@@ -222,17 +222,46 @@ pub struct FilmMonthBucket {
 }
 
 #[derive(Debug, Serialize, ToSchema)]
+pub struct FilmMonthSubfolder {
+    pub name: String,
+    pub path: String,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
 pub struct FilmMonthsResponse {
     pub path: String,
     pub total_photos: usize,
+    /// Photos with an EXIF capture timestamp (`photo_meta.taken_at IS NOT NULL`).
     pub indexed_photos: usize,
-    /// True when at least one photo had no EXIF index entry and fell back to file modification time.
+    /// Photos already indexed in `photo_meta` whose EXIF contains no capture timestamp (grouped by file mtime).
+    pub indexed_without_taken_at: usize,
+    /// Photos not yet present in `photo_meta` (grouped by file mtime until indexed).
+    pub unindexed_photos: usize,
+    /// True when at least one photo fell back to file modification time (either unindexed or lacking EXIF taken_at).
     pub uses_mtime_fallback: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub gallery_id: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub gallery_title: Option<String>,
+    /// Live private indexing progress for this directory (when active or recently completed).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub index_status: Option<FilmDirIndexStatus>,
+    /// Immediate readable subdirectories under `path` (helpful when a directory has no direct photos).
+    pub subfolders: Vec<FilmMonthSubfolder>,
     pub months: Vec<FilmMonthBucket>,
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct FilmIndexDirRequest {
+    /// User-visible directory path to privately index (never creates or exposes a public gallery).
+    pub path: String,
+}
+
+#[derive(Debug, Deserialize, IntoParams)]
+pub struct FilmThumbQuery {
+    /// User-visible photo path (e.g. `"/local/trip/a.jpg"`).
+    pub path: String,
 }
 
 #[derive(Debug, Deserialize, ToSchema)]
@@ -336,6 +365,8 @@ pub struct FilmJobSummary {
     pub error_message: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub video_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cover_url: Option<String>,
     /// Structured AI generation provenance & notices (when available).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ai_meta: Option<FilmAiMeta>,
@@ -371,6 +402,8 @@ async fn to_summary(st: &AppState, row: &FilmJobRow) -> FilmJobSummary {
     let qpos = st.films.queue_position(&st.db, row.id, &row.status).await;
     let video_url = (row.status == "done" && row.output_path.is_some())
         .then(|| format!("/api/films/{}/video", row.id));
+    let cover_url = (row.status == "done" && row.output_path.is_some())
+        .then(|| format!("/api/films/{}/cover", row.id));
     let ai_meta = match serde_json::from_str::<StoredJobPlan>(&row.plan_json) {
         Ok(StoredJobPlan::Materialized(fp)) => fp
             .ai_meta
@@ -398,6 +431,7 @@ async fn to_summary(st: &AppState, row: &FilmJobRow) -> FilmJobSummary {
         error_code: row.error_code.clone(),
         error_message: row.error_message.clone(),
         video_url,
+        cover_url,
         ai_meta,
         created_at: row.created_at,
         started_at: row.started_at,
@@ -974,18 +1008,24 @@ pub async fn create_film(
         .map(str::trim)
         .filter(|s| !s.is_empty() && s.len() <= 128)
         .map(String::from);
+    let mut idem_guard = None;
     if let Some(ref key) = clean_idem {
-        if let Some(existing_id) = st.films.lookup_create_idempotency(uid, key) {
-            if let Some(existing_row) =
-                sqlx::query_as::<_, FilmJobRow>("SELECT * FROM film_jobs WHERE id = ?")
-                    .bind(existing_id)
-                    .fetch_optional(&st.db)
-                    .await?
-            {
-                if can_access_job(&p, existing_row.owner_id) {
-                    let summary = to_summary(&st, &existing_row).await;
-                    return Ok((StatusCode::OK, Json(summary)));
+        match st.films.acquire_create_idempotency(uid, key).await {
+            CreateIdemSlot::Existing(existing_id) => {
+                if let Some(existing_row) =
+                    sqlx::query_as::<_, FilmJobRow>("SELECT * FROM film_jobs WHERE id = ?")
+                        .bind(existing_id)
+                        .fetch_optional(&st.db)
+                        .await?
+                {
+                    if can_access_job(&p, existing_row.owner_id) {
+                        let summary = to_summary(&st, &existing_row).await;
+                        return Ok((StatusCode::OK, Json(summary)));
+                    }
                 }
+            }
+            CreateIdemSlot::Leader(guard) => {
+                idem_guard = Some(guard);
             }
         }
     }
@@ -1072,23 +1112,38 @@ pub async fn create_film(
     }
 
     // 3. Collect & authorize every candidate photo at creation time (render-time re-check also runs).
-    let mut candidate_paths: Vec<String> = Vec::new();
+    let mut candidate_paths: Vec<String>;
     let mut normalized_boxes: HashMap<String, PhotoBoxes> = HashMap::new();
 
     if let Some(ref raw_paths) = req.photo_paths {
-        for raw in raw_paths {
+        let mut all_authorized: Vec<String> = Vec::with_capacity(raw_paths.len().min(2000));
+        let mut seen = std::collections::HashSet::new();
+        for raw in raw_paths.iter().take(2000) {
             let real_no_slash = p.map_in(raw)?;
             st.authorize(&p, &real_no_slash, READ | DOWNLOAD, CH_API, "film_create")?;
             let real_full = format!("/{real_no_slash}");
-            if let Some(ref bmap) = req.photo_boxes {
-                if let Some(b) = bmap.get(raw).or_else(|| bmap.get(&real_full)) {
-                    normalized_boxes.insert(real_full.clone(), b.clone());
+            if seen.insert(real_full.clone()) {
+                if let Some(ref bmap) = req.photo_boxes {
+                    if let Some(b) = bmap.get(raw).or_else(|| bmap.get(&real_full)) {
+                        normalized_boxes.insert(real_full.clone(), b.clone());
+                    }
                 }
+                all_authorized.push(real_full);
             }
-            candidate_paths.push(real_full);
-            if candidate_paths.len() >= cfg.max_candidate_photos {
-                break;
+        }
+        // When user selected more than `max_candidate_photos` (60), uniformly sample across the
+        // entire list (preserving first & last spread) instead of silently truncating the tail.
+        if all_authorized.len() > cfg.max_candidate_photos {
+            let n = all_authorized.len();
+            let k = cfg.max_candidate_photos;
+            let mut sampled = Vec::with_capacity(k);
+            for i in 0..k {
+                let idx = if k <= 1 { 0 } else { (i * (n - 1)) / (k - 1) };
+                sampled.push(all_authorized[idx].clone());
             }
+            candidate_paths = sampled;
+        } else {
+            candidate_paths = all_authorized;
         }
     } else if let Some(ref dir) = req.source_dir {
         candidate_paths =
@@ -1181,8 +1236,8 @@ pub async fn create_film(
     .fetch_one(&st.db)
     .await?;
 
-    if let Some(ref key) = clean_idem {
-        st.films.record_create_idempotency(uid, key, row.id);
+    if let Some(guard) = idem_guard {
+        guard.commit(row.id);
     }
 
     st.films.wake_worker();
@@ -1267,6 +1322,182 @@ pub async fn stream_film_video(
         .output_abs_path(rel)
         .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, "成片路径无效".into()))?;
     serve_local_media_file(&abs, "video/mp4", &headers).await
+}
+
+/// Returns a cached portrait JPEG cover frame (320px wide) for a completed film job.
+#[utoipa::path(
+    get,
+    path = "/api/films/{id}/cover",
+    params(("id" = i64, Path, description = "Film job ID")),
+    responses(
+        (status = 200, description = "Portrait JPEG cover image"),
+        (status = 401, body = ErrorBody),
+        (status = 403, body = ErrorBody),
+        (status = 404, body = ErrorBody)
+    )
+)]
+pub async fn stream_film_cover(
+    State(st): State<AppState>,
+    Extension(p): Extension<Principal>,
+    AxumPath(id): AxumPath<i64>,
+) -> ApiResult<Response> {
+    let _ = require_film_actor(&p)?;
+    let row: FilmJobRow = sqlx::query_as("SELECT * FROM film_jobs WHERE id = ?")
+        .bind(id)
+        .fetch_optional(&st.db)
+        .await?
+        .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, "未找到该成片任务".into()))?;
+
+    if !can_access_job(&p, row.owner_id) {
+        return Err(ApiError::forbidden("无权访问其他用户的成片封面"));
+    }
+    if row.status != "done" {
+        return Err(ApiError::bad("成片尚未生成完成"));
+    }
+    let rel = row
+        .output_path
+        .as_deref()
+        .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, "成片文件不存在".into()))?;
+    let abs_mp4 = st
+        .films
+        .output_abs_path(rel)
+        .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, "成片路径无效".into()))?;
+    let cover_path = st.films.cover_abs_path(row.id);
+
+    if tokio::fs::metadata(&cover_path).await.is_err() {
+        let ffmpeg_bin = st.films.config().ffmpeg_bin.clone();
+        let mp4_c = abs_mp4.clone();
+        let cov_c = cover_path.clone();
+        let gen_ok = tokio::task::spawn_blocking(move || {
+            let tmp = cov_c.with_extension("tmp.jpg");
+            let try_extract = |ss: &str| -> bool {
+                std::process::Command::new(&ffmpeg_bin)
+                    .args([
+                        "-y",
+                        "-v",
+                        "error",
+                        "-ss",
+                        ss,
+                        "-i",
+                        mp4_c.to_str().unwrap_or(""),
+                        "-frames:v",
+                        "1",
+                        "-vf",
+                        "scale=320:-2",
+                        "-q:v",
+                        "5",
+                        tmp.to_str().unwrap_or(""),
+                    ])
+                    .status()
+                    .is_ok_and(|s| {
+                        s.success() && std::fs::metadata(&tmp).is_ok_and(|m| m.len() > 0)
+                    })
+            };
+            let ok = try_extract("0.8") || try_extract("0.0");
+            if ok {
+                let _ = std::fs::rename(&tmp, &cov_c);
+                true
+            } else {
+                let _ = std::fs::remove_file(&tmp);
+                false
+            }
+        })
+        .await
+        .unwrap_or(false);
+        if !gen_ok {
+            return Err(ApiError(StatusCode::NOT_FOUND, "无法生成成片封面".into()));
+        }
+    }
+
+    let bytes = tokio::fs::read(&cover_path)
+        .await
+        .map_err(|_| ApiError(StatusCode::NOT_FOUND, "无法读取成片封面".into()))?;
+    let mut resp = Response::new(Body::from(bytes));
+    let h = resp.headers_mut();
+    h.insert(header::CONTENT_TYPE, HeaderValue::from_static("image/jpeg"));
+    h.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("private, max-age=3600"),
+    );
+    h.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    Ok(resp)
+}
+
+/// Returns a small cached WebP thumbnail (max 480px) for a photo in the user's VFS,
+/// reusing DriveHub's gallery thumbnail cache, single-flight dedup, and concurrency limiter.
+#[utoipa::path(
+    get,
+    path = "/api/films/thumb",
+    params(FilmThumbQuery),
+    responses(
+        (status = 200, description = "WebP thumbnail (max 480px)"),
+        (status = 304, description = "Not modified"),
+        (status = 400, body = ErrorBody),
+        (status = 401, body = ErrorBody),
+        (status = 403, body = ErrorBody),
+        (status = 404, body = ErrorBody)
+    )
+)]
+pub async fn stream_film_thumb(
+    State(st): State<AppState>,
+    Extension(p): Extension<Principal>,
+    headers: HeaderMap,
+    Query(q): Query<FilmThumbQuery>,
+) -> ApiResult<Response> {
+    let _ = require_film_actor(&p)?;
+    let real_no_slash = p.map_in(&q.path)?;
+    st.authorize(&p, &real_no_slash, READ, CH_API, "film_thumb")?;
+    let (mount, rel) = st.vfs.resolve_in(&real_no_slash, false)?;
+    let entry = mount
+        .driver
+        .stat(&rel)
+        .await
+        .map_err(|_| ApiError(StatusCode::NOT_FOUND, "照片不存在".into()))?;
+    if entry.is_dir || !is_supported_image(&entry.name) {
+        return Err(ApiError::bad("仅支持图片缩略图"));
+    }
+    let full = format!("/{real_no_slash}");
+    let (bytes, etag) = st
+        .gallery
+        .get_or_create_thumb(&st, &full, &mount, &rel, &entry, ThumbSize::Sm)
+        .await?;
+
+    if headers
+        .get(header::IF_NONE_MATCH)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.trim() == etag)
+    {
+        let mut resp = Response::new(Body::empty());
+        *resp.status_mut() = StatusCode::NOT_MODIFIED;
+        let h = resp.headers_mut();
+        if let Ok(ev) = HeaderValue::from_str(&etag) {
+            h.insert(header::ETAG, ev);
+        }
+        h.insert(
+            header::CACHE_CONTROL,
+            HeaderValue::from_static("private, max-age=3600"),
+        );
+        return Ok(resp);
+    }
+
+    let mut resp = Response::new(Body::from(bytes));
+    let h = resp.headers_mut();
+    h.insert(header::CONTENT_TYPE, HeaderValue::from_static("image/webp"));
+    if let Ok(ev) = HeaderValue::from_str(&etag) {
+        h.insert(header::ETAG, ev);
+    }
+    h.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("private, max-age=3600"),
+    );
+    h.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    Ok(resp)
 }
 
 /// Cancels a queued or running film render job.
@@ -1750,20 +1981,17 @@ pub async fn list_film_months(
     };
     let pref_len = prefix.chars().count() as i64;
 
-    // Preload `photo_meta.taken_at` for this directory in one indexed query.
-    let meta_rows: Vec<(String, Option<i64>)> = sqlx::query_as(
-        "SELECT path, taken_at FROM photo_meta WHERE substr(path, 1, ?) = ? AND taken_at IS NOT NULL",
-    )
-    .bind(pref_len)
-    .bind(&prefix)
-    .fetch_all(&st.db)
-    .await?;
-    let taken_map: HashMap<String, i64> = meta_rows
-        .into_iter()
-        .filter_map(|(path, ts)| ts.map(|t| (path, t)))
-        .collect();
+    // Preload `photo_meta` rows for this directory in one indexed query (INCLUDING rows where
+    // `taken_at IS NULL`, so already-indexed photos without EXIF date are NOT reported as unindexed).
+    let meta_rows: Vec<(String, Option<i64>)> =
+        sqlx::query_as("SELECT path, taken_at FROM photo_meta WHERE substr(path, 1, ?) = ?")
+            .bind(pref_len)
+            .bind(&prefix)
+            .fetch_all(&st.db)
+            .await?;
+    let meta_map: HashMap<String, Option<i64>> = meta_rows.into_iter().collect();
 
-    // Check whether this directory or an ancestor is already registered as a gallery (for indexing).
+    // Check whether this directory or an ancestor is already registered as a gallery (for warmup status).
     let galleries: Vec<(i64, String, String)> = sqlx::query_as(
         "SELECT id, title, root_path FROM galleries WHERE enabled = 1 ORDER BY length(root_path) DESC",
     )
@@ -1776,11 +2004,30 @@ pub async fn list_film_months(
     });
 
     let mut buckets: BTreeMap<String, (usize, usize)> = BTreeMap::new();
+    let mut subfolders: Vec<FilmMonthSubfolder> = Vec::new();
     let mut total_photos = 0usize;
     let mut indexed_photos = 0usize;
+    let mut indexed_without_taken_at = 0usize;
+    let mut unindexed_photos = 0usize;
+    let vis_dir = q.path.trim_end_matches('/');
 
     for e in entries {
-        if e.is_dir || !is_supported_image(&e.name) {
+        if e.is_dir {
+            let real = format!("{}/{}", mount.cfg.name, e.path);
+            if st.perms(&p, &real).has(READ) {
+                let child_vis = if vis_dir.is_empty() || vis_dir == "/" {
+                    format!("/{}", e.name)
+                } else {
+                    format!("{vis_dir}/{}", e.name)
+                };
+                subfolders.push(FilmMonthSubfolder {
+                    name: e.name,
+                    path: child_vis,
+                });
+            }
+            continue;
+        }
+        if !is_supported_image(&e.name) {
             continue;
         }
         let real = format!("{}/{}", mount.cfg.name, e.path);
@@ -1789,11 +2036,19 @@ pub async fn list_film_months(
         }
         total_photos += 1;
         let full = format!("/{real}");
-        let (ts_opt, from_index) = if let Some(&taken) = taken_map.get(&full) {
-            indexed_photos += 1;
-            (Some(taken), true)
-        } else {
-            (e.modified_unix.map(utc_to_local_wall_clock), false)
+        let (ts_opt, from_index) = match meta_map.get(&full) {
+            Some(Some(taken)) => {
+                indexed_photos += 1;
+                (Some(*taken), true)
+            }
+            Some(None) => {
+                indexed_without_taken_at += 1;
+                (e.modified_unix.map(utc_to_local_wall_clock), false)
+            }
+            None => {
+                unindexed_photos += 1;
+                (e.modified_unix.map(utc_to_local_wall_clock), false)
+            }
         };
         let Some(ts) = ts_opt.filter(|&x| x > 946_684_800) else {
             continue;
@@ -1806,6 +2061,20 @@ pub async fn list_film_months(
             slot.1 += 1;
         }
     }
+    subfolders.sort_by(|a, b| a.name.cmp(&b.name));
+
+    let index_status = st.films.dir_index_status(&full_dir).or_else(|| {
+        gallery_match.as_ref().and_then(|(gid, _, _)| {
+            let ws = st.gallery.warmup_status(*gid);
+            (ws.running || ws.total > 0).then(|| FilmDirIndexStatus {
+                path: q.path.clone(),
+                running: ws.running,
+                total: ws.total,
+                done: ws.done,
+                failed: ws.failed,
+            })
+        })
+    });
 
     let months: Vec<FilmMonthBucket> = buckets
         .into_iter()
@@ -1823,11 +2092,57 @@ pub async fn list_film_months(
         path: q.path,
         total_photos,
         indexed_photos,
-        uses_mtime_fallback: total_photos > indexed_photos,
+        indexed_without_taken_at,
+        unindexed_photos,
+        uses_mtime_fallback: unindexed_photos > 0 || indexed_without_taken_at > 0,
         gallery_id: gallery_match.as_ref().map(|g| g.0),
         gallery_title: gallery_match.map(|g| g.1),
+        index_status,
+        subfolders,
         months,
     }))
+}
+
+/// Starts private background EXIF & thumbnail indexing for a directory WITHOUT creating or
+/// exposing any public gallery.
+#[utoipa::path(
+    post,
+    path = "/api/films/months/index",
+    request_body = FilmIndexDirRequest,
+    responses(
+        (status = 200, body = FilmDirIndexStatus),
+        (status = 400, body = ErrorBody),
+        (status = 401, body = ErrorBody),
+        (status = 403, body = ErrorBody)
+    )
+)]
+pub async fn start_film_dir_index(
+    State(st): State<AppState>,
+    Extension(p): Extension<Principal>,
+    Json(req): Json<FilmIndexDirRequest>,
+) -> ApiResult<Json<FilmDirIndexStatus>> {
+    let _ = require_film_actor(&p)?;
+    let real_dir = p.map_in(&req.path)?;
+    st.authorize(&p, &real_dir, READ | DOWNLOAD, CH_API, "film_dir_index")?;
+    let (mount, rel) = st.vfs.resolve_in(&real_dir, false)?;
+    let entries = mount.driver.list(&rel).await?;
+
+    let mut photo_entries = Vec::new();
+    for e in entries {
+        if e.is_dir || !is_supported_image(&e.name) {
+            continue;
+        }
+        let real = format!("{}/{}", mount.cfg.name, e.path);
+        if st.perms(&p, &real).has(READ | DOWNLOAD) {
+            photo_entries.push(e);
+        }
+    }
+
+    let full_dir = format!("/{}", real_dir.trim_start_matches('/'));
+    let status =
+        st.films
+            .start_dir_index(st.clone(), full_dir, req.path, mount, rel, photo_entries);
+    Ok(Json(status))
 }
 
 fn sanitize_film_filename(raw: &str, job_id: i64) -> String {
@@ -2105,6 +2420,7 @@ pub async fn delete_film(
             let _ = tokio::fs::remove_file(abs).await;
         }
     }
+    let _ = tokio::fs::remove_file(st.films.cover_abs_path(id)).await;
     sqlx::query("DELETE FROM film_jobs WHERE id = ?")
         .bind(id)
         .execute(&st.db)

@@ -1,17 +1,40 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import {
+  checkTemplateMusicCompatibility,
   countShortfall,
+  createComposeController,
+  createFilmTracker,
   filmDraftFingerprint,
   filmStageMeta,
+  formatCaptionSlotRole,
   formatMonthLabel,
   formatProvenanceSummary,
   formatUsd,
   isFilmJobActive,
   makeIdempotencyKey,
   MIN_PHOTOS_REQUIRED,
+  nextPollBackoffMs,
+  PENDING_COMPOSE_KEY,
+  pickBestCompatibleTrack,
+  resolveDetailUseAi,
   validateCaptionText,
+  type StorageLike,
 } from "../src/lib/filmHelpers.ts";
+
+function makeMemStorage(): StorageLike {
+  const map = new Map<string, string>();
+  return {
+    getItem: (k) => map.get(k) ?? null,
+    setItem: (k, v) => void map.set(k, v),
+    removeItem: (k) => void map.delete(k),
+  };
+}
+
+function makeBeats(bpm: number, count = 80): number[] {
+  const step = 60 / bpm;
+  return Array.from({ length: count }, (_, i) => i * step);
+}
 
 describe("filmHelpers", () => {
   it("computes photo shortfall accurately around 20-photo threshold", () => {
@@ -112,5 +135,213 @@ describe("filmHelpers", () => {
     assert.equal(formatMonthLabel("2026-07"), "2026 年 7 月");
     assert.equal(formatUsd(0.1), "$0.10");
     assert.equal(formatUsd(0.0025), "$0.0025");
+  });
+
+  // Item 4: strict server-aligned duration check & compatible track selection
+  it("rejects 120 BPM fast-0 for 100 BPM 50-beat AI template and auto-picks a 28-33s compatible track", () => {
+    const ai100Tpl = {
+      id: "ai_coast_breeze",
+      bpm: 100,
+      shots: Array.from({ length: 10 }, () => ({ beats: 5.0 })), // 50 beats -> 30s @ 100 BPM
+    };
+    const tracks = [
+      { id: "fast-0", bpm: 120, duration_secs: 35, beats: makeBeats(120), suggested_template: "fast_beat" },
+      { id: "daily-0", bpm: 75, duration_secs: 45, beats: makeBeats(75), suggested_template: "daily_film" },
+      { id: "travel-0", bpm: 96, duration_secs: 38, beats: makeBeats(96), suggested_template: "travel_epic" },
+    ];
+
+    // 50 beats @ 120 BPM = 25.0s -> outside [28, 33]s!
+    const fastCompat = checkTemplateMusicCompatibility(ai100Tpl, tracks[0]);
+    assert.equal(fastCompat.ok, false);
+    assert.equal(Math.round(fastCompat.durationSecs), 25);
+    assert.match(fastCompat.reason ?? "", /28–33/);
+
+    // Auto-select MUST switch off fast-0 and pick travel-0 (50 / 96 * 60 = 31.25s ∈ [28, 33]s)
+    const picked = pickBestCompatibleTrack(ai100Tpl, tracks, "fast-0");
+    assert.equal(picked?.id, "travel-0");
+
+    // If no library track fits (e.g. only 75 BPM -> 40s > 33s), returns null so UI warns before submit
+    const noneFit = pickBestCompatibleTrack(ai100Tpl, [tracks[1]], "daily-0");
+    assert.equal(noneFit, null);
+  });
+
+  // Item 3 + Desc Must 2: detail page "换一版时使用 AI" default toggle resolution
+  it("resolves detail page AI switch strictly from user preference after aiConfig loads and preserves manual toggles", () => {
+    // 1. Before aiConfig loads -> false
+    assert.equal(
+      resolveDetailUseAi({
+        aiConfigLoaded: false,
+        aiConfigured: false,
+        savedPref: true,
+        jobUsedAi: true,
+        userTouched: false,
+        currentValue: false,
+      }),
+      false,
+    );
+
+    // 2. User chose "不用 AI" (savedPref=false) -> stays false even after aiConfig loads true!
+    assert.equal(
+      resolveDetailUseAi({
+        aiConfigLoaded: true,
+        aiConfigured: true,
+        savedPref: false,
+        jobUsedAi: false,
+        userTouched: false,
+        currentValue: false,
+      }),
+      false,
+    );
+
+    // 3. Direct open / reload with savedPref=true -> becomes true once aiConfig loads!
+    assert.equal(
+      resolveDetailUseAi({
+        aiConfigLoaded: true,
+        aiConfigured: true,
+        savedPref: true,
+        jobUsedAi: true,
+        userTouched: false,
+        currentValue: false,
+      }),
+      true,
+    );
+
+    // 4. Fresh session without savedPref -> falls back to source job's used_ai
+    assert.equal(
+      resolveDetailUseAi({
+        aiConfigLoaded: true,
+        aiConfigured: true,
+        savedPref: null,
+        jobUsedAi: false,
+        userTouched: false,
+        currentValue: true,
+      }),
+      false,
+    );
+
+    // 5. Manual toggle is NEVER overwritten by later refreshes
+    assert.equal(
+      resolveDetailUseAi({
+        aiConfigLoaded: true,
+        aiConfigured: true,
+        savedPref: true,
+        jobUsedAi: true,
+        userTouched: true,
+        currentValue: false,
+      }),
+      false,
+    );
+  });
+
+  // Desc Small 3: Chinese caption slot roles (no internal IDs)
+  it("maps internal caption slot IDs to readable Chinese roles", () => {
+    assert.equal(formatCaptionSlotRole("title"), "片头标题");
+    assert.equal(formatCaptionSlotRole("date"), "日期印");
+    assert.equal(formatCaptionSlotRole("hero"), "高潮字幕");
+    assert.equal(formatCaptionSlotRole("q0"), "卡点大字");
+    assert.equal(formatCaptionSlotRole("tri"), "三格字幕");
+    assert.equal(formatCaptionSlotRole("v1"), "镜头字幕");
+    assert.equal(formatCaptionSlotRole("note", true), "画面旁注");
+    assert.equal(formatCaptionSlotRole("end"), "结尾字幕");
+  });
+
+  // Item 1: persistent compose idempotency across page refresh & route switch
+  it("persists compose idempotency_key before request and reuses the exact same key after page reload", async () => {
+    const storage = makeMemStorage();
+    const seenKeys: string[] = [];
+    let keySeq = 0;
+
+    // Tab #1 starts composing, then gets aborted by a hard page refresh (non-HTTP network error)
+    const ctrl1 = createComposeController<{ track: { id: string } }>({
+      storage,
+      makeKey: () => `compose_key_${++keySeq}`,
+      compose: async (body) => {
+        seenKeys.push(body.idempotency_key);
+        throw new TypeError("Failed to fetch"); // simulated reload abort
+      },
+    });
+
+    await assert.rejects(() =>
+      ctrl1.start({ sig: "tpl|hint", templateId: "fast_beat", promptHint: "seaside" }),
+    );
+    // Key MUST remain persisted in sessionStorage after network/reload abort!
+    assert.ok(storage.getItem(PENDING_COMPOSE_KEY));
+
+    // After reload, Tab #2 mounts and resumes pending compose with the EXACT SAME idempotency_key!
+    const ctrl2 = createComposeController<{ track: { id: string } }>({
+      storage,
+      makeKey: () => `compose_key_${++keySeq}`,
+      compose: async (body) => {
+        seenKeys.push(body.idempotency_key);
+        return { track: { id: "composed_1" } };
+      },
+    });
+    const resumed = ctrl2.resumeIfPending();
+    assert.ok(resumed, "reloaded page must detect and resume pending compose");
+    const res = await resumed;
+    assert.equal(res.track.id, "composed_1");
+    assert.deepEqual(seenKeys, ["compose_key_1", "compose_key_1"]);
+    // Definitive completion clears sessionStorage!
+    assert.equal(storage.getItem(PENDING_COMPOSE_KEY), null);
+  });
+
+  // Item 5: filmTracker retries with exponential backoff after transient network errors
+  it("keeps polling with exponential backoff after network failure and notifies on completion", async () => {
+    let callCount = 0;
+    const scheduledDelays: number[] = [];
+    let pendingTimer: (() => void) | null = null;
+    const doneNotified: number[] = [];
+
+    const tracker = createFilmTracker<{ id: number; title: string; status: string }>({
+      storage: makeMemStorage(),
+      baseIntervalMs: 1800,
+      maxBackoffMs: 15000,
+      setTimer: (fn, ms) => {
+        scheduledDelays.push(ms);
+        pendingTimer = fn;
+        return 1 as unknown as ReturnType<typeof setTimeout>;
+      },
+      clearTimer: () => {
+        pendingTimer = null;
+      },
+      onDone: (j) => doneNotified.push(j.id),
+      fetchList: async () => {
+        callCount += 1;
+        if (callCount <= 2) {
+          return [{ id: 7, title: "海边测试", status: "running" }];
+        }
+        if (callCount === 3 || callCount === 4) {
+          throw new Error("Network offline");
+        }
+        return [{ id: 7, title: "海边测试", status: "done" }];
+      },
+    });
+
+    tracker.setEnabled(true);
+    await new Promise((r) => setImmediate(r)); // Poll #1 (running)
+    assert.equal(callCount, 1);
+    assert.equal(scheduledDelays[0], 1800);
+
+    pendingTimer?.();
+    await new Promise((r) => setImmediate(r)); // Poll #2 (running)
+    assert.equal(callCount, 2);
+
+    pendingTimer?.();
+    await new Promise((r) => setImmediate(r)); // Poll #3 (network error #1 -> backoff 3600ms)
+    assert.equal(callCount, 3);
+    assert.equal(tracker.getState().consecutiveErrors, 1);
+    assert.equal(scheduledDelays.at(-1), nextPollBackoffMs(1, 1800, 15000));
+    assert.ok(pendingTimer, "polling MUST continue after network error");
+
+    pendingTimer?.();
+    await new Promise((r) => setImmediate(r)); // Poll #4 (network error #2 -> backoff 7200ms)
+    assert.equal(tracker.getState().consecutiveErrors, 2);
+    assert.equal(scheduledDelays.at(-1), nextPollBackoffMs(2, 1800, 15000));
+
+    pendingTimer?.();
+    await new Promise((r) => setImmediate(r)); // Poll #5 (recovers -> done + toast callback!)
+    assert.equal(tracker.getState().consecutiveErrors, 0);
+    assert.deepEqual(doneNotified, [7]);
+    tracker.setEnabled(false);
   });
 });

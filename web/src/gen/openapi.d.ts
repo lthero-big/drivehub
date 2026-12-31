@@ -1284,6 +1284,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/films/months/index": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Starts private background EXIF & thumbnail indexing for a directory WITHOUT creating or
+         *     exposing any public gallery.
+         */
+        post: operations["start_film_dir_index"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/films/music": {
         parameters: {
             query?: never;
@@ -1431,6 +1451,26 @@ export interface paths {
         patch: operations["update_template"];
         trace?: never;
     };
+    "/api/films/thumb": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Returns a small cached WebP thumbnail (max 480px) for a photo in the user's VFS,
+         *     reusing DriveHub's gallery thumbnail cache, single-flight dedup, and concurrency limiter.
+         */
+        get: operations["stream_film_thumb"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/films/{id}": {
         parameters: {
             query?: never;
@@ -1460,6 +1500,23 @@ export interface paths {
         put?: never;
         /** Cancels a queued or running film render job. */
         post: operations["cancel_film"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/films/{id}/cover": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Returns a cached portrait JPEG cover frame (320px wide) for a completed film job. */
+        get: operations["stream_film_cover"];
+        put?: never;
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -3634,11 +3691,23 @@ export interface components {
             used_ai: boolean;
             vision: components["schemas"]["AiStageSource"];
         };
+        FilmDirIndexStatus: {
+            done: number;
+            failed: number;
+            path: string;
+            running: boolean;
+            total: number;
+        };
+        FilmIndexDirRequest: {
+            /** @description User-visible directory path to privately index (never creates or exposes a public gallery). */
+            path: string;
+        };
         FilmJobDetail: components["schemas"]["FilmJobSummary"] & {
             plan?: null | components["schemas"]["FilmPlan"];
         };
         FilmJobSummary: {
             ai_meta?: null | components["schemas"]["FilmAiMeta"];
+            cover_url?: string | null;
             /** Format: int64 */
             created_at: number;
             /** Format: double */
@@ -3688,15 +3757,27 @@ export interface components {
             month: string;
             sufficient: boolean;
         };
+        FilmMonthSubfolder: {
+            name: string;
+            path: string;
+        };
         FilmMonthsResponse: {
             /** Format: int64 */
             gallery_id?: number | null;
             gallery_title?: string | null;
+            index_status?: null | components["schemas"]["FilmDirIndexStatus"];
+            /** @description Photos with an EXIF capture timestamp (`photo_meta.taken_at IS NOT NULL`). */
             indexed_photos: number;
+            /** @description Photos already indexed in `photo_meta` whose EXIF contains no capture timestamp (grouped by file mtime). */
+            indexed_without_taken_at: number;
             months: components["schemas"]["FilmMonthBucket"][];
             path: string;
+            /** @description Immediate readable subdirectories under `path` (helpful when a directory has no direct photos). */
+            subfolders: components["schemas"]["FilmMonthSubfolder"][];
             total_photos: number;
-            /** @description True when at least one photo had no EXIF index entry and fell back to file modification time. */
+            /** @description Photos not yet present in `photo_meta` (grouped by file mtime until indexed). */
+            unindexed_photos: number;
+            /** @description True when at least one photo fell back to file modification time (either unindexed or lacking EXIF taken_at). */
             uses_mtime_fallback: boolean;
         };
         FilmMusicListResponse: {
@@ -7248,6 +7329,53 @@ export interface operations {
             };
         };
     };
+    start_film_dir_index: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["FilmIndexDirRequest"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["FilmDirIndexStatus"];
+                };
+            };
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
     list_music: {
         parameters: {
             query?: never;
@@ -7736,6 +7864,66 @@ export interface operations {
             };
         };
     };
+    stream_film_thumb: {
+        parameters: {
+            query: {
+                /** @description User-visible photo path (e.g. `"/local/trip/a.jpg"`). */
+                path: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description WebP thumbnail (max 480px) */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Not modified */
+            304: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
     get_film: {
         parameters: {
             query?: never;
@@ -7846,6 +8034,51 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["CancelFilmResponse"];
                 };
+            };
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
+    stream_film_cover: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Film job ID */
+                id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Portrait JPEG cover image */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             401: {
                 headers: {

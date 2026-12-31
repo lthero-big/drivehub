@@ -20,8 +20,9 @@ import {
   Wand2,
   X,
 } from "lucide-react";
-import { client, fileUrl, ok } from "../lib/api";
+import { client, ok } from "../lib/api";
 import {
+  checkTemplateMusicCompatibility,
   countShortfall,
   filmDraftFingerprint,
   filmStageMeta,
@@ -30,15 +31,21 @@ import {
   formatUsd,
   isFilmJobActive,
   makeIdempotencyKey,
+  MAX_CANDIDATE_PHOTOS,
   MIN_PHOTOS_REQUIRED,
+  pickBestCompatibleTrack,
 } from "../lib/filmHelpers";
 import {
   filmApi,
+  filmComposeController,
+  filmCoverUrl,
   filmLaunch,
   filmMusicAudioUrl,
   filmNotice,
   filmTracker,
+  useFilmCompose,
   useFilmTracker,
+  type ComposeMusicResponse,
   type FilmAiConfig,
   type FilmJobSummary,
   type FilmMonthsResponse,
@@ -53,9 +60,9 @@ import { baseName, cx, errMsg, fmtSize, fmtTime } from "../lib/util";
 import { DirPicker } from "../components/DirPicker";
 import { FilmDetailView } from "../components/FilmDetailView";
 import { FilmPhotoPickerModal } from "../components/FilmPhotoPickerModal";
+import { FilmPhotoThumb } from "../components/FilmPhotoThumb";
 import { FilmTemplateDesignerModal } from "../components/FilmTemplateDesignerModal";
 import { FilmTemplatePreview } from "../components/FilmTemplatePreview";
-import { GalleryFormModal } from "../components/GalleryFormModal";
 import {
   ask,
   Badge,
@@ -96,6 +103,7 @@ export function FilmsPage({ subRoute = "" }: { subRoute?: string }) {
 
   // Core server metadata
   const [aiConfig, setAiConfig] = useState<FilmAiConfig | null>(null);
+  const [aiConfigLoaded, setAiConfigLoaded] = useState(false);
   const [templates, setTemplates] = useState<TemplateListItem[]>([]);
   const [tracks, setTracks] = useState<MusicTrack[]>([]);
   const [composeEstimate, setComposeEstimate] = useState<MusicComposeEstimate | null>(null);
@@ -119,8 +127,7 @@ export function FilmsPage({ subRoute = "" }: { subRoute?: string }) {
   const [selectedMonth, setSelectedMonth] = useState<string>("");
   const [manualPaths, setManualPaths] = useState<string[]>([]);
   const [photoPickerOpen, setPhotoPickerOpen] = useState(false);
-  const [createGalleryOpen, setCreateGalleryOpen] = useState(false);
-  const [indexingGallery, setIndexingGallery] = useState(false);
+  const [indexingDir, setIndexingDir] = useState(false);
 
   // Style (template) state
   const [selectedTemplateId, setSelectedTemplateId] = useState<string>("fast_beat");
@@ -134,11 +141,10 @@ export function FilmsPage({ subRoute = "" }: { subRoute?: string }) {
   const [audioProgress, setAudioProgress] = useState<number>(0);
   const audioRef = useRef<HTMLAudioElement | null>(null);
 
-  // On-demand music compose state (strict idempotency)
+  // On-demand music compose state (persisted in sessionStorage + module single-flight across reloads/route switches)
+  const composeState = useFilmCompose();
+  const composing = composeState.composing;
   const [composeHint, setComposeHint] = useState("");
-  const [composing, setComposing] = useState(false);
-  const composeLockRef = useRef(false);
-  const composeIdemRef = useRef<{ sig: string; key: string } | null>(null);
   const [composeNotice, setComposeNotice] = useState<string | null>(null);
 
   // Film title & create submission lock/idempotency
@@ -165,6 +171,7 @@ export function FilmsPage({ subRoute = "" }: { subRoute?: string }) {
         setAiConfig(cfg);
         if (!cfg.ai_configured) setUseAiState(false);
       }
+      setAiConfigLoaded(true);
       setTemplates(tplRes.templates);
       setTracks(musRes.tracks);
       if (estRes) setComposeEstimate(estRes);
@@ -261,6 +268,33 @@ export function FilmsPage({ subRoute = "" }: { subRoute?: string }) {
     }
   }, [pickMode, sourceDir, loadMonths]);
 
+  // Auto-poll private indexing progress and refresh months automatically when indexing completes
+  const wasIndexingRef = useRef(false);
+  const isIndexRunning = Boolean(monthsData?.index_status?.running);
+  useEffect(() => {
+    if (isIndexRunning) {
+      wasIndexingRef.current = true;
+      if (pickMode !== "month" || !sourceDir) return;
+      const t = window.setTimeout(async () => {
+        try {
+          const next = await filmApi.months(sourceDir);
+          setMonthsData(next);
+          setSelectedMonth((prev) => {
+            if (prev && next.months.some((m) => m.month === prev)) return prev;
+            const firstOk = next.months.find((m) => m.sufficient);
+            return firstOk?.month ?? next.months[0]?.month ?? "";
+          });
+        } catch {
+          // retry on next cycle
+        }
+      }, 1500);
+      return () => window.clearTimeout(t);
+    } else if (wasIndexingRef.current) {
+      wasIndexingRef.current = false;
+      toast.ok("私有索引已完成，已按拍摄时间更新月份列表");
+    }
+  }, [isIndexRunning, monthsData?.index_status?.done, monthsData?.index_status?.failed, pickMode, sourceDir]);
+
   // Resolve currently selected template object (built-in, custom, or unsaved AI-designed inline)
   const activeTemplate: FilmTemplate | null = useMemo(() => {
     if (inlineAiTemplate && selectedTemplateId === "__inline_ai__") {
@@ -269,23 +303,12 @@ export function FilmsPage({ subRoute = "" }: { subRoute?: string }) {
     return templates.find((t) => t.id === selectedTemplateId)?.definition ?? templates[0]?.definition ?? null;
   }, [inlineAiTemplate, selectedTemplateId, templates]);
 
-  // Auto-select a matching music track when template changes (if current track isn't user-composed or mismatches BPM)
+  // Auto-select a server-validated compatible track whenever template or tracks change
   useEffect(() => {
     if (!activeTemplate || tracks.length === 0) return;
     setSelectedMusicId((prev) => {
-      const cur = tracks.find((t) => t.id === prev);
-      if (cur) {
-        const durOk =
-          cur.beats.length >= 4 &&
-          Math.abs((activeTemplate.shots.reduce((a, s) => a + s.beats, 0) * 60) / cur.bpm - 30) <= 6;
-        if (durOk) return prev;
-      }
-      const exact = tracks.find((t) => t.suggested_template === activeTemplate.id);
-      if (exact) return exact.id;
-      const closest = [...tracks].sort(
-        (a, b) => Math.abs(a.bpm - activeTemplate.bpm) - Math.abs(b.bpm - activeTemplate.bpm),
-      )[0];
-      return closest?.id ?? tracks[0].id;
+      const best = pickBestCompatibleTrack(activeTemplate, tracks, prev);
+      return best ? best.id : "";
     });
   }, [activeTemplate, tracks]);
 
@@ -340,21 +363,21 @@ export function FilmsPage({ subRoute = "" }: { subRoute?: string }) {
     });
   };
 
-  // Trigger gallery warmup index from the month-picker notice
+  // Trigger private EXIF & thumbnail indexing (NEVER creates or exposes a public gallery!)
   const handleStartIndex = async () => {
-    if (!monthsData?.gallery_id) {
-      setCreateGalleryOpen(true);
-      return;
-    }
-    setIndexingGallery(true);
+    if (!sourceDir || indexingDir || isIndexRunning) return;
+    setIndexingDir(true);
     try {
-      await galleryAdmin.warmupStart(monthsData.gallery_id);
-      toast.ok(`已启动「${monthsData.gallery_title ?? "展厅"}」相册索引，索引完成后将按真实拍摄时间归月`);
-      void loadMonths(sourceDir);
+      const st = await filmApi.startDirIndex(sourceDir);
+      setMonthsData((prev) => (prev ? { ...prev, index_status: st } : prev));
+      toast.ok("已启动私有相册索引（不会公开你的照片），完成后将自动刷新月份");
+      if (!st.running) {
+        await loadMonths(sourceDir);
+      }
     } catch (e) {
       toast.err(errMsg(e));
     } finally {
-      setIndexingGallery(false);
+      setIndexingDir(false);
     }
   };
 
@@ -394,61 +417,83 @@ export function FilmsPage({ subRoute = "" }: { subRoute?: string }) {
     }
   };
 
-  // On-demand AI music composition (ONLY on explicit click, strict idempotency key)
-  const handleComposeMusic = async () => {
-    if (composeLockRef.current || !activeTemplate) return;
-    const sig = JSON.stringify([activeTemplate.id, composeHint.trim()]);
-    if (!composeIdemRef.current || composeIdemRef.current.sig !== sig) {
-      composeIdemRef.current = { sig, key: makeIdempotencyKey("compose") };
+  // Apply a completed AI music composition result (both fresh clicks and reload/route-switch resumes)
+  const applyComposeResult = useCallback(async (res: ComposeMusicResponse) => {
+    const [musRes, estRes] = await Promise.all([
+      filmApi.music(),
+      filmApi.composeEstimate().catch(() => null),
+    ]);
+    setTracks(musRes.tracks);
+    if (estRes) setComposeEstimate(estRes);
+    setSelectedMusicId(res.track.id);
+    if (res.notice) {
+      setComposeNotice(res.notice);
+      toast.info(res.notice);
+    } else if (res.reused_idempotency) {
+      toast.ok(`已恢复作曲结果「${res.track.title}」（未重复计费）`);
+    } else {
+      toast.ok(`专属配乐「${res.track.title}」已生成（约 ${formatUsd(res.charged_cost_usd)}）`);
     }
-    const idemKey = composeIdemRef.current.key;
+  }, []);
 
-    composeLockRef.current = true;
-    setComposing(true);
+  // On mount (after reload or route switch), resume any in-flight compose session with the same idempotency_key
+  useEffect(() => {
+    const p = filmComposeController.resumeIfPending();
+    if (!p) return;
+    let alive = true;
+    void p
+      .then((res) => {
+        if (alive) void applyComposeResult(res);
+      })
+      .catch((e) => {
+        if (alive) toast.err(errMsg(e));
+      });
+    return () => {
+      alive = false;
+    };
+  }, [applyComposeResult]);
+
+  // On-demand AI music composition (ONLY on explicit click; key persisted in sessionStorage before request)
+  const handleComposeMusic = async () => {
+    if (composing || !activeTemplate) return;
+    const sig = JSON.stringify([activeTemplate.id, composeHint.trim()]);
     setComposeNotice(null);
     try {
-      const res = await filmApi.composeMusic({
-        idempotency_key: idemKey,
-        template_id: selectedTemplateId === "__inline_ai__" ? undefined : activeTemplate.id,
+      const res = await filmComposeController.start({
+        sig,
+        templateId: selectedTemplateId === "__inline_ai__" ? undefined : activeTemplate.id,
         template: selectedTemplateId === "__inline_ai__" ? activeTemplate : undefined,
-        prompt_hint: composeHint.trim() || undefined,
+        promptHint: composeHint.trim() || undefined,
       });
-      // Refresh music list & compose estimate
-      const [musRes, estRes] = await Promise.all([
-        filmApi.music(),
-        filmApi.composeEstimate().catch(() => null),
-      ]);
-      setTracks(musRes.tracks);
-      if (estRes) setComposeEstimate(estRes);
-      setSelectedMusicId(res.track.id);
-      if (res.notice) {
-        setComposeNotice(res.notice);
-        toast.info(res.notice);
-      } else if (res.reused_idempotency) {
-        toast.ok(`已复用作曲结果「${res.track.title}」（未重复计费）`);
-      } else {
-        toast.ok(`专属配乐「${res.track.title}」已生成（约 ${formatUsd(res.charged_cost_usd)}）`);
-      }
-      // Rotate key ONLY after a successful compose if user changes prompt next time
-      composeIdemRef.current = null;
+      await applyComposeResult(res);
     } catch (e) {
       toast.err(errMsg(e));
-    } finally {
-      composeLockRef.current = false;
-      setComposing(false);
     }
   };
 
-  // Photo count & validation
+  // Photo count, track compatibility & validation
   const selectedMonthBucket = useMemo(
     () => monthsData?.months.find((m) => m.month === selectedMonth) ?? null,
     [monthsData, selectedMonth],
   );
   const currentPhotoCount = pickMode === "month" ? selectedMonthBucket?.count ?? 0 : manualPaths.length;
   const shortfall = countShortfall(currentPhotoCount);
+  const selectedTrack = tracks.find((t) => t.id === selectedMusicId) ?? null;
+  const musicCompat = useMemo(() => {
+    if (!activeTemplate) return null;
+    if (!selectedTrack) {
+      return {
+        ok: false,
+        durationSecs: 0,
+        reason: "曲库中暂无与当前模板节拍时长匹配（28–33 秒）的配乐，请点击「为这条片作曲」或更换模板",
+      };
+    }
+    return checkTemplateMusicCompatibility(activeTemplate, selectedTrack);
+  }, [activeTemplate, selectedTrack]);
   const canSubmit =
     Boolean(activeTemplate) &&
     shortfall.sufficient &&
+    Boolean(musicCompat?.ok) &&
     (pickMode === "manual" || (Boolean(sourceDir) && Boolean(selectedMonth))) &&
     !creating;
 
@@ -562,6 +607,7 @@ export function FilmsPage({ subRoute = "" }: { subRoute?: string }) {
           jobId={routeJobId}
           liveSummary={live}
           tracks={tracks}
+          aiConfigLoaded={aiConfigLoaded}
           aiConfigured={Boolean(aiConfig?.ai_configured)}
           onBack={() => go("#/films/mine")}
           onOpenJob={(id) => go(`#/films/${id}`)}
@@ -573,7 +619,6 @@ export function FilmsPage({ subRoute = "" }: { subRoute?: string }) {
 
   const builtinTemplates = templates.filter((t) => t.builtin);
   const customTemplates = templates.filter((t) => !t.builtin);
-  const selectedTrack = tracks.find((t) => t.id === selectedMusicId) ?? null;
 
   return (
     <div className="mx-auto max-w-6xl space-y-5 py-4" data-films-page="">
@@ -758,8 +803,42 @@ export function FilmsPage({ subRoute = "" }: { subRoute?: string }) {
                       </p>
                     )}
 
-                    {/* Index fallback notice (Requirement #5) */}
-                    {monthsData?.uses_mtime_fallback && (
+                    {/* Private indexing live progress or fallback notice */}
+                    {isIndexRunning && monthsData?.index_status ? (
+                      <div
+                        className="space-y-2 rounded-xl border border-accent/30 bg-accent-soft/40 p-3 text-xs text-fg-2"
+                        data-film-index-progress=""
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="inline-flex items-center gap-2 font-medium text-fg">
+                            <Loader2 className="size-3.5 animate-spin text-accent" />
+                            正在建立私有索引（仅本地读取拍摄时间，不会公开照片）…
+                          </span>
+                          <span className="tabular-nums text-muted">
+                            {monthsData.index_status.done + monthsData.index_status.failed} / {monthsData.index_status.total}
+                          </span>
+                        </div>
+                        <div className="h-1.5 w-full overflow-hidden rounded-full bg-surface-2">
+                          <div
+                            className="h-full rounded-full bg-accent transition-[width] duration-300"
+                            style={{
+                              width: `${
+                                monthsData.index_status.total > 0
+                                  ? Math.min(
+                                      100,
+                                      Math.round(
+                                        ((monthsData.index_status.done + monthsData.index_status.failed) /
+                                          monthsData.index_status.total) *
+                                          100,
+                                      ),
+                                    )
+                                  : 10
+                              }%`,
+                            }}
+                          />
+                        </div>
+                      </div>
+                    ) : monthsData && monthsData.unindexed_photos > 0 ? (
                       <div
                         className="flex flex-col gap-2.5 rounded-xl border border-warn/30 bg-warn/10 p-3 text-xs text-fg-2 sm:flex-row sm:items-center sm:justify-between"
                         data-film-index-notice=""
@@ -767,18 +846,18 @@ export function FilmsPage({ subRoute = "" }: { subRoute?: string }) {
                         <div className="flex items-start gap-2">
                           <AlertTriangle className="mt-0.5 size-4 shrink-0 text-warn" />
                           <span>
-                            该目录中 {monthsData.total_photos - monthsData.indexed_photos} 张照片尚未建立相册索引，当前只能按<strong>文件修改时间</strong>归月。建议建立相册索引以按真实拍摄时间归月，或改为自己挑选。
+                            该目录中 <strong>{monthsData.unindexed_photos} 张</strong>照片尚未建立相册索引，当前按<strong>文件修改时间</strong>归月。点击「建立私有索引」仅提取拍摄时间与缩略图，<strong>不会公开照片</strong>；也可改为自己挑选。
                           </span>
                         </div>
                         <div className="flex shrink-0 flex-wrap items-center gap-1.5">
                           <Button
                             size="sm"
                             variant="outline"
-                            loading={indexingGallery}
+                            loading={indexingDir}
                             data-film-build-index=""
                             onClick={handleStartIndex}
                           >
-                            <DatabaseZap className="size-3.5" /> 建立索引
+                            <DatabaseZap className="size-3.5" /> 建立私有索引
                           </Button>
                           <Button
                             size="sm"
@@ -793,7 +872,28 @@ export function FilmsPage({ subRoute = "" }: { subRoute?: string }) {
                           </Button>
                         </div>
                       </div>
-                    )}
+                    ) : monthsData && monthsData.indexed_without_taken_at > 0 ? (
+                      <div
+                        className="flex flex-col gap-2 rounded-xl border border-line bg-surface-0 p-3 text-xs text-muted sm:flex-row sm:items-center sm:justify-between"
+                        data-film-no-exif-notice=""
+                      >
+                        <span>
+                          已完成私有相册索引；其中 <strong className="text-fg">{monthsData.indexed_without_taken_at} 张</strong>照片不含拍摄时间（EXIF），已按文件修改时间归月。
+                        </span>
+                        <Button
+                          size="sm"
+                          variant="ghost"
+                          className="shrink-0 self-start sm:self-center"
+                          data-film-switch-manual=""
+                          onClick={() => {
+                            setPickMode("manual");
+                            setPhotoPickerOpen(true);
+                          }}
+                        >
+                          改为自己挑选
+                        </Button>
+                      </div>
+                    ) : null}
 
                     {monthsLoading ? (
                       <div className="flex items-center justify-center py-8">
@@ -813,7 +913,26 @@ export function FilmsPage({ subRoute = "" }: { subRoute?: string }) {
                         icon={<Calendar className="size-8" />}
                         title="该文件夹下没有找到支持的照片"
                       >
-                        可换一个子文件夹，或切换到「自己挑选」从多个目录选取。
+                        {monthsData.subfolders.length > 0 ? (
+                          <div className="mt-2 space-y-2">
+                            <p className="text-xs text-muted">点击下方子文件夹直接进入，或切换到「自己挑选」：</p>
+                            <div className="flex flex-wrap justify-center gap-1.5" data-film-empty-subfolders="">
+                              {monthsData.subfolders.map((sf) => (
+                                <Button
+                                  key={sf.path}
+                                  size="sm"
+                                  variant="outline"
+                                  data-film-subfolder={sf.path}
+                                  onClick={() => setSourceDir(sf.path)}
+                                >
+                                  <FolderOpen className="size-3.5 text-amber-500" /> {sf.name}
+                                </Button>
+                              ))}
+                            </div>
+                          </div>
+                        ) : (
+                          "可换一个文件夹，或切换到「自己挑选」从多个目录选取。"
+                        )}
                       </Empty>
                     ) : (
                       <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-3 md:grid-cols-4">
@@ -862,6 +981,10 @@ export function FilmsPage({ subRoute = "" }: { subRoute?: string }) {
                         </span>
                         {!shortfall.sufficient ? (
                           <Badge tone="warn">还差 {shortfall.missing} 张</Badge>
+                        ) : manualPaths.length > MAX_CANDIDATE_PHOTOS ? (
+                          <Badge tone="warn" data-film-overcap-badge="">
+                            超出 {MAX_CANDIDATE_PHOTOS} 张上限，提交时将均匀抽样 {MAX_CANDIDATE_PHOTOS} 张
+                          </Badge>
                         ) : (
                           <Badge tone="ok">已满足 {MIN_PHOTOS_REQUIRED} 张要求</Badge>
                         )}
@@ -894,12 +1017,7 @@ export function FilmsPage({ subRoute = "" }: { subRoute?: string }) {
                             key={p}
                             className="group relative aspect-square overflow-hidden rounded-lg border border-line bg-surface-2"
                           >
-                            <img
-                              src={fileUrl(p)}
-                              alt={baseName(p)}
-                              loading="lazy"
-                              className="h-full w-full object-cover"
-                            />
+                            <FilmPhotoThumb path={p} alt={baseName(p)} />
                             <button
                               type="button"
                               aria-label={`移除 ${baseName(p)}`}
@@ -1102,14 +1220,20 @@ export function FilmsPage({ subRoute = "" }: { subRoute?: string }) {
                   {tracks.map((tr) => {
                     const selected = selectedMusicId === tr.id;
                     const playing = playingTrackId === tr.id;
+                    const compat = activeTemplate
+                      ? checkTemplateMusicCompatibility(activeTemplate, tr)
+                      : { ok: true, durationSecs: 30 };
                     return (
                       <div
                         key={tr.id}
                         data-music-track={tr.id}
+                        data-music-compatible={compat.ok ? "1" : "0"}
                         className={cx(
                           "flex items-center gap-3 rounded-xl border px-3 py-2.5 transition-[background-color,border-color] duration-150",
                           selected
-                            ? "border-accent bg-accent-soft/50"
+                            ? compat.ok
+                              ? "border-accent bg-accent-soft/50"
+                              : "border-warn bg-warn/10"
                             : "border-line bg-surface-0 hover:bg-hover",
                         )}
                       >
@@ -1139,6 +1263,11 @@ export function FilmsPage({ subRoute = "" }: { subRoute?: string }) {
                             <Badge>{Math.round(tr.bpm)} BPM</Badge>
                             {tr.is_ai_generated && <Badge tone="accent">AI 作曲</Badge>}
                             {tr.is_test && <Badge>测试音</Badge>}
+                            {!compat.ok && (
+                              <Badge tone="warn">
+                                约 {compat.durationSecs.toFixed(1)}s · 时长不匹配
+                              </Badge>
+                            )}
                           </div>
                           {tr.description && (
                             <p className="mt-0.5 truncate text-xs text-muted">{tr.description}</p>
@@ -1241,7 +1370,10 @@ export function FilmsPage({ subRoute = "" }: { subRoute?: string }) {
                   </div>
                 )}
 
-                <Field label="短片标题（可选）">
+                <Field
+                  label="短片名称（可选）"
+                  hint="用于列表和文件名，片头文字可在成片后修改。"
+                >
                   <Input
                     ctl="sm"
                     placeholder={activeTemplate ? activeTemplate.name : "默认使用模板名称"}
@@ -1297,6 +1429,15 @@ export function FilmsPage({ subRoute = "" }: { subRoute?: string }) {
                 ) : (
                   <p className="rounded-xl border border-line bg-surface-0 px-3 py-2 text-xs text-muted">
                     当前未配置 AI 服务商，将自动使用本地规则模式生成短片。
+                  </p>
+                )}
+
+                {musicCompat && !musicCompat.ok && (
+                  <p
+                    className="rounded-xl border border-warn/30 bg-warn/10 px-3 py-2 text-xs text-warn"
+                    data-film-music-compat-warn=""
+                  >
+                    {musicCompat.reason}
                   </p>
                 )}
 
@@ -1391,40 +1532,62 @@ export function FilmsPage({ subRoute = "" }: { subRoute?: string }) {
                     data-film-status={j.status}
                     className="flex flex-col justify-between gap-3 rounded-2xl border border-line bg-panel p-4 shadow-card"
                   >
-                    <div className="space-y-2">
-                      <div className="flex items-start justify-between gap-2">
-                        <div className="min-w-0">
-                          <div className="flex flex-wrap items-center gap-1.5">
-                            <h3 className="truncate text-sm font-semibold text-fg">{j.title}</h3>
-                            <Badge tone={st.tone}>{st.label}</Badge>
-                            {j.source_job_id && <Badge>源自 #{j.source_job_id}</Badge>}
+                    <div className="flex gap-3">
+                      {j.status === "done" && (
+                        <button
+                          type="button"
+                          onClick={() => go(`#/films/${j.id}`)}
+                          aria-label={`预览成片 ${j.title}`}
+                          className="relative aspect-[9/16] w-14 shrink-0 overflow-hidden rounded-lg border border-line bg-surface-2 focus-visible:ring-2 focus-visible:ring-accent/50 focus-visible:outline-none"
+                        >
+                          <img
+                            src={filmCoverUrl(j.id)}
+                            alt={`${j.title} 封面`}
+                            loading="lazy"
+                            decoding="async"
+                            data-film-cover={String(j.id)}
+                            onError={(e) => {
+                              e.currentTarget.style.display = "none";
+                            }}
+                            className="h-full w-full object-cover"
+                          />
+                        </button>
+                      )}
+                      <div className="min-w-0 flex-1 space-y-2">
+                        <div className="flex items-start justify-between gap-2">
+                          <div className="min-w-0">
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <h3 className="truncate text-sm font-semibold text-fg">{j.title}</h3>
+                              <Badge tone={st.tone}>{st.label}</Badge>
+                              {j.source_job_id && <Badge>源自 #{j.source_job_id}</Badge>}
+                            </div>
+                            <p className="mt-1 text-xs text-faint">
+                              #{j.id} · {fmtTime(j.created_at)}
+                              {j.duration_secs ? ` · ${j.duration_secs.toFixed(1)}s` : ""}
+                              {j.output_size ? ` · ${fmtSize(j.output_size)}` : ""}
+                            </p>
                           </div>
-                          <p className="mt-1 text-xs text-faint">
-                            #{j.id} · {fmtTime(j.created_at)}
-                            {j.duration_secs ? ` · ${j.duration_secs.toFixed(1)}s` : ""}
-                            {j.output_size ? ` · ${fmtSize(j.output_size)}` : ""}
+                          {prov.usedAnyAi && <Badge tone="accent">AI</Badge>}
+                        </div>
+
+                        {active && (
+                          <div className="space-y-1">
+                            <p className="text-xs text-muted">{st.hint}</p>
+                            <div className="h-1.5 w-full overflow-hidden rounded-full bg-surface-2">
+                              <div
+                                className="h-full rounded-full bg-accent transition-[width] duration-300"
+                                style={{ width: `${j.status === "queued" ? 8 : Math.max(6, pct)}%` }}
+                              />
+                            </div>
+                          </div>
+                        )}
+
+                        {(j.status === "failed" || j.status === "cancelled") && j.error_message && (
+                          <p className="rounded-lg border border-danger/20 bg-danger/8 px-2.5 py-1.5 text-xs text-danger">
+                            {j.error_message}
                           </p>
-                        </div>
-                        {prov.usedAnyAi && <Badge tone="accent">AI</Badge>}
+                        )}
                       </div>
-
-                      {active && (
-                        <div className="space-y-1">
-                          <p className="text-xs text-muted">{st.hint}</p>
-                          <div className="h-1.5 w-full overflow-hidden rounded-full bg-surface-2">
-                            <div
-                              className="h-full rounded-full bg-accent transition-[width] duration-300"
-                              style={{ width: `${j.status === "queued" ? 8 : Math.max(6, pct)}%` }}
-                            />
-                          </div>
-                        </div>
-                      )}
-
-                      {(j.status === "failed" || j.status === "cancelled") && j.error_message && (
-                        <p className="rounded-lg border border-danger/20 bg-danger/8 px-2.5 py-1.5 text-xs text-danger">
-                          {j.error_message}
-                        </p>
-                      )}
                     </div>
 
                     <div className="flex flex-wrap items-center justify-between gap-2 border-t border-line pt-3">
@@ -1524,18 +1687,6 @@ export function FilmsPage({ subRoute = "" }: { subRoute?: string }) {
         onSaved={(tpl) => {
           setInlineAiTemplate(null);
           void loadMeta().then(() => setSelectedTemplateId(tpl.id));
-        }}
-      />
-
-      {/* Existing GalleryFormModal so user can create & index a gallery directly if none exists yet */}
-      <GalleryFormModal
-        open={createGalleryOpen}
-        initialRootPath={sourceDir || undefined}
-        onClose={() => setCreateGalleryOpen(false)}
-        onSaved={() => {
-          setCreateGalleryOpen(false);
-          toast.ok("展厅已创建，可在「公开展厅」或此处启动相册索引");
-          if (sourceDir) void loadMonths(sourceDir);
         }}
       />
     </div>

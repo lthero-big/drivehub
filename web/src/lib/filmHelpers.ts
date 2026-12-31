@@ -2,6 +2,9 @@
 // Kept DOM/React-free so `node --test` can unit-test every rule directly.
 
 export const MIN_PHOTOS_REQUIRED = 20;
+export const MAX_CANDIDATE_PHOTOS = 60;
+export const MIN_FILM_DURATION_SECS = 28;
+export const MAX_FILM_DURATION_SECS = 33;
 
 export type TextStyle = "serif" | "cute" | "pop" | "brush" | "hand" | "bubble";
 export type TextColor = "white" | "yellow" | "coral" | "mint" | "sky";
@@ -246,4 +249,547 @@ export function filmDraftFingerprint(input: {
     input.useAi,
     input.title.trim(),
   ]);
+}
+
+/** Sums total beats of a template's shots (mirroring server `validate_template`). */
+export function templateTotalBeats(shots: { beats: number }[]): number {
+  let sum = 0;
+  for (const s of shots) {
+    if (Number.isFinite(s.beats) && s.beats > 0) sum += s.beats;
+  }
+  return sum;
+}
+
+/** Piecewise linear beat-to-second mapping mirroring Rust `MusicTrack::time_at_beat`. */
+export function trackTimeAtBeat(track: { bpm: number; beats?: number[] }, beat: number): number {
+  const beats = track.beats ?? [];
+  const safeBpm = Math.max(1, Number.isFinite(track.bpm) ? track.bpm : 100);
+  if (beats.length === 0) {
+    return Math.max(0, (beat * 60) / safeBpm);
+  }
+  if (beat <= 0) return beats[0];
+  const maxIdx = beats.length - 1;
+  const idx = Math.floor(beat);
+  const frac = beat - idx;
+  if (idx < maxIdx) {
+    return beats[idx] + (beats[idx + 1] - beats[idx]) * frac;
+  }
+  const lastStep = beats.length >= 2 ? beats[maxIdx] - beats[maxIdx - 1] : 60 / safeBpm;
+  return beats[maxIdx] + (beat - maxIdx) * lastStep;
+}
+
+/** Estimates rendered duration (seconds) using the exact same formula as backend `validate_template`. */
+export function estimateFilmDurationSecs(
+  template: { bpm: number; shots: { beats: number }[] },
+  track?: { bpm: number; beats?: number[] } | null,
+): number {
+  const totalBeats = templateTotalBeats(template.shots);
+  if (totalBeats <= 0) return 0;
+  if (track) {
+    return Math.max(0, trackTimeAtBeat(track, totalBeats) - trackTimeAtBeat(track, 0));
+  }
+  const safeBpm = Number.isFinite(template.bpm) && template.bpm > 0 ? template.bpm : 100;
+  return (totalBeats * 60) / safeBpm;
+}
+
+/** Strictly checks whether `template` + `track` passes backend duration validation (28–33s). */
+export function checkTemplateMusicCompatibility(
+  template: { bpm: number; shots: { beats: number }[] },
+  track: { bpm: number; beats?: number[]; duration_secs?: number },
+): { ok: boolean; durationSecs: number; reason?: string } {
+  const beats = track.beats ?? [];
+  if (beats.length < 4) {
+    return { ok: false, durationSecs: 0, reason: "该配乐缺少有效节拍信息，无法与模板对齐" };
+  }
+  if (track.duration_secs != null && track.duration_secs < 10) {
+    return { ok: false, durationSecs: 0, reason: "该配乐时长过短，无法用于成片" };
+  }
+  const durationSecs = estimateFilmDurationSecs(template, track);
+  if (durationSecs < MIN_FILM_DURATION_SECS || durationSecs > MAX_FILM_DURATION_SECS) {
+    return {
+      ok: false,
+      durationSecs,
+      reason: `当前配乐与模板预计总时长为 ${durationSecs.toFixed(1)} 秒，不在允许范围 ${MIN_FILM_DURATION_SECS}–${MAX_FILM_DURATION_SECS} 秒内`,
+    };
+  }
+  return { ok: true, durationSecs };
+}
+
+/**
+ * Picks a music track guaranteed to pass backend validation for `template`:
+ * - Keeps `currentMusicId` ONLY if it passes strict duration validation.
+ * - Else prefers `suggested_template === template.id` if compatible.
+ * - Else picks the closest-BPM track from the compatible subset ONLY.
+ * - Returns `null` if no track in the library fits (caller should prompt user to compose or switch).
+ */
+export function pickBestCompatibleTrack<
+  T extends { id: string; bpm: number; beats?: number[]; duration_secs?: number; suggested_template?: string | null },
+>(
+  template: { id: string; bpm: number; shots: { beats: number }[] },
+  tracks: T[],
+  currentMusicId?: string | null,
+): T | null {
+  if (tracks.length === 0) return null;
+  if (currentMusicId) {
+    const cur = tracks.find((t) => t.id === currentMusicId);
+    if (cur && checkTemplateMusicCompatibility(template, cur).ok) {
+      return cur;
+    }
+  }
+  const compatible = tracks.filter((t) => checkTemplateMusicCompatibility(template, t).ok);
+  if (compatible.length === 0) return null;
+  const exact = compatible.find((t) => t.suggested_template === template.id);
+  if (exact) return exact;
+  return [...compatible].sort(
+    (a, b) => Math.abs(a.bpm - template.bpm) - Math.abs(b.bpm - template.bpm),
+  )[0];
+}
+
+/**
+ * Resolves the "换一版时使用 AI" switch value on the film detail page:
+ * - Never overwrites an explicit manual toggle (`userTouched === true`), unless AI is unconfigured.
+ * - Waits until `aiConfigLoaded === true` before enabling.
+ * - Strictly follows the user's saved AI preference (`savedPref`) when set; falls back to the
+ *   source film's `used_ai` when no preference has been saved yet.
+ */
+export function resolveDetailUseAi(opts: {
+  aiConfigLoaded: boolean;
+  aiConfigured: boolean;
+  savedPref: boolean | null;
+  jobUsedAi?: boolean | null;
+  userTouched: boolean;
+  currentValue: boolean;
+}): boolean {
+  if (!opts.aiConfigLoaded) return false;
+  if (!opts.aiConfigured) return false;
+  if (opts.userTouched) return opts.currentValue;
+  if (opts.savedPref !== null) return opts.savedPref;
+  if (typeof opts.jobUsedAi === "boolean") return opts.jobUsedAi;
+  return true;
+}
+
+/** Converts internal template caption slot IDs (`title`, `v1`, `hero`, `q0`, ...) to readable Chinese labels. */
+export function formatCaptionSlotRole(slotId: string, isSideNote?: boolean): string {
+  const id = slotId.trim().toLowerCase();
+  if (id === "title" || id === "open" || id === "opening") return "片头标题";
+  if (id === "date" || id === "day_date") return "日期印";
+  if (id === "hero" || id === "climax") return "高潮字幕";
+  if (id === "end" || id === "ending" || id === "final" || id === "ps") return "结尾字幕";
+  if (id === "tri" || id === "stack3") return "三格字幕";
+  if (id === "re" || id === "rewind") return "回看字幕";
+  if (/^q\d*$/.test(id)) return "卡点大字";
+  if (isSideNote || id === "note" || /^n\d+$/.test(id)) return "画面旁注";
+  if (/^[vlcsa]\d+$/.test(id)) return "镜头字幕";
+  return "画面字幕";
+}
+
+/** Exponential polling backoff (capped at 15s) when job status polling fails temporarily. */
+export function nextPollBackoffMs(consecutiveErrors: number, baseMs = 1800, maxMs = 15000): number {
+  if (consecutiveErrors <= 0) return baseMs;
+  return Math.min(maxMs, Math.round(baseMs * Math.pow(2, Math.min(consecutiveErrors, 5))));
+}
+
+/** Distinguishes definitive server rejections (clear pending idempotency key) from network drops/reloads (keep key). */
+export function isDefinitiveComposeError(err: unknown): boolean {
+  if (!err || typeof err !== "object") return false;
+  const status = (err as { status?: unknown }).status;
+  if (typeof status !== "number") return false;
+  // 4xx client/budget/config errors and 502/504 upstream errors mean the server returned a definitive response.
+  return status >= 400 && status < 600 && status !== 503;
+}
+
+// ---- Pure stateful controllers (React/DOM-free for direct `node --test` coverage) ----
+
+export interface StorageLike {
+  getItem(key: string): string | null;
+  setItem(key: string, value: string): void;
+  removeItem(key: string): void;
+}
+
+export interface PendingComposeSession<TTemplate = unknown> {
+  key: string;
+  sig: string;
+  templateId?: string;
+  template?: TTemplate;
+  promptHint?: string;
+  startedAt: number;
+}
+
+export interface ComposeControllerState<TResp = unknown, TTemplate = unknown> {
+  composing: boolean;
+  pending: PendingComposeSession<TTemplate> | null;
+  lastResult: TResp | null;
+  lastError: string | null;
+}
+
+export const PENDING_COMPOSE_KEY = "dh_film_pending_compose_v1";
+const PENDING_COMPOSE_TTL_MS = 10 * 60 * 1000;
+
+export function createComposeController<TResp, TTemplate = unknown>(deps: {
+  storage?: StorageLike | null;
+  compose: (body: {
+    idempotency_key: string;
+    template_id?: string;
+    template?: TTemplate;
+    prompt_hint?: string;
+  }) => Promise<TResp>;
+  nowMs?: () => number;
+  makeKey?: () => string;
+}) {
+  const getStorage = (): StorageLike | null => {
+    if (deps.storage !== undefined) return deps.storage;
+    try {
+      return typeof sessionStorage !== "undefined" ? sessionStorage : null;
+    } catch {
+      return null;
+    }
+  };
+  const nowMs = deps.nowMs ?? Date.now;
+  const makeKey = deps.makeKey ?? (() => makeIdempotencyKey("compose"));
+
+  const readPending = (): PendingComposeSession<TTemplate> | null => {
+    const st = getStorage();
+    if (!st) return null;
+    try {
+      const raw = st.getItem(PENDING_COMPOSE_KEY);
+      if (!raw) return null;
+      const parsed = JSON.parse(raw) as PendingComposeSession<TTemplate>;
+      if (!parsed?.key || typeof parsed.startedAt !== "number") return null;
+      if (nowMs() - parsed.startedAt > PENDING_COMPOSE_TTL_MS) {
+        st.removeItem(PENDING_COMPOSE_KEY);
+        return null;
+      }
+      return parsed;
+    } catch {
+      return null;
+    }
+  };
+
+  const writePending = (entry: PendingComposeSession<TTemplate>) => {
+    const st = getStorage();
+    if (!st) return;
+    try {
+      st.setItem(PENDING_COMPOSE_KEY, JSON.stringify(entry));
+    } catch {
+      // ignore storage quota errors
+    }
+  };
+
+  const clearPending = (expectedKey?: string) => {
+    const st = getStorage();
+    if (!st) return;
+    try {
+      if (expectedKey) {
+        const cur = readPending();
+        if (cur && cur.key !== expectedKey) return;
+      }
+      st.removeItem(PENDING_COMPOSE_KEY);
+    } catch {
+      // ignore
+    }
+  };
+
+  let state: ComposeControllerState<TResp, TTemplate> = {
+    composing: false,
+    pending: readPending(),
+    lastResult: null,
+    lastError: null,
+  };
+  let inFlightPromise: Promise<TResp> | null = null;
+  const listeners = new Set<() => void>();
+  const emit = () => listeners.forEach((l) => l());
+
+  const runWithEntry = (entry: PendingComposeSession<TTemplate>): Promise<TResp> => {
+    if (inFlightPromise) return inFlightPromise;
+    // Persist BEFORE firing network request so a reload/navigation mid-flight never loses the key.
+    writePending(entry);
+    state = { ...state, composing: true, pending: entry, lastError: null };
+    emit();
+
+    inFlightPromise = deps
+      .compose({
+        idempotency_key: entry.key,
+        template_id: entry.templateId,
+        template: entry.template,
+        prompt_hint: entry.promptHint,
+      })
+      .then((res) => {
+        clearPending(entry.key);
+        state = { composing: false, pending: null, lastResult: res, lastError: null };
+        emit();
+        return res;
+      })
+      .catch((err: unknown) => {
+        const msg = err instanceof Error ? err.message : "作曲失败";
+        if (isDefinitiveComposeError(err)) {
+          clearPending(entry.key);
+          state = { ...state, composing: false, pending: null, lastError: msg };
+        } else {
+          state = { ...state, composing: false, pending: entry, lastError: msg };
+        }
+        emit();
+        throw err;
+      })
+      .finally(() => {
+        inFlightPromise = null;
+      });
+    return inFlightPromise;
+  };
+
+  return {
+    getState(): ComposeControllerState<TResp, TTemplate> {
+      return state;
+    },
+    subscribe(l: () => void) {
+      listeners.add(l);
+      return () => void listeners.delete(l);
+    },
+    start(input: {
+      sig: string;
+      templateId?: string;
+      template?: TTemplate;
+      promptHint?: string;
+    }): Promise<TResp> {
+      if (inFlightPromise) return inFlightPromise;
+      const existing = readPending();
+      if (existing) {
+        return runWithEntry(existing);
+      }
+      const entry: PendingComposeSession<TTemplate> = {
+        key: makeKey(),
+        sig: input.sig,
+        templateId: input.templateId,
+        template: input.template,
+        promptHint: input.promptHint,
+        startedAt: nowMs(),
+      };
+      return runWithEntry(entry);
+    },
+    resumeIfPending(): Promise<TResp> | null {
+      if (inFlightPromise) {
+        if (!state.composing) {
+          state = { ...state, composing: true };
+          emit();
+        }
+        return inFlightPromise;
+      }
+      const existing = readPending();
+      if (!existing) return null;
+      return runWithEntry(existing);
+    },
+  };
+}
+
+export interface TrackedJobLike {
+  id: number;
+  title: string;
+  status: string;
+  error_message?: string | null;
+}
+
+export interface FilmTrackerState<TJob extends TrackedJobLike = TrackedJobLike> {
+  jobs: TJob[];
+  loaded: boolean;
+  loading: boolean;
+  error: string | null;
+  consecutiveErrors: number;
+}
+
+const SEEN_DONE_KEY = "dh_film_seen_terminal_v1";
+
+function loadSeenTerminal(storage: StorageLike | null): Set<number> {
+  if (!storage) return new Set();
+  try {
+    const raw = storage.getItem(SEEN_DONE_KEY);
+    if (!raw) return new Set();
+    const arr = JSON.parse(raw);
+    return new Set(Array.isArray(arr) ? arr.filter((n) => typeof n === "number") : []);
+  } catch {
+    return new Set();
+  }
+}
+
+function saveSeenTerminal(storage: StorageLike | null, s: Set<number>) {
+  if (!storage) return;
+  try {
+    storage.setItem(SEEN_DONE_KEY, JSON.stringify([...s].slice(-100)));
+  } catch {
+    // ignore
+  }
+}
+
+export function createFilmTracker<TJob extends TrackedJobLike>(deps: {
+  fetchList: () => Promise<TJob[]>;
+  onDone?: (job: TJob) => void;
+  onFailed?: (job: TJob) => void;
+  setTimer?: (fn: () => void, ms: number) => ReturnType<typeof setTimeout>;
+  clearTimer?: (id: ReturnType<typeof setTimeout>) => void;
+  baseIntervalMs?: number;
+  maxBackoffMs?: number;
+  storage?: StorageLike | null;
+}) {
+  const setTimer = deps.setTimer ?? ((fn, ms) => setTimeout(fn, ms));
+  const clearTimer = deps.clearTimer ?? ((id) => clearTimeout(id));
+  const baseIntervalMs = deps.baseIntervalMs ?? 1800;
+  const maxBackoffMs = deps.maxBackoffMs ?? 15000;
+  const storage: StorageLike | null =
+    deps.storage !== undefined
+      ? deps.storage
+      : typeof sessionStorage !== "undefined"
+        ? sessionStorage
+        : null;
+
+  let trackerState: FilmTrackerState<TJob> = {
+    jobs: [],
+    loaded: false,
+    loading: false,
+    error: null,
+    consecutiveErrors: 0,
+  };
+  const trackerListeners = new Set<() => void>();
+  let pollTimer: ReturnType<typeof setTimeout> | null = null;
+  let prevStatuses = new Map<number, string>();
+  let seenTerminal = loadSeenTerminal(storage);
+  let trackerEnabled = false;
+  let inflightRefresh: Promise<TJob[]> | null = null;
+  let onlineBound = false;
+
+  const emitTracker = () => {
+    trackerListeners.forEach((l) => l());
+  };
+
+  const clearPoll = () => {
+    if (pollTimer !== null) {
+      clearTimer(pollTimer);
+      pollTimer = null;
+    }
+  };
+
+  const schedulePoll = (delayMs?: number) => {
+    clearPoll();
+    if (!trackerEnabled) return;
+    const hasActive = trackerState.jobs.some((j) => isFilmJobActive(j.status));
+    const shouldRetryAfterErr =
+      trackerState.consecutiveErrors > 0 &&
+      (hasActive || !trackerState.loaded || trackerState.jobs.length > 0);
+    if (!hasActive && !shouldRetryAfterErr) return;
+    const wait =
+      delayMs ?? nextPollBackoffMs(trackerState.consecutiveErrors, baseIntervalMs, maxBackoffMs);
+    pollTimer = setTimer(() => {
+      pollTimer = null;
+      void api.refresh();
+    }, wait);
+  };
+
+  const onOnline = () => {
+    if (trackerEnabled && trackerState.consecutiveErrors > 0) {
+      trackerState = { ...trackerState, consecutiveErrors: 0 };
+      void api.refresh();
+    }
+  };
+
+  const api = {
+    getState(): FilmTrackerState<TJob> {
+      return trackerState;
+    },
+    subscribe(l: () => void) {
+      trackerListeners.add(l);
+      return () => void trackerListeners.delete(l);
+    },
+    setEnabled(on: boolean) {
+      if (trackerEnabled === on) return;
+      trackerEnabled = on;
+      if (typeof window !== "undefined") {
+        if (on && !onlineBound) {
+          window.addEventListener("online", onOnline);
+          onlineBound = true;
+        } else if (!on && onlineBound) {
+          window.removeEventListener("online", onOnline);
+          onlineBound = false;
+        }
+      }
+      if (!on) {
+        clearPoll();
+        prevStatuses = new Map();
+        trackerState = { jobs: [], loaded: false, loading: false, error: null, consecutiveErrors: 0 };
+        emitTracker();
+      } else {
+        void api.refresh();
+      }
+    },
+    noteCreated(job: TJob) {
+      prevStatuses.set(job.id, job.status);
+      const rest = trackerState.jobs.filter((j) => j.id !== job.id);
+      trackerState = { ...trackerState, jobs: [job, ...rest], loaded: true, consecutiveErrors: 0 };
+      emitTracker();
+      schedulePoll(baseIntervalMs);
+    },
+    noteRemoved(id: number) {
+      prevStatuses.delete(id);
+      trackerState = { ...trackerState, jobs: trackerState.jobs.filter((j) => j.id !== id) };
+      emitTracker();
+    },
+    async refresh(): Promise<TJob[]> {
+      if (!trackerEnabled) return [];
+      if (inflightRefresh) return inflightRefresh;
+      trackerState = { ...trackerState, loading: !trackerState.loaded };
+      emitTracker();
+      inflightRefresh = deps
+        .fetchList()
+        .then((items) => {
+          const firstLoad = !trackerState.loaded;
+          for (const j of items) {
+            const prev = prevStatuses.get(j.id);
+            if (
+              !firstLoad &&
+              prev &&
+              isFilmJobActive(prev) &&
+              !isFilmJobActive(j.status) &&
+              !seenTerminal.has(j.id)
+            ) {
+              seenTerminal.add(j.id);
+              saveSeenTerminal(storage, seenTerminal);
+              if (j.status === "done") {
+                deps.onDone?.(j);
+              } else if (j.status === "failed") {
+                deps.onFailed?.(j);
+              }
+            } else if (firstLoad && !isFilmJobActive(j.status)) {
+              seenTerminal.add(j.id);
+            }
+            prevStatuses.set(j.id, j.status);
+          }
+          if (firstLoad) saveSeenTerminal(storage, seenTerminal);
+          trackerState = {
+            jobs: items,
+            loaded: true,
+            loading: false,
+            error: null,
+            consecutiveErrors: 0,
+          };
+          emitTracker();
+          schedulePoll(baseIntervalMs);
+          return items;
+        })
+        .catch((e: unknown) => {
+          const msg = e instanceof Error ? e.message : "加载成片任务失败";
+          const nextErrs = trackerState.consecutiveErrors + 1;
+          trackerState = {
+            ...trackerState,
+            loaded: trackerState.loaded,
+            loading: false,
+            error: msg,
+            consecutiveErrors: nextErrs,
+          };
+          emitTracker();
+          schedulePoll(nextPollBackoffMs(nextErrs, baseIntervalMs, maxBackoffMs));
+          return trackerState.jobs;
+        })
+        .finally(() => {
+          inflightRefresh = null;
+        });
+      return inflightRefresh;
+    },
+  };
+  return api;
 }

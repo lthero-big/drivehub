@@ -283,6 +283,80 @@ impl Drop for TempDirGuard {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct FilmDirIndexStatus {
+    pub path: String,
+    pub running: bool,
+    pub total: usize,
+    pub done: usize,
+    pub failed: usize,
+}
+
+enum CreateIdemState {
+    InFlight(Arc<Notify>),
+    Ready(i64, i64),
+}
+
+pub enum CreateIdemSlot {
+    Existing(i64),
+    Leader(CreateIdemGuard),
+}
+
+pub struct CreateIdemGuard {
+    map: Arc<Mutex<HashMap<(i64, String), CreateIdemState>>>,
+    owner_id: i64,
+    key: String,
+    committed: bool,
+}
+
+impl CreateIdemGuard {
+    pub fn commit(mut self, job_id: i64) {
+        self.committed = true;
+        let now_ts = now();
+        let notify = {
+            let mut m = self.map.lock().unwrap();
+            m.retain(|_, st| match st {
+                CreateIdemState::InFlight(_) => true,
+                CreateIdemState::Ready(_, ts) => now_ts - *ts <= 600,
+            });
+            let prev = m.insert(
+                (self.owner_id, self.key.clone()),
+                CreateIdemState::Ready(job_id, now_ts),
+            );
+            match prev {
+                Some(CreateIdemState::InFlight(n)) => Some(n),
+                _ => None,
+            }
+        };
+        if let Some(n) = notify {
+            n.notify_waiters();
+        }
+    }
+}
+
+impl Drop for CreateIdemGuard {
+    fn drop(&mut self) {
+        if self.committed {
+            return;
+        }
+        let notify = {
+            let mut m = self.map.lock().unwrap();
+            match m.get(&(self.owner_id, self.key.clone())) {
+                Some(CreateIdemState::InFlight(_)) => {
+                    match m.remove(&(self.owner_id, self.key.clone())) {
+                        Some(CreateIdemState::InFlight(n)) => Some(n),
+                        _ => None,
+                    }
+                }
+                _ => None,
+            }
+        };
+        if let Some(n) = notify {
+            n.notify_waiters();
+        }
+    }
+}
+
 /// Global film rendering engine & single-concurrency queue coordinator.
 pub struct FilmEngine {
     cfg: Mutex<FilmConfig>,
@@ -292,9 +366,11 @@ pub struct FilmEngine {
     decode_sem: Arc<Semaphore>,
     /// Single-flight idempotency coordinator for on-demand AI music composition.
     compose_coord: Arc<ComposeCoordinator>,
-    /// Short-TTL create-film idempotency map `(owner_id, key) -> (job_id, created_at)` so
-    /// duplicate rapid clicks never enqueue duplicate render tasks.
-    create_idempotency: Mutex<HashMap<(i64, String), (i64, i64)>>,
+    /// Atomic single-flight create-film idempotency map `(owner_id, key) -> InFlight | Ready(job_id, ts)`
+    /// preventing duplicate render jobs under concurrent requests and rapid double-clicks.
+    create_idempotency: Arc<Mutex<HashMap<(i64, String), CreateIdemState>>>,
+    /// Background private directory EXIF/thumbnail indexing status keyed by normalized real directory path.
+    dir_indexes: Arc<Mutex<HashMap<String, FilmDirIndexStatus>>>,
     /// Optional test hook pausing right after a job enters `running` (used for deterministic concurrency/cancel tests).
     test_hold_before_fetch: Mutex<Option<Duration>>,
 }
@@ -311,25 +387,147 @@ impl FilmEngine {
             active_cancels: Mutex::new(HashMap::new()),
             decode_sem: Arc::new(Semaphore::new(1)),
             compose_coord: Arc::new(ComposeCoordinator::default()),
-            create_idempotency: Mutex::new(HashMap::new()),
+            create_idempotency: Arc::new(Mutex::new(HashMap::new())),
+            dir_indexes: Arc::new(Mutex::new(HashMap::new())),
             test_hold_before_fetch: Mutex::new(None),
         })
     }
 
-    /// Looks up a recent create-film job by `(owner_id, idempotency_key)` within a 10-minute TTL.
-    pub fn lookup_create_idempotency(&self, owner_id: i64, key: &str) -> Option<i64> {
-        let now_ts = now();
-        let mut map = self.create_idempotency.lock().unwrap();
-        map.retain(|_, (_, ts)| now_ts - *ts <= 600);
-        map.get(&(owner_id, key.to_string())).map(|(id, _)| *id)
+    /// Atomically acquires a create-film idempotency slot for `(owner_id, key)`:
+    /// - If a job was already created within the 10-minute TTL, returns `Existing(job_id)`.
+    /// - If another concurrent request holds the same key in flight, awaits its completion and
+    ///   returns `Existing(job_id)` if it succeeded (or retries as leader if it failed).
+    /// - Otherwise atomically reserves `InFlight` and returns `Leader(guard)`; dropping the guard
+    ///   without calling `guard.commit(job_id)` automatically releases the reservation.
+    pub async fn acquire_create_idempotency(&self, owner_id: i64, key: &str) -> CreateIdemSlot {
+        let map_key = (owner_id, key.to_string());
+        loop {
+            let wait_notify = {
+                let now_ts = now();
+                let mut m = self.create_idempotency.lock().unwrap();
+                m.retain(|_, st| match st {
+                    CreateIdemState::InFlight(_) => true,
+                    CreateIdemState::Ready(_, ts) => now_ts - *ts <= 600,
+                });
+                match m.get(&map_key) {
+                    Some(CreateIdemState::Ready(job_id, _)) => {
+                        return CreateIdemSlot::Existing(*job_id);
+                    }
+                    Some(CreateIdemState::InFlight(n)) => Arc::clone(n),
+                    None => {
+                        let n = Arc::new(Notify::new());
+                        m.insert(map_key.clone(), CreateIdemState::InFlight(n));
+                        return CreateIdemSlot::Leader(CreateIdemGuard {
+                            map: Arc::clone(&self.create_idempotency),
+                            owner_id,
+                            key: key.to_string(),
+                            committed: false,
+                        });
+                    }
+                }
+            };
+            wait_notify.notified().await;
+        }
     }
 
-    /// Records a created film job for `(owner_id, idempotency_key)`.
-    pub fn record_create_idempotency(&self, owner_id: i64, key: &str, job_id: i64) {
-        let now_ts = now();
-        let mut map = self.create_idempotency.lock().unwrap();
-        map.retain(|_, (_, ts)| now_ts - *ts <= 600);
-        map.insert((owner_id, key.to_string()), (job_id, now_ts));
+    /// Returns the private directory indexing status for a normalized real directory path.
+    pub fn dir_index_status(&self, full_dir: &str) -> Option<FilmDirIndexStatus> {
+        let key = full_dir.trim_end_matches('/');
+        let key = if key.is_empty() { "/" } else { key };
+        self.dir_indexes.lock().unwrap().get(key).cloned()
+    }
+
+    /// Starts (or returns existing active) private EXIF + thumbnail indexing for photos directly
+    /// inside `full_dir` WITHOUT creating or exposing any public gallery.
+    pub fn start_dir_index(
+        &self,
+        st: AppState,
+        full_dir: String,
+        visible_path: String,
+        mount: Arc<crate::vfs::Mount>,
+        base_rel: String,
+        entries: Vec<drivehub_storage::Entry>,
+    ) -> FilmDirIndexStatus {
+        let key = full_dir.trim_end_matches('/').to_string();
+        let key = if key.is_empty() { "/".to_string() } else { key };
+        let total = entries.len();
+        {
+            let mut m = self.dir_indexes.lock().unwrap();
+            if let Some(cur) = m.get(&key) {
+                if cur.running {
+                    return cur.clone();
+                }
+            }
+            let init = FilmDirIndexStatus {
+                path: visible_path.clone(),
+                running: total > 0,
+                total,
+                done: 0,
+                failed: 0,
+            };
+            m.insert(key.clone(), init.clone());
+            if total == 0 {
+                return init;
+            }
+        }
+
+        let dir_indexes = Arc::clone(&self.dir_indexes);
+        let key_c = key.clone();
+        let conc = if is_p115_kind(&mount.cfg.kind) { 1 } else { 4 };
+        tokio::spawn(async move {
+            with_op_kind(OpKind::Background, async move {
+                let prefix = if key_c == "/" {
+                    "/".to_string()
+                } else {
+                    format!("{}/", key_c.trim_end_matches('/'))
+                };
+                stream::iter(entries)
+                    .map(|entry| {
+                        let st = st.clone();
+                        let mount = mount.clone();
+                        let dir_indexes = Arc::clone(&dir_indexes);
+                        let key_c = key_c.clone();
+                        let real_path = format!("{prefix}{}", entry.name);
+                        let driver_rel = if base_rel.is_empty() {
+                            entry.name.clone()
+                        } else {
+                            format!("{}/{}", base_rel.trim_end_matches('/'), entry.name)
+                        };
+                        async move {
+                            let ok = st
+                                .gallery
+                                .warmup_one(&st, &real_path, &mount, &driver_rel, &entry)
+                                .await
+                                .is_ok();
+                            let mut m = dir_indexes.lock().unwrap();
+                            if let Some(s) = m.get_mut(&key_c) {
+                                if ok {
+                                    s.done += 1;
+                                } else {
+                                    s.failed += 1;
+                                }
+                            }
+                        }
+                    })
+                    .buffer_unordered(conc)
+                    .collect::<Vec<()>>()
+                    .await;
+
+                let mut m = dir_indexes.lock().unwrap();
+                if let Some(s) = m.get_mut(&key_c) {
+                    s.running = false;
+                }
+            })
+            .await;
+        });
+
+        self.dir_indexes.lock().unwrap().get(&key).cloned().unwrap()
+    }
+
+    pub fn cover_abs_path(&self, job_id: i64) -> PathBuf {
+        self.config()
+            .outputs_dir()
+            .join(format!("film_{job_id}.cover.jpg"))
     }
 
     pub fn compose_coord(&self) -> &Arc<ComposeCoordinator> {

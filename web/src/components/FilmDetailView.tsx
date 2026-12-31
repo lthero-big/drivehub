@@ -18,14 +18,17 @@ import {
   Type,
   X,
 } from "lucide-react";
-import { fileUrl, type FsItem } from "../lib/api";
+import type { FsItem } from "../lib/api";
 import { useApp } from "../lib/app";
 import {
+  checkTemplateMusicCompatibility,
   DECO_OPTIONS,
   filmStageMeta,
+  formatCaptionSlotRole,
   formatProvenanceSummary,
   formatUsd,
   isFilmJobActive,
+  resolveDetailUseAi,
   TEXT_COLOR_OPTIONS,
   TEXT_STYLE_OPTIONS,
   validateCaptionText,
@@ -36,6 +39,7 @@ import {
 } from "../lib/filmHelpers";
 import {
   filmApi,
+  filmNotice,
   filmTracker,
   filmVideoUrl,
   type CaptionOverride,
@@ -47,6 +51,7 @@ import { baseName, cx, errMsg, fmtSize, fmtTime, parentOf } from "../lib/util";
 import { Badge, Button, ConfirmButton, Input, Select, Spinner, Switch, Tabs, toast } from "../ui/ui";
 import { DirPicker } from "./DirPicker";
 import { FilmPhotoPickerModal } from "./FilmPhotoPickerModal";
+import { FilmPhotoThumb } from "./FilmPhotoThumb";
 import { VideoPlayer } from "./MediaPlayer";
 import { ShareDialog } from "./ShareDialog";
 
@@ -63,6 +68,7 @@ export function FilmDetailView({
   jobId,
   liveSummary,
   tracks,
+  aiConfigLoaded,
   aiConfigured,
   onBack,
   onOpenJob,
@@ -71,6 +77,7 @@ export function FilmDetailView({
   jobId: number;
   liveSummary?: FilmJobSummary | null;
   tracks: MusicTrack[];
+  aiConfigLoaded: boolean;
   aiConfigured: boolean;
   onBack: () => void;
   onOpenJob: (id: number) => void;
@@ -88,9 +95,38 @@ export function FilmDetailView({
   const [photoSwaps, setPhotoSwaps] = useState<Record<number, string>>({});
   const [swapPickerIdx, setSwapPickerIdx] = useState<number | null>(null);
 
-  // Rerender ("换一版") options
+  // Rerender ("换一版") options — default follows user's saved AI preference once aiConfig loads,
+  // and never overwrites an explicit manual toggle.
   const [variantMusicId, setVariantMusicId] = useState<string>("");
-  const [variantUseAi, setVariantUseAi] = useState<boolean>(aiConfigured);
+  const variantAiTouchedRef = useRef(false);
+  const [variantUseAi, setVariantUseAi] = useState<boolean>(() =>
+    resolveDetailUseAi({
+      aiConfigLoaded,
+      aiConfigured,
+      savedPref: filmNotice.getSavedUseAiPref(),
+      jobUsedAi: liveSummary?.ai_meta?.used_ai,
+      userTouched: false,
+      currentValue: false,
+    }),
+  );
+
+  useEffect(() => {
+    variantAiTouchedRef.current = false;
+  }, [jobId]);
+
+  useEffect(() => {
+    const jobUsedAi = detail?.ai_meta?.used_ai ?? detail?.plan?.ai_meta?.used_ai ?? liveSummary?.ai_meta?.used_ai;
+    setVariantUseAi((cur) =>
+      resolveDetailUseAi({
+        aiConfigLoaded,
+        aiConfigured,
+        savedPref: filmNotice.getSavedUseAiPref(),
+        jobUsedAi,
+        userTouched: variantAiTouchedRef.current,
+        currentValue: cur,
+      }),
+    );
+  }, [aiConfigLoaded, aiConfigured, detail?.ai_meta?.used_ai, detail?.plan?.ai_meta?.used_ai, liveSummary?.ai_meta?.used_ai, jobId]);
 
   // Save & Share state
   const [saveDirOpen, setSaveDirOpen] = useState(false);
@@ -628,7 +664,7 @@ export function FilmDetailView({
                         >
                           <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
                             <span className="font-medium text-fg-2">
-                              第 {idx + 1} 句 · <span className="font-mono text-faint">{cap.id}</span>
+                              第 {idx + 1} 句 · {formatCaptionSlotRole(cap.id, cap.is_side_note)}
                               <span className="ml-2 text-faint tabular-nums">
                                 {cap.start_secs.toFixed(1)}s–{cap.end_secs.toFixed(1)}s
                               </span>
@@ -729,12 +765,7 @@ export function FilmDetailView({
                           )}
                         >
                           <div className="relative aspect-[3/4] bg-surface-2">
-                            <img
-                              src={fileUrl(activePath)}
-                              alt={baseName(activePath)}
-                              loading="lazy"
-                              className="h-full w-full object-cover"
-                            />
+                            <FilmPhotoThumb path={activePath} alt={baseName(activePath)} />
                             <span className="absolute top-1.5 left-1.5 rounded bg-black/60 px-1.5 py-0.5 text-[10px] font-medium text-white tabular-nums">
                               #{idx + 1}
                             </span>
@@ -791,44 +822,58 @@ export function FilmDetailView({
                     基于同一批候选照片快速换一版成片，每次换版都会保留当前旧版直到你手动删除。
                   </p>
 
-                  {tracks.length > 0 && (
-                    <div className="space-y-1.5">
-                      <span className="block text-xs font-medium text-muted">配乐（可选切换）</span>
-                      <Select
-                        size="sm"
-                        className="w-full"
-                        aria-label="换一版配乐"
-                        value={variantMusicId}
-                        onChange={(e) => setVariantMusicId(e.target.value)}
-                      >
-                        {tracks.map((t) => (
-                          <option key={t.id} value={t.id}>
-                            {t.title}（{Math.round(t.bpm)} BPM{t.is_ai_generated ? " · AI" : ""}）
-                          </option>
-                        ))}
-                      </Select>
-                    </div>
-                  )}
+                  {tracks.length > 0 && (() => {
+                    const selTrack = tracks.find((t) => t.id === variantMusicId);
+                    const vCompat = selTrack ? checkTemplateMusicCompatibility(plan.template, selTrack) : null;
+                    return (
+                      <div className="space-y-1.5">
+                        <span className="block text-xs font-medium text-muted">配乐（可选切换）</span>
+                        <Select
+                          size="sm"
+                          className="w-full"
+                          aria-label="换一版配乐"
+                          value={variantMusicId}
+                          onChange={(e) => setVariantMusicId(e.target.value)}
+                        >
+                          {tracks.map((t) => {
+                            const compat = checkTemplateMusicCompatibility(plan.template, t);
+                            return (
+                              <option key={t.id} value={t.id}>
+                                {t.title}（{Math.round(t.bpm)} BPM{t.is_ai_generated ? " · AI" : ""}{!compat.ok ? " · 时长不匹配" : ""}）
+                              </option>
+                            );
+                          })}
+                        </Select>
+                        {vCompat && !vCompat.ok && (
+                          <p className="text-xs text-warn">{vCompat.reason}</p>
+                        )}
+                      </div>
+                    );
+                  })()}
 
                   {aiConfigured && (
                     <Switch
                       checked={variantUseAi}
-                      onChange={setVariantUseAi}
+                      onChange={(v) => {
+                        variantAiTouchedRef.current = true;
+                        setVariantUseAi(v);
+                      }}
                       label="换一版时使用 AI（关闭则纯规则重排/默认文案）"
                     />
                   )}
 
-                  <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
-                    <div className="flex flex-col justify-between gap-3 rounded-xl border border-line bg-surface-0 p-3.5">
-                      <div>
+                  <div className="space-y-2.5">
+                    <div className="flex flex-col gap-3 rounded-xl border border-line bg-surface-0 p-3.5 sm:flex-row sm:items-center sm:justify-between">
+                      <div className="min-w-0">
                         <p className="text-sm font-semibold text-fg">只换文案</p>
-                        <p className="mt-1 text-xs text-muted">
+                        <p className="mt-0.5 text-xs text-muted">
                           保留当前选片顺序和节奏，重写全片花字文案与样式。
                         </p>
                       </div>
                       <Button
                         size="sm"
                         variant="outline"
+                        className="shrink-0 self-start sm:self-center"
                         loading={rerendering}
                         data-rerender-mode="copy_only"
                         onClick={() => submitRerender("copy_only")}
@@ -836,16 +881,17 @@ export function FilmDetailView({
                         只换文案
                       </Button>
                     </div>
-                    <div className="flex flex-col justify-between gap-3 rounded-xl border border-line bg-surface-0 p-3.5">
-                      <div>
+                    <div className="flex flex-col gap-3 rounded-xl border border-line bg-surface-0 p-3.5 sm:flex-row sm:items-center sm:justify-between">
+                      <div className="min-w-0">
                         <p className="text-sm font-semibold text-fg">只换选片</p>
-                        <p className="mt-1 text-xs text-muted">
+                        <p className="mt-0.5 text-xs text-muted">
                           保留当前模板和文案，换一批候选照片并重新编排镜头。
                         </p>
                       </div>
                       <Button
                         size="sm"
                         variant="outline"
+                        className="shrink-0 self-start sm:self-center"
                         loading={rerendering}
                         data-rerender-mode="selection_only"
                         onClick={() => submitRerender("selection_only")}
@@ -853,16 +899,17 @@ export function FilmDetailView({
                         只换选片
                       </Button>
                     </div>
-                    <div className="flex flex-col justify-between gap-3 rounded-xl border border-line bg-surface-0 p-3.5">
-                      <div>
+                    <div className="flex flex-col gap-3 rounded-xl border border-line bg-surface-0 p-3.5 sm:flex-row sm:items-center sm:justify-between">
+                      <div className="min-w-0">
                         <p className="text-sm font-semibold text-fg">全部换一版</p>
-                        <p className="mt-1 text-xs text-muted">
+                        <p className="mt-0.5 text-xs text-muted">
                           重新选片、重新写文案，并自动轮换一首适配曲库配乐。
                         </p>
                       </div>
                       <Button
                         size="sm"
                         variant="primary"
+                        className="shrink-0 self-start sm:self-center"
                         loading={rerendering}
                         data-rerender-mode="all"
                         onClick={() => submitRerender("all", { rotateMusic: true })}

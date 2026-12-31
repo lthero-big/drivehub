@@ -3,17 +3,29 @@
 import { useEffect, useSyncExternalStore } from "react";
 import { call, tokens } from "./api";
 import {
-  isFilmJobActive,
+  createComposeController,
+  createFilmTracker,
+  type ComposeControllerState,
   type DecoKind,
   type FilmAiMeta,
+  type FilmTrackerState,
   type GradeKind,
   type LayoutKind,
   type OverlayKind,
+  type PendingComposeSession,
   type RerenderMode,
   type TextColor,
   type TextStyle,
 } from "./filmHelpers";
 import { toast } from "../ui/ui";
+
+export {
+  createComposeController,
+  createFilmTracker,
+  type ComposeControllerState,
+  type FilmTrackerState,
+  type PendingComposeSession,
+};
 
 export interface AiBudgetStatus {
   daily_limit_usd: number;
@@ -168,13 +180,30 @@ export interface FilmMonthBucket {
   missing: number;
 }
 
+export interface FilmDirIndexStatus {
+  path: string;
+  running: boolean;
+  total: number;
+  done: number;
+  failed: number;
+}
+
+export interface FilmMonthSubfolder {
+  name: string;
+  path: string;
+}
+
 export interface FilmMonthsResponse {
   path: string;
   total_photos: number;
   indexed_photos: number;
+  indexed_without_taken_at: number;
+  unindexed_photos: number;
   uses_mtime_fallback: boolean;
   gallery_id?: number | null;
   gallery_title?: string | null;
+  index_status?: FilmDirIndexStatus | null;
+  subfolders: FilmMonthSubfolder[];
   months: FilmMonthBucket[];
 }
 
@@ -199,6 +228,7 @@ export interface FilmJobSummary {
   error_code?: string | null;
   error_message?: string | null;
   video_url?: string | null;
+  cover_url?: string | null;
   ai_meta?: FilmAiMeta | null;
   created_at: number;
   started_at?: number | null;
@@ -293,6 +323,8 @@ export const filmApi = {
   aiConfig: () => call<FilmAiConfig>("GET", "/api/films/ai/config"),
   months: (path: string) =>
     call<FilmMonthsResponse>("GET", `/api/films/months?path=${encodeURIComponent(path)}`),
+  startDirIndex: (path: string) =>
+    call<FilmDirIndexStatus>("POST", "/api/films/months/index", { path }),
   templates: () => call<{ templates: TemplateListItem[] }>("GET", "/api/films/templates"),
   saveTemplate: (template: FilmTemplate, name?: string) =>
     call<TemplateListItem>("POST", "/api/films/templates", { template, name }),
@@ -368,6 +400,24 @@ export function filmMusicAudioUrl(id: string): string {
   return `/api/films/music/${encodeURIComponent(id)}/audio${qs ? `?${qs}` : ""}`;
 }
 
+/** Authenticated small WebP thumbnail URL (max 480px, server-cached) for photo pickers & swap grids. */
+export function filmThumbUrl(path: string): string {
+  const q = new URLSearchParams();
+  q.set("path", path);
+  const t = tokens.get();
+  if (t) q.set("access_token", t.access_token);
+  return `/api/films/thumb?${q.toString()}`;
+}
+
+/** Authenticated portrait JPEG cover URL for completed film cards in "我的成片". */
+export function filmCoverUrl(id: number): string {
+  const q = new URLSearchParams();
+  const t = tokens.get();
+  if (t) q.set("access_token", t.access_token);
+  const qs = q.toString();
+  return `/api/films/${id}/cover${qs ? `?${qs}` : ""}`;
+}
+
 // ---- Batch launch handoff (FileBrowser / Gallery -> Films studio) ----------
 
 export interface FilmLaunchPayload {
@@ -421,13 +471,19 @@ export const filmNotice = {
       // ignore storage errors
     }
   },
-  getUseAiPref(): boolean {
+  getSavedUseAiPref(): boolean | null {
     try {
       const v = localStorage.getItem(USE_AI_KEY);
-      return v === null ? true : v === "1";
+      if (v === "1") return true;
+      if (v === "0") return false;
+      return null;
     } catch {
-      return true;
+      return null;
     }
+  },
+  getUseAiPref(): boolean {
+    const saved = filmNotice.getSavedUseAiPref();
+    return saved === null ? true : saved;
   },
   setUseAiPref(on: boolean) {
     try {
@@ -438,140 +494,23 @@ export const filmNotice = {
   },
 };
 
-// ---- Global background film job tracker (survives route switches & reloads) -
+// ---- Persistent on-demand AI music composition session (survives refresh & route switch) ---
 
-interface FilmTrackerState {
-  jobs: FilmJobSummary[];
-  loaded: boolean;
-  loading: boolean;
-  error: string | null;
+export const filmComposeController = createComposeController<ComposeMusicResponse, FilmTemplate>({
+  compose: (body) => filmApi.composeMusic(body),
+});
+
+export function useFilmCompose() {
+  return useSyncExternalStore(filmComposeController.subscribe, filmComposeController.getState);
 }
 
-const SEEN_DONE_KEY = "dh_film_seen_terminal_v1";
+// ---- Global background film job tracker (survives route switches, reloads & transient errors) -
 
-function loadSeenTerminal(): Set<number> {
-  try {
-    const raw = sessionStorage.getItem(SEEN_DONE_KEY);
-    if (!raw) return new Set();
-    const arr = JSON.parse(raw);
-    return new Set(Array.isArray(arr) ? arr.filter((n) => typeof n === "number") : []);
-  } catch {
-    return new Set();
-  }
-}
-
-function saveSeenTerminal(s: Set<number>) {
-  try {
-    sessionStorage.setItem(SEEN_DONE_KEY, JSON.stringify([...s].slice(-100)));
-  } catch {
-    // ignore
-  }
-}
-
-let trackerState: FilmTrackerState = { jobs: [], loaded: false, loading: false, error: null };
-const trackerListeners = new Set<() => void>();
-let pollTimer: number | null = null;
-let prevStatuses = new Map<number, string>();
-let seenTerminal = loadSeenTerminal();
-let trackerEnabled = false;
-let inflightRefresh: Promise<FilmJobSummary[]> | null = null;
-
-function emitTracker() {
-  trackerListeners.forEach((l) => l());
-}
-
-function schedulePoll() {
-  if (pollTimer !== null) {
-    window.clearTimeout(pollTimer);
-    pollTimer = null;
-  }
-  if (!trackerEnabled) return;
-  const hasActive = trackerState.jobs.some((j) => isFilmJobActive(j.status));
-  if (!hasActive) return;
-  pollTimer = window.setTimeout(() => {
-    pollTimer = null;
-    void filmTracker.refresh();
-  }, 1800);
-}
-
-export const filmTracker = {
-  getState(): FilmTrackerState {
-    return trackerState;
-  },
-  subscribe(l: () => void) {
-    trackerListeners.add(l);
-    return () => void trackerListeners.delete(l);
-  },
-  setEnabled(on: boolean) {
-    if (trackerEnabled === on) return;
-    trackerEnabled = on;
-    if (!on) {
-      if (pollTimer !== null) {
-        window.clearTimeout(pollTimer);
-        pollTimer = null;
-      }
-      prevStatuses = new Map();
-      trackerState = { jobs: [], loaded: false, loading: false, error: null };
-      emitTracker();
-    } else {
-      void filmTracker.refresh();
-    }
-  },
-  noteCreated(job: FilmJobSummary) {
-    prevStatuses.set(job.id, job.status);
-    const rest = trackerState.jobs.filter((j) => j.id !== job.id);
-    trackerState = { ...trackerState, jobs: [job, ...rest], loaded: true };
-    emitTracker();
-    schedulePoll();
-  },
-  noteRemoved(id: number) {
-    prevStatuses.delete(id);
-    trackerState = { ...trackerState, jobs: trackerState.jobs.filter((j) => j.id !== id) };
-    emitTracker();
-  },
-  async refresh(): Promise<FilmJobSummary[]> {
-    if (!trackerEnabled) return [];
-    if (inflightRefresh) return inflightRefresh;
-    trackerState = { ...trackerState, loading: !trackerState.loaded };
-    emitTracker();
-    inflightRefresh = filmApi
-      .list(60)
-      .then((res) => {
-        const items = res.items ?? [];
-        const firstLoad = !trackerState.loaded;
-        for (const j of items) {
-          const prev = prevStatuses.get(j.id);
-          if (!firstLoad && prev && isFilmJobActive(prev) && !isFilmJobActive(j.status) && !seenTerminal.has(j.id)) {
-            seenTerminal.add(j.id);
-            saveSeenTerminal(seenTerminal);
-            if (j.status === "done") {
-              toast.ok(`短片「${j.title}」已生成完成`);
-            } else if (j.status === "failed") {
-              toast.err(`短片「${j.title}」生成失败：${j.error_message || "请重试"}`);
-            }
-          } else if (firstLoad && !isFilmJobActive(j.status)) {
-            seenTerminal.add(j.id);
-          }
-          prevStatuses.set(j.id, j.status);
-        }
-        if (firstLoad) saveSeenTerminal(seenTerminal);
-        trackerState = { jobs: items, loaded: true, loading: false, error: null };
-        emitTracker();
-        schedulePoll();
-        return items;
-      })
-      .catch((e: unknown) => {
-        const msg = e instanceof Error ? e.message : "加载成片任务失败";
-        trackerState = { ...trackerState, loaded: true, loading: false, error: msg };
-        emitTracker();
-        return trackerState.jobs;
-      })
-      .finally(() => {
-        inflightRefresh = null;
-      });
-    return inflightRefresh;
-  },
-};
+export const filmTracker = createFilmTracker<FilmJobSummary>({
+  fetchList: async () => (await filmApi.list(60)).items ?? [],
+  onDone: (j) => toast.ok(`短片「${j.title}」已生成完成`),
+  onFailed: (j) => toast.err(`短片「${j.title}」生成失败：${j.error_message || "请重试"}`),
+});
 
 export function useFilmTracker(enabled = true) {
   useEffect(() => {

@@ -2,12 +2,14 @@
 // Supports both multi-select (manual photo picking) and single-select (swapping one photo in a film plan).
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Check, CornerLeftUp, Folder, Images, Search } from "lucide-react";
-import { client, fileUrl, ok, type FsItem } from "../lib/api";
-import { MIN_PHOTOS_REQUIRED } from "../lib/filmHelpers";
+import { client, ok, type FsItem } from "../lib/api";
+import { MAX_CANDIDATE_PHOTOS, MIN_PHOTOS_REQUIRED } from "../lib/filmHelpers";
 import { cx, errMsg, kindOf, parentOf } from "../lib/util";
 import { Badge, Button, Empty, Input, Modal, Spinner } from "../ui/ui";
+import { FilmPhotoThumb } from "./FilmPhotoThumb";
 
 const EMPTY_PATHS: string[] = [];
+const PAGE_SIZE = 200;
 
 export function FilmPhotoPickerModal({
   open,
@@ -28,6 +30,9 @@ export function FilmPhotoPickerModal({
 }) {
   const [dir, setDir] = useState(startDir || "/");
   const [items, setItems] = useState<FsItem[] | null>(null);
+  const [totalItems, setTotalItems] = useState(0);
+  const [page, setPage] = useState(1);
+  const [loadingMore, setLoadingMore] = useState(false);
   const [err, setErr] = useState<string | null>(null);
   const [q, setQ] = useState("");
   const [selected, setSelected] = useState<string[]>(initialSelected);
@@ -42,23 +47,39 @@ export function FilmPhotoPickerModal({
     setQ("");
   }, [open, startDir, mode, initialSelected]);
 
-  const loadDir = useCallback(async (target: string) => {
-    setItems(null);
+  const loadDir = useCallback(async (target: string, nextPage = 1, append = false) => {
+    if (append) {
+      setLoadingMore(true);
+    } else {
+      setItems(null);
+      setTotalItems(0);
+      setPage(1);
+    }
     setErr(null);
     try {
       const r = await ok(
-        client.GET("/api/fs/list", { params: { query: { path: target, per_page: 500 } } }),
+        client.GET("/api/fs/list", {
+          params: { query: { path: target, page: nextPage, per_page: PAGE_SIZE } },
+        }),
       );
-      setItems(r.items);
+      setTotalItems(r.total);
+      setPage(nextPage);
+      setItems((prev) => {
+        if (!append || !prev) return r.items;
+        const seen = new Set(prev.map((i) => i.path));
+        return [...prev, ...r.items.filter((i) => !seen.has(i.path))];
+      });
     } catch (e) {
       setErr(errMsg(e));
-      setItems([]);
+      if (!append) setItems([]);
+    } finally {
+      if (append) setLoadingMore(false);
     }
   }, []);
 
   useEffect(() => {
     if (!open) return;
-    void loadDir(dir);
+    void loadDir(dir, 1, false);
   }, [open, dir, loadDir]);
 
   const dirs = useMemo(() => (items ?? []).filter((i) => i.is_dir), [items]);
@@ -96,6 +117,8 @@ export function FilmPhotoPickerModal({
 
   const allInDirSelected = images.length > 0 && images.every((i) => selectedSet.has(i.path));
   const missing = Math.max(0, MIN_PHOTOS_REQUIRED - selected.length);
+  const hasMoreItems = items !== null && items.length < totalItems;
+  const overCap = mode === "multi" && selected.length > MAX_CANDIDATE_PHOTOS;
 
   return (
     <Modal
@@ -111,8 +134,10 @@ export function FilmPhotoPickerModal({
                 <span className="font-medium text-fg tabular-nums">已选 {selected.length} 张</span>
                 {missing > 0 ? (
                   <Badge tone="warn">还差 {missing} 张满 {MIN_PHOTOS_REQUIRED} 张</Badge>
+                ) : overCap ? (
+                  <Badge tone="warn">超出 {MAX_CANDIDATE_PHOTOS} 张上限，提交时将均匀抽样 {MAX_CANDIDATE_PHOTOS} 张</Badge>
                 ) : (
-                  <Badge tone="ok">已满足 {MIN_PHOTOS_REQUIRED} 张要求</Badge>
+                  <Badge tone="ok">已满足 {MIN_PHOTOS_REQUIRED} 张要求（单次候选上限 {MAX_CANDIDATE_PHOTOS} 张）</Badge>
                 )}
               </>
             ) : (
@@ -220,12 +245,7 @@ export function FilmPhotoPickerModal({
                         checked ? "border-accent ring-2 ring-accent/40" : "border-line hover:border-line-3",
                       )}
                     >
-                      <img
-                        src={fileUrl(img.path)}
-                        alt={img.name}
-                        loading="lazy"
-                        className="h-full w-full object-cover"
-                      />
+                      <FilmPhotoThumb path={img.path} alt={img.name} />
                       <span
                         className={cx(
                           "absolute top-1.5 right-1.5 flex size-5 items-center justify-center rounded-full border text-[11px]",
@@ -242,6 +262,23 @@ export function FilmPhotoPickerModal({
                     </button>
                   );
                 })}
+              </div>
+            )}
+
+            {hasMoreItems && (
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-line bg-surface-0 px-3 py-2 text-xs text-muted">
+                <span className="tabular-nums">
+                  已加载 {items.length} / {totalItems} 项
+                </span>
+                <Button
+                  size="sm"
+                  variant="outline"
+                  loading={loadingMore}
+                  data-photo-picker-load-more=""
+                  onClick={() => void loadDir(dir, page + 1, true)}
+                >
+                  加载更多
+                </Button>
               </div>
             )}
           </div>

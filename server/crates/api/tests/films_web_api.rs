@@ -406,6 +406,38 @@ fn burst_words_stay_above_60_percent_and_allow_landscape_but_protect_person_and_
     );
 }
 
+async fn setup_api(tmp: &TempDir, mount_dir: &std::path::Path) -> (AppState, axum::Router, String) {
+    let db = connect("sqlite::memory:").await.unwrap();
+    let st = AppState::new(db, Some(tmp.path())).await.unwrap();
+    let app = router(st.clone(), None);
+
+    let (code, init_val) = req_json(
+        &app,
+        Method::POST,
+        "/api/auth/init",
+        None,
+        Some(json!({"username": "admin", "password": "Password123!"})),
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK, "init failed: {init_val}");
+    let tok = init_val["access_token"].as_str().unwrap().to_string();
+
+    let (code, mval) = req_json(
+        &app,
+        Method::POST,
+        "/api/mounts",
+        Some(&tok),
+        Some(json!({
+            "name": "local",
+            "kind": "fs",
+            "options": { "root": mount_dir.to_string_lossy() }
+        })),
+    )
+    .await;
+    assert!(code.is_success(), "add mount failed: {code} {mval}");
+    (st, app, tok)
+}
+
 #[tokio::test]
 async fn film_months_idempotency_retry_save_and_share_flow() {
     let tmp = TempDir::new().unwrap();
@@ -601,4 +633,319 @@ async fn film_months_idempotency_retry_save_and_share_flow() {
     .await;
     assert!(csh.is_success(), "share saved film failed: {csh} {shv}");
     assert!(shv["url"].as_str().unwrap_or("").contains("/s/"));
+}
+
+#[test]
+fn burst_words_never_stamp_over_giant_photo_signage() {
+    let fonts = global_fonts();
+    let burst_caps: Vec<PlanCaption> = [
+        ("q0", "冲", 0.0, 0.5),
+        ("q1", "呀", 0.5, 1.0),
+        ("q2", "绝", 1.0, 1.5),
+        ("q3", "了", 1.5, 2.0),
+    ]
+    .into_iter()
+    .map(|(id, text, s0, s1)| PlanCaption {
+        id: id.into(),
+        text: text.into(),
+        style: TextStyle::Pop,
+        color: TextColor::Yellow,
+        deco: DecoKind::None,
+        start_beat: s0 * 2.0,
+        end_beat: s1 * 2.0,
+        start_secs: s0,
+        end_secs: s1,
+        anchor_x: 540.0,
+        anchor_y: 960.0,
+        font_size: 310.0,
+        tilt_deg: 0.0,
+        max_width: 930.0,
+        stagger_speed: 1.0,
+        is_side_note: false,
+    })
+    .collect();
+
+    // Giant signage covers almost the entire frame, leaving only a tiny 320px pocket at top-left.
+    let giant_sign = PixelRect::new(0.0, 320.0, 1080.0, 1920.0);
+    let tiny_pocket = PixelRect::new(40.0, 40.0, 360.0, 310.0);
+
+    let prepared = prepare_captions_rich(&fonts, &burst_caps, None, &|a, _| {
+        if a < 0.25 {
+            WindowBoxes {
+                photo_texts: vec![giant_sign],
+                empty_rects: vec![tiny_pocket],
+                ..Default::default()
+            }
+        } else {
+            WindowBoxes::default()
+        }
+    })
+    .unwrap();
+
+    // Either q0 relocated cleanly into the 320px pocket with <= 1% signage overlap,
+    // or was cleanly skipped so it never stamps over the shop sign.
+    if let Some(q0) = prepared.iter().find(|p| p.id == "q0") {
+        let area = q0.placement.text_rect.area().max(1.0);
+        let ov_ratio = q0.placement.text_rect.intersection_area(giant_sign) / area;
+        assert!(
+            ov_ratio <= 0.01,
+            "q0 overlapped giant signage by {:.1}% (rect={:?})",
+            ov_ratio * 100.0,
+            q0.placement.text_rect
+        );
+    }
+    // The other 3 clean burst words are still rendered at >= 60% size.
+    assert!(prepared.iter().filter(|p| p.id != "q0").count() == 3);
+}
+
+#[tokio::test]
+async fn concurrent_create_film_idempotency_creates_single_job() {
+    let tmp = TempDir::new().unwrap();
+    let mount_dir = tmp.path().join("mnt");
+    let photos_dir = mount_dir.join("trip");
+    std::fs::create_dir_all(&photos_dir).unwrap();
+
+    let mut paths = Vec::new();
+    for i in 0..22u32 {
+        let p = photos_dir.join(format!("p_{i:02}.jpg"));
+        let img = RgbImage::from_pixel(160, 200, Rgb([(i * 10) as u8, 120, 180]));
+        img.save(&p).unwrap();
+        paths.push(format!("/local/trip/p_{i:02}.jpg"));
+    }
+
+    let (st, app, tok) = setup_api(&tmp, &mount_dir).await;
+    let body = json!({
+        "title": "并发幂等测试",
+        "template_id": "daily_film",
+        "photo_paths": paths,
+        "use_ai": false,
+        "idempotency_key": "concurrent-key-8x"
+    });
+
+    // Fire 8 concurrent POST /api/films requests with the exact same idempotency_key.
+    let futs = (0..8).map(|_| {
+        let app_c = app.clone();
+        let tok_c = tok.clone();
+        let body_c = body.clone();
+        async move {
+            req_json(
+                &app_c,
+                Method::POST,
+                "/api/films",
+                Some(&tok_c),
+                Some(body_c),
+            )
+            .await
+        }
+    });
+    let results = futures::future::join_all(futs).await;
+
+    let mut ids = std::collections::HashSet::new();
+    for (status, val) in &results {
+        assert!(
+            *status == StatusCode::CREATED || *status == StatusCode::OK,
+            "unexpected status {status}: {val}"
+        );
+        ids.insert(val["id"].as_i64().unwrap());
+    }
+    assert_eq!(
+        ids.len(),
+        1,
+        "8 concurrent idempotent POST /api/films must produce exactly 1 job ID, got {:?}",
+        ids
+    );
+    let total_rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM film_jobs")
+        .fetch_one(&st.db)
+        .await
+        .unwrap();
+    assert_eq!(total_rows, 1, "expected strictly 1 row in film_jobs");
+}
+
+#[tokio::test]
+async fn manual_over_60_photos_uniformly_sampled() {
+    let tmp = TempDir::new().unwrap();
+    let mount_dir = tmp.path().join("mnt");
+    let photos_dir = mount_dir.join("big");
+    std::fs::create_dir_all(&photos_dir).unwrap();
+
+    let mut paths = Vec::new();
+    for i in 0..90u32 {
+        let p = photos_dir.join(format!("img_{i:03}.jpg"));
+        let img = RgbImage::from_pixel(64, 64, Rgb([100, (i * 2) as u8, 160]));
+        img.save(&p).unwrap();
+        paths.push(format!("/local/big/img_{i:03}.jpg"));
+    }
+
+    let (st, app, tok) = setup_api(&tmp, &mount_dir).await;
+    let (status, val) = req_json(
+        &app,
+        Method::POST,
+        "/api/films",
+        Some(&tok),
+        Some(json!({
+            "title": "90张抽样测试",
+            "template_id": "daily_film",
+            "photo_paths": paths,
+            "use_ai": false
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{val}");
+    let job_id = val["id"].as_i64().unwrap();
+    let plan_raw: String = sqlx::query_scalar("SELECT plan_json FROM film_jobs WHERE id = ?")
+        .bind(job_id)
+        .fetch_one(&st.db)
+        .await
+        .unwrap();
+    let plan_val: Value = serde_json::from_str(&plan_raw).unwrap();
+    let cands: Vec<&str> = plan_val["candidate_paths"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    assert_eq!(cands.len(), 60);
+    assert_eq!(cands.first().copied(), Some("/local/big/img_000.jpg"));
+    assert_eq!(
+        cands.last().copied(),
+        Some("/local/big/img_089.jpg"),
+        "uniform sampling must preserve spread across all 90 photos rather than dropping the tail"
+    );
+}
+
+#[tokio::test]
+async fn private_dir_index_no_public_gallery_and_thumb_cache() {
+    let tmp = TempDir::new().unwrap();
+    let mount_dir = tmp.path().join("mnt");
+    let photos_dir = mount_dir.join("album");
+    let child_dir = photos_dir.join("sub_trip");
+    std::fs::create_dir_all(&child_dir).unwrap();
+
+    // Create 19 textured 1200x900 JPEGs (without EXIF taken_at)
+    for i in 0..19u32 {
+        let p = photos_dir.join(format!("pic_{i:02}.jpg"));
+        let img = RgbImage::from_fn(1200, 900, |x, y| {
+            Rgb([
+                ((x.wrapping_mul(3) + i * 11) % 255) as u8,
+                ((y.wrapping_mul(5) + i * 17) % 255) as u8,
+                (((x ^ y) + i * 23) % 255) as u8,
+            ])
+        });
+        img.save(&p).unwrap();
+    }
+
+    let (st, app, tok) = setup_api(&tmp, &mount_dir).await;
+
+    // 1. Before indexing: 19 unindexed photos, subfolders lists sub_trip
+    let (s0, m0) = req_json(
+        &app,
+        Method::GET,
+        "/api/films/months?path=/local/album",
+        Some(&tok),
+        None,
+    )
+    .await;
+    assert_eq!(s0, StatusCode::OK, "{m0}");
+    assert_eq!(m0["unindexed_photos"].as_u64(), Some(19));
+    assert_eq!(m0["indexed_without_taken_at"].as_u64(), Some(0));
+    assert_eq!(
+        m0["subfolders"][0]["path"].as_str(),
+        Some("/local/album/sub_trip")
+    );
+
+    // 2. Trigger private indexing via POST /api/films/months/index
+    let (si, idx_resp) = req_json(
+        &app,
+        Method::POST,
+        "/api/films/months/index",
+        Some(&tok),
+        Some(json!({ "path": "/local/album" })),
+    )
+    .await;
+    assert_eq!(si, StatusCode::OK, "{idx_resp}");
+
+    // Wait up to 15s for private indexing to finish
+    let mut done_months = Value::Null;
+    for _ in 0..150 {
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        let (sc, mv) = req_json(
+            &app,
+            Method::GET,
+            "/api/films/months?path=/local/album",
+            Some(&tok),
+            None,
+        )
+        .await;
+        assert_eq!(sc, StatusCode::OK);
+        if mv["index_status"]["running"].as_bool() == Some(false) {
+            done_months = mv;
+            break;
+        }
+    }
+    assert_eq!(
+        done_months["unindexed_photos"].as_u64(),
+        Some(0),
+        "after indexing, unindexed_photos must drop to 0: {done_months}"
+    );
+    assert_eq!(
+        done_months["indexed_without_taken_at"].as_u64(),
+        Some(19),
+        "photos without EXIF taken_at must be reported as indexed_without_taken_at: {done_months}"
+    );
+
+    // Crucially: ZERO public galleries were created!
+    let gal_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM galleries")
+        .fetch_one(&st.db)
+        .await
+        .unwrap();
+    assert_eq!(gal_count, 0, "private indexing must NEVER create a gallery");
+
+    // 3. Fetch GET /api/films/thumb for all 19 photos: total < 2 MB, WebP, ETag -> 304 cache hit!
+    let mut total_thumb_bytes = 0usize;
+    let mut first_etag = String::new();
+    for i in 0..19u32 {
+        let req = Request::builder()
+            .method(Method::GET)
+            .uri(format!("/api/films/thumb?path=/local/album/pic_{i:02}.jpg"))
+            .header("authorization", format!("Bearer {tok}"))
+            .body(Body::empty())
+            .unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers()
+                .get("content-type")
+                .and_then(|v| v.to_str().ok()),
+            Some("image/webp")
+        );
+        if i == 0 {
+            first_etag = resp
+                .headers()
+                .get("etag")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("")
+                .to_string();
+            assert!(!first_etag.is_empty(), "thumb must return ETag");
+        }
+        let body = axum::body::to_bytes(resp.into_body(), 4 * 1024 * 1024)
+            .await
+            .unwrap();
+        total_thumb_bytes += body.len();
+    }
+    assert!(
+        total_thumb_bytes < 2 * 1024 * 1024,
+        "19 thumbnails exceeded 2 MB: {} bytes",
+        total_thumb_bytes
+    );
+
+    // Second fetch with If-None-Match hits 304 Not Modified!
+    let req304 = Request::builder()
+        .method(Method::GET)
+        .uri("/api/films/thumb?path=/local/album/pic_00.jpg")
+        .header("authorization", format!("Bearer {tok}"))
+        .header("if-none-match", &first_etag)
+        .body(Body::empty())
+        .unwrap();
+    let resp304 = app.clone().oneshot(req304).await.unwrap();
+    assert_eq!(resp304.status(), StatusCode::NOT_MODIFIED);
 }
