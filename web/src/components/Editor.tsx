@@ -493,11 +493,19 @@ function MediaTabView({
   const onAudioPick = useCallback(
     (picked: FsItem) => {
       if (kindOf(picked.name) === "audio") {
-        // Replace ONLY this player's own tab & Dock entry so background track auto-advance
-        // never steals focus from the user's active tab, folder view, route, or Dock state.
-        dock.rename(entry.path, picked.path);
-        mediaPool.replaceEntry(entry.slotId, picked);
-        tabs.replaceTab(entry.path, picked);
+        const targetHasTab = picked.path !== entry.path && tabs.get().tabs.some((x) => x.path === picked.path);
+        if (targetHasTab) {
+          // Target track already has its own tab: preserve BOTH tabs, switch active tab only if
+          // this player is in the foreground, and transfer playback to target's player.
+          tabs.replaceTab(entry.path, picked);
+          mediaPool.switchToExistingTrack(entry.slotId, picked);
+        } else {
+          // Target track does not have a tab: replace ONLY this player's own tab & Dock entry
+          // so background track auto-advance never steals focus from the user's active tab/Dock.
+          dock.rename(entry.path, picked.path);
+          mediaPool.replaceEntry(entry.slotId, picked);
+          tabs.replaceTab(entry.path, picked);
+        }
       } else {
         tabs.open(picked);
       }
@@ -533,7 +541,14 @@ function MediaTabView({
           {entry.kind === "video" ? (
             <LazyVideoPlayer item={item} siblings={siblings} active={visible} slotId={entry.slotId} />
           ) : (
-            <LazyAudioPlayer item={item} siblings={siblings} onPick={onAudioPick} active={visible} slotId={entry.slotId} />
+            <LazyAudioPlayer
+              item={item}
+              siblings={siblings}
+              onPick={onAudioPick}
+              active={visible}
+              slotId={entry.slotId}
+              autoPlayInBackground={Boolean(entry.autoPlay)}
+            />
           )}
         </Suspense>
       </div>

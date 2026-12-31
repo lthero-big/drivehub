@@ -4,6 +4,67 @@
 export const LOADING_SHOW_DELAY_MS = 300;
 export const LOADING_SLOW_TIMEOUT_MS = 15_000;
 export const STALL_WATCHDOG_MS = 1_000;
+export const MIN_REMEMBER_DURATION_SEC = 20;
+export const MIN_REMEMBER_POS_SEC = 5;
+
+/**
+ * Firefox sets `m.error` to `MEDIA_ERR_DECODE` with message `OnMediaSinkAudioError`
+ * when no audio output device is available (or the active audio device disconnects),
+ * while falling back to a silent clock and keeping `m.error` populated until `load()`.
+ */
+export function isNonFatalMediaError(error?: { code?: number | null; message?: string | null } | null): boolean {
+  if (!error) return false;
+  return (error.message ?? "").toLowerCase().includes("onmediasinkaudioerror");
+}
+
+export function hasFatalMediaError(error?: { code?: number | null; message?: string | null } | null): boolean {
+  return Boolean(error) && !isNonFatalMediaError(error);
+}
+
+export type PositionSaveDecision =
+  | { action: "save"; value: string }
+  | { action: "remove" }
+  | { action: "skip" };
+
+/**
+ * Pure persistence rule for remembered playback position (`dh_pos:<path>`):
+ * - Never writes or deletes when a fatal media error or error phase is active.
+ * - Positions <= 5s are never saved (and do not erase an existing record before restore).
+ * - Positions in (5, duration - 5) for media longer than 20s are saved with 0.1s precision
+ *   (clamped >= 5.1 so positions in (5, 6) are never floored to 5 and dropped on restore).
+ * - Positions within the final 5s remove the saved record.
+ */
+export function decidePositionSave(input: {
+  safeTime: number;
+  duration: number;
+  hasFatalError: boolean;
+  inErrorPhase: boolean;
+}): PositionSaveDecision {
+  if (input.hasFatalError || input.inErrorPhase) return { action: "skip" };
+  const dur = input.duration;
+  const t = input.safeTime;
+  if (!isFinite(dur) || dur <= 0 || !isFinite(t) || t < 0) return { action: "skip" };
+  if (dur > MIN_REMEMBER_DURATION_SEC && t > MIN_REMEMBER_POS_SEC && t < dur - MIN_REMEMBER_POS_SEC) {
+    const rounded = Math.max(MIN_REMEMBER_POS_SEC + 0.1, Math.round(t * 10) / 10);
+    return { action: "save", value: String(rounded) };
+  }
+  if (t >= dur - MIN_REMEMBER_POS_SEC) {
+    return { action: "remove" };
+  }
+  return { action: "skip" };
+}
+
+/**
+ * Pure restore rule for `dh_pos:<path>`.
+ * Returns the seek target in seconds, or null if the stored value should not be restored.
+ */
+export function decidePositionRestore(storedRaw: string | null, duration: number): number | null {
+  if (!storedRaw || !isFinite(duration) || duration <= MIN_REMEMBER_DURATION_SEC) return null;
+  const v = Number(storedRaw);
+  if (!isFinite(v) || v <= MIN_REMEMBER_POS_SEC) return null;
+  if (duration <= v + MIN_REMEMBER_POS_SEC) return null;
+  return v;
+}
 
 export type MediaLoadPhase =
   | "idle"
@@ -36,6 +97,7 @@ export function classifyMediaError(input: MediaErrorInput): "network_error" | "u
   const code = input.code ?? 0;
   // MEDIA_ERR_ABORTED (1) happens on intentional source switch / release
   if (code === 1) return "ignore";
+  if (isNonFatalMediaError(input)) return "ignore";
   if (!input.online) return "network_error";
   // MEDIA_ERR_NETWORK (2)
   if (code === 2) return "network_error";
@@ -351,6 +413,10 @@ export type PlaybackPositionTracker = {
     nowMs: number;
     hasError: boolean;
     phase: MediaLoadPhase;
+    /** True when the underlying media element is actively playing (!paused && !ended). */
+    playing?: boolean;
+    /** End of the buffered range in seconds, when available. */
+    bufferedEnd?: number | null;
   }) => boolean;
   /** Record an explicit user seek or remembered-position restore. */
   recordExplicitSeek: (targetTime: number, nowMs: number) => void;
@@ -367,12 +433,35 @@ export function createPlaybackPositionTracker(): PlaybackPositionTracker {
   let hasRecorded = false;
 
   return {
-    recordTimeUpdate({ currentTime, duration, playbackRate, nowMs, hasError, phase }) {
+    recordTimeUpdate({ currentTime, duration, playbackRate, nowMs, hasError, phase, playing, bufferedEnd }) {
       if (!isFinite(currentTime) || currentTime < 0) return false;
-      if (hasError || isErrorPhase(phase)) return false;
-
       const finiteDur = isFinite(duration) && duration > 0 ? duration : 0;
       const nearEnd = finiteDur > 0 && currentTime >= finiteDur - 0.5;
+
+      if (hasError || isErrorPhase(phase)) {
+        // Firefox may emit MEDIA_ERR_NETWORK immediately on stream drop while continuing to play
+        // already-buffered audio smoothly until the buffer runs out (then jumping to duration/ended).
+        // Keep advancing safeTime only for verified normal forward progress within the buffered range
+        // while playback is still running so manual Retry resumes where playback actually stopped.
+        if (
+          phase === "network_error" &&
+          playing &&
+          hasRecorded &&
+          !(finiteDur > 5 && nearEnd && safeTime < finiteDur - 1.0)
+        ) {
+          const elapsedSec = Math.max(0, (nowMs - lastUpdateAt) / 1000);
+          const rate = isFinite(playbackRate) && playbackRate > 0 ? playbackRate : 1;
+          const maxNormalAdvance = Math.max(2.5, elapsedSec * Math.max(1, rate) + 1.5);
+          const delta = currentTime - safeTime;
+          const withinBuffer = bufferedEnd == null || !isFinite(bufferedEnd) || currentTime <= bufferedEnd + 0.5;
+          if (delta > 0 && delta <= maxNormalAdvance && withinBuffer) {
+            safeTime = currentTime;
+            lastUpdateAt = nowMs;
+            return true;
+          }
+        }
+        return false;
+      }
 
       if (!hasRecorded) {
         // Reject an unprompted initial jump straight to the end of a media file before any playback.

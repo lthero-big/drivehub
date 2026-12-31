@@ -61,8 +61,8 @@ export const tabs = {
     const existingIdx = state.tabs.findIndex((x) => x.path === i.path);
     let nextTabs: Tab[];
     if (existingIdx >= 0) {
-      // Target file already has a tab: update it and drop the replaced background tab to avoid duplicates.
-      nextTabs = state.tabs.filter((x) => x.path !== oldPath).map((x) => (x.path === i.path ? t : x));
+      // Target file already has its own tab: keep BOTH tabs and refresh target metadata.
+      nextTabs = state.tabs.map((x) => (x.path === i.path ? t : x));
     } else {
       nextTabs = state.tabs.map((x) => (x.path === oldPath ? t : x));
     }

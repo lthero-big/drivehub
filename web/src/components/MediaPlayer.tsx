@@ -51,7 +51,11 @@ import {
 import {
   createMediaLoadingController,
   createPlaybackPositionTracker,
+  decidePositionRestore,
+  decidePositionSave,
+  hasFatalMediaError,
   isErrorPhase,
+  isNonFatalMediaError,
   isWaitingPhase,
   STALL_WATCHDOG_MS,
   type MediaLoadState,
@@ -97,6 +101,14 @@ export const clock = (s: number) => {
 const RATES = [0.5, 0.75, 1, 1.25, 1.5, 2, 3];
 const posKey = (p: string) => `dh_pos:${p}`;
 
+function bufferedEndOf(m: HTMLMediaElement): number | null {
+  try {
+    return m.buffered.length ? m.buffered.end(m.buffered.length - 1) : null;
+  } catch {
+    return null;
+  }
+}
+
 function usePos(
   path: string,
   el: React.RefObject<HTMLMediaElement | null>,
@@ -105,6 +117,7 @@ function usePos(
     getSafeTime: () => number;
     hasError: () => boolean;
     noteRestore: (t: number) => void;
+    flushTime: () => void;
   },
   enabled = true,
 ) {
@@ -120,20 +133,26 @@ function usePos(
     const m = el.current;
     if (!m) return;
     let hideTimer: ReturnType<typeof setTimeout> | null = null;
-    const save = () => {
-      if (m.error || safePosRef.current.hasError()) return;
-      const t = safePosRef.current.getSafeTime();
-      if (m.duration > 20 && t > 5 && t < m.duration - 5) {
-        localStorage.setItem(posKey(path), String(Math.floor(t)));
-      } else if (m.duration && t >= m.duration - 5) {
+    const save = (flush = false) => {
+      if (flush) safePosRef.current.flushTime();
+      const decision = decidePositionSave({
+        safeTime: safePosRef.current.getSafeTime(),
+        duration: m.duration,
+        hasFatalError: hasFatalMediaError(m.error),
+        inErrorPhase: safePosRef.current.hasError(),
+      });
+      if (decision.action === "save") {
+        localStorage.setItem(posKey(path), decision.value);
+      } else if (decision.action === "remove") {
         localStorage.removeItem(posKey(path));
       }
     };
     const meta = () => {
       if (skipRestoreRef.current || restoredPathRef.current === path) return;
+      if (!isFinite(m.duration) || m.duration <= 0) return;
       restoredPathRef.current = path;
-      const v = Number(localStorage.getItem(posKey(path)));
-      if (v > 5 && m.duration > v + 5) {
+      const v = decidePositionRestore(localStorage.getItem(posKey(path)), m.duration);
+      if (v != null) {
         safePosRef.current.noteRestore(v);
         m.currentTime = v;
         setResumed(v);
@@ -141,16 +160,29 @@ function usePos(
         hideTimer = setTimeout(() => setResumed(null), 4000);
       }
     };
+    const onPause = () => save(true);
+    const onPageHide = () => save(true);
+    const onVisibilityChange = () => {
+      if (document.visibilityState === "hidden") save(true);
+    };
     m.addEventListener("loadedmetadata", meta);
-    m.addEventListener("pause", save);
-    const t = setInterval(save, 3000);
+    m.addEventListener("durationchange", meta);
+    m.addEventListener("pause", onPause);
+    window.addEventListener("pagehide", onPageHide);
+    window.addEventListener("beforeunload", onPageHide);
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    const t = setInterval(() => save(false), 3000);
     if (m.readyState >= 1) meta();
     return () => {
-      save();
+      save(true);
       clearInterval(t);
       if (hideTimer) clearTimeout(hideTimer);
       m.removeEventListener("loadedmetadata", meta);
-      m.removeEventListener("pause", save);
+      m.removeEventListener("durationchange", meta);
+      m.removeEventListener("pause", onPause);
+      window.removeEventListener("pagehide", onPageHide);
+      window.removeEventListener("beforeunload", onPageHide);
+      document.removeEventListener("visibilitychange", onVisibilityChange);
     };
   }, [path, el, skipRestoreRef, enabled]);
   return resumed;
@@ -240,13 +272,30 @@ function useMediaLoading(
       const m = elRef.current;
       if (!m) return;
       const st = ctrl.getState();
-      if (m.paused || m.ended || m.error || isErrorPhase(st.phase)) {
+      if (m.paused || m.ended) {
         lastSeen = null;
         return;
       }
+      const fatalErr = hasFatalMediaError(m.error);
       const cur = m.currentTime;
       if (!isFinite(cur)) return;
       const now = Date.now();
+      if (fatalErr || isErrorPhase(st.phase)) {
+        lastSeen = null;
+        if (st.phase === "network_error") {
+          tracker.recordTimeUpdate({
+            currentTime: cur,
+            duration: m.duration,
+            playbackRate: m.playbackRate,
+            nowMs: now,
+            hasError: fatalErr,
+            phase: st.phase,
+            playing: true,
+            bufferedEnd: bufferedEndOf(m),
+          });
+        }
+        return;
+      }
       if (!lastSeen || Math.abs(cur - lastSeen.time) > 0.05) {
         lastSeen = { time: cur, at: now };
         const accepted = tracker.recordTimeUpdate({
@@ -254,8 +303,10 @@ function useMediaLoading(
           duration: m.duration,
           playbackRate: m.playbackRate,
           nowMs: now,
-          hasError: Boolean(m.error),
+          hasError: false,
           phase: st.phase,
+          playing: true,
+          bufferedEnd: bufferedEndOf(m),
         });
         if (accepted && (st.phase === "loading" || st.phase === "buffering")) {
           prevTimeRef.current = cur;
@@ -292,7 +343,7 @@ function useMediaLoading(
         m.duration > 5 &&
         cur >= m.duration - 0.25 &&
         tracker.getSafeTime() < m.duration - 1.5;
-      if (!m.error && !anomalousJumpToEnd) {
+      if (!hasFatalMediaError(m.error) && !anomalousJumpToEnd) {
         tracker.recordExplicitSeek(cur, Date.now());
         prevTimeRef.current = cur;
       }
@@ -310,8 +361,10 @@ function useMediaLoading(
         duration: m.duration,
         playbackRate: m.playbackRate,
         nowMs: Date.now(),
-        hasError: Boolean(m.error),
+        hasError: hasFatalMediaError(m.error),
         phase: ctrl.getState().phase,
+        playing: !m.paused && !m.ended,
+        bufferedEnd: bufferedEndOf(m),
       });
       if (accepted && Math.abs(cur - prevTimeRef.current) > 0.05) {
         prevTimeRef.current = cur;
@@ -352,8 +405,8 @@ function useMediaLoading(
   const handleError = useCallback(
     (m: HTMLMediaElement) => {
       if (suppressErrorRef.current || !m.getAttribute("src")) return;
-      // Firefox emits a non-fatal OnMediaSinkAudioError when switching/falling back audio sinks while playback keeps running.
-      if (!m.paused && (m.error?.message ?? "").toLowerCase().includes("onmediasinkaudioerror")) return;
+      // Firefox emits a non-fatal OnMediaSinkAudioError when no audio sink is available while playback keeps running.
+      if (isNonFatalMediaError(m.error)) return;
       optsRef.current.onErrorPause?.();
       ctrl.onError({
         code: m.error?.code,
@@ -432,8 +485,26 @@ function useMediaLoading(
       getSafeTime: () => tracker.getSafeTime(),
       hasError: () => isErrorPhase(ctrl.getState().phase),
       noteRestore: (t: number) => noteSeekTarget(t),
+      flushTime: () => {
+        const m = elRef.current;
+        if (!m || m.ended || hasFatalMediaError(m.error)) return;
+        const st = ctrl.getState();
+        if (isErrorPhase(st.phase) || isWaitingPhase(st.phase)) return;
+        const cur = m.currentTime;
+        if (!isFinite(cur) || cur < 0) return;
+        tracker.recordTimeUpdate({
+          currentTime: cur,
+          duration: m.duration,
+          playbackRate: m.playbackRate,
+          nowMs: Date.now(),
+          hasError: false,
+          phase: st.phase,
+          playing: !m.paused && !m.ended,
+          bufferedEnd: bufferedEndOf(m),
+        });
+      },
     }),
-    [tracker, ctrl, noteSeekTarget],
+    [tracker, ctrl, noteSeekTarget, elRef],
   );
 
   return {
@@ -725,9 +796,15 @@ export function VideoPlayer({
   const userClosedPipAtRef = useRef(0);
   const localSubUrlsRef = useRef<string[]>([]);
   const autoPlayDoneRef = useRef(false);
+  const syncDur = useCallback((m: HTMLMediaElement | null) => {
+    if (!m) return;
+    const d = m.duration;
+    if (isFinite(d) && d > 0) setDur((prev) => (prev === d ? prev : d));
+  }, []);
   useEffect(() => {
     autoPlayDoneRef.current = false;
-  }, [item.path, url]);
+    syncDur(v.current);
+  }, [item.path, url, syncDur]);
 
   const hls = ext(item.name) === "m3u8";
 
@@ -1045,6 +1122,15 @@ export function VideoPlayer({
   }, [active, isPublicGallery, publicUnplayable, toggle, seek, toggleFs, pip, wake, rate, subs.length]);
 
   // seek bar
+  const resolveDur = () => {
+    if (dur > 0) return dur;
+    const d = v.current?.duration ?? 0;
+    if (isFinite(d) && d > 0) {
+      setDur(d);
+      return d;
+    }
+    return 0;
+  };
   const pctOf = (e: { clientX: number }, el: HTMLElement) => {
     const r = el.getBoundingClientRect();
     return Math.max(0, Math.min(1, (e.clientX - r.left) / r.width));
@@ -1052,14 +1138,15 @@ export function VideoPlayer({
   const onSeekDown = (e: RPointerEvent<HTMLDivElement>) => {
     (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
     setDrag(true);
-    seek(pctOf(e, e.currentTarget) * dur);
+    seek(pctOf(e, e.currentTarget) * resolveDur());
   };
   const onSeekMove = (e: RPointerEvent<HTMLDivElement>) => {
+    const d = resolveDur();
     const p = pctOf(e, e.currentTarget);
-    setHover({ x: p, t: p * dur });
-    if (drag) seek(p * dur);
+    setHover({ x: p, t: p * d });
+    if (drag) seek(p * d);
     // Skip secondary preview <video> in public gallery mode to preserve single-stream budget.
-    if (hls || !dur || isPublicGallery) return;
+    if (hls || !d || isPublicGallery) return;
     if (!pv.current) {
       const pvv = document.createElement("video");
       pvv.muted = true;
@@ -1071,7 +1158,7 @@ export function VideoPlayer({
       });
       pv.current = pvv;
     }
-    if (pv.current.readyState >= 1) pv.current.currentTime = p * dur;
+    if (pv.current.readyState >= 1) pv.current.currentTime = p * d;
   };
   useEffect(
     () => () => {
@@ -1084,6 +1171,7 @@ export function VideoPlayer({
   const onTime = () => {
     const m = v.current;
     if (!m) return;
+    syncDur(m);
     setCur(m.currentTime);
     if (m.buffered.length) setBuf(m.buffered.end(m.buffered.length - 1));
     loading.handleTimeUpdate(m);
@@ -1172,13 +1260,18 @@ export function VideoPlayer({
           onClick={onSurface}
           onDoubleClick={() => (clearTimeout(clickT.current), toggleFs())}
           onLoadStart={() => loading.ctrl.onLoadStart()}
-          onLoadedMetadata={(e) => loading.handleLoadedMetadata(e.currentTarget)}
+          onLoadedMetadata={(e) => {
+            syncDur(e.currentTarget);
+            loading.handleLoadedMetadata(e.currentTarget);
+          }}
           onLoadedData={(e) => {
+            syncDur(e.currentTarget);
             loading.clearProbeResult();
             loading.ctrl.onLoadedData({ seeking: e.currentTarget.seeking });
           }}
           onCanPlay={(e) => {
             const m = e.currentTarget;
+            syncDur(m);
             loading.clearProbeResult();
             loading.ctrl.onCanPlay({ seeking: m.seeking });
             const wantAutoPlay = publicGallery ? publicGallery.autoPlay ?? true : true;
@@ -1187,8 +1280,12 @@ export function VideoPlayer({
               void m.play().catch(() => {});
             }
           }}
-          onCanPlayThrough={(e) => loading.ctrl.onCanPlay({ seeking: e.currentTarget.seeking })}
-          onPlaying={() => {
+          onCanPlayThrough={(e) => {
+            syncDur(e.currentTarget);
+            loading.ctrl.onCanPlay({ seeking: e.currentTarget.seeking });
+          }}
+          onPlaying={(e) => {
+            syncDur(e.currentTarget);
             autoPlayDoneRef.current = true;
             loading.clearProbeResult();
             loading.ctrl.onPlaying();
@@ -1243,7 +1340,7 @@ export function VideoPlayer({
           onSeeking={(e) => loading.handleSeeking(e.currentTarget)}
           onSeeked={(e) => loading.ctrl.onSeeked({ paused: e.currentTarget.paused, readyState: e.currentTarget.readyState })}
           onTimeUpdate={onTime}
-          onDurationChange={(e) => setDur(e.currentTarget.duration)}
+          onDurationChange={(e) => syncDur(e.currentTarget)}
           onProgress={() => {
             const m = v.current;
             if (m && m.buffered.length) setBuf(m.buffered.end(m.buffered.length - 1));
@@ -1704,6 +1801,7 @@ export function AudioPlayer({
   onPick,
   active = true,
   slotId,
+  autoPlayInBackground = false,
   publicGallery,
 }: {
   item: FsItem;
@@ -1711,6 +1809,7 @@ export function AudioPlayer({
   onPick: (i: FsItem) => void;
   active?: boolean;
   slotId?: string;
+  autoPlayInBackground?: boolean;
   publicGallery?: PublicGalleryAudioOpts;
 }) {
   const isPublicGallery = Boolean(publicGallery);
@@ -1764,11 +1863,26 @@ export function AudioPlayer({
   onAuthRequiredRef.current = publicGallery?.onAuthRequired;
   const publicIdRef = useRef(`gal-aud-${Math.random().toString(36).slice(2, 10)}`);
   const autoPlayDoneRef = useRef(false);
-  const autoAdvancePendingRef = useRef(false);
+  const autoAdvancePendingRef = useRef(autoPlayInBackground);
   const pausedByPoolRef = useRef(false);
+  const syncDur = useCallback((m: HTMLMediaElement | null) => {
+    if (!m) return;
+    const d = m.duration;
+    if (isFinite(d) && d > 0) setDur((prev) => (prev === d ? prev : d));
+  }, []);
   useEffect(() => {
     autoPlayDoneRef.current = false;
-  }, [item.path, url]);
+    syncDur(a.current);
+  }, [item.path, url, syncDur]);
+  useEffect(() => {
+    if (!autoPlayInBackground) return;
+    autoAdvancePendingRef.current = true;
+    pausedByPoolRef.current = false;
+    const m = a.current;
+    if (m && m.paused && m.readyState >= 2) {
+      void m.play().catch(() => {});
+    }
+  }, [autoPlayInBackground]);
   const coverUrlRef = useRef<string | null>(null);
 
   const loading = useMediaLoading(url, a, {
@@ -1815,6 +1929,18 @@ export function AudioPlayer({
         autoAdvancePendingRef.current = false;
         a.current?.pause();
       },
+      play() {
+        const m = a.current;
+        if (!m) return;
+        pausedByPoolRef.current = false;
+        autoAdvancePendingRef.current = true;
+        autoPlayDoneRef.current = false;
+        if (m.ended) {
+          loading.noteSeekTarget(0);
+          m.currentTime = 0;
+        }
+        void m.play().catch(() => {});
+      },
       release() {
         loading.suppressErrorRef.current = true;
         pausedByPoolRef.current = true;
@@ -1832,7 +1958,7 @@ export function AudioPlayer({
         }
       },
     });
-  }, [slotId, loading.suppressErrorRef]);
+  }, [slotId, loading.suppressErrorRef, loading.noteSeekTarget]);
 
   // Release active audio element connection only on unmount (keep the same <audio> element across
   // playlist track changes so background auto-advance stays user-activated in Firefox).
@@ -2236,13 +2362,18 @@ export function AudioPlayer({
                 autoPlay={publicGallery.autoPlay ?? true}
                 crossOrigin="anonymous"
                 onLoadStart={() => loading.ctrl.onLoadStart()}
-                onLoadedMetadata={(e) => loading.handleLoadedMetadata(e.currentTarget)}
+                onLoadedMetadata={(e) => {
+                  syncDur(e.currentTarget);
+                  loading.handleLoadedMetadata(e.currentTarget);
+                }}
                 onLoadedData={(e) => {
+                  syncDur(e.currentTarget);
                   loading.clearProbeResult();
                   loading.ctrl.onLoadedData({ seeking: e.currentTarget.seeking });
                 }}
                 onCanPlay={(e) => {
                   const m = e.currentTarget;
+                  syncDur(m);
                   loading.clearProbeResult();
                   loading.ctrl.onCanPlay({ seeking: m.seeking });
                   const wantAutoPlay = publicGallery.autoPlay ?? true;
@@ -2251,8 +2382,12 @@ export function AudioPlayer({
                     void m.play().catch(() => {});
                   }
                 }}
-                onCanPlayThrough={(e) => loading.ctrl.onCanPlay({ seeking: e.currentTarget.seeking })}
-                onPlaying={() => {
+                onCanPlayThrough={(e) => {
+                  syncDur(e.currentTarget);
+                  loading.ctrl.onCanPlay({ seeking: e.currentTarget.seeking });
+                }}
+                onPlaying={(e) => {
+                  syncDur(e.currentTarget);
                   autoPlayDoneRef.current = true;
                   pausedByPoolRef.current = false;
                   loading.clearProbeResult();
@@ -2284,10 +2419,11 @@ export function AudioPlayer({
                 onSeeking={(e) => loading.handleSeeking(e.currentTarget)}
                 onSeeked={(e) => loading.ctrl.onSeeked({ paused: e.currentTarget.paused, readyState: e.currentTarget.readyState })}
                 onTimeUpdate={(e) => {
+                  syncDur(e.currentTarget);
                   setCur(e.currentTarget.currentTime);
                   loading.handleTimeUpdate(e.currentTarget);
                 }}
-                onDurationChange={(e) => setDur(e.currentTarget.duration)}
+                onDurationChange={(e) => syncDur(e.currentTarget)}
                 onEnded={(e) => {
                   setPlaying(false);
                   onPlayingChangeRef.current?.(false);
@@ -2332,7 +2468,17 @@ export function AudioPlayer({
         </div>
         <DotViz playing={playing && active} />
         <AudioStatusStrip load={loading.state} onRetry={loading.retry} />
-        <Wave peaks={peaks} seed={item.name} progress={dur ? cur / dur : 0} onSeek={(p) => seek(p * dur)} active={active} />
+        <Wave
+          peaks={peaks}
+          seed={item.name}
+          progress={dur ? cur / dur : 0}
+          onSeek={(p) => {
+            const d = dur > 0 ? dur : a.current && isFinite(a.current.duration) && a.current.duration > 0 ? a.current.duration : 0;
+            if (d > 0 && dur !== d) setDur(d);
+            seek(p * d);
+          }}
+          active={active}
+        />
         <div className="-mt-3 flex justify-between text-xs tabular-nums text-muted">
           <span>{clock(cur)}</span>
           <span>{clock(dur)}</span>
@@ -2400,18 +2546,29 @@ export function AudioPlayer({
           autoPlay
           crossOrigin="anonymous"
           onLoadStart={() => loading.ctrl.onLoadStart()}
-          onLoadedMetadata={(e) => loading.handleLoadedMetadata(e.currentTarget)}
-          onLoadedData={(e) => loading.ctrl.onLoadedData({ seeking: e.currentTarget.seeking })}
+          onLoadedMetadata={(e) => {
+            syncDur(e.currentTarget);
+            loading.handleLoadedMetadata(e.currentTarget);
+          }}
+          onLoadedData={(e) => {
+            syncDur(e.currentTarget);
+            loading.ctrl.onLoadedData({ seeking: e.currentTarget.seeking });
+          }}
           onCanPlay={(e) => {
             const m = e.currentTarget;
+            syncDur(m);
             loading.ctrl.onCanPlay({ seeking: m.seeking });
             if (!autoPlayDoneRef.current && (activeRef.current || autoAdvancePendingRef.current) && m.paused && !pausedByPoolRef.current) {
               autoPlayDoneRef.current = true;
               void m.play().catch(() => {});
             }
           }}
-          onCanPlayThrough={(e) => loading.ctrl.onCanPlay({ seeking: e.currentTarget.seeking })}
-          onPlaying={() => {
+          onCanPlayThrough={(e) => {
+            syncDur(e.currentTarget);
+            loading.ctrl.onCanPlay({ seeking: e.currentTarget.seeking });
+          }}
+          onPlaying={(e) => {
+            syncDur(e.currentTarget);
             autoPlayDoneRef.current = true;
             autoAdvancePendingRef.current = false;
             pausedByPoolRef.current = false;
@@ -2434,10 +2591,11 @@ export function AudioPlayer({
           onSeeking={(e) => loading.handleSeeking(e.currentTarget)}
           onSeeked={(e) => loading.ctrl.onSeeked({ paused: e.currentTarget.paused, readyState: e.currentTarget.readyState })}
           onTimeUpdate={(e) => {
+            syncDur(e.currentTarget);
             setCur(e.currentTarget.currentTime);
             loading.handleTimeUpdate(e.currentTarget);
           }}
-          onDurationChange={(e) => setDur(e.currentTarget.duration)}
+          onDurationChange={(e) => syncDur(e.currentTarget)}
           onEnded={(e) => {
             setPlaying(false);
             if (slotId) mediaPool.notifyPause(pathRef.current);
