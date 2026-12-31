@@ -64,7 +64,11 @@ pub fn estimate_luma_from_hist(hist: &[f32; 24]) -> Option<f32> {
                 sum_v += w * center;
             }
         }
-        (sum_w > 1e-6).then(|| sum_v / sum_w)
+        if sum_w > 1e-6 {
+            Some(sum_v / sum_w)
+        } else {
+            None
+        }
     };
     let r = channel_mean(&hist[0..8])?;
     let g = channel_mean(&hist[8..16])?;
