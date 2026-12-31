@@ -1076,3 +1076,25 @@ pub async fn save_custom_template(
     .await?;
     Ok(())
 }
+
+/// Returns `(owner_id, definition_json)` for a saved custom template.
+pub async fn get_custom_template_row(
+    db: &SqlitePool,
+    template_id: &str,
+) -> ApiResult<Option<(i64, String)>> {
+    let row: Option<(i64, String)> =
+        sqlx::query_as("SELECT owner_id, definition_json FROM film_templates WHERE id = ?")
+            .bind(template_id)
+            .fetch_optional(db)
+            .await?;
+    Ok(row)
+}
+
+/// Deletes a user-owned custom template by ID.
+pub async fn delete_custom_template(db: &SqlitePool, template_id: &str) -> ApiResult<bool> {
+    let res = sqlx::query("DELETE FROM film_templates WHERE id = ?")
+        .bind(template_id)
+        .execute(db)
+        .await?;
+    Ok(res.rows_affected() > 0)
+}

@@ -2,7 +2,7 @@
 //! regions cannot fit under cover crop, saliency heuristic box estimation, and multi-shot
 //! geometric text/decoration avoidance across all 4 layouts (`single`, `frame`, `duo`, `stack3`).
 use crate::film::schema::{
-    MotionKind, NormBox, PhotoBoxes, TransitionKind, FILM_HEIGHT, FILM_WIDTH,
+    MotionKind, NormBox, PhotoBoxes, SubjectKind, TransitionKind, FILM_HEIGHT, FILM_WIDTH,
 };
 use image::{imageops::FilterType, RgbImage};
 
@@ -254,13 +254,15 @@ pub fn estimate_boxes(img: &RgbImage) -> PhotoBoxes {
 
     PhotoBoxes {
         subject: Some(subject),
+        subject_type: None,
+        what: None,
         text: None,
         empty: Some(best_empty),
     }
 }
 
 /// Fills missing or invalid fields in `boxes` using heuristic estimation while keeping valid
-/// user/AI-provided boxes intact.
+/// user/AI-provided boxes (including `subject_type` and `what`) intact.
 pub fn fill_missing_boxes(img: &RgbImage, boxes: &PhotoBoxes) -> PhotoBoxes {
     let valid_subject = boxes.subject.and_then(NormBox::sanitized);
     let valid_text = boxes.text.and_then(NormBox::sanitized);
@@ -269,6 +271,8 @@ pub fn fill_missing_boxes(img: &RgbImage, boxes: &PhotoBoxes) -> PhotoBoxes {
     if valid_subject.is_some() && valid_empty.is_some() {
         return PhotoBoxes {
             subject: valid_subject,
+            subject_type: boxes.subject_type,
+            what: boxes.what.clone(),
             text: valid_text,
             empty: valid_empty,
         };
@@ -276,9 +280,57 @@ pub fn fill_missing_boxes(img: &RgbImage, boxes: &PhotoBoxes) -> PhotoBoxes {
     let est = estimate_boxes(img);
     PhotoBoxes {
         subject: valid_subject.or(est.subject),
+        subject_type: boxes.subject_type,
+        what: boxes.what.clone(),
         text: valid_text,
         empty: valid_empty.or(est.empty),
     }
+}
+
+/// Returns the strictly-protected box for frame fallback decisions:
+/// - `Person`, `Text`, or unspecified (`None`, backward-compatible with Stage 1): protect full `union(subject, text)`.
+/// - `Architecture`, `Landscape`, `Object`: allow normal cropping of large scenic/building boxes;
+///   only explicit `text` boxes remain strictly protected against cropping.
+pub fn strict_protected_box(boxes: &PhotoBoxes) -> Option<NormBox> {
+    let strict_subject = match boxes.subject_type {
+        Some(st) if !st.is_strict() => None,
+        _ => boxes.subject,
+    };
+    union_protected_box(strict_subject, boxes.text)
+}
+
+/// Returns the effective crop-guidance box for `solve_cover_crop`:
+/// - For strict subjects (`Person`/`Text`/`None`), returns the full `subject` box.
+/// - For non-strict large subjects (`Architecture`/`Landscape`/`Object`), shrinks the guidance
+///   box to the central 55% core around its center so normal cover cropping keeps the center
+///   and primary portion in frame without unnecessary zoom relaxation or Polaroid framing.
+pub fn crop_subject_box(boxes: &PhotoBoxes) -> Option<NormBox> {
+    let sb = boxes.subject.and_then(NormBox::sanitized)?;
+    if boxes.subject_type.is_some_and(|st| !st.is_strict()) {
+        let cy = (sb.ymin() + sb.ymax()) * 0.5;
+        let cx = (sb.xmin() + sb.xmax()) * 0.5;
+        let hh = ((sb.ymax() - sb.ymin()) * 0.275).min(240.0);
+        let hw = ((sb.xmax() - sb.xmin()) * 0.275).min(240.0);
+        NormBox::new(cy - hh, cx - hw, cy + hh, cx + hw).sanitized()
+    } else {
+        Some(sb)
+    }
+}
+
+/// Subject-type-aware frame check: only forces Polaroid frame when a strictly protected
+/// region (`Person` / `Text` / unspecified subject, or explicit `text` box) cannot fit cover crop.
+pub fn needs_frame_for_photo_boxes(
+    src_w: u32,
+    src_h: u32,
+    motion: MotionKind,
+    transition: TransitionKind,
+    boxes: &PhotoBoxes,
+) -> bool {
+    let strict_subj = match boxes.subject_type {
+        Some(SubjectKind::Architecture | SubjectKind::Landscape | SubjectKind::Object) => None,
+        _ => boxes.subject,
+    };
+    needs_frame_for_boxes(src_w, src_h, motion, transition, strict_subj, boxes.text)
 }
 
 /// Parameters describing a resolved `cover` crop viewport in source image coordinates.

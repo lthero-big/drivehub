@@ -130,6 +130,7 @@ struct GlyphKey {
     style: TextStyle,
     color: TextColor,
     size_px: u32,
+    high_contrast: bool,
 }
 
 pub struct RenderedGlyph {
@@ -412,12 +413,25 @@ impl FontBank {
         color: TextColor,
         sz: f32,
     ) -> Arc<RenderedGlyph> {
+        self.render_glyph_contrast(ch, style, color, sz, false)
+    }
+
+    /// Renders a single styled glyph with optional strengthened stroke/shadow for bright backgrounds.
+    pub fn render_glyph_contrast(
+        &self,
+        ch: char,
+        style: TextStyle,
+        color: TextColor,
+        sz: f32,
+        high_contrast: bool,
+    ) -> Arc<RenderedGlyph> {
         let size_px = sz.round().clamp(16.0, 420.0) as u32;
         let key = GlyphKey {
             ch,
             style,
             color,
             size_px,
+            high_contrast,
         };
         {
             let cache = self.glyph_cache.lock().unwrap();
@@ -465,7 +479,7 @@ impl FontBank {
             if let Some(gid) = face.glyph_index(ch) {
                 let baseline_y = pad + ascender.clamp(sz_f * 0.72, sz_f * 1.05);
                 if let Some(path) = build_glyph_path(&face, gid, scale, pad, baseline_y) {
-                    paint_styled_glyph(&mut pixmap, &path, style, color, sz_f);
+                    paint_styled_glyph(&mut pixmap, &path, style, color, sz_f, high_contrast);
                 }
             }
         }
@@ -665,6 +679,7 @@ fn paint_styled_glyph(
     style: TextStyle,
     color: TextColor,
     sz: f32,
+    high_contrast: bool,
 ) {
     let fc = color_rgb(color);
     let id = Transform::identity();
@@ -729,18 +744,31 @@ fn paint_styled_glyph(
         }
         TextStyle::Serif | TextStyle::Brush | TextStyle::Hand => {
             // Soft outer halo shadow + tighter inner shadow (matching `ref/fancy.py`).
+            // On bright backgrounds (beach/sky/snow), strengthen shadow & add crisp dark ink rim.
+            let sh1_alpha = if high_contrast { 250 } else { 220 };
+            let sh2_alpha = if high_contrast { 225 } else { 155 };
+            let sh_w = if high_contrast {
+                (sz * 0.08).clamp(5.0, 12.0)
+            } else {
+                4.0
+            };
+
             let mut sh1 = Pixmap::new(pm.width(), pm.height()).unwrap();
-            stroke_path_round(&mut sh1, path, 4.0, (0, 0, 0), 220, id);
-            fill_path_color(&mut sh1, path, (0, 0, 0), 220, id);
-            blur_pixmap_in_place(&mut sh1, 8);
+            stroke_path_round(&mut sh1, path, sh_w, (0, 0, 0), sh1_alpha, id);
+            fill_path_color(&mut sh1, path, (0, 0, 0), sh1_alpha, id);
+            blur_pixmap_in_place(&mut sh1, if high_contrast { 9 } else { 8 });
             pm.draw_pixmap(0, 0, sh1.as_ref(), &PixmapPaint::default(), id, None);
 
             let mut sh2 = Pixmap::new(pm.width(), pm.height()).unwrap();
-            stroke_path_round(&mut sh2, path, 4.0, (0, 0, 0), 155, id);
-            fill_path_color(&mut sh2, path, (0, 0, 0), 155, id);
+            stroke_path_round(&mut sh2, path, sh_w, (0, 0, 0), sh2_alpha, id);
+            fill_path_color(&mut sh2, path, (0, 0, 0), sh2_alpha, id);
             blur_pixmap_in_place(&mut sh2, 3);
             pm.draw_pixmap(0, 0, sh2.as_ref(), &PixmapPaint::default(), id, None);
 
+            if high_contrast {
+                let rim_w = (sz * 0.085).clamp(4.0, 10.0);
+                stroke_path_round(pm, path, rim_w, (20, 18, 26), 235, id);
+            }
             if style == TextStyle::Brush && color != TextColor::White {
                 stroke_path_round(pm, path, (sz * 0.09).max(5.0), CREAM_RGB, 255, id);
             }
@@ -1171,11 +1199,43 @@ pub struct PreparedCaption {
     pub stagger_speed: f32,
     pub placement: ResolvedPlacement,
     pub bubble_pixmap: Option<Arc<Pixmap>>,
+    /// Strengthens dark stroke/shadow when placed over bright backgrounds (beach/sky/white).
+    pub high_contrast: bool,
+}
+
+fn placement_obstacle_overlap(
+    placement: &ResolvedPlacement,
+    subj_rects: &[PixelRect],
+    text_rects: &[PixelRect],
+    occupied: &[PixelRect],
+) -> f32 {
+    let rect = placement.text_rect;
+    let area = rect.area().max(1.0);
+    let mut ov = 0.0f32;
+    for occ in occupied {
+        ov += rect.expanded(4.0).intersection_area(*occ) * 3.0;
+    }
+    for tr in text_rects {
+        ov += rect.expanded(4.0).intersection_area(*tr) * 2.0;
+    }
+    for sr in subj_rects {
+        ov += rect.expanded(2.0).intersection_area(*sr);
+    }
+    if let Some(dr) = placement.deco_rect {
+        for occ in occupied {
+            ov += dr.intersection_area(*occ) * 2.0;
+        }
+        for tr in text_rects {
+            ov += dr.intersection_area(*tr);
+        }
+    }
+    ov / area
 }
 
 /// Prepares all captions with geometric avoidance against EVERY shot visible during each
-/// caption's `[start_secs, end_secs)` window and against concurrent captions, checking
-/// `cancel_flag` so preparation aborts immediately when cancelled.
+/// caption's `[start_secs, end_secs)` window and against concurrent captions.
+/// When a caption cannot fit cleanly at its default font size without overlapping subjects,
+/// photo text, or frame borders, shrinks font size in readable steps before allowing overlap.
 pub fn prepare_captions(
     fonts: &FontBank,
     captions: &[crate::film::schema::PlanCaption],
@@ -1188,11 +1248,6 @@ pub fn prepare_captions(
             return None;
         }
         if cap.text.trim().is_empty() {
-            continue;
-        }
-        let (lines, sz, total_w, total_h) =
-            fit_caption_lines(fonts, &cap.text, cap.style, cap.font_size, cap.max_width);
-        if lines.is_empty() {
             continue;
         }
         let (subj_rects, text_rects, empty_rects) =
@@ -1209,54 +1264,119 @@ pub fn prepare_captions(
             }
         }
 
-        let deco_sz = if cap.deco != DecoKind::None {
-            Some((sz * 1.05).clamp(76.0, 124.0))
+        // Try default font size first; if overlapping any subject/text/border/occupied box,
+        // shrink progressively down to a readable minimum before accepting overlap.
+        let min_base_sz: f32 = if cap.font_size >= 200.0 {
+            120.0
+        } else if cap.is_side_note {
+            42.0
         } else {
-            None
+            (cap.font_size * 0.62).max(48.0)
+        };
+        let scale_steps: &[f32] = if cap.font_size >= 200.0 {
+            &[1.0, 0.85, 0.72, 0.62, 0.52, 0.44]
+        } else {
+            &[1.0, 0.88, 0.78, 0.68]
         };
 
-        // Build Bubble pixmap BEFORE placement so avoidance uses the exact rendered outer box
-        // (rounded pill padding + speech tail + slight wobble rotation).
-        let bubble_pixmap = if cap.style == TextStyle::Bubble {
+        struct CaptionChoice {
+            ov: f32,
+            lines: Vec<String>,
+            sz: f32,
+            placement: ResolvedPlacement,
+            bubble_pixmap: Option<Arc<Pixmap>>,
+        }
+        let mut best_choice: Option<CaptionChoice> = None;
+
+        for &sc in scale_steps {
             if cancel_flag.is_some_and(|f| f.load(Ordering::Relaxed)) {
                 return None;
             }
-            Some(Arc::new(build_bubble_pixmap(fonts, &lines, sz)))
-        } else {
-            None
-        };
+            let try_base = (cap.font_size * sc).max(min_base_sz);
+            let (lines, sz, total_w, total_h) =
+                fit_caption_lines(fonts, &cap.text, cap.style, try_base, cap.max_width);
+            if lines.is_empty() {
+                continue;
+            }
+            let deco_sz = if cap.deco != DecoKind::None {
+                Some((sz * 1.05).clamp(64.0, 124.0))
+            } else {
+                None
+            };
+            let bubble_pixmap = if cap.style == TextStyle::Bubble {
+                Some(Arc::new(build_bubble_pixmap(fonts, &lines, sz)))
+            } else {
+                None
+            };
 
-        let (place_w, place_h) = if let Some(ref pm) = bubble_pixmap {
-            let rw = pm.width() as f32;
-            let rh = pm.height() as f32;
-            let rad = (cap.tilt_deg.abs() + 1.5).to_radians();
-            let c = rad.cos().abs();
-            let s = rad.sin().abs();
-            (
-                (rw * c + rh * s).min(FILM_WIDTH as f32 - 88.0),
-                (rw * s + rh * c).min(FILM_HEIGHT as f32 - 192.0),
-            )
-        } else {
-            let rad = cap.tilt_deg.abs().to_radians();
-            let c = rad.cos().abs();
-            let s = rad.sin().abs();
-            (
-                (total_w * c + total_h * s).min(FILM_WIDTH as f32 - 88.0),
-                (total_w * s + total_h * c).min(FILM_HEIGHT as f32 - 192.0),
-            )
-        };
+            let (place_w, place_h) = if let Some(ref pm) = bubble_pixmap {
+                let rw = pm.width() as f32;
+                let rh = pm.height() as f32;
+                let rad = (cap.tilt_deg.abs() + 1.5).to_radians();
+                let c = rad.cos().abs();
+                let s = rad.sin().abs();
+                (
+                    (rw * c + rh * s).min(FILM_WIDTH as f32 - 88.0),
+                    (rw * s + rh * c).min(FILM_HEIGHT as f32 - 192.0),
+                )
+            } else {
+                let rad = cap.tilt_deg.abs().to_radians();
+                let c = rad.cos().abs();
+                let s = rad.sin().abs();
+                (
+                    (total_w * c + total_h * s).min(FILM_WIDTH as f32 - 88.0),
+                    (total_w * s + total_h * c).min(FILM_HEIGHT as f32 - 192.0),
+                )
+            };
 
-        let placement = place_caption_and_deco(
-            cap.anchor_x,
-            cap.anchor_y,
-            place_w,
-            place_h,
-            deco_sz,
-            &subj_rects,
-            &text_rects,
-            &empty_rects,
-            &occupied,
-        );
+            let placement = place_caption_and_deco(
+                cap.anchor_x,
+                cap.anchor_y,
+                place_w,
+                place_h,
+                deco_sz,
+                &subj_rects,
+                &text_rects,
+                &empty_rects,
+                &occupied,
+            );
+            let ov = placement_obstacle_overlap(&placement, &subj_rects, &text_rects, &occupied);
+
+            // Prefer the largest readable size that achieves zero overlap; otherwise minimize overlap.
+            if ov <= 0.005 {
+                best_choice = Some(CaptionChoice {
+                    ov,
+                    lines,
+                    sz,
+                    placement,
+                    bubble_pixmap,
+                });
+                break;
+            }
+            if best_choice.as_ref().is_none_or(|b| ov + 0.02 < b.ov) {
+                best_choice = Some(CaptionChoice {
+                    ov,
+                    lines,
+                    sz,
+                    placement,
+                    bubble_pixmap,
+                });
+            }
+            if try_base <= min_base_sz + 0.5 {
+                break;
+            }
+        }
+
+        let Some(CaptionChoice {
+            lines,
+            sz,
+            placement,
+            bubble_pixmap,
+            ..
+        }) = best_choice
+        else {
+            continue;
+        };
 
         prepared.push(PreparedCaption {
             id: cap.id.clone(),
@@ -1271,6 +1391,7 @@ pub fn prepare_captions(
             stagger_speed: cap.stagger_speed,
             placement,
             bubble_pixmap,
+            high_contrast: false,
         });
     }
     Some(prepared)
@@ -1410,7 +1531,8 @@ pub fn render_prepared_caption(fonts: &FontBank, frame: &mut [u8], cap: &Prepare
             let line_cy = cy - total_h * 0.5 + (li as f32 + 0.5) * line_h;
 
             for ch in line.chars() {
-                let g = fonts.render_glyph(ch, cap.style, cap.color, sz);
+                let g =
+                    fonts.render_glyph_contrast(ch, cap.style, cap.color, sz, cap.high_contrast);
                 let rel_x = x + g.advance * 0.5 - cx;
                 let rel_y = line_cy - cy;
                 x += g.advance + sp;

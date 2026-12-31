@@ -4,17 +4,23 @@
 //! panic-safe worker isolation, and non-destructive quota enforcement.
 use crate::auth::{now, Principal};
 use crate::error::{ApiError, ApiResult};
+use crate::film::ai::{run_ai_copy, run_ai_director, run_ai_vision};
 use crate::film::audio::check_ffmpeg_available;
-use crate::film::layout::{fill_missing_boxes, needs_frame_for_boxes};
-use crate::film::music::{resolve_track, ResolvedTrack};
+use crate::film::compose::ComposeCoordinator;
+use crate::film::layout::{fill_missing_boxes, needs_frame_for_photo_boxes};
+use crate::film::music::{resolve_track_for_user, ResolvedTrack};
 use crate::film::picker::{
-    analyze_image_features, build_rule_plan, decode_embedding_blob, AnalyzedPhoto,
+    analyze_image_features, build_rule_plan, cap_fast_template_frames, decode_embedding_blob,
+    AnalyzedPhoto,
 };
 use crate::film::render::{render_plan_to_mp4, LoadedPhoto, RenderContext};
 use crate::film::schema::{
-    FilmPlan, FilmTemplate, LayoutKind, PhotoBoxes, FILM_FPS, FILM_SCHEMA_VERSION,
-    MAX_CAPTION_CHARS, MAX_DURATION_SECS, MIN_DURATION_SECS, MIN_PHOTOS_REQUIRED,
+    AiStageSource, FilmAiMeta, FilmPlan, FilmTemplate, LayoutKind, MusicProvenance, PhotoBoxes,
+    FILM_FPS, FILM_SCHEMA_VERSION, MAX_CAPTION_CHARS, MAX_DURATION_SECS, MIN_DURATION_SECS,
+    MIN_PHOTOS_REQUIRED,
 };
+use crate::film::templates::find_builtin_template;
+use crate::gallery::ai::ResolvedAiConfig;
 use crate::gallery::media::{is_supported_image, parse_exif_and_orientation, ThumbSize};
 use crate::mount_guard::{is_p115_kind, with_op_kind, OpKind};
 use crate::video_cover::fetch_trusted_thumbnail;
@@ -153,6 +159,25 @@ pub enum StoredJobPlan {
         caption_overrides: HashMap<String, CaptionOverride>,
         #[serde(default)]
         explicit_order: bool,
+        /// `None` = auto (use AI when configured, fall back cleanly to rules); `Some(false)` = rule-only; `Some(true)` = attempt AI with fallback notice.
+        #[serde(default)]
+        use_ai: Option<bool>,
+        /// When true (e.g. `rerender_mode == selection_only`), preserve provided/existing captions instead of regenerating via AI.
+        #[serde(default)]
+        ai_skip_copy: bool,
+        /// Marks templates created via `POST /api/films/templates/design` for provenance tracking.
+        #[serde(default)]
+        template_is_ai: bool,
+    },
+    /// Copy-only rerender (`rerender_mode == copy_only`): keeps exact selected photos, order,
+    /// boxes, template, and music while regenerating captions & fancy styles.
+    PendingCopyRegen {
+        base_plan: Box<FilmPlan>,
+        seed: u64,
+        #[serde(default)]
+        use_ai: Option<bool>,
+        #[serde(default)]
+        explicit_captions: HashMap<String, CaptionOverride>,
     },
     /// Complete deterministic plan (preserved after render so editing captions / swapping photos
     /// can re-render from the exact same recipe).
@@ -250,6 +275,8 @@ pub struct FilmEngine {
     active_cancels: Mutex<HashMap<i64, Arc<AtomicBool>>>,
     /// Strict 1-at-a-time decode gate so multiple huge (12MP/48MP) photos are never decoded in RAM simultaneously.
     decode_sem: Arc<Semaphore>,
+    /// Single-flight idempotency coordinator for on-demand AI music composition.
+    compose_coord: ComposeCoordinator,
     /// Optional test hook pausing right after a job enters `running` (used for deterministic concurrency/cancel tests).
     test_hold_before_fetch: Mutex<Option<Duration>>,
 }
@@ -265,8 +292,13 @@ impl FilmEngine {
             notify: Notify::new(),
             active_cancels: Mutex::new(HashMap::new()),
             decode_sem: Arc::new(Semaphore::new(1)),
+            compose_coord: ComposeCoordinator::default(),
             test_hold_before_fetch: Mutex::new(None),
         })
+    }
+
+    pub fn compose_coord(&self) -> &ComposeCoordinator {
+        &self.compose_coord
     }
 
     pub fn config(&self) -> FilmConfig {
@@ -605,12 +637,29 @@ impl FilmEngine {
                 photo_boxes,
                 caption_overrides,
                 explicit_order,
+                use_ai,
+                ai_skip_copy,
+                template_is_ai,
             } => {
                 validate_caption_overrides(&template, &caption_overrides)
                     .map_err(|m| FilmExecErr::fail("invalid_caption", m))?;
 
-                let track = resolve_track(&cfg.music_dir(), &cfg.music_cache_dir(), &music_id)
-                    .map_err(|m| FilmExecErr::fail("music_not_found", m))?;
+                let track = resolve_track_for_user(
+                    &cfg.music_dir(),
+                    &cfg.music_cache_dir(),
+                    &cfg.ffmpeg_bin,
+                    &music_id,
+                    Some(job.owner_id),
+                    owner_principal.is_admin(),
+                )
+                .map_err(|m| FilmExecErr::fail("music_not_found", m))?;
+
+                let ai_cfg = ResolvedAiConfig::load(&st.db, &st.crypto).await.ok();
+                let want_ai = match use_ai {
+                    Some(false) => false,
+                    Some(true) => true,
+                    None => ai_cfg.as_ref().is_some_and(|c| c.film_configured()),
+                };
 
                 // Phase 1: Analyze all candidates with 1-at-a-time decode semaphore; drops full-res
                 // immediately and caches remote raw bytes on disk so Phase 2 never re-downloads!
@@ -630,25 +679,277 @@ impl FilmEngine {
                     return Err(FilmExecErr::Cancelled);
                 }
 
-                let _ = update_job_stage(&st.db, job.id, "selecting", 0.14).await;
+                let _ = update_job_stage(&st.db, job.id, "selecting", 0.12).await;
 
-                let mut output = build_rule_plan(
-                    &fetched.analyzed,
-                    &template,
-                    &track.meta,
-                    seed,
-                    fetched.skipped_corrupt,
-                    explicit_order,
-                )
-                .map_err(|m| FilmExecErr::fail("insufficient_photos", m))?;
+                let mut ai_meta = build_initial_ai_meta(&template, &track.meta, template_is_ai);
+                let mut models_seen: HashSet<String> = HashSet::new();
+                let mut record_model = |m: &str, meta: &mut FilmAiMeta| {
+                    if !m.is_empty() && models_seen.insert(m.to_string()) {
+                        meta.models_used.push(m.to_string());
+                    }
+                };
 
-                // Preserve ALL user/AI-supplied candidate boxes (including unselected candidates)
-                // verbatim so rerendering with a new seed/template retains exact boxes.
+                // Stage A: AI Director (选片编排) with 1 repair round and graceful rule fallback.
+                let mut active_template = template.clone();
+                let mut output = if want_ai && !explicit_order {
+                    match ai_cfg.as_ref() {
+                        Some(acfg) => {
+                            match run_ai_director(
+                                &st.db,
+                                acfg,
+                                &fetched.analyzed,
+                                &template,
+                                &track.meta,
+                                seed,
+                            )
+                            .await
+                            {
+                                Ok(dir_res) => {
+                                    for st_item in &dir_res.stats {
+                                        ai_meta.total_estimated_cost_usd += st_item.cost_usd;
+                                        record_model(&st_item.model, &mut ai_meta);
+                                    }
+                                    ai_meta.director = AiStageSource::Ai;
+                                    active_template = dir_res.template;
+                                    let mut ordered_candidates: Vec<AnalyzedPhoto> = dir_res
+                                        .ordered_candidate_indices
+                                        .iter()
+                                        .map(|&ci| {
+                                            let mut p = fetched.analyzed[ci].clone();
+                                            if dir_res.framed_candidate_indices.contains(&ci) {
+                                                p.force_frame = true;
+                                            }
+                                            p
+                                        })
+                                        .collect();
+                                    // Preserve any remaining candidates at the end so `candidate_paths` keeps full pool.
+                                    let chosen_set: HashSet<usize> =
+                                        dir_res.ordered_candidate_indices.iter().copied().collect();
+                                    for (ci, ap) in fetched.analyzed.iter().enumerate() {
+                                        if !chosen_set.contains(&ci) {
+                                            ordered_candidates.push(ap.clone());
+                                        }
+                                    }
+                                    build_rule_plan(
+                                        &ordered_candidates,
+                                        &active_template,
+                                        &track.meta,
+                                        seed,
+                                        fetched.skipped_corrupt.clone(),
+                                        true,
+                                    )
+                                    .map_err(|m| FilmExecErr::fail("insufficient_photos", m))?
+                                }
+                                Err(err) => {
+                                    ai_meta.director = AiStageSource::RuleFallback;
+                                    ai_meta.notices.push(format!(
+                                        "AI 选片编排未成功（{}），已自动改用规则选片",
+                                        err.user_message()
+                                    ));
+                                    build_rule_plan(
+                                        &fetched.analyzed,
+                                        &template,
+                                        &track.meta,
+                                        seed,
+                                        fetched.skipped_corrupt.clone(),
+                                        false,
+                                    )
+                                    .map_err(|m| FilmExecErr::fail("insufficient_photos", m))?
+                                }
+                            }
+                        }
+                        None => {
+                            ai_meta.director = AiStageSource::RuleFallback;
+                            ai_meta
+                                .notices
+                                .push("未能读取 AI 配置，已自动改用规则选片".into());
+                            build_rule_plan(
+                                &fetched.analyzed,
+                                &template,
+                                &track.meta,
+                                seed,
+                                fetched.skipped_corrupt.clone(),
+                                false,
+                            )
+                            .map_err(|m| FilmExecErr::fail("insufficient_photos", m))?
+                        }
+                    }
+                } else {
+                    ai_meta.director = if explicit_order {
+                        AiStageSource::Manual
+                    } else {
+                        AiStageSource::RuleOnly
+                    };
+                    build_rule_plan(
+                        &fetched.analyzed,
+                        &template,
+                        &track.meta,
+                        seed,
+                        fetched.skipped_corrupt.clone(),
+                        explicit_order,
+                    )
+                    .map_err(|m| FilmExecErr::fail("insufficient_photos", m))?
+                };
+
+                // Preserve ALL candidate paths & user-supplied candidate boxes verbatim.
+                output.plan.candidate_paths =
+                    fetched.analyzed.iter().map(|a| a.path.clone()).collect();
                 if !photo_boxes.is_empty() {
-                    output.plan.candidate_boxes = photo_boxes;
+                    output.plan.candidate_boxes = photo_boxes.clone();
                 }
 
-                // Apply validated user-supplied caption overrides.
+                // Phase 2: Load ONLY the selected 16..27 photos sequentially (<= 1920px each).
+                let mut loaded = load_selected_photos(
+                    st,
+                    &owner_principal,
+                    &cfg,
+                    &mut output.plan,
+                    &fetched.cached_files,
+                    &self.decode_sem,
+                    &cancel_flag,
+                    false,
+                )
+                .await?;
+
+                if cancel_flag.load(Ordering::SeqCst) {
+                    return Err(FilmExecErr::Cancelled);
+                }
+
+                // Stage B: AI Vision (看图) on ONLY the selected photos that lack explicit caller boxes.
+                let vision_indices: Vec<usize> = output
+                    .plan
+                    .photos
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, p)| !photo_boxes.contains_key(&p.path))
+                    .map(|(i, _)| i)
+                    .collect();
+
+                if want_ai && !vision_indices.is_empty() {
+                    if let Some(acfg) = ai_cfg.as_ref() {
+                        let _ = update_job_stage(&st.db, job.id, "vision", 0.15).await;
+                        let vision_refs: Vec<(usize, &image::RgbImage)> = vision_indices
+                            .iter()
+                            .map(|&i| (i, &loaded[i].rgb))
+                            .collect();
+                        match run_ai_vision(&st.db, acfg, &vision_refs).await {
+                            Ok(vis) => {
+                                ai_meta.total_estimated_cost_usd += vis.stats.cost_usd;
+                                record_model(&vis.stats.model, &mut ai_meta);
+                                ai_meta.vision = AiStageSource::Ai;
+                                for (i, raw_boxes) in vis.boxes {
+                                    if let (Some(pp), Some(lp)) =
+                                        (output.plan.photos.get_mut(i), loaded.get_mut(i))
+                                    {
+                                        // Out-of-bounds or missing coordinates filled via heuristic estimation.
+                                        let merged = fill_missing_boxes(&lp.rgb, &raw_boxes);
+                                        pp.boxes = merged.clone();
+                                        lp.boxes = merged.clone();
+                                        output.plan.candidate_boxes.insert(pp.path.clone(), merged);
+                                    }
+                                }
+                                // Recompute shot framing with subject_type awareness + fast-beat 1/4 cap!
+                                recompute_plan_framing(&mut output.plan, &mut loaded);
+                            }
+                            Err(err) => {
+                                ai_meta.vision = AiStageSource::RuleFallback;
+                                ai_meta.notices.push(format!(
+                                    "AI 看图认主体未成功（{}），已自动使用规则估算主体与空白区",
+                                    err.user_message()
+                                ));
+                            }
+                        }
+                    }
+                } else if !photo_boxes.is_empty() && vision_indices.is_empty() {
+                    ai_meta.vision = AiStageSource::Manual;
+                } else {
+                    ai_meta.vision = AiStageSource::RuleOnly;
+                }
+
+                if cancel_flag.load(Ordering::SeqCst) {
+                    return Err(FilmExecErr::Cancelled);
+                }
+
+                // Stage C: AI Copywriting (文案和花字) unless skipped or all slots manually provided.
+                let non_date_slot_count = active_template
+                    .caption_slots
+                    .iter()
+                    .filter(|s| s.default_text != "{DATE}")
+                    .count();
+                let all_overridden = non_date_slot_count > 0
+                    && active_template
+                        .caption_slots
+                        .iter()
+                        .filter(|s| s.default_text != "{DATE}")
+                        .all(|s| caption_overrides.contains_key(&s.id));
+
+                if want_ai && !ai_skip_copy && !all_overridden && non_date_slot_count > 0 {
+                    if let Some(acfg) = ai_cfg.as_ref() {
+                        let _ = update_job_stage(&st.db, job.id, "copywriting", 0.18).await;
+                        let hint_map: HashMap<String, String> = fetched
+                            .analyzed
+                            .iter()
+                            .map(|a| (a.path.clone(), a.text_hint.clone()))
+                            .collect();
+                        match run_ai_copy(
+                            &st.db,
+                            acfg,
+                            &active_template,
+                            &output.plan.photos,
+                            &output.plan.shots,
+                            &hint_map,
+                            output.plan.duration_secs,
+                            seed,
+                        )
+                        .await
+                        {
+                            Ok(copy_res) => {
+                                for st_item in &copy_res.stats {
+                                    ai_meta.total_estimated_cost_usd += st_item.cost_usd;
+                                    record_model(&st_item.model, &mut ai_meta);
+                                }
+                                for cap in &mut output.plan.captions {
+                                    if caption_overrides.contains_key(&cap.id) {
+                                        continue;
+                                    }
+                                    if let Some(gen) = copy_res.captions.get(&cap.id) {
+                                        cap.text = gen.text.clone();
+                                        cap.style = gen.style;
+                                        cap.color = gen.color;
+                                        cap.deco = gen.deco;
+                                    }
+                                }
+                                if copy_res.fallback_slots.is_empty() {
+                                    ai_meta.copy = AiStageSource::Ai;
+                                } else if copy_res.captions.is_empty() {
+                                    ai_meta.copy = AiStageSource::RuleFallback;
+                                    ai_meta
+                                        .notices
+                                        .push("AI 文案超长或格式不合规，已改用模板默认文案".into());
+                                } else {
+                                    ai_meta.copy = AiStageSource::PartialFallback;
+                                    ai_meta.notices.push(format!(
+                                        "部分 AI 文案超长未通过修正（{}），对应位置已回退默认文案",
+                                        copy_res.fallback_slots.join(", ")
+                                    ));
+                                }
+                            }
+                            Err(err) => {
+                                ai_meta.copy = AiStageSource::RuleFallback;
+                                ai_meta.notices.push(format!(
+                                    "AI 文案生成未成功（{}），已自动使用默认文案",
+                                    err.user_message()
+                                ));
+                            }
+                        }
+                    }
+                } else if all_overridden || ai_skip_copy {
+                    ai_meta.copy = AiStageSource::Manual;
+                } else {
+                    ai_meta.copy = AiStageSource::RuleOnly;
+                }
+
+                // Apply validated user-supplied caption overrides on top.
                 for cap in &mut output.plan.captions {
                     if let Some(ov) = caption_overrides.get(&cap.id) {
                         if let Some(ref t) = ov.text {
@@ -666,24 +967,184 @@ impl FilmEngine {
                     }
                 }
 
-                // Phase 2: Load ONLY the selected 16..27 photos sequentially (<= 1920px each).
+                finalize_ai_meta(&mut ai_meta);
+                output.plan.ai_meta = serde_json::to_value(&ai_meta).ok();
+                (output.plan, track, loaded)
+            }
+            StoredJobPlan::PendingCopyRegen {
+                base_plan,
+                seed,
+                use_ai,
+                explicit_captions,
+            } => {
+                let mut plan = *base_plan;
+                let track = resolve_track_for_user(
+                    &cfg.music_dir(),
+                    &cfg.music_cache_dir(),
+                    &cfg.ffmpeg_bin,
+                    &plan.music_id,
+                    Some(job.owner_id),
+                    owner_principal.is_admin(),
+                )
+                .map_err(|m| FilmExecErr::fail("music_not_found", m))?;
+
+                let empty_cache: HashMap<String, PathBuf> = HashMap::new();
                 let loaded = load_selected_photos(
                     st,
                     &owner_principal,
                     &cfg,
-                    &mut output.plan,
-                    &fetched.cached_files,
+                    &mut plan,
+                    &empty_cache,
                     &self.decode_sem,
                     &cancel_flag,
                     false,
                 )
                 .await?;
-                (output.plan, track, loaded)
+
+                let ai_cfg = ResolvedAiConfig::load(&st.db, &st.crypto).await.ok();
+                let want_ai = match use_ai {
+                    Some(false) => false,
+                    Some(true) => true,
+                    None => ai_cfg.as_ref().is_some_and(|c| c.film_configured()),
+                };
+
+                let mut ai_meta: FilmAiMeta = plan
+                    .ai_meta
+                    .as_ref()
+                    .and_then(|v| serde_json::from_value(v.clone()).ok())
+                    .unwrap_or_else(|| build_initial_ai_meta(&plan.template, &track.meta, false));
+                ai_meta.notices.clear();
+
+                if want_ai {
+                    if let Some(acfg) = ai_cfg.as_ref() {
+                        let _ = update_job_stage(&st.db, job.id, "copywriting", 0.16).await;
+                        let mut hint_map: HashMap<String, String> = HashMap::new();
+                        for p in &plan.photos {
+                            if let Ok(Some((ut, uc, at, ac))) = sqlx::query_as::<
+                                _,
+                                (
+                                    Option<String>,
+                                    Option<String>,
+                                    Option<String>,
+                                    Option<String>,
+                                ),
+                            >(
+                                "SELECT user_title, user_caption, ai_title, ai_caption FROM photo_meta WHERE path = ?",
+                            )
+                            .bind(&p.path)
+                            .fetch_optional(&st.db)
+                            .await
+                            {
+                                let h = [ut, uc, at, ac]
+                                    .into_iter()
+                                    .flatten()
+                                    .collect::<Vec<_>>()
+                                    .join(" ");
+                                hint_map.insert(p.path.clone(), h);
+                            }
+                        }
+
+                        match run_ai_copy(
+                            &st.db,
+                            acfg,
+                            &plan.template,
+                            &plan.photos,
+                            &plan.shots,
+                            &hint_map,
+                            plan.duration_secs,
+                            seed,
+                        )
+                        .await
+                        {
+                            Ok(copy_res) => {
+                                for st_item in &copy_res.stats {
+                                    ai_meta.total_estimated_cost_usd += st_item.cost_usd;
+                                    if !ai_meta.models_used.contains(&st_item.model) {
+                                        ai_meta.models_used.push(st_item.model.clone());
+                                    }
+                                }
+                                for cap in &mut plan.captions {
+                                    if let Some(gen) = copy_res.captions.get(&cap.id) {
+                                        cap.text = gen.text.clone();
+                                        cap.style = gen.style;
+                                        cap.color = gen.color;
+                                        cap.deco = gen.deco;
+                                    }
+                                }
+                                ai_meta.copy = if copy_res.fallback_slots.is_empty() {
+                                    AiStageSource::Ai
+                                } else if copy_res.captions.is_empty() {
+                                    ai_meta
+                                        .notices
+                                        .push("AI 换文案未通过校验，已保留原文案".into());
+                                    AiStageSource::RuleFallback
+                                } else {
+                                    ai_meta.notices.push(format!(
+                                        "部分 AI 文案超长（{}），对应位置保留原文案",
+                                        copy_res.fallback_slots.join(", ")
+                                    ));
+                                    AiStageSource::PartialFallback
+                                };
+                            }
+                            Err(err) => {
+                                ai_meta.copy = AiStageSource::RuleFallback;
+                                ai_meta.notices.push(format!(
+                                    "AI 换文案未成功（{}），已保留原文案",
+                                    err.user_message()
+                                ));
+                            }
+                        }
+                    }
+                } else {
+                    ai_meta.copy = AiStageSource::RuleOnly;
+                    // Reset to template defaults when explicitly running copy_only without AI.
+                    for cap in &mut plan.captions {
+                        if let Some(slot) =
+                            plan.template.caption_slots.iter().find(|s| s.id == cap.id)
+                        {
+                            if slot.default_text != "{DATE}" {
+                                cap.text = slot.default_text.clone();
+                                cap.style = slot.style;
+                                cap.color = slot.color;
+                                cap.deco = slot.deco;
+                            }
+                        }
+                    }
+                }
+
+                for cap in &mut plan.captions {
+                    if let Some(ov) = explicit_captions.get(&cap.id) {
+                        if let Some(ref t) = ov.text {
+                            cap.text = t.clone();
+                        }
+                        if let Some(s) = ov.style {
+                            cap.style = s;
+                        }
+                        if let Some(c) = ov.color {
+                            cap.color = c;
+                        }
+                        if let Some(d) = ov.deco {
+                            cap.deco = d;
+                        }
+                    }
+                }
+
+                plan.seed = seed;
+                finalize_ai_meta(&mut ai_meta);
+                plan.ai_meta = serde_json::to_value(&ai_meta).ok();
+                (plan, track, loaded)
             }
             StoredJobPlan::Materialized(plan_box) => {
                 let mut plan = *plan_box;
-                let track = resolve_track(&cfg.music_dir(), &cfg.music_cache_dir(), &plan.music_id)
-                    .map_err(|m| FilmExecErr::fail("music_not_found", m))?;
+                let track = resolve_track_for_user(
+                    &cfg.music_dir(),
+                    &cfg.music_cache_dir(),
+                    &cfg.ffmpeg_bin,
+                    &plan.music_id,
+                    Some(job.owner_id),
+                    owner_principal.is_admin(),
+                )
+                .map_err(|m| FilmExecErr::fail("music_not_found", m))?;
 
                 // Sequentially load ONLY the photos referenced by this plan, updating dims/boxes
                 // and recomputing `shot.framed` (e.g. when a photo was swapped to one with intact text).
@@ -699,6 +1160,11 @@ impl FilmEngine {
                     true,
                 )
                 .await?;
+                if plan.ai_meta.is_none() {
+                    let mut m = build_initial_ai_meta(&plan.template, &track.meta, false);
+                    finalize_ai_meta(&mut m);
+                    plan.ai_meta = serde_json::to_value(&m).ok();
+                }
                 (plan, track, loaded)
             }
         };
@@ -1507,7 +1973,7 @@ async fn load_selected_photos(
 ) -> Result<Vec<LoadedPhoto>, FilmExecErr> {
     let mut need_frame_bg: HashSet<usize> = HashSet::new();
     for s in &plan.shots {
-        if s.framed || s.layout == LayoutKind::Frame {
+        if s.framed || matches!(s.layout, LayoutKind::Frame | LayoutKind::Stack3) {
             for &pi in &s.photo_indices {
                 need_frame_bg.insert(pi);
             }
@@ -1617,31 +2083,115 @@ async fn load_selected_photos(
 
     // Recompute `shot.framed` on rerender (including rewind shots!) after swapped photos have updated dims & boxes.
     if refresh_boxes_and_framing {
-        for s in &mut plan.shots {
-            if s.layout == LayoutKind::Single {
-                if let Some(&pi) = s.photo_indices.first() {
-                    if let Some(p) = plan.photos.get(pi) {
-                        let want_frame = p.force_frame
-                            || needs_frame_for_boxes(
-                                p.width,
-                                p.height,
-                                s.motion,
-                                s.transition,
-                                p.boxes.subject,
-                                p.boxes.text,
-                            );
-                        s.framed = want_frame;
-                        if want_frame && out[pi].frame_bg_small.is_none() {
-                            out[pi] =
-                                LoadedPhoto::from_rgb(out[pi].rgb.clone(), p.boxes.clone(), true);
-                        }
+        recompute_plan_framing(plan, &mut out);
+    }
+
+    Ok(out)
+}
+
+fn recompute_plan_framing(plan: &mut FilmPlan, loaded: &mut [LoadedPhoto]) {
+    for s in &mut plan.shots {
+        if s.layout == LayoutKind::Single {
+            if let Some(&pi) = s.photo_indices.first() {
+                if let Some(p) = plan.photos.get(pi) {
+                    let want_frame = p.force_frame
+                        || needs_frame_for_photo_boxes(
+                            p.width,
+                            p.height,
+                            s.motion,
+                            s.transition,
+                            &p.boxes,
+                        );
+                    s.framed = want_frame;
+                }
+            }
+        }
+    }
+    cap_fast_template_frames(&plan.template, &plan.photos, &mut plan.shots);
+    for s in &plan.shots {
+        if s.framed {
+            for &pi in &s.photo_indices {
+                if let Some(lp) = loaded.get_mut(pi) {
+                    if lp.frame_bg_small.is_none() {
+                        *lp = LoadedPhoto::from_rgb(lp.rgb.clone(), lp.boxes.clone(), true);
                     }
                 }
             }
         }
     }
+}
 
-    Ok(out)
+fn build_initial_ai_meta(
+    template: &FilmTemplate,
+    music: &crate::film::schema::MusicTrack,
+    template_is_ai: bool,
+) -> FilmAiMeta {
+    let music_kind = if music.is_test {
+        "test_synth"
+    } else if music.id.starts_with("ai_music_") {
+        "composed_ai"
+    } else if music.is_ai_generated {
+        "library_ai"
+    } else {
+        "library"
+    };
+    FilmAiMeta {
+        used_ai: false,
+        director: AiStageSource::RuleOnly,
+        vision: AiStageSource::RuleOnly,
+        copy: AiStageSource::RuleOnly,
+        template: if template_is_ai {
+            AiStageSource::Ai
+        } else if find_builtin_template(&template.id).is_some() {
+            AiStageSource::Builtin
+        } else {
+            AiStageSource::Custom
+        },
+        music: MusicProvenance {
+            kind: music_kind.into(),
+            source_label: music.source.clone(),
+            model: music
+                .source
+                .as_deref()
+                .filter(|s| s.contains("lyria") || s.contains("AI"))
+                .map(String::from),
+            is_ai_generated: music.is_ai_generated,
+            synthid_watermarked: music.synthid_watermarked,
+            c2pa_in_source: music.has_c2pa,
+            // Re-encoding/loudnorm + H.264/AAC MP4 muxing does not preserve original ID3 C2PA signatures.
+            c2pa_preserved_in_mp4: false,
+        },
+        models_used: Vec::new(),
+        ai_components: Vec::new(),
+        notices: Vec::new(),
+        total_estimated_cost_usd: 0.0,
+    }
+}
+
+fn finalize_ai_meta(meta: &mut FilmAiMeta) {
+    let mut comps = Vec::new();
+    if meta.director == AiStageSource::Ai {
+        comps.push("选片编排".to_string());
+    }
+    if meta.vision == AiStageSource::Ai {
+        comps.push("看图认主体".to_string());
+    }
+    if matches!(
+        meta.copy,
+        AiStageSource::Ai | AiStageSource::PartialFallback
+    ) {
+        comps.push("文案与花字".to_string());
+    }
+    if meta.template == AiStageSource::Ai {
+        comps.push("模板设计".to_string());
+    }
+    if meta.music.is_ai_generated {
+        comps.push("AI 配乐".to_string());
+    }
+    meta.used_ai = !comps.is_empty();
+    meta.ai_components = comps;
+    meta.total_estimated_cost_usd =
+        (meta.total_estimated_cost_usd * 1_000_000.0).round() / 1_000_000.0;
 }
 
 /// Collects candidate photos from a directory (optionally filtered by `"YYYY-MM"`).
@@ -1775,18 +2325,18 @@ pub fn apply_rerender_patches(
             if let Some(&pi) = s.photo_indices.first() {
                 if let Some(p) = plan.photos.get(pi) {
                     s.framed = p.force_frame
-                        || needs_frame_for_boxes(
+                        || needs_frame_for_photo_boxes(
                             p.width,
                             p.height,
                             s.motion,
                             s.transition,
-                            p.boxes.subject,
-                            p.boxes.text,
+                            &p.boxes,
                         );
                 }
             }
         }
     }
+    cap_fast_template_frames(&plan.template, &plan.photos, &mut plan.shots);
 
     // Apply validated caption edits.
     for cap in &mut plan.captions {

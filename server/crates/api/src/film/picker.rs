@@ -430,19 +430,20 @@ pub fn build_rule_plan(
         };
 
         // Effective frame mode: explicit Frame layout, OR auto-switch ANY single shot (including
-        // rewind shots, matching `render3.py`) when subject or intact text box cannot fit cover crop.
+        // rewind shots, matching `render3.py`) when strictly-protected subject (`Person`/`Text`/unspecified)
+        // or intact `text` box cannot fit cover crop. Large `Architecture`/`Landscape`/`Object` boxes
+        // are allowed to cover-crop around their center.
         let framed = tshot.layout == crate::film::schema::LayoutKind::Frame
             || (tshot.layout == crate::film::schema::LayoutKind::Single
                 && photo_indices.first().is_some_and(|&pi| {
                     let p = &plan_photos[pi];
                     p.force_frame
-                        || crate::film::layout::needs_frame_for_boxes(
+                        || crate::film::layout::needs_frame_for_photo_boxes(
                             p.width,
                             p.height,
                             tshot.motion,
                             tshot.transition,
-                            p.boxes.subject,
-                            p.boxes.text,
+                            &p.boxes,
                         )
                 }));
 
@@ -464,6 +465,11 @@ pub fn build_rule_plan(
             framed,
         });
     }
+
+    // Cap auto-framed single shots on fast-beat templates (BPM >= 110) to <= 1/4 of non-rewind
+    // shots unless photos genuinely carry explicit intact `text` boxes or strict `Person` boxes
+    // (group photos / storefront signs) that physically cannot fit cover crop.
+    cap_fast_template_frames(template, &plan_photos, &mut shots);
 
     // Ensure contiguous frame boundaries (`shots[k].end_frame == shots[k+1].start_frame`).
     for k in 0..shots.len().saturating_sub(1) {
@@ -699,8 +705,72 @@ fn select_diverse_stratified(
     chosen
 }
 
-/// Orders selected photos broadly in chronological order while greedily avoiding placing
-/// visually similar photos next to each other.
+/// Caps discretionary auto-framed single shots on fast templates (BPM >= 110, e.g. `fast_beat`)
+/// to at most `non_rewind_shots / 4`, while always preserving explicit `Frame` layouts,
+/// explicit `force_frame`, photos with intact `text` boxes (signs/posters), and wide `Person`
+/// group photos that physically cannot fit cover crop.
+pub fn cap_fast_template_frames(
+    template: &FilmTemplate,
+    plan_photos: &[PlanPhoto],
+    shots: &mut [PlanShot],
+) {
+    use crate::film::schema::{LayoutKind, SubjectKind};
+    if template.bpm < 110.0 {
+        return;
+    }
+    let non_rewind_total = shots.iter().filter(|s| !s.rewind).count();
+    let max_frames = (non_rewind_total / 4).max(1);
+
+    let mut essential_frames = 0usize;
+    let mut discretionary_indices: Vec<usize> = Vec::new();
+    for (idx, s) in shots.iter().enumerate() {
+        if s.rewind || !s.framed {
+            continue;
+        }
+        if s.layout == LayoutKind::Frame {
+            essential_frames += 1;
+            continue;
+        }
+        let is_essential = s.photo_indices.first().is_some_and(|&pi| {
+            let p = &plan_photos[pi];
+            p.force_frame
+                || p.boxes.text.is_some()
+                || matches!(
+                    p.boxes.subject_type,
+                    Some(SubjectKind::Person | SubjectKind::Text)
+                )
+        });
+        if is_essential {
+            essential_frames += 1;
+        } else {
+            discretionary_indices.push(idx);
+        }
+    }
+
+    let allowed_discretionary = max_frames.saturating_sub(essential_frames);
+    if discretionary_indices.len() > allowed_discretionary {
+        for &idx in &discretionary_indices[allowed_discretionary..] {
+            shots[idx].framed = false;
+        }
+    }
+}
+
+/// Computes local (UTC+8) time-of-day ordering key in seconds so multi-day shoots progress
+/// naturally from morning/daytime (05:00–16:30) -> sunset (16:30–19:30) -> night (19:30–05:00)
+/// instead of bouncing daytime -> night -> daytime across calendar days.
+pub fn time_of_day_phase_secs(unix_ts: i64) -> i64 {
+    let sec = (unix_ts + 8 * 3600).rem_euclid(86_400);
+    // Treat 00:00..05:00 as late night after 24:00 so night scenes stay grouped at the end.
+    if sec < 5 * 3600 {
+        sec + 86_400
+    } else {
+        sec
+    }
+}
+
+/// Orders selected photos along a natural visual progression (daytime -> sunset -> night when
+/// photos span multiple calendar days; chronological within a single day) while greedily
+/// avoiding placing visually similar photos next to each other.
 fn order_with_adjacent_diversity(
     candidates: &[AnalyzedPhoto],
     mut selected: Vec<usize>,
@@ -709,7 +779,33 @@ fn order_with_adjacent_diversity(
     if selected.len() <= 2 {
         return selected;
     }
-    selected.sort_by_key(|&i| (candidates[i].sort_time(), i));
+
+    // Detect whether valid timestamps span multiple local calendar days.
+    let valid_days: Vec<i64> = selected
+        .iter()
+        .map(|&i| candidates[i].sort_time())
+        .filter(|&t| t > 946_684_800)
+        .map(|t| (t + 8 * 3600).div_euclid(86_400))
+        .collect();
+    let multi_day = valid_days
+        .iter()
+        .min()
+        .zip(valid_days.iter().max())
+        .is_some_and(|(mn, mx)| mx > mn);
+
+    if multi_day {
+        selected.sort_by_key(|&i| {
+            let t = candidates[i].sort_time();
+            let phase = if t > 946_684_800 {
+                time_of_day_phase_secs(t)
+            } else {
+                12 * 3600 // undated photos default to mid-day slot
+            };
+            (phase, t, i)
+        });
+    } else {
+        selected.sort_by_key(|&i| (candidates[i].sort_time(), i));
+    }
 
     // Local sliding-window greedy ordering: keeps global time arc while breaking adjacent similarity.
     let mut remaining = selected;
