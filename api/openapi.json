@@ -2895,6 +2895,615 @@
         }
       }
     },
+    "/api/films": {
+      "get": {
+        "tags": [
+          "film::api"
+        ],
+        "summary": "Lists the current user's film jobs (admins may pass `?all=true` to inspect all jobs).",
+        "operationId": "list_films",
+        "parameters": [
+          {
+            "name": "all",
+            "in": "query",
+            "description": "Admin-only flag to list jobs across all users.",
+            "required": false,
+            "schema": {
+              "type": [
+                "boolean",
+                "null"
+              ]
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "int64"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ListFilmsResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "film::api"
+        ],
+        "summary": "Creates a new one-click film render job and enqueues it on the global single-render queue.",
+        "operationId": "create_film",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateFilmRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FilmJobSummary"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "507": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/films/music": {
+      "get": {
+        "tags": [
+          "film::api"
+        ],
+        "summary": "Lists available music tracks (including Stage 1 synthesized test tracks marked `is_test: true`).",
+        "operationId": "list_music",
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FilmMusicListResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/films/music/{id}/audio": {
+      "get": {
+        "tags": [
+          "film::api"
+        ],
+        "summary": "Streams a music track audio file (with HTTP Range support) for previewing.",
+        "operationId": "stream_music_audio",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Music track ID",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Audio stream"
+          },
+          "206": {
+            "description": "Partial audio stream"
+          },
+          "404": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/films/templates": {
+      "get": {
+        "tags": [
+          "film::api"
+        ],
+        "summary": "Lists built-in film templates and the current user's saved custom templates.",
+        "operationId": "list_templates",
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FilmTemplatesResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/films/templates/validate": {
+      "post": {
+        "tags": [
+          "film::api"
+        ],
+        "summary": "Strictly validates a versioned template JSON against building-block, photo-count,\nand duration constraints.",
+        "operationId": "validate_template_endpoint",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ValidateTemplateRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TemplateValidationSummary"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TemplateValidationSummary"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/films/{id}": {
+      "get": {
+        "tags": [
+          "film::api"
+        ],
+        "summary": "Gets detailed status, queue position, and saved render plan for a single film job.",
+        "operationId": "get_film",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Film job ID",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FilmJobDetail"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "tags": [
+          "film::api"
+        ],
+        "summary": "Deletes a film job record and its rendered MP4 file (cancels first if still active).",
+        "operationId": "delete_film",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Film job ID",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Deleted"
+          },
+          "401": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/films/{id}/cancel": {
+      "post": {
+        "tags": [
+          "film::api"
+        ],
+        "summary": "Cancels a queued or running film render job.",
+        "operationId": "cancel_film",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Film job ID",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CancelFilmResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/films/{id}/rerender": {
+      "post": {
+        "tags": [
+          "film::api"
+        ],
+        "summary": "Re-renders a film from its saved complete plan after editing captions, swapping photos,\nor changing music/seed, creating a new version linked via `source_job_id` while preserving\nthe previous version until explicitly deleted.",
+        "operationId": "rerender_film",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Base film job ID",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RerenderFilmRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FilmJobSummary"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "507": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/films/{id}/video": {
+      "get": {
+        "tags": [
+          "film::api"
+        ],
+        "summary": "Streams a completed film MP4 (`video/mp4`) with HTTP Range support.",
+        "operationId": "stream_film_video",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Film job ID",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "MP4 video stream"
+          },
+          "206": {
+            "description": "Partial MP4 video stream"
+          },
+          "401": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/fs/copy": {
       "post": {
         "tags": [
@@ -9103,6 +9712,26 @@
           }
         }
       },
+      "CancelFilmResponse": {
+        "type": "object",
+        "required": [
+          "id",
+          "status",
+          "cancelled"
+        ],
+        "properties": {
+          "cancelled": {
+            "type": "boolean"
+          },
+          "id": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "status": {
+            "type": "string"
+          }
+        }
+      },
       "Captcha": {
         "type": "object",
         "required": [
@@ -9118,6 +9747,119 @@
             "description": "SVG image of the question"
           }
         }
+      },
+      "CaptionOverride": {
+        "type": "object",
+        "properties": {
+          "color": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/TextColor"
+              }
+            ]
+          },
+          "deco": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/DecoKind"
+              }
+            ]
+          },
+          "style": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/TextStyle"
+              }
+            ]
+          },
+          "text": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "CaptionSlotSpec": {
+        "type": "object",
+        "required": [
+          "id",
+          "start_beat",
+          "end_beat",
+          "max_chars",
+          "default_text",
+          "style",
+          "color",
+          "anchor_x",
+          "anchor_y",
+          "font_size"
+        ],
+        "properties": {
+          "anchor_x": {
+            "type": "number",
+            "format": "float"
+          },
+          "anchor_y": {
+            "type": "number",
+            "format": "float"
+          },
+          "color": {
+            "$ref": "#/components/schemas/TextColor"
+          },
+          "deco": {
+            "$ref": "#/components/schemas/DecoKind"
+          },
+          "default_text": {
+            "type": "string"
+          },
+          "end_beat": {
+            "type": "number",
+            "format": "double"
+          },
+          "font_size": {
+            "type": "number",
+            "format": "float"
+          },
+          "id": {
+            "type": "string"
+          },
+          "is_side_note": {
+            "type": "boolean"
+          },
+          "max_chars": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "max_width": {
+            "type": "number",
+            "format": "float"
+          },
+          "stagger_speed": {
+            "type": "number",
+            "format": "float"
+          },
+          "start_beat": {
+            "type": "number",
+            "format": "double"
+          },
+          "style": {
+            "$ref": "#/components/schemas/TextStyle"
+          },
+          "tilt_deg": {
+            "type": "number",
+            "format": "float"
+          }
+        },
+        "additionalProperties": false
       },
       "ChangePwBody": {
         "type": "object",
@@ -9388,6 +10130,99 @@
           }
         }
       },
+      "CreateFilmRequest": {
+        "type": "object",
+        "properties": {
+          "captions": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "description": "Optional per-slot caption overrides (`slot_id -> override`).",
+            "additionalProperties": {
+              "$ref": "#/components/schemas/CaptionOverride"
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          },
+          "explicit_order": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "Preserve exact input order instead of rule-based reordering (useful for custom/AI order)."
+          },
+          "month": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "music_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Music track id (defaults to matching track for selected template)."
+          },
+          "photo_boxes": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "description": "Optional semantic boxes per user-visible photo path (for smart crop & avoidance).",
+            "additionalProperties": {
+              "$ref": "#/components/schemas/PhotoBoxes"
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          },
+          "photo_paths": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string"
+            },
+            "description": "Explicit list of user-visible photo paths (e.g. `[\"/local/a.jpg\", ...]`)."
+          },
+          "seed": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Optional reproducible random seed (auto-generated if omitted).",
+            "minimum": 0
+          },
+          "source_dir": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Or scan a directory (optionally filtered by `month: \"YYYY-MM\"`)."
+          },
+          "template": {
+            "description": "Optional inline custom template JSON (strictly validated; mutually overrides `template_id`)."
+          },
+          "template_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Built-in or saved template id (default: `fast_beat`)."
+          },
+          "title": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
       "CreateGalleryBody": {
         "type": "object",
         "description": "Request body for `POST /api/galleries`.",
@@ -9500,6 +10335,17 @@
           }
         }
       },
+      "DecoKind": {
+        "type": "string",
+        "enum": [
+          "none",
+          "sparkle",
+          "heart",
+          "wave",
+          "sun",
+          "moon"
+        ]
+      },
       "Effective": {
         "type": "object",
         "description": "Effective configuration (config file / env merged with admin settings).",
@@ -9594,6 +10440,371 @@
             ],
             "format": "int64",
             "minimum": 0
+          }
+        }
+      },
+      "FilmJobDetail": {
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/FilmJobSummary"
+          },
+          {
+            "type": "object",
+            "properties": {
+              "plan": {
+                "oneOf": [
+                  {
+                    "type": "null"
+                  },
+                  {
+                    "$ref": "#/components/schemas/FilmPlan"
+                  }
+                ]
+              }
+            }
+          }
+        ]
+      },
+      "FilmJobSummary": {
+        "type": "object",
+        "required": [
+          "id",
+          "owner_id",
+          "title",
+          "template_id",
+          "music_id",
+          "status",
+          "stage",
+          "progress",
+          "created_at",
+          "updated_at"
+        ],
+        "properties": {
+          "created_at": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "duration_secs": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double"
+          },
+          "error_code": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "error_message": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "finished_at": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
+          },
+          "fps": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double"
+          },
+          "height": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
+          },
+          "id": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "loudness_lufs": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double"
+          },
+          "music_id": {
+            "type": "string"
+          },
+          "output_size": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
+          },
+          "owner_id": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "progress": {
+            "type": "number",
+            "format": "double"
+          },
+          "queue_position": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 0
+          },
+          "source_job_id": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
+          },
+          "stage": {
+            "type": "string"
+          },
+          "started_at": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
+          },
+          "status": {
+            "type": "string"
+          },
+          "template_id": {
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          },
+          "true_peak_dbtp": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double"
+          },
+          "updated_at": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "video_url": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "width": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
+          }
+        }
+      },
+      "FilmMusicListResponse": {
+        "type": "object",
+        "required": [
+          "tracks"
+        ],
+        "properties": {
+          "tracks": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/MusicTrack"
+            }
+          }
+        }
+      },
+      "FilmPlan": {
+        "type": "object",
+        "required": [
+          "schema_version",
+          "seed",
+          "template_id",
+          "template",
+          "music_id",
+          "music_bpm",
+          "music_is_test",
+          "total_frames",
+          "duration_secs",
+          "date_label",
+          "photos",
+          "shots",
+          "captions"
+        ],
+        "properties": {
+          "ai_meta": {
+            "description": "Reserved for Stage 2 AI provenance metadata."
+          },
+          "captions": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/PlanCaption"
+            }
+          },
+          "date_label": {
+            "type": "string"
+          },
+          "duration_secs": {
+            "type": "number",
+            "format": "double"
+          },
+          "music_bpm": {
+            "type": "number",
+            "format": "double"
+          },
+          "music_id": {
+            "type": "string"
+          },
+          "music_is_test": {
+            "type": "boolean"
+          },
+          "photos": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/PlanPhoto"
+            }
+          },
+          "reused_photos": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ReusedPhotoNote"
+            }
+          },
+          "schema_version": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "seed": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "shots": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/PlanShot"
+            }
+          },
+          "skipped_corrupt_photos": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "template": {
+            "$ref": "#/components/schemas/FilmTemplate"
+          },
+          "template_id": {
+            "type": "string"
+          },
+          "total_frames": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          }
+        }
+      },
+      "FilmTemplate": {
+        "type": "object",
+        "required": [
+          "id",
+          "name",
+          "bpm",
+          "grade",
+          "text_styles",
+          "shots"
+        ],
+        "properties": {
+          "bpm": {
+            "type": "number",
+            "format": "double"
+          },
+          "caption_slots": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/CaptionSlotSpec"
+            }
+          },
+          "description": {
+            "type": "string"
+          },
+          "grade": {
+            "$ref": "#/components/schemas/GradeKind"
+          },
+          "id": {
+            "type": "string"
+          },
+          "music_prompt": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "name": {
+            "type": "string"
+          },
+          "overlay": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/OverlayKind"
+            }
+          },
+          "schema_version": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "sections": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/TemplateSection"
+            }
+          },
+          "shots": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/TemplateShot"
+            }
+          },
+          "text_styles": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/TextStyle"
+            }
+          },
+          "why": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "additionalProperties": false
+      },
+      "FilmTemplatesResponse": {
+        "type": "object",
+        "required": [
+          "templates"
+        ],
+        "properties": {
+          "templates": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/TemplateListItem"
+            }
           }
         }
       },
@@ -9842,6 +11053,16 @@
           }
         }
       },
+      "GradeKind": {
+        "type": "string",
+        "enum": [
+          "neutral",
+          "vivid_pop",
+          "warm_film",
+          "cinematic_teal_orange",
+          "clean_daylight"
+        ]
+      },
       "GroupBody": {
         "type": "object",
         "required": [
@@ -9938,6 +11159,15 @@
           }
         }
       },
+      "LayoutKind": {
+        "type": "string",
+        "enum": [
+          "single",
+          "stack3",
+          "frame",
+          "duo"
+        ]
+      },
       "LinkTicketResp": {
         "type": "object",
         "required": [
@@ -9984,6 +11214,20 @@
           },
           "subject": {
             "type": "string"
+          }
+        }
+      },
+      "ListFilmsResponse": {
+        "type": "object",
+        "required": [
+          "items"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/FilmJobSummary"
+            }
           }
         }
       },
@@ -10129,6 +11373,17 @@
             "type": "string"
           }
         }
+      },
+      "MotionKind": {
+        "type": "string",
+        "enum": [
+          "push",
+          "pull",
+          "up",
+          "down",
+          "pan",
+          "still"
+        ]
       },
       "MountConfig": {
         "type": "object",
@@ -10428,6 +11683,77 @@
           }
         }
       },
+      "MusicSection": {
+        "type": "object",
+        "required": [
+          "name",
+          "start_secs",
+          "end_secs"
+        ],
+        "properties": {
+          "end_secs": {
+            "type": "number",
+            "format": "double"
+          },
+          "name": {
+            "type": "string"
+          },
+          "start_secs": {
+            "type": "number",
+            "format": "double"
+          }
+        }
+      },
+      "MusicTrack": {
+        "type": "object",
+        "required": [
+          "id",
+          "title",
+          "description",
+          "bpm",
+          "duration_secs",
+          "is_test",
+          "beats",
+          "sections"
+        ],
+        "properties": {
+          "beats": {
+            "type": "array",
+            "items": {
+              "type": "number",
+              "format": "double"
+            },
+            "description": "Strictly increasing beat timestamps (seconds) from beat 0 onward."
+          },
+          "bpm": {
+            "type": "number",
+            "format": "double"
+          },
+          "description": {
+            "type": "string"
+          },
+          "duration_secs": {
+            "type": "number",
+            "format": "double"
+          },
+          "id": {
+            "type": "string"
+          },
+          "is_test": {
+            "type": "boolean",
+            "description": "True for synthesized Stage 1 test audio tracks; false for official music library tracks."
+          },
+          "sections": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/MusicSection"
+            }
+          },
+          "title": {
+            "type": "string"
+          }
+        }
+      },
       "NameBody": {
         "type": "object",
         "required": [
@@ -10619,6 +11945,14 @@
             "type": "string"
           }
         }
+      },
+      "NormBox": {
+        "type": "array",
+        "items": {
+          "type": "number",
+          "format": "float"
+        },
+        "description": "Normalized bounding box `[ymin, xmin, ymax, xmax]` in `0..=1000` coordinates\n(matching the vision schema in `ref/see.py`)."
       },
       "OAuthCheckResult": {
         "type": "object",
@@ -10906,6 +12240,16 @@
             "description": "Microsoft OAuth2 authorize URL to redirect the admin's browser to."
           }
         }
+      },
+      "OverlayKind": {
+        "type": "string",
+        "enum": [
+          "vignette",
+          "grain",
+          "light_leak",
+          "date_stamp",
+          "letterbox"
+        ]
       },
       "P115QrPollResp": {
         "type": "object",
@@ -11282,6 +12626,276 @@
         "properties": {
           "path": {
             "type": "string"
+          }
+        }
+      },
+      "PhotoBoxes": {
+        "type": "object",
+        "description": "Optional semantic boxes for smart cropping & caption avoidance.",
+        "properties": {
+          "empty": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/NormBox"
+              }
+            ]
+          },
+          "subject": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/NormBox"
+              }
+            ]
+          },
+          "text": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/NormBox"
+              }
+            ]
+          }
+        },
+        "additionalProperties": false
+      },
+      "PhotoSwap": {
+        "type": "object",
+        "required": [
+          "index",
+          "new_path"
+        ],
+        "properties": {
+          "boxes": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/PhotoBoxes"
+              }
+            ]
+          },
+          "index": {
+            "type": "integer",
+            "description": "Index into `plan.photos` to replace.",
+            "minimum": 0
+          },
+          "new_path": {
+            "type": "string",
+            "description": "User-visible path of the replacement photo."
+          }
+        }
+      },
+      "PlanCaption": {
+        "type": "object",
+        "required": [
+          "id",
+          "text",
+          "style",
+          "color",
+          "deco",
+          "start_beat",
+          "end_beat",
+          "start_secs",
+          "end_secs",
+          "anchor_x",
+          "anchor_y",
+          "font_size",
+          "tilt_deg",
+          "max_width",
+          "stagger_speed",
+          "is_side_note"
+        ],
+        "properties": {
+          "anchor_x": {
+            "type": "number",
+            "format": "float"
+          },
+          "anchor_y": {
+            "type": "number",
+            "format": "float"
+          },
+          "color": {
+            "$ref": "#/components/schemas/TextColor"
+          },
+          "deco": {
+            "$ref": "#/components/schemas/DecoKind"
+          },
+          "end_beat": {
+            "type": "number",
+            "format": "double"
+          },
+          "end_secs": {
+            "type": "number",
+            "format": "double"
+          },
+          "font_size": {
+            "type": "number",
+            "format": "float"
+          },
+          "id": {
+            "type": "string"
+          },
+          "is_side_note": {
+            "type": "boolean"
+          },
+          "max_width": {
+            "type": "number",
+            "format": "float"
+          },
+          "stagger_speed": {
+            "type": "number",
+            "format": "float"
+          },
+          "start_beat": {
+            "type": "number",
+            "format": "double"
+          },
+          "start_secs": {
+            "type": "number",
+            "format": "double"
+          },
+          "style": {
+            "$ref": "#/components/schemas/TextStyle"
+          },
+          "text": {
+            "type": "string"
+          },
+          "tilt_deg": {
+            "type": "number",
+            "format": "float"
+          }
+        }
+      },
+      "PlanPhoto": {
+        "type": "object",
+        "required": [
+          "path",
+          "width",
+          "height",
+          "quality_score"
+        ],
+        "properties": {
+          "boxes": {
+            "$ref": "#/components/schemas/PhotoBoxes"
+          },
+          "force_frame": {
+            "type": "boolean"
+          },
+          "height": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "path": {
+            "type": "string",
+            "description": "Real normalized VFS path (`/<mount>/...`)."
+          },
+          "quality_score": {
+            "type": "number",
+            "format": "float"
+          },
+          "taken_at": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
+          },
+          "width": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          }
+        }
+      },
+      "PlanShot": {
+        "type": "object",
+        "required": [
+          "index",
+          "section",
+          "layout",
+          "photo_indices",
+          "start_beat",
+          "end_beat",
+          "start_secs",
+          "end_secs",
+          "start_frame",
+          "end_frame",
+          "transition",
+          "motion",
+          "beat_pulse",
+          "rewind",
+          "framed"
+        ],
+        "properties": {
+          "beat_pulse": {
+            "type": "boolean"
+          },
+          "end_beat": {
+            "type": "number",
+            "format": "double"
+          },
+          "end_frame": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "end_secs": {
+            "type": "number",
+            "format": "double"
+          },
+          "framed": {
+            "type": "boolean",
+            "description": "Effective framed rendering (true when layout == Frame OR auto-switched for intact text_box)."
+          },
+          "index": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "layout": {
+            "$ref": "#/components/schemas/LayoutKind"
+          },
+          "motion": {
+            "$ref": "#/components/schemas/MotionKind"
+          },
+          "photo_indices": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "description": "Indices into `FilmPlan::photos`."
+          },
+          "rewind": {
+            "type": "boolean"
+          },
+          "section": {
+            "$ref": "#/components/schemas/SectionKind"
+          },
+          "start_beat": {
+            "type": "number",
+            "format": "double"
+          },
+          "start_frame": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "start_secs": {
+            "type": "number",
+            "format": "double"
+          },
+          "transition": {
+            "$ref": "#/components/schemas/TransitionKind"
           }
         }
       },
@@ -11819,6 +13433,58 @@
           }
         }
       },
+      "RerenderFilmRequest": {
+        "type": "object",
+        "properties": {
+          "captions": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "additionalProperties": {
+              "$ref": "#/components/schemas/CaptionOverride"
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          },
+          "music_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "photo_swaps": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "$ref": "#/components/schemas/PhotoSwap"
+            }
+          },
+          "seed": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "minimum": 0
+          },
+          "template_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "title": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
       "ResetBody": {
         "type": "object",
         "required": [
@@ -11831,6 +13497,27 @@
           },
           "token": {
             "type": "string"
+          }
+        }
+      },
+      "ReusedPhotoNote": {
+        "type": "object",
+        "description": "Records non-adjacent photo reuse triggered only when `20 <= valid_photos < template.unique_photo_slots()`.\nIntentional `rewind` shots are never listed here.",
+        "required": [
+          "photo_path",
+          "shot_index",
+          "reason"
+        ],
+        "properties": {
+          "photo_path": {
+            "type": "string"
+          },
+          "reason": {
+            "type": "string"
+          },
+          "shot_index": {
+            "type": "integer",
+            "minimum": 0
           }
         }
       },
@@ -12005,6 +13692,24 @@
           }
         }
       },
+      "SectionKind": {
+        "type": "string",
+        "enum": [
+          "intro",
+          "verse",
+          "day",
+          "build",
+          "quick",
+          "hero",
+          "tri",
+          "climax",
+          "city",
+          "calm",
+          "again",
+          "rewind",
+          "ending"
+        ]
+      },
       "Settings": {
         "type": "object",
         "required": [
@@ -12155,6 +13860,192 @@
           }
         }
       },
+      "TemplateListItem": {
+        "type": "object",
+        "required": [
+          "id",
+          "name",
+          "description",
+          "builtin",
+          "bpm",
+          "total_beats",
+          "unique_photo_slots",
+          "estimated_duration_secs",
+          "grade",
+          "overlay",
+          "text_styles",
+          "definition"
+        ],
+        "properties": {
+          "bpm": {
+            "type": "number",
+            "format": "double"
+          },
+          "builtin": {
+            "type": "boolean"
+          },
+          "definition": {
+            "$ref": "#/components/schemas/FilmTemplate"
+          },
+          "description": {
+            "type": "string"
+          },
+          "estimated_duration_secs": {
+            "type": "number",
+            "format": "double"
+          },
+          "grade": {
+            "$ref": "#/components/schemas/GradeKind"
+          },
+          "id": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "overlay": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/OverlayKind"
+            }
+          },
+          "text_styles": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/TextStyle"
+            }
+          },
+          "total_beats": {
+            "type": "number",
+            "format": "double"
+          },
+          "unique_photo_slots": {
+            "type": "integer",
+            "minimum": 0
+          }
+        }
+      },
+      "TemplateSection": {
+        "type": "object",
+        "required": [
+          "name",
+          "beats"
+        ],
+        "properties": {
+          "beats": {
+            "type": "number",
+            "format": "double"
+          },
+          "name": {
+            "$ref": "#/components/schemas/SectionKind"
+          }
+        },
+        "additionalProperties": false
+      },
+      "TemplateShot": {
+        "type": "object",
+        "required": [
+          "section",
+          "layout",
+          "photos",
+          "beats",
+          "transition",
+          "motion"
+        ],
+        "properties": {
+          "beat_pulse": {
+            "type": "boolean"
+          },
+          "beats": {
+            "type": "number",
+            "format": "double"
+          },
+          "caption": {
+            "type": "boolean"
+          },
+          "layout": {
+            "$ref": "#/components/schemas/LayoutKind"
+          },
+          "motion": {
+            "$ref": "#/components/schemas/MotionKind"
+          },
+          "photos": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "pick": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "rewind": {
+            "type": "boolean",
+            "description": "Intentional rewind flashback shot (reuses earlier selected photos by design;\ndoes not count as pool-shortage photo reuse)."
+          },
+          "section": {
+            "$ref": "#/components/schemas/SectionKind"
+          },
+          "transition": {
+            "$ref": "#/components/schemas/TransitionKind"
+          }
+        },
+        "additionalProperties": false
+      },
+      "TemplateValidationSummary": {
+        "type": "object",
+        "required": [
+          "valid",
+          "total_beats",
+          "unique_photo_slots",
+          "estimated_duration_secs",
+          "errors"
+        ],
+        "properties": {
+          "errors": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "estimated_duration_secs": {
+            "type": "number",
+            "format": "double"
+          },
+          "total_beats": {
+            "type": "number",
+            "format": "double"
+          },
+          "unique_photo_slots": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "valid": {
+            "type": "boolean"
+          }
+        }
+      },
+      "TextColor": {
+        "type": "string",
+        "enum": [
+          "white",
+          "yellow",
+          "coral",
+          "mint",
+          "sky"
+        ]
+      },
+      "TextStyle": {
+        "type": "string",
+        "enum": [
+          "serif",
+          "cute",
+          "pop",
+          "brush",
+          "hand",
+          "bubble"
+        ]
+      },
       "TicketBody": {
         "type": "object",
         "required": [
@@ -12238,6 +14129,21 @@
             "description": "Single-use recovery code (case/space/hyphen insensitive)."
           }
         }
+      },
+      "TransitionKind": {
+        "type": "string",
+        "enum": [
+          "none",
+          "punch",
+          "whipL",
+          "whipR",
+          "whipU",
+          "zoom",
+          "flash",
+          "fade",
+          "glitch",
+          "spin"
+        ]
       },
       "UnlockBody": {
         "type": "object",
@@ -12490,6 +14396,21 @@
             "format": "int64",
             "minimum": 0
           }
+        }
+      },
+      "ValidateTemplateRequest": {
+        "type": "object",
+        "required": [
+          "template"
+        ],
+        "properties": {
+          "music_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "template": {}
         }
       },
       "VersionInfo": {

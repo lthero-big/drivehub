@@ -1015,7 +1015,9 @@ fn parse_exif_datetime(raw: &str, offset: Option<&str>) -> Option<i64> {
     Some(ts)
 }
 
-fn parse_exif_and_orientation(raw: &[u8]) -> (Option<image::metadata::Orientation>, ExtractedMeta) {
+pub(crate) fn parse_exif_and_orientation(
+    raw: &[u8],
+) -> (Option<image::metadata::Orientation>, ExtractedMeta) {
     let mut meta = ExtractedMeta::default();
     let Ok(ex) = exif::Reader::new().read_from_container(&mut Cursor::new(raw)) else {
         return (None, meta);
