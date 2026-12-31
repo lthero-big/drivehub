@@ -14,6 +14,7 @@ import {
   isNonFatalMediaError,
   LOADING_SHOW_DELAY_MS,
   LOADING_SLOW_TIMEOUT_MS,
+  shouldAutoHideControls,
   type TimerScheduler,
 } from "../src/lib/mediaLoading.ts";
 import type { MediaPlayerHandle, MediaTabLike } from "../src/lib/mediaPool.ts";
@@ -978,9 +979,10 @@ describe("RHEA-967 Firefox retry cache-busting & early seek priority rules", () 
       source: "retry",
     });
 
-    // 5. Clicking Retry after an earlier user seek honors retry target and keeps auto-restore disabled
+    // 5. Clicking Retry after an ALREADY-EXECUTED user seek honors retry breakpoint and keeps auto-restore disabled
     sp.reset();
     assert.deepEqual(sp.requestUserSeekRatio(0.5, 30), { action: "seek_now", target: 15 });
+    assert.equal(sp.hasPendingUserSeek(), false);
     sp.beginRetry(16.2);
     assert.equal(sp.canAutoRestore(), false);
     assert.deepEqual(sp.resolveOnMetadata(30), {
@@ -994,6 +996,71 @@ describe("RHEA-967 Firefox retry cache-busting & early seek priority rules", () 
     sp.reset();
     assert.equal(sp.canAutoRestore(), true);
     assert.equal(sp.hasUserSeeked(), false);
+    assert.equal(sp.hasPendingUserSeek(), false);
+  });
+
+  test("createSeekPriorityController preserves unexecuted pre-metadata user seek across manual Retry", () => {
+    const sp = createSeekPriorityController();
+
+    // Scenario A: Remembered position exists (e.g. 40s), initial load stalls before metadata,
+    // user clicks 75% (90s), then clicks Retry -> must NOT drop 90s or start from 0s/40s!
+    assert.deepEqual(sp.requestUserSeekRatio(0.75, Number.NaN), { action: "defer" });
+    assert.equal(sp.hasPendingUserSeek(), true);
+    assert.equal(sp.canAutoRestore(), false);
+    sp.beginRetry(0);
+    assert.equal(sp.hasPendingUserSeek(), true, "beginRetry must preserve unexecuted user seek");
+    assert.equal(sp.canAutoRestore(), false, "dh_pos must stay suppressed when user seek is pending");
+    assert.deepEqual(sp.resolveOnMetadata(120), {
+      target: 90,
+      shouldPlay: true,
+      applyPlaybackProps: true,
+      source: "user",
+    });
+    assert.equal(sp.hasPendingUserSeek(), false);
+
+    // Scenario B: No remembered position, stalls before metadata, clicks 75% (90s), then clicks Retry -> jumps to 90s
+    sp.reset();
+    assert.deepEqual(sp.requestUserSeekRatio(0.75, 0), { action: "defer" });
+    sp.beginRetry(0);
+    assert.deepEqual(sp.resolveOnMetadata(120), {
+      target: 90,
+      shouldPlay: true,
+      applyPlaybackProps: true,
+      source: "user",
+    });
+
+    // Scenario C: First retry also stalls before metadata, user clicks 75% (90s) during first retry,
+    // then clicks Retry a second time -> still jumps to 90s once metadata arrives!
+    sp.reset();
+    sp.beginRetry(12);
+    assert.deepEqual(sp.requestUserSeekRatio(0.75, Number.NaN), { action: "defer" });
+    sp.beginRetry(12);
+    assert.equal(sp.hasPendingUserSeek(), true);
+    assert.deepEqual(sp.resolveOnMetadata(120), {
+      target: 90,
+      shouldPlay: true,
+      applyPlaybackProps: true,
+      source: "user",
+    });
+
+    // Scenario D: No user seek, stalls before metadata with remembered position -> Retry allows dh_pos auto-restore
+    sp.reset();
+    sp.beginRetry(0);
+    assert.equal(sp.canAutoRestore(), true);
+    assert.deepEqual(sp.resolveOnMetadata(120), {
+      target: null,
+      shouldPlay: true,
+      applyPlaybackProps: true,
+      source: "retry",
+    });
+  });
+
+  test("shouldAutoHideControls keeps control bar visible while hovering bar, dragging, paused, or menu open", () => {
+    assert.equal(shouldAutoHideControls({ paused: false, barHovered: false, dragging: false, menuOpen: false }), true);
+    assert.equal(shouldAutoHideControls({ paused: false, barHovered: true, dragging: false, menuOpen: false }), false);
+    assert.equal(shouldAutoHideControls({ paused: false, barHovered: false, dragging: true, menuOpen: false }), false);
+    assert.equal(shouldAutoHideControls({ paused: false, barHovered: false, dragging: false, menuOpen: true }), false);
+    assert.equal(shouldAutoHideControls({ paused: true, barHovered: false, dragging: false, menuOpen: false }), false);
   });
 });
 

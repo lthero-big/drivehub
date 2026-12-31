@@ -64,16 +64,31 @@ export type SeekPriorityController = {
   requestUserSeekRatio: (ratio: number, duration: number) => SeekActionResult;
   /** Explicit user seek by absolute time in seconds. Always supersedes auto-restore and retry target. */
   requestUserSeekTime: (time: number, duration: number) => SeekActionResult;
-  /** Manual Retry click: records resume position and play intent (clears any earlier pre-retry pending seek). */
+  /** Manual Retry click: records resume position and play intent while preserving any unexecuted user seek. */
   beginRetry: (resumeAt: number) => void;
   /** Called on loadedmetadata / durationchange once duration is finite & > 0. */
   resolveOnMetadata: (duration: number) => MetadataSeekResolution | null;
   /** True only if neither an explicit user seek nor an active retry resume should block dh_pos restore. */
   canAutoRestore: () => boolean;
+  /** True if an explicit user seek is still waiting for metadata/duration before it can be applied. */
+  hasPendingUserSeek: () => boolean;
   /** True if the user has explicitly seeked on the current media source. */
   hasUserSeeked: () => boolean;
   reset: () => void;
 };
+
+/**
+ * Pure decision for whether the video control bar may auto-hide after the idle delay.
+ * Keeps controls visible & interactive while paused, hovered by a pointer, dragging, or showing a menu.
+ */
+export function shouldAutoHideControls(input: {
+  paused: boolean;
+  barHovered: boolean;
+  dragging: boolean;
+  menuOpen: boolean;
+}): boolean {
+  return !input.paused && !input.barHovered && !input.dragging && !input.menuOpen;
+}
 
 /**
  * Pure priority arbitrator for competing early-load `currentTime` assignments:
@@ -82,7 +97,8 @@ export type SeekPriorityController = {
  *   3. Remembered position (`dh_pos`) auto-restore — lowest priority
  *
  * Also queues an explicit user seek made before `loadedmetadata` (`!isFinite(duration)`)
- * so clicking the seekbar immediately on open is applied once duration is known instead of dropped.
+ * so clicking the seekbar immediately on open is applied once duration is known instead of dropped,
+ * even if the user clicks Retry before metadata arrives.
  */
 export function createSeekPriorityController(): SeekPriorityController {
   let userSeeked = false;
@@ -128,8 +144,10 @@ export function createSeekPriorityController(): SeekPriorityController {
       return { action: "defer" };
     },
     beginRetry(resumeAt) {
-      pendingUserSeek = null;
-      const safeResume = isFinite(resumeAt) && resumeAt > 0.25 ? resumeAt : null;
+      // Preserve any unexecuted pendingUserSeek (e.g. user clicked seekbar while initial load
+      // or an earlier retry was stalled before metadata arrived). Once a user click has already
+      // executed, pendingUserSeek is null so Retry resumes from the stalled breakpoint `resumeAt`.
+      const safeResume = !pendingUserSeek && isFinite(resumeAt) && resumeAt > 0.25 ? resumeAt : null;
       pendingRetry = { time: safeResume, shouldPlay: true, applyPlaybackProps: true };
     },
     resolveOnMetadata(duration) {
@@ -171,6 +189,7 @@ export function createSeekPriorityController(): SeekPriorityController {
       if (pendingRetry && pendingRetry.time != null && pendingRetry.time > 0.25) return false;
       return true;
     },
+    hasPendingUserSeek: () => pendingUserSeek !== null,
     hasUserSeeked: () => userSeeked,
     reset() {
       userSeeked = false;

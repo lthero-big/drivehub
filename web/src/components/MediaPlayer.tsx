@@ -59,6 +59,7 @@ import {
   isErrorPhase,
   isNonFatalMediaError,
   isWaitingPhase,
+  shouldAutoHideControls,
   STALL_WATCHDOG_MS,
   type MediaLoadState,
 } from "../lib/mediaLoading";
@@ -502,7 +503,7 @@ function useMediaLoading(
     // Always resume from the last verified normal playback time, never an anomalous jump-to-end value.
     const resumeAt = tracker.getSafeTime();
     seekPriority.beginRetry(resumeAt);
-    ctrl.onRetry({ resuming: resumeAt > 0.25 });
+    ctrl.onRetry({ resuming: resumeAt > 0.25 || seekPriority.hasPendingUserSeek() });
 
     const freshUrl = optsRef.current.resolveSrc ? optsRef.current.resolveSrc() : fileUrl(path);
     const retryUrl = buildRetryMediaUrl(freshUrl, `${++retrySeqRef.current}-${Date.now().toString(36)}`);
@@ -806,6 +807,7 @@ export function VideoPlayer({
   const publicUnplayable = Boolean(publicGallery && !publicGallery.playable);
   const url = useMemo(() => publicGallery?.srcUrl ?? fileUrl(item.path), [publicGallery?.srcUrl, item.path]);
   const wrap = useRef<HTMLDivElement>(null);
+  const barRef = useRef<HTMLDivElement>(null);
   const v = useRef<HTMLVideoElement>(null);
   const pv = useRef<HTMLVideoElement | null>(null);
   const pc = useRef<HTMLCanvasElement>(null);
@@ -825,6 +827,10 @@ export function VideoPlayer({
   const [flash, setFlash] = useState<{ k: number; icon: ReactNode } | null>(null);
   const [drag, setDrag] = useState(false);
   const dragRef = useRef(false);
+  const barHoverRef = useRef(false);
+  const lastPointerTypeRef = useRef<string>("mouse");
+  const menuRef = useRef<null | "rate" | "sub">(menu);
+  menuRef.current = menu;
   const idleT = useRef<number>(0);
   const activeRef = useRef(active);
   activeRef.current = active;
@@ -1073,10 +1079,29 @@ export function VideoPlayer({
   }, []);
 
   const wake = useCallback(() => {
+    // Synchronously drop .idle so a fast move-to-click never hits pointer-events: none before React commits.
+    wrap.current?.classList.remove("idle");
     setIdle(false);
     clearTimeout(idleT.current);
-    idleT.current = window.setTimeout(() => !v.current?.paused && setIdle(true), 2600);
+    idleT.current = window.setTimeout(() => {
+      const hovered =
+        barHoverRef.current ||
+        (lastPointerTypeRef.current !== "touch" && Boolean(barRef.current?.matches?.(":hover")));
+      if (
+        shouldAutoHideControls({
+          paused: Boolean(v.current?.paused),
+          barHovered: hovered,
+          dragging: dragRef.current,
+          menuOpen: menuRef.current !== null,
+        })
+      ) {
+        setIdle(true);
+      }
+    }, 2600);
   }, []);
+  useEffect(() => {
+    if (menu === null) wake();
+  }, [menu, wake]);
   const doFlash = (icon: ReactNode) => setFlash({ k: Date.now(), icon });
   const toggle = useCallback(() => {
     const m = v.current;
@@ -1196,6 +1221,7 @@ export function VideoPlayer({
     if (!dragRef.current) return;
     dragRef.current = false;
     setDrag(false);
+    wake();
   };
   const onSeekMove = (e: RPointerEvent<HTMLDivElement>) => {
     const d = resolveDur();
@@ -1302,8 +1328,27 @@ export function VideoPlayer({
       <div
         ref={wrap}
         tabIndex={active ? 0 : -1}
+        onPointerMove={(e) => {
+          lastPointerTypeRef.current = e.pointerType;
+          if (e.pointerType !== "touch") wake();
+        }}
+        onPointerDown={(e) => {
+          lastPointerTypeRef.current = e.pointerType;
+        }}
         onMouseMove={wake}
-        onMouseLeave={() => playing && setIdle(true)}
+        onMouseLeave={() => {
+          barHoverRef.current = false;
+          if (
+            shouldAutoHideControls({
+              paused: !playing,
+              barHovered: false,
+              dragging: dragRef.current,
+              menuOpen: menuRef.current !== null,
+            })
+          ) {
+            setIdle(true);
+          }
+        }}
         className={cx("mp min-h-0 flex-1 outline-none", idle && playing && !loading.state.visible && "idle", fs && "!rounded-none")}
       >
         <video
@@ -1438,7 +1483,31 @@ export function VideoPlayer({
             <p className="truncate font-medium">{item.name}</p>
           </div>
         )}
-        <div className="mp-bar z-[3]" onClick={(e) => e.stopPropagation()}>
+        <div
+          ref={barRef}
+          className="mp-bar z-[3]"
+          onClick={(e) => e.stopPropagation()}
+          onPointerEnter={(e) => {
+            lastPointerTypeRef.current = e.pointerType;
+            if (e.pointerType !== "touch") {
+              barHoverRef.current = true;
+              wake();
+            }
+          }}
+          onPointerMove={(e) => {
+            lastPointerTypeRef.current = e.pointerType;
+            if (e.pointerType !== "touch" && !barHoverRef.current) {
+              barHoverRef.current = true;
+              wake();
+            }
+          }}
+          onPointerLeave={(e) => {
+            if (e.pointerType !== "touch") {
+              barHoverRef.current = false;
+              wake();
+            }
+          }}
+        >
           <div
             className={cx("mp-seek", drag && "drag")}
             data-testid="seekbar"
