@@ -4605,7 +4605,9 @@ async fn round3_remote_thumbnail_exif_backfill_and_p115_rate_limit_stop() {
         driver.clone(),
     );
 
-    // Part A: Large remote photos take thumbnail path + 64 KiB EXIF peek -> 0 full reads, exact 08:10 wall-clock!
+    // Part A: Large remote photos use remote thumbnails + 64 KiB EXIF peek in Phase 1 (0 full reads
+    // for unselected photos!), and read ONLY the 16 selected originals ONCE in Phase 2 to build
+    // 2560px working images. A second run with the same photos performs 0 additional full reads!
     let (s, j_ok) = req(
         &app,
         Method::POST,
@@ -4623,12 +4625,13 @@ async fn round3_remote_thumbnail_exif_backfill_and_p115_rate_limit_stop() {
         wait_job_plan_and_cancel_render(&app, &admin_tok, j_ok["id"].as_i64().unwrap()).await;
     assert!(
         driver.thumb_calls.load(Ordering::SeqCst) >= 20,
-        "remote thumbnail path should be used for large photos"
+        "remote thumbnail path should be used for Phase-1 analysis of all 20 candidates"
     );
+    let selected_count = d_ok["plan"]["photos"].as_array().unwrap().len();
     assert_eq!(
         driver.full_reads.load(Ordering::SeqCst),
-        0,
-        "large remote photos using thumbnails should not trigger full-file downloads"
+        selected_count,
+        "only the {selected_count} selected photos should read originals once for working images (not unselected candidates)"
     );
     assert!(
         driver.range_reads.load(Ordering::SeqCst) >= 20
@@ -4649,6 +4652,9 @@ async fn round3_remote_thumbnail_exif_backfill_and_p115_rate_limit_stop() {
     }
 
     // Part B: Rate limit triggered during background EXIF peek -> immediately stops job with `rate_limited`!
+    // Use fresh uncached mtime/paths or clear work_images so EXIF peek actually hits upstream.
+    let _ = std::fs::remove_dir_all(st.films.config().work_images_dir());
+    let _ = std::fs::remove_dir_all(&st.gallery.thumbs_dir);
     driver.range_reads.store(0, Ordering::SeqCst);
     driver.full_reads.store(0, Ordering::SeqCst);
     *driver.rate_limit_after_reads.lock().unwrap() = Some(1);

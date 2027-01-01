@@ -3171,6 +3171,16 @@
                 }
               }
             }
+          },
+          "429": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
           }
         }
       }
@@ -3788,7 +3798,7 @@
         "tags": [
           "film::api"
         ],
-        "summary": "Returns a small cached WebP thumbnail (max 480px) for a photo in the user's VFS,\nreusing DriveHub's gallery thumbnail cache, single-flight dedup, and concurrency limiter.",
+        "summary": "Returns a small cached WebP thumbnail (max 480px) for a photo in the user's VFS:\n- Always verifies `READ | DOWNLOAD` permissions and directory password BEFORE any cache hit.\n- Serves from disk caches (`sm` -> `work` -> `lg`) with zero upstream calls even in cooldown.\n- On remote mounts, prefers provider thumbnail (0 original reads for 200-photo picker).\n- Otherwise reads original ONCE into the shared working-image cache (populating both work image\n  and 480px thumbnail), enforcing 115 pacing and cancellable queuing.",
         "operationId": "stream_film_thumb",
         "parameters": [
           {
@@ -3839,6 +3849,16 @@
             }
           },
           "404": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "429": {
             "description": "",
             "content": {
               "application/json": {
@@ -11806,12 +11826,30 @@
             "type": "integer",
             "minimum": 0
           },
+          "error_message": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "failed": {
             "type": "integer",
             "minimum": 0
           },
           "path": {
             "type": "string"
+          },
+          "rate_limited": {
+            "type": "boolean",
+            "description": "True when indexing halted early due to upstream rate-limiting (e.g. 115 cooldown)."
+          },
+          "retry_after_secs": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "minimum": 0
           },
           "running": {
             "type": "boolean"

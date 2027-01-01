@@ -1,9 +1,16 @@
 // Photo picker modal using DriveHub's existing Modal, Input, Button, Checkbox, and `/api/fs/list`.
 // Supports both multi-select (manual photo picking) and single-select (swapping one photo in a film plan).
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Check, CornerLeftUp, Folder, Images, Search } from "lucide-react";
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { AlertTriangle, Check, CornerLeftUp, Folder, Images, Search } from "lucide-react";
 import { client, ok, type FsItem } from "../lib/api";
 import { MAX_CANDIDATE_PHOTOS, MIN_PHOTOS_REQUIRED } from "../lib/filmHelpers";
+import {
+  filmThumbMountOf,
+  getFilmThumbRateLimit,
+  getFilmThumbStateVersion,
+  pauseFilmThumbMount,
+  subscribeFilmThumbState,
+} from "../lib/filmThumb";
 import { cx, errMsg, kindOf, parentOf } from "../lib/util";
 import { Badge, Button, Empty, Input, Modal, Spinner } from "../ui/ui";
 import { FilmPhotoThumb } from "./FilmPhotoThumb";
@@ -29,6 +36,7 @@ export function FilmPhotoPickerModal({
   onConfirm: (paths: string[]) => void;
 }) {
   const [dir, setDir] = useState(startDir || "/");
+  const [mountKind, setMountKind] = useState<string | null>(null);
   const [items, setItems] = useState<FsItem[] | null>(null);
   const [totalItems, setTotalItems] = useState(0);
   const [page, setPage] = useState(1);
@@ -37,6 +45,10 @@ export function FilmPhotoPickerModal({
   const [q, setQ] = useState("");
   const [selected, setSelected] = useState<string[]>(initialSelected);
   const wasOpenRef = useRef(false);
+
+  const currentMount = useMemo(() => filmThumbMountOf(dir), [dir]);
+  useSyncExternalStore(subscribeFilmThumbState, getFilmThumbStateVersion);
+  const rateLimitInfo = getFilmThumbRateLimit(currentMount);
 
   useEffect(() => {
     const opening = open && !wasOpenRef.current;
@@ -62,6 +74,10 @@ export function FilmPhotoPickerModal({
           params: { query: { path: target, page: nextPage, per_page: PAGE_SIZE } },
         }),
       );
+      setMountKind(r.mount_kind ?? null);
+      if (r.warning_code && r.warning_code.includes("rate_limit")) {
+        pauseFilmThumbMount(filmThumbMountOf(target), r.retry_after_secs ?? 60, r.warning ?? undefined);
+      }
       setTotalItems(r.total);
       setPage(nextPage);
       setItems((prev) => {
@@ -199,6 +215,21 @@ export function FilmPhotoPickerModal({
 
         {err && <p className="rounded-xl border border-danger/30 bg-danger/10 px-3 py-2 text-xs text-danger">{err}</p>}
 
+        {rateLimitInfo && (
+          <div
+            className="flex items-start gap-2 rounded-xl border border-warn/30 bg-warn/10 px-3 py-2.5 text-xs text-fg-2"
+            data-film-thumb-rate-limit=""
+          >
+            <AlertTriangle className="mt-0.5 size-4 shrink-0 text-warn" />
+            <div className="min-w-0 leading-relaxed">
+              <span className="font-medium text-fg">网盘已触发访问限流，已停止读取新缩略图：</span>
+              {rateLimitInfo.message}（约{" "}
+              {Math.max(1, Math.ceil((rateLimitInfo.untilMs - Date.now()) / 1000))}{" "}
+              秒冷却结束后将自动恢复；已生成的缩略图仍可继续勾选）。
+            </div>
+          </div>
+        )}
+
         {items === null ? (
           <div className="flex items-center justify-center py-12">
             <Spinner />
@@ -245,7 +276,13 @@ export function FilmPhotoPickerModal({
                         checked ? "border-accent ring-2 ring-accent/40" : "border-line hover:border-line-3",
                       )}
                     >
-                      <FilmPhotoThumb path={img.path} alt={img.name} />
+                      <FilmPhotoThumb
+                        path={img.path}
+                        alt={img.name}
+                        size={img.size}
+                        modifiedUnix={img.modified_unix}
+                        mountKind={mountKind ?? undefined}
+                      />
                       <span
                         className={cx(
                           "absolute top-1.5 right-1.5 flex size-5 items-center justify-center rounded-full border text-[11px]",

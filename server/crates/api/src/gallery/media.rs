@@ -368,7 +368,7 @@ impl GalleryEngine {
     }
 
     /// Writes WebP bytes atomically into `<thumbs_dir>/<2hex>/<hash>.webp`.
-    async fn write_cache(&self, hash: &str, data: &[u8]) -> std::io::Result<()> {
+    pub async fn write_cache(&self, hash: &str, data: &[u8]) -> std::io::Result<()> {
         let dst = self.cache_path(hash);
         if let Some(parent) = dst.parent() {
             tokio::fs::create_dir_all(parent).await?;

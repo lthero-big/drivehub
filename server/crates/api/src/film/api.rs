@@ -1426,8 +1426,12 @@ pub async fn stream_film_cover(
     Ok(resp)
 }
 
-/// Returns a small cached WebP thumbnail (max 480px) for a photo in the user's VFS,
-/// reusing DriveHub's gallery thumbnail cache, single-flight dedup, and concurrency limiter.
+/// Returns a small cached WebP thumbnail (max 480px) for a photo in the user's VFS:
+/// - Always verifies `READ | DOWNLOAD` permissions and directory password BEFORE any cache hit.
+/// - Serves from disk caches (`sm` -> `work` -> `lg`) with zero upstream calls even in cooldown.
+/// - On remote mounts, prefers provider thumbnail (0 original reads for 200-photo picker).
+/// - Otherwise reads original ONCE into the shared working-image cache (populating both work image
+///   and 480px thumbnail), enforcing 115 pacing and cancellable queuing.
 #[utoipa::path(
     get,
     path = "/api/films/thumb",
@@ -1438,7 +1442,8 @@ pub async fn stream_film_cover(
         (status = 400, body = ErrorBody),
         (status = 401, body = ErrorBody),
         (status = 403, body = ErrorBody),
-        (status = 404, body = ErrorBody)
+        (status = 404, body = ErrorBody),
+        (status = 429, body = ErrorBody)
     )
 )]
 pub async fn stream_film_thumb(
@@ -1451,18 +1456,96 @@ pub async fn stream_film_thumb(
     let real_no_slash = p.map_in(&q.path)?;
     st.authorize(&p, &real_no_slash, READ | DOWNLOAD, CH_API, "film_thumb")?;
     let (mount, rel) = st.vfs.resolve_in(&real_no_slash, false)?;
-    let entry = mount
-        .driver
-        .stat(&rel)
+    let full = format!("/{real_no_slash}");
+    let entry = if mount.cfg.kind == "fs" {
+        mount.driver.stat(&rel).await.map_err(|e| match e {
+            drivehub_storage::StorageError::NotFound(_) => {
+                ApiError(StatusCode::NOT_FOUND, "照片不存在".into())
+            }
+            other => ApiError::from(other),
+        })?
+    } else if let Some(cached) =
+        st.vfs
+            .cached_entry(&mount.cfg.name, &rel, mount.runtime.is_in_cooldown())
+    {
+        st.films.work_cache().remember_entry(&full, &cached);
+        cached
+    } else if mount.runtime.is_in_cooldown() {
+        // During upstream cooldown, serve already-cached thumbnails using last known metadata
+        // (from memory or `photo_meta`) without touching upstream; uncached photos fail fast 429.
+        if let Some(known) = st.films.work_cache().known_entry(&full) {
+            known
+        } else if let Ok(Some((sz, mtime))) = sqlx::query_as::<_, (i64, Option<i64>)>(
+            "SELECT size, modified_unix FROM photo_meta WHERE path = ?",
+        )
+        .bind(&full)
+        .fetch_optional(&st.db)
         .await
-        .map_err(|_| ApiError(StatusCode::NOT_FOUND, "照片不存在".into()))?;
+        {
+            let name = rel.rsplit('/').next().unwrap_or(&rel).to_string();
+            drivehub_storage::Entry {
+                path: rel.clone(),
+                name,
+                is_dir: false,
+                size: sz.max(0) as u64,
+                modified_unix: mtime,
+            }
+        } else {
+            return Err(crate::film::work_cache::cooldown_rate_limit_error(&mount));
+        }
+    } else {
+        let e = crate::mount_guard::with_op_kind(
+            crate::mount_guard::OpKind::Background,
+            mount.driver.stat(&rel),
+        )
+        .await
+        .map_err(|e| match e {
+            drivehub_storage::StorageError::NotFound(_) => {
+                ApiError(StatusCode::NOT_FOUND, "照片不存在".into())
+            }
+            other => ApiError::from(other),
+        })?;
+        st.films.work_cache().remember_entry(&full, &e);
+        e
+    };
     if entry.is_dir || !is_supported_image(&entry.name) {
         return Err(ApiError::bad("仅支持图片缩略图"));
     }
-    let full = format!("/{real_no_slash}");
+    let sm_hash = crate::gallery::media::GalleryEngine::cache_hash(
+        &full,
+        entry.size,
+        entry.modified_unix,
+        ThumbSize::Sm,
+    );
+    let expected_etag = crate::gallery::media::GalleryEngine::etag_for(&sm_hash);
+    if headers
+        .get(header::IF_NONE_MATCH)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.trim() == expected_etag)
+        && st.gallery.has_cached(&sm_hash).await
+    {
+        let mut resp = Response::new(Body::empty());
+        *resp.status_mut() = StatusCode::NOT_MODIFIED;
+        let h = resp.headers_mut();
+        if let Ok(ev) = HeaderValue::from_str(&expected_etag) {
+            h.insert(header::ETAG, ev);
+        }
+        h.insert(
+            header::CACHE_CONTROL,
+            HeaderValue::from_static("private, max-age=3600"),
+        );
+        h.insert(
+            header::VARY,
+            HeaderValue::from_static("Authorization, X-DriveHub-Path-Password"),
+        );
+        return Ok(resp);
+    }
+
+    let max_photo_bytes = st.films.config().max_photo_bytes;
     let (bytes, etag) = st
-        .gallery
-        .get_or_create_thumb(&st, &full, &mount, &rel, &entry, ThumbSize::Sm)
+        .films
+        .work_cache()
+        .get_or_create_film_thumb(&st, &full, mount, &rel, &entry, max_photo_bytes)
         .await?;
 
     if headers
@@ -1480,6 +1563,10 @@ pub async fn stream_film_thumb(
             header::CACHE_CONTROL,
             HeaderValue::from_static("private, max-age=3600"),
         );
+        h.insert(
+            header::VARY,
+            HeaderValue::from_static("Authorization, X-DriveHub-Path-Password"),
+        );
         return Ok(resp);
     }
 
@@ -1492,6 +1579,10 @@ pub async fn stream_film_thumb(
     h.insert(
         header::CACHE_CONTROL,
         HeaderValue::from_static("private, max-age=3600"),
+    );
+    h.insert(
+        header::VARY,
+        HeaderValue::from_static("Authorization, X-DriveHub-Path-Password"),
     );
     h.insert(
         header::X_CONTENT_TYPE_OPTIONS,
@@ -1971,7 +2062,7 @@ pub async fn list_film_months(
     let real_dir = p.map_in(&q.path)?;
     st.authorize(&p, &real_dir, READ | DOWNLOAD, CH_API, "film_months")?;
     let (mount, rel) = st.vfs.resolve_in(&real_dir, false)?;
-    let entries = mount.driver.list(&rel).await?;
+    let entries = st.vfs.list(&mount, &rel, false).await?;
 
     let full_dir = format!("/{}", real_dir.trim_start_matches('/'));
     let prefix = if full_dir == "/" {
@@ -2011,7 +2102,7 @@ pub async fn list_film_months(
     let mut unindexed_photos = 0usize;
     let vis_dir = q.path.trim_end_matches('/');
 
-    for e in entries {
+    for e in entries.iter() {
         if e.is_dir {
             let real = format!("{}/{}", mount.cfg.name, e.path);
             if st.perms(&p, &real).has(READ) {
@@ -2021,7 +2112,7 @@ pub async fn list_film_months(
                     format!("{vis_dir}/{}", e.name)
                 };
                 subfolders.push(FilmMonthSubfolder {
-                    name: e.name,
+                    name: e.name.clone(),
                     path: child_vis,
                 });
             }
@@ -2072,6 +2163,9 @@ pub async fn list_film_months(
                 total: ws.total,
                 done: ws.done,
                 failed: ws.failed,
+                rate_limited: false,
+                error_message: None,
+                retry_after_secs: None,
             })
         })
     });
@@ -2113,7 +2207,8 @@ pub async fn list_film_months(
         (status = 200, body = FilmDirIndexStatus),
         (status = 400, body = ErrorBody),
         (status = 401, body = ErrorBody),
-        (status = 403, body = ErrorBody)
+        (status = 403, body = ErrorBody),
+        (status = 429, body = ErrorBody)
     )
 )]
 pub async fn start_film_dir_index(
@@ -2125,16 +2220,19 @@ pub async fn start_film_dir_index(
     let real_dir = p.map_in(&req.path)?;
     st.authorize(&p, &real_dir, READ | DOWNLOAD, CH_API, "film_dir_index")?;
     let (mount, rel) = st.vfs.resolve_in(&real_dir, false)?;
-    let entries = mount.driver.list(&rel).await?;
+    if mount.runtime.is_in_cooldown() {
+        return Err(crate::film::work_cache::cooldown_rate_limit_error(&mount));
+    }
+    let entries = st.vfs.list(&mount, &rel, false).await?;
 
     let mut photo_entries = Vec::new();
-    for e in entries {
+    for e in entries.iter() {
         if e.is_dir || !is_supported_image(&e.name) {
             continue;
         }
         let real = format!("{}/{}", mount.cfg.name, e.path);
         if st.perms(&p, &real).has(READ | DOWNLOAD) {
-            photo_entries.push(e);
+            photo_entries.push(e.clone());
         }
     }
 

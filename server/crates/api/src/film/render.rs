@@ -46,7 +46,9 @@ pub struct RenderOutput {
     pub loudness: AudioLoudnessStats,
 }
 
-/// Prepared per-photo asset in RAM (capped to <= 1920px long edge to keep RSS well under 1.5 GB).
+/// Prepared per-photo asset in RAM: landscape photos keep up to 2560px long edge (so 4:3 fills
+/// 1080×1920 at native 1:1 height without upscaling blur), while portrait photos cap at 1920px
+/// long edge (already >= 1080×1920) to keep peak RSS compact.
 #[derive(Clone)]
 pub struct LoadedPhoto {
     pub rgb: RgbImage,
@@ -58,15 +60,24 @@ pub struct LoadedPhoto {
 }
 
 impl LoadedPhoto {
+    /// Target long-edge cap for in-RAM rendering (`2560` for landscape, `1920` for portrait).
+    pub fn max_working_edge(w: u32, h: u32) -> u32 {
+        if w > h {
+            2560
+        } else {
+            1920
+        }
+    }
+
     pub fn from_rgb(
         rgb: RgbImage,
         boxes: crate::film::schema::PhotoBoxes,
         need_frame_bg: bool,
     ) -> Self {
         let (orig_w, orig_h) = rgb.dimensions();
-        // Resize overly large working photos to max 1920px long edge (native 1080x1920 resolution).
-        let working = if orig_w.max(orig_h) > 1920 {
-            let scale = 1920.0 / orig_w.max(orig_h) as f32;
+        let max_edge = Self::max_working_edge(orig_w, orig_h);
+        let working = if orig_w.max(orig_h) > max_edge {
+            let scale = max_edge as f32 / orig_w.max(orig_h) as f32;
             let nw = ((orig_w as f32 * scale).round() as u32).max(16);
             let nh = ((orig_h as f32 * scale).round() as u32).max(16);
             image::imageops::resize(&rgb, nw, nh, FilterType::Triangle)

@@ -271,6 +271,7 @@ export function FilmsPage({ subRoute = "" }: { subRoute?: string }) {
   // Auto-poll private indexing progress and refresh months automatically when indexing completes
   const wasIndexingRef = useRef(false);
   const isIndexRunning = Boolean(monthsData?.index_status?.running);
+  const isIndexRateLimited = Boolean(monthsData?.index_status?.rate_limited);
   useEffect(() => {
     if (isIndexRunning) {
       wasIndexingRef.current = true;
@@ -291,9 +292,24 @@ export function FilmsPage({ subRoute = "" }: { subRoute?: string }) {
       return () => window.clearTimeout(t);
     } else if (wasIndexingRef.current) {
       wasIndexingRef.current = false;
-      toast.ok("私有索引已完成，已按拍摄时间更新月份列表");
+      if (isIndexRateLimited) {
+        toast.info(
+          monthsData?.index_status?.error_message ||
+            "网盘触发访问限流，私有索引已暂停，请待冷却结束后重试",
+        );
+      } else {
+        toast.ok("私有索引已完成，已按拍摄时间更新月份列表");
+      }
     }
-  }, [isIndexRunning, monthsData?.index_status?.done, monthsData?.index_status?.failed, pickMode, sourceDir]);
+  }, [
+    isIndexRunning,
+    isIndexRateLimited,
+    monthsData?.index_status?.done,
+    monthsData?.index_status?.failed,
+    monthsData?.index_status?.error_message,
+    pickMode,
+    sourceDir,
+  ]);
 
   // Resolve currently selected template object (built-in, custom, or unsaved AI-designed inline)
   const activeTemplate: FilmTemplate | null = useMemo(() => {
@@ -864,6 +880,45 @@ export function FilmsPage({ subRoute = "" }: { subRoute?: string }) {
                           />
                         </div>
                       </div>
+                    ) : isIndexRateLimited && monthsData?.index_status ? (
+                      <div
+                        className="flex flex-col gap-2.5 rounded-xl border border-warn/30 bg-warn/10 p-3 text-xs text-fg-2"
+                        data-film-index-rate-limit=""
+                      >
+                        <div className="flex items-start gap-2">
+                          <AlertTriangle className="mt-0.5 size-4 shrink-0 text-warn" />
+                          <span className="leading-relaxed">
+                            <strong className="text-fg">网盘触发访问限流，私有索引已自动停止：</strong>
+                            {monthsData.index_status.error_message || "115 访问过于频繁，请稍后再试"}
+                            {monthsData.index_status.retry_after_secs
+                              ? `（预计冷却约 ${monthsData.index_status.retry_after_secs} 秒）`
+                              : ""}
+                            。已完成 {monthsData.index_status.done} / {monthsData.index_status.total} 张，已生成的缩略图可继续正常使用，冷却结束后可点击重试继续索引。
+                          </span>
+                        </div>
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <Button
+                            size="sm"
+                            variant="outline"
+                            loading={indexingDir}
+                            data-film-build-index=""
+                            onClick={handleStartIndex}
+                          >
+                            <DatabaseZap className="size-3.5" /> 冷却后继续索引
+                          </Button>
+                          <Button
+                            size="sm"
+                            variant="ghost"
+                            data-film-switch-manual=""
+                            onClick={() => {
+                              setPickMode("manual");
+                              setPhotoPickerOpen(true);
+                            }}
+                          >
+                            改为自己挑选
+                          </Button>
+                        </div>
+                      </div>
                     ) : monthsData && monthsData.unindexed_photos > 0 ? (
                       <div
                         className="flex flex-col gap-2.5 rounded-xl border border-warn/30 bg-warn/10 p-3 text-xs text-fg-2 sm:flex-row sm:items-center sm:justify-between"
@@ -1350,7 +1405,7 @@ export function FilmsPage({ subRoute = "" }: { subRoute?: string }) {
                   <div className="flex flex-col gap-2 sm:flex-row sm:items-center">
                     <Input
                       ctl="sm"
-                      className="min-w-0 flex-1"
+                      className="w-full min-w-0 sm:flex-1"
                       placeholder="可选补充曲风提示，如：轻快海边木吉他与钢琴"
                       value={composeHint}
                       onChange={(e) => setComposeHint(e.target.value)}
@@ -1378,17 +1433,17 @@ export function FilmsPage({ subRoute = "" }: { subRoute?: string }) {
                   </div>
                   {composeState.pending && !composing && (
                     <div
-                      className="flex flex-col gap-2 rounded-xl border border-warn/30 bg-warn/10 p-2.5 text-xs text-fg-2 sm:flex-row sm:items-center sm:justify-between"
+                      className="flex flex-col gap-2.5 rounded-xl border border-warn/30 bg-warn/10 p-3 text-xs text-fg-2"
                       data-compose-pending-banner=""
                     >
-                      <span>
+                      <p className="leading-relaxed">
                         上一次作曲尚未确认完成
                         {composeState.pending.promptHint
                           ? `（提示：「${composeState.pending.promptHint}」）`
                           : ""}
                         ，可免费恢复结果或清除后按新要求作曲。
-                      </span>
-                      <div className="flex shrink-0 flex-wrap items-center gap-1.5">
+                      </p>
+                      <div className="flex flex-wrap items-center gap-2">
                         <Button
                           size="sm"
                           variant="outline"
