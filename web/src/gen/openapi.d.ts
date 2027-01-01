@@ -1459,8 +1459,12 @@ export interface paths {
             cookie?: never;
         };
         /**
-         * Returns a small cached WebP thumbnail (max 480px) for a photo in the user's VFS,
-         *     reusing DriveHub's gallery thumbnail cache, single-flight dedup, and concurrency limiter.
+         * Returns a small cached WebP thumbnail (max 480px) for a photo in the user's VFS:
+         *     - Always verifies `READ | DOWNLOAD` permissions and directory password BEFORE any cache hit.
+         *     - Serves from disk caches (`sm` -> `work` -> `lg`) with zero upstream calls even in cooldown.
+         *     - On remote mounts, prefers provider thumbnail (0 original reads for 200-photo picker).
+         *     - Otherwise reads original ONCE into the shared working-image cache (populating both work image
+         *       and 480px thumbnail), enforcing 115 pacing and cancellable queuing.
          */
         get: operations["stream_film_thumb"];
         put?: never;
@@ -3693,8 +3697,13 @@ export interface components {
         };
         FilmDirIndexStatus: {
             done: number;
+            error_message?: string | null;
             failed: number;
             path: string;
+            /** @description True when indexing halted early due to upstream rate-limiting (e.g. 115 cooldown). */
+            rate_limited?: boolean;
+            /** Format: int64 */
+            retry_after_secs?: number | null;
             running: boolean;
             total: number;
         };
@@ -7374,6 +7383,14 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorBody"];
                 };
             };
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
         };
     };
     list_music: {
@@ -7915,6 +7932,14 @@ export interface operations {
                 };
             };
             404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            429: {
                 headers: {
                     [name: string]: unknown;
                 };

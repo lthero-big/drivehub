@@ -593,13 +593,24 @@ export function FilmDetailView({
               {job.ai_meta?.music?.source_label && (
                 <p className="text-muted">配乐来源：{job.ai_meta.music.source_label}</p>
               )}
-              {job.ai_meta?.notices && job.ai_meta.notices.length > 0 && (
-                <ul className="space-y-1 rounded-xl border border-warn/25 bg-warn/10 p-2.5 text-warn">
-                  {job.ai_meta.notices.map((n, i) => (
-                    <li key={i}>• {n}</li>
-                  ))}
-                </ul>
-              )}
+              {(() => {
+                const notices = job.ai_meta?.notices?.length
+                  ? job.ai_meta.notices
+                  : (plan?.ai_meta?.notices ?? []);
+                if (notices.length === 0) return null;
+                return (
+                  <ul
+                    className="space-y-1 rounded-xl border border-warn/25 bg-warn/10 p-2.5 text-warn"
+                    data-film-notices=""
+                  >
+                    {notices.map((n, i) => (
+                      <li key={i} className="leading-relaxed">
+                        • {n}
+                      </li>
+                    ))}
+                  </ul>
+                );
+              })()}
             </div>
           </div>
 

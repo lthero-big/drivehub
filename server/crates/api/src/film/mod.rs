@@ -22,5 +22,6 @@ pub mod queue;
 pub mod render;
 pub mod schema;
 pub mod templates;
+pub mod work_cache;
 
 pub use queue::{FilmConfig, FilmEngine};

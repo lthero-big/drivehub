@@ -1843,6 +1843,10 @@ pub struct CopywritingResult {
     pub captions: HashMap<String, GeneratedCaption>,
     /// Any slots that remained invalid/over-length after repair and fell back to template defaults.
     pub fallback_slots: Vec<String>,
+    /// During `copy_only` regeneration, slots whose generated text still matched the previous
+    /// caption even after the repair round (so UI can inform the user explicitly instead of
+    /// silently keeping the old text).
+    pub unchanged_slots: Vec<String>,
     pub stats: Vec<AiCallStats>,
 }
 
@@ -1881,7 +1885,7 @@ fn parse_deco_kind(raw: &str) -> Option<DecoKind> {
     }
 }
 
-fn normalize_caption_for_repeat_check(raw: &str) -> String {
+pub fn normalize_caption_for_repeat_check(raw: &str) -> String {
     raw.trim()
         .trim_end_matches(['。', '！', '!', '，', ',', '？', '?', '.', '～', '~', '…'])
         .trim()
@@ -2063,6 +2067,7 @@ pub async fn run_ai_copy(
         return Ok(CopywritingResult {
             captions: HashMap::new(),
             fallback_slots: Vec::new(),
+            unchanged_slots: Vec::new(),
             stats: Vec::new(),
         });
     }
@@ -2330,9 +2335,26 @@ pub async fn run_ai_copy(
         }
     }
 
+    let mut unchanged_slots = Vec::new();
+    if let Some(prev) = previous_captions {
+        for slot in &template.caption_slots {
+            if slot.default_text == "{DATE}" {
+                continue;
+            }
+            if let (Some(old), Some(gen)) = (prev.get(&slot.id), captions.get(&slot.id)) {
+                let p = normalize_caption_for_repeat_check(old);
+                let n = normalize_caption_for_repeat_check(&gen.text);
+                if !p.is_empty() && p == n {
+                    unchanged_slots.push(slot.id.clone());
+                }
+            }
+        }
+    }
+
     Ok(CopywritingResult {
         captions,
         fallback_slots,
+        unchanged_slots,
         stats,
     })
 }

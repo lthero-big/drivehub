@@ -4,7 +4,9 @@
 //! panic-safe worker isolation, and non-destructive quota enforcement.
 use crate::auth::{now, Principal};
 use crate::error::{ApiError, ApiResult};
-use crate::film::ai::{run_ai_copy, run_ai_director, run_ai_vision};
+use crate::film::ai::{
+    normalize_caption_for_repeat_check, run_ai_copy, run_ai_director, run_ai_vision,
+};
 use crate::film::audio::check_ffmpeg_available;
 use crate::film::compose::{recover_stale_compositions, ComposeCoordinator};
 use crate::film::layout::{fill_missing_boxes, needs_frame_for_photo_boxes};
@@ -20,23 +22,28 @@ use crate::film::schema::{
     MIN_PHOTOS_REQUIRED,
 };
 use crate::film::templates::find_builtin_template;
+use crate::film::work_cache::{
+    cooldown_rate_limit_error, derive_sm_webp, FilmWorkCache, WorkPinGuard,
+    DEFAULT_WORK_CACHE_MAX_BYTES,
+};
 use crate::gallery::ai::ResolvedAiConfig;
 use crate::gallery::media::{
-    is_supported_image, parse_exif_and_orientation, parse_exif_wall_clock_ts, ThumbSize,
+    compute_dominant_color, is_supported_image, parse_exif_and_orientation,
+    parse_exif_wall_clock_ts, upsert_extracted_meta, ExtractedMeta, GalleryEngine, ThumbSize,
 };
 use crate::mount_guard::{is_p115_kind, with_op_kind, OpKind};
 use crate::video_cover::fetch_trusted_thumbnail;
 use crate::AppState;
 use axum::http::StatusCode;
 use drivehub_core::acl::{DOWNLOAD, READ};
-use drivehub_storage::{ByteRange, StorageError};
-use futures::{stream, StreamExt, TryStreamExt};
-use image::metadata::Orientation;
+use drivehub_storage::StorageError;
+use futures::{stream, StreamExt};
+use image::{metadata::Orientation, GenericImageView};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{
-    atomic::{AtomicBool, AtomicUsize, Ordering},
+    atomic::{AtomicBool, Ordering},
     Arc, Mutex,
 };
 use std::time::Duration;
@@ -72,6 +79,7 @@ pub struct FilmConfig {
     pub max_photo_bytes: u64,
     pub max_candidate_photos: usize,
     pub thumb_prefer_threshold_bytes: u64,
+    pub work_cache_max_bytes: u64,
     pub ffmpeg_bin: String,
 }
 
@@ -106,6 +114,8 @@ impl FilmConfig {
             .clamp(20, 200);
         let thumb_prefer_threshold_bytes =
             env_u64("DRIVEHUB_FILM_THUMB_THRESHOLD_BYTES").unwrap_or(DEFAULT_THUMB_PREFER_BYTES);
+        let work_cache_max_bytes =
+            env_u64("DRIVEHUB_FILM_WORK_CACHE_MAX_BYTES").unwrap_or(DEFAULT_WORK_CACHE_MAX_BYTES);
         let ffmpeg_bin = std::env::var("DRIVEHUB_FFMPEG_BIN")
             .ok()
             .map(|s| s.trim().to_string())
@@ -121,6 +131,7 @@ impl FilmConfig {
             max_photo_bytes,
             max_candidate_photos,
             thumb_prefer_threshold_bytes,
+            work_cache_max_bytes,
             ffmpeg_bin,
         }
     }
@@ -139,6 +150,10 @@ impl FilmConfig {
 
     pub fn music_cache_dir(&self) -> PathBuf {
         self.films_dir.join("music_cache")
+    }
+
+    pub fn work_images_dir(&self) -> PathBuf {
+        self.films_dir.join("work_images")
     }
 }
 
@@ -283,6 +298,10 @@ impl Drop for TempDirGuard {
     }
 }
 
+fn is_false_bool(v: &bool) -> bool {
+    !*v
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct FilmDirIndexStatus {
     pub path: String,
@@ -290,6 +309,13 @@ pub struct FilmDirIndexStatus {
     pub total: usize,
     pub done: usize,
     pub failed: usize,
+    /// True when indexing halted early due to upstream rate-limiting (e.g. 115 cooldown).
+    #[serde(default, skip_serializing_if = "is_false_bool")]
+    pub rate_limited: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_message: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_after_secs: Option<u64>,
 }
 
 enum CreateIdemState {
@@ -358,6 +384,8 @@ pub struct FilmEngine {
     active_cancels: Mutex<HashMap<i64, Arc<AtomicBool>>>,
     /// Strict 1-at-a-time decode gate so multiple huge (12MP/48MP) photos are never decoded in RAM simultaneously.
     decode_sem: Arc<Semaphore>,
+    /// Shared working-image (`<= 2560px` WebP q=85) & 115-safe thumbnail cache/coordinator.
+    work_cache: Arc<FilmWorkCache>,
     /// Single-flight idempotency coordinator for on-demand AI music composition.
     compose_coord: Arc<ComposeCoordinator>,
     /// Atomic single-flight create-film idempotency map `(owner_id, key) -> InFlight | Ready(job_id, ts)`
@@ -375,16 +403,27 @@ impl FilmEngine {
     }
 
     pub fn with_config(cfg: FilmConfig) -> Arc<Self> {
+        let decode_sem = Arc::new(Semaphore::new(1));
+        let work_cache = FilmWorkCache::new(
+            cfg.work_images_dir(),
+            cfg.work_cache_max_bytes,
+            Arc::clone(&decode_sem),
+        );
         Arc::new(Self {
             cfg: Mutex::new(cfg),
             notify: Notify::new(),
             active_cancels: Mutex::new(HashMap::new()),
-            decode_sem: Arc::new(Semaphore::new(1)),
+            decode_sem,
+            work_cache,
             compose_coord: Arc::new(ComposeCoordinator::default()),
             create_idempotency: Arc::new(Mutex::new(HashMap::new())),
             dir_indexes: Arc::new(Mutex::new(HashMap::new())),
             test_hold_before_fetch: Mutex::new(None),
         })
+    }
+
+    pub fn work_cache(&self) -> &Arc<FilmWorkCache> {
+        &self.work_cache
     }
 
     /// Atomically acquires a create-film idempotency slot for `(owner_id, key)`:
@@ -444,6 +483,11 @@ impl FilmEngine {
 
     /// Starts (or returns existing active) private EXIF + thumbnail indexing for photos directly
     /// inside `full_dir` WITHOUT creating or exposing any public gallery.
+    /// - Remote mounts with thumbnails use provider thumbnail + 64 KiB EXIF header peek (0 full reads!).
+    /// - Local mounts (or remote mounts without thumbnails) read original ONCE into the shared
+    ///   working-image cache (populating `work` + `sm` + `photo_meta`).
+    /// - Respects 115 pacing (`acquire_cover_slot`) and stops immediately without auto-retry on
+    ///   the first rate-limit / cooldown hit.
     pub fn start_dir_index(
         &self,
         st: AppState,
@@ -469,6 +513,9 @@ impl FilmEngine {
                 total,
                 done: 0,
                 failed: 0,
+                rate_limited: false,
+                error_message: None,
+                retry_after_secs: None,
             };
             m.insert(key.clone(), init.clone());
             if total == 0 {
@@ -477,8 +524,13 @@ impl FilmEngine {
         }
 
         let dir_indexes = Arc::clone(&self.dir_indexes);
+        let work_cache = Arc::clone(&self.work_cache);
+        let max_photo_bytes = self.config().max_photo_bytes;
         let key_c = key.clone();
-        let conc = if is_p115_kind(&mount.cfg.kind) { 1 } else { 4 };
+        let is_p115 = is_p115_kind(&mount.cfg.kind);
+        let conc = if is_p115 { 1 } else { 2 };
+        let stop_flag = Arc::new(AtomicBool::new(false));
+
         tokio::spawn(async move {
             with_op_kind(OpKind::Background, async move {
                 let prefix = if key_c == "/" {
@@ -486,37 +538,135 @@ impl FilmEngine {
                 } else {
                     format!("{}/", key_c.trim_end_matches('/'))
                 };
-                stream::iter(entries)
-                    .map(|entry| {
-                        let st = st.clone();
-                        let mount = mount.clone();
-                        let dir_indexes = Arc::clone(&dir_indexes);
-                        let key_c = key_c.clone();
+
+                if conc == 1 {
+                    for entry in entries {
+                        if stop_flag.load(Ordering::SeqCst) {
+                            break;
+                        }
+                        if mount.runtime.is_in_cooldown() {
+                            let err = cooldown_rate_limit_error(&mount);
+                            stop_flag.store(true, Ordering::SeqCst);
+                            let mut m = dir_indexes.lock().unwrap();
+                            if let Some(s) = m.get_mut(&key_c) {
+                                s.rate_limited = true;
+                                s.error_message = Some(err.message);
+                                s.retry_after_secs = err.retry_after_secs;
+                            }
+                            break;
+                        }
                         let real_path = format!("{prefix}{}", entry.name);
                         let driver_rel = if base_rel.is_empty() {
                             entry.name.clone()
                         } else {
                             format!("{}/{}", base_rel.trim_end_matches('/'), entry.name)
                         };
-                        async move {
-                            let ok = st
-                                .gallery
-                                .warmup_one(&st, &real_path, &mount, &driver_rel, &entry)
-                                .await
-                                .is_ok();
-                            let mut m = dir_indexes.lock().unwrap();
-                            if let Some(s) = m.get_mut(&key_c) {
-                                if ok {
+                        match index_one_photo(
+                            &st,
+                            &work_cache,
+                            &real_path,
+                            Arc::clone(&mount),
+                            &driver_rel,
+                            &entry,
+                            max_photo_bytes,
+                        )
+                        .await
+                        {
+                            Ok(()) => {
+                                let mut m = dir_indexes.lock().unwrap();
+                                if let Some(s) = m.get_mut(&key_c) {
                                     s.done += 1;
-                                } else {
+                                }
+                            }
+                            Err(err) if err.status == StatusCode::TOO_MANY_REQUESTS => {
+                                stop_flag.store(true, Ordering::SeqCst);
+                                let mut m = dir_indexes.lock().unwrap();
+                                if let Some(s) = m.get_mut(&key_c) {
+                                    s.failed += 1;
+                                    s.rate_limited = true;
+                                    s.error_message = Some(err.message);
+                                    s.retry_after_secs = err.retry_after_secs;
+                                }
+                                break;
+                            }
+                            Err(_) => {
+                                let mut m = dir_indexes.lock().unwrap();
+                                if let Some(s) = m.get_mut(&key_c) {
                                     s.failed += 1;
                                 }
                             }
                         }
-                    })
-                    .buffer_unordered(conc)
-                    .collect::<Vec<()>>()
-                    .await;
+                    }
+                } else {
+                    stream::iter(entries)
+                        .map(|entry| {
+                            let st = st.clone();
+                            let mount = Arc::clone(&mount);
+                            let work_cache = Arc::clone(&work_cache);
+                            let dir_indexes = Arc::clone(&dir_indexes);
+                            let stop_flag = Arc::clone(&stop_flag);
+                            let key_c = key_c.clone();
+                            let real_path = format!("{prefix}{}", entry.name);
+                            let driver_rel = if base_rel.is_empty() {
+                                entry.name.clone()
+                            } else {
+                                format!("{}/{}", base_rel.trim_end_matches('/'), entry.name)
+                            };
+                            async move {
+                                if stop_flag.load(Ordering::SeqCst) {
+                                    return;
+                                }
+                                if mount.runtime.is_in_cooldown() {
+                                    let err = cooldown_rate_limit_error(&mount);
+                                    stop_flag.store(true, Ordering::SeqCst);
+                                    let mut m = dir_indexes.lock().unwrap();
+                                    if let Some(s) = m.get_mut(&key_c) {
+                                        s.rate_limited = true;
+                                        s.error_message = Some(err.message);
+                                        s.retry_after_secs = err.retry_after_secs;
+                                    }
+                                    return;
+                                }
+                                match index_one_photo(
+                                    &st,
+                                    &work_cache,
+                                    &real_path,
+                                    mount,
+                                    &driver_rel,
+                                    &entry,
+                                    max_photo_bytes,
+                                )
+                                .await
+                                {
+                                    Ok(()) => {
+                                        let mut m = dir_indexes.lock().unwrap();
+                                        if let Some(s) = m.get_mut(&key_c) {
+                                            s.done += 1;
+                                        }
+                                    }
+                                    Err(err) if err.status == StatusCode::TOO_MANY_REQUESTS => {
+                                        stop_flag.store(true, Ordering::SeqCst);
+                                        let mut m = dir_indexes.lock().unwrap();
+                                        if let Some(s) = m.get_mut(&key_c) {
+                                            s.failed += 1;
+                                            s.rate_limited = true;
+                                            s.error_message = Some(err.message);
+                                            s.retry_after_secs = err.retry_after_secs;
+                                        }
+                                    }
+                                    Err(_) => {
+                                        let mut m = dir_indexes.lock().unwrap();
+                                        if let Some(s) = m.get_mut(&key_c) {
+                                            s.failed += 1;
+                                        }
+                                    }
+                                }
+                            }
+                        })
+                        .buffer_unordered(conc)
+                        .collect::<Vec<()>>()
+                        .await;
+                }
 
                 let mut m = dir_indexes.lock().unwrap();
                 if let Some(s) = m.get_mut(&key_c) {
@@ -544,6 +694,8 @@ impl FilmEngine {
     }
 
     pub fn set_config(&self, cfg: FilmConfig) {
+        self.work_cache
+            .reconfigure(cfg.work_images_dir(), cfg.work_cache_max_bytes);
         *self.cfg.lock().unwrap() = cfg;
     }
 
@@ -558,6 +710,8 @@ impl FilmEngine {
         let _ = std::fs::remove_dir_all(cfg.tmp_dir());
         let _ = std::fs::create_dir_all(cfg.outputs_dir());
         let _ = std::fs::create_dir_all(cfg.tmp_dir());
+        let _ = std::fs::create_dir_all(cfg.work_images_dir());
+        self.work_cache.sweep_stale_tmp();
 
         let recovered = recover_interrupted_jobs(&st.db).await?;
         if let Err(e) = recover_stale_compositions(&st.db).await {
@@ -847,8 +1001,7 @@ impl FilmEngine {
             }
         })?;
         let _tmp_guard = TempDirGuard(job_tmp.clone());
-        let src_cache_dir = job_tmp.join("src_cache");
-        let _ = std::fs::create_dir_all(&src_cache_dir);
+        let mut pinned_work: Vec<WorkPinGuard> = Vec::new();
 
         // 2. Check free disk space BEFORE heavy work.
         check_free_disk_space(&cfg.films_dir, cfg.min_free_disk_bytes)?;
@@ -914,16 +1067,18 @@ impl FilmEngine {
                     None => ai_cfg.as_ref().is_some_and(|c| c.film_configured()),
                 };
 
-                // Phase 1: Analyze all candidates with 1-at-a-time decode semaphore; drops full-res
-                // immediately and caches remote raw bytes on disk so Phase 2 never re-downloads!
+                // Phase 1: Analyze all candidates using work cache / gallery cache / remote thumb
+                // (never reading originals for unselected remote photos that have thumbnails),
+                // decoding 1-at-a-time under `decode_sem` and dropping full-res immediately.
                 let fetched = fetch_and_analyze_candidates(
                     st,
                     &owner_principal,
                     &cfg,
+                    &self.work_cache,
+                    &mut pinned_work,
                     &candidate_paths,
                     month_bounds,
                     &photo_boxes,
-                    &src_cache_dir,
                     &self.decode_sem,
                     &cancel_flag,
                 )
@@ -1056,18 +1211,26 @@ impl FilmEngine {
                     fetched.analyzed.iter().map(|a| a.path.clone()).collect();
                 output.plan.candidate_boxes = photo_boxes.clone();
 
-                // Phase 2: Load ONLY the selected 16..27 photos sequentially (<= 1920px each).
-                let mut loaded = load_selected_photos(
+                // Phase 2: Load ONLY the selected 16..27 photos sequentially from the shared
+                // working-image cache (`<=2560` landscape / `<=1920` portrait), reading each
+                // uncached original at most once and recording any fallback-to-preview notices.
+                let (mut loaded, fallback_notices) = load_selected_photos(
                     st,
                     &owner_principal,
                     &cfg,
+                    &self.work_cache,
+                    &mut pinned_work,
                     &mut output.plan,
-                    &fetched.cached_files,
                     &self.decode_sem,
                     &cancel_flag,
                     false,
                 )
                 .await?;
+                for n in fallback_notices {
+                    if !ai_meta.notices.contains(&n) {
+                        ai_meta.notices.push(n);
+                    }
+                }
 
                 if cancel_flag.load(Ordering::SeqCst) {
                     return Err(FilmExecErr::Cancelled);
@@ -1088,7 +1251,7 @@ impl FilmEngine {
                         let _ = update_job_stage(&st.db, job.id, "vision", 0.15).await;
                         let vision_refs: Vec<(usize, &image::RgbImage)> = vision_indices
                             .iter()
-                            .map(|&i| (i, &loaded[i].rgb))
+                            .map(|&i| (i, loaded[i].preview_or_rgb()))
                             .collect();
                         match run_ai_vision(&st.db, acfg, &vision_refs).await {
                             Ok(vis) => {
@@ -1100,7 +1263,8 @@ impl FilmEngine {
                                         (output.plan.photos.get_mut(i), loaded.get_mut(i))
                                     {
                                         // Out-of-bounds or missing coordinates filled via heuristic estimation.
-                                        let merged = fill_missing_boxes(&lp.rgb, &raw_boxes);
+                                        let merged =
+                                            fill_missing_boxes(lp.preview_or_rgb(), &raw_boxes);
                                         pp.boxes = merged.clone();
                                         lp.boxes = merged.clone();
                                         output.plan.candidate_boxes.insert(pp.path.clone(), merged);
@@ -1268,13 +1432,13 @@ impl FilmEngine {
                 )
                 .map_err(|m| FilmExecErr::fail("music_not_found", m))?;
 
-                let empty_cache: HashMap<String, PathBuf> = HashMap::new();
-                let loaded = load_selected_photos(
+                let (loaded, fallback_notices) = load_selected_photos(
                     st,
                     &owner_principal,
                     &cfg,
+                    &self.work_cache,
+                    &mut pinned_work,
                     &mut plan,
-                    &empty_cache,
                     &self.decode_sem,
                     &cancel_flag,
                     false,
@@ -1294,6 +1458,11 @@ impl FilmEngine {
                     .and_then(|v| serde_json::from_value(v.clone()).ok())
                     .unwrap_or_else(|| build_initial_ai_meta(&plan.template, &track.meta, false));
                 ai_meta.notices.clear();
+                for n in fallback_notices {
+                    if !ai_meta.notices.contains(&n) {
+                        ai_meta.notices.push(n);
+                    }
+                }
 
                 if want_ai {
                     if let Some(acfg) = ai_cfg.as_ref() {
@@ -1358,18 +1527,65 @@ impl FilmEngine {
                                         cap.deco = gen.deco;
                                     }
                                 }
-                                ai_meta.copy = if copy_res.fallback_slots.is_empty() {
+                                let unchanged_set: HashSet<&str> = copy_res
+                                    .unchanged_slots
+                                    .iter()
+                                    .map(String::as_str)
+                                    .collect();
+                                let mut unchanged_labels = Vec::new();
+                                let mut non_date_total = 0usize;
+                                for (idx, cap) in plan.captions.iter().enumerate() {
+                                    let is_date = plan
+                                        .template
+                                        .caption_slots
+                                        .iter()
+                                        .find(|s| s.id == cap.id)
+                                        .is_some_and(|s| s.default_text == "{DATE}");
+                                    if is_date || explicit_captions.contains_key(&cap.id) {
+                                        continue;
+                                    }
+                                    non_date_total += 1;
+                                    let same_as_prev = unchanged_set.contains(cap.id.as_str())
+                                        || prev_captions.get(&cap.id).is_some_and(|old| {
+                                            let p = normalize_caption_for_repeat_check(old);
+                                            let n = normalize_caption_for_repeat_check(&cap.text);
+                                            !p.is_empty() && p == n
+                                        });
+                                    if same_as_prev {
+                                        unchanged_labels.push(format!(
+                                            "第 {} 句（{}）",
+                                            idx + 1,
+                                            caption_slot_role_zh(&cap.id, cap.is_side_note)
+                                        ));
+                                    }
+                                }
+                                if !unchanged_labels.is_empty() {
+                                    ai_meta.notices.push(format!(
+                                        "AI 重写后以下文案仍与上一版相同，未能换成功：{}（已保留原句，可在右侧手动修改）",
+                                        unchanged_labels.join("、")
+                                    ));
+                                }
+                                ai_meta.copy = if copy_res.fallback_slots.is_empty()
+                                    && unchanged_labels.is_empty()
+                                {
                                     AiStageSource::Ai
-                                } else if copy_res.captions.is_empty() {
-                                    ai_meta
-                                        .notices
-                                        .push("AI 换文案未通过校验，已保留原文案".into());
+                                } else if copy_res.captions.is_empty()
+                                    || (non_date_total > 0
+                                        && unchanged_labels.len() >= non_date_total)
+                                {
+                                    if copy_res.captions.is_empty() {
+                                        ai_meta
+                                            .notices
+                                            .push("AI 换文案未通过校验，已保留原文案".into());
+                                    }
                                     AiStageSource::RuleFallback
                                 } else {
-                                    ai_meta.notices.push(format!(
-                                        "部分 AI 文案超长（{}），对应位置保留原文案",
-                                        copy_res.fallback_slots.join(", ")
-                                    ));
+                                    if !copy_res.fallback_slots.is_empty() {
+                                        ai_meta.notices.push(format!(
+                                            "部分 AI 文案超长（{}），对应位置保留原文案",
+                                            copy_res.fallback_slots.join(", ")
+                                        ));
+                                    }
                                     AiStageSource::PartialFallback
                                 };
                             }
@@ -1439,25 +1655,35 @@ impl FilmEngine {
                 )
                 .map_err(|m| FilmExecErr::fail("music_not_found", m))?;
 
-                // Sequentially load ONLY the photos referenced by this plan, updating dims/boxes
-                // and recomputing `shot.framed` (e.g. when a photo was swapped to one with intact text).
-                let empty_cache: HashMap<String, PathBuf> = HashMap::new();
-                let loaded = load_selected_photos(
+                // Sequentially load ONLY the photos referenced by this plan from work cache,
+                // updating dims/boxes and recomputing `shot.framed` (e.g. when a photo was swapped).
+                let (loaded, fallback_notices) = load_selected_photos(
                     st,
                     &owner_principal,
                     &cfg,
+                    &self.work_cache,
+                    &mut pinned_work,
                     &mut plan,
-                    &empty_cache,
                     &self.decode_sem,
                     &cancel_flag,
                     true,
                 )
                 .await?;
-                if plan.ai_meta.is_none() {
-                    let mut m = build_initial_ai_meta(&plan.template, &track.meta, false);
-                    finalize_ai_meta(&mut m);
-                    plan.ai_meta = serde_json::to_value(&m).ok();
+                let mut m: FilmAiMeta = plan
+                    .ai_meta
+                    .as_ref()
+                    .and_then(|v| serde_json::from_value(v.clone()).ok())
+                    .unwrap_or_else(|| build_initial_ai_meta(&plan.template, &track.meta, false));
+                // Drop stale preview-fallback notices from previous versions; `load_selected_photos`
+                // just recomputed exact live fallback notices for THIS render!
+                m.notices.retain(|n| !is_fallback_preview_notice(n));
+                for n in fallback_notices {
+                    if !m.notices.contains(&n) {
+                        m.notices.push(n);
+                    }
                 }
+                finalize_ai_meta(&mut m);
+                plan.ai_meta = serde_json::to_value(&m).ok();
                 (plan, track, loaded)
             }
         };
@@ -1494,6 +1720,7 @@ impl FilmEngine {
         })?
         .ok_or(FilmExecErr::Cancelled)?;
         let ctx = Arc::new(ctx);
+        let ctx_for_cleanup = Arc::clone(&ctx);
 
         let rel_output_path = format!("{}/{}.mp4", job.owner_id, job.id);
         let abs_output_path = cfg.outputs_dir().join(&rel_output_path);
@@ -1522,8 +1749,11 @@ impl FilmEngine {
                 }
             },
         )
-        .await
-        .map_err(|m| {
+        .await;
+        ctx_for_cleanup.clear_decoded_cache();
+        drop(ctx_for_cleanup);
+        trim_allocator_heaps();
+        let render_out = render_out.map_err(|m| {
             if cancel_flag.load(Ordering::SeqCst) || m == "任务已取消" {
                 FilmExecErr::Cancelled
             } else if m == "DISK_FULL" {
@@ -1702,29 +1932,200 @@ fn check_free_disk_space(dir: &Path, min_bytes: u64) -> Result<(), FilmExecErr> 
     Ok(())
 }
 
+fn caption_slot_role_zh(slot_id: &str, is_side_note: bool) -> &'static str {
+    let id = slot_id.trim().to_ascii_lowercase();
+    match id.as_str() {
+        "title" | "open" | "opening" => "片头标题",
+        "date" | "day_date" => "日期印",
+        "hero" | "climax" => "高潮字幕",
+        "end" | "ending" | "final" | "ps" => "结尾字幕",
+        "tri" | "stack3" => "三格字幕",
+        "re" | "rewind" => "回看字幕",
+        _ if id.starts_with('q') && id[1..].bytes().all(|b| b.is_ascii_digit()) => "卡点大字",
+        _ if is_side_note
+            || id == "note"
+            || (id.starts_with('n')
+                && id.len() > 1
+                && id[1..].bytes().all(|b| b.is_ascii_digit())) =>
+        {
+            "画面旁注"
+        }
+        _ if id.len() > 1
+            && matches!(id.as_bytes()[0], b'v' | b'l' | b'c' | b's' | b'a')
+            && id[1..].bytes().all(|b| b.is_ascii_digit()) =>
+        {
+            "镜头字幕"
+        }
+        _ => "画面字幕",
+    }
+}
+
+/// Privately indexes one photo (EXIF capture time + 480px thumb + `photo_meta`) for `start_dir_index`:
+/// - Never creates or exposes a public gallery.
+/// - Remote mounts with thumbnails use provider thumbnail + 64 KiB paced EXIF header peek (0 full reads!).
+/// - Local mounts (or remote mounts without thumbnails) read original ONCE into the shared working-image
+///   cache (populating `work` + `sm` + `meta.json` + `photo_meta`).
+/// - Propagates `RateLimited` (HTTP 429) immediately so callers stop without auto-retry.
+async fn index_one_photo(
+    st: &AppState,
+    work_cache: &Arc<FilmWorkCache>,
+    real_path: &str,
+    mount: Arc<crate::vfs::Mount>,
+    driver_rel: &str,
+    entry: &drivehub_storage::Entry,
+    max_photo_bytes: u64,
+) -> ApiResult<()> {
+    let sm_hash =
+        GalleryEngine::cache_hash(real_path, entry.size, entry.modified_unix, ThumbSize::Sm);
+    let work_hash = FilmWorkCache::work_hash(real_path, entry.size, entry.modified_unix);
+
+    let has_sm = st.gallery.has_cached(&sm_hash).await;
+    let has_work = work_cache.has_cached_work(&work_hash).await;
+    let has_fresh_meta: bool = sqlx::query_scalar::<_, i64>(
+        "SELECT COUNT(*) FROM photo_meta WHERE path = ? AND size = ? AND IFNULL(modified_unix, 0) = ? AND width IS NOT NULL AND dominant_color IS NOT NULL",
+    )
+    .bind(real_path)
+    .bind(entry.size as i64)
+    .bind(entry.modified_unix.unwrap_or(0))
+    .fetch_one(&st.db)
+    .await
+    .unwrap_or(0)
+        > 0;
+
+    if has_fresh_meta && (has_sm || has_work) {
+        return Ok(());
+    }
+
+    // If working image already exists on disk, derive missing `sm` / `photo_meta` locally with 0 upstream reads!
+    if let Some(work_bytes) = work_cache.read_cached_work(&work_hash).await {
+        let sidecar = work_cache.read_meta(&work_hash).await.unwrap_or_default();
+        if !has_sm {
+            let wb = work_bytes.clone();
+            if let Ok(Ok(sm)) = tokio::task::spawn_blocking(move || derive_sm_webp(&wb)).await {
+                let _ = st.gallery.write_cache(&sm_hash, &sm).await;
+            }
+        }
+        if !has_fresh_meta {
+            let (w, h, dom) = tokio::task::spawn_blocking(move || {
+                let img = image::load_from_memory(&work_bytes).ok();
+                if let Some(im) = img {
+                    let (dw, dh) = im.dimensions();
+                    (dw as i64, dh as i64, compute_dominant_color(&im))
+                } else {
+                    (0, 0, "#808080".to_string())
+                }
+            })
+            .await
+            .unwrap_or((0, 0, "#808080".to_string()));
+            let meta = ExtractedMeta {
+                width: if sidecar.orig_w > 0 {
+                    sidecar.orig_w as i64
+                } else {
+                    w
+                },
+                height: if sidecar.orig_h > 0 {
+                    sidecar.orig_h as i64
+                } else {
+                    h
+                },
+                dominant_color: dom,
+                taken_at: sidecar.exif_wall_clock_ts,
+                ..Default::default()
+            };
+            let _ = upsert_extracted_meta(&st.db, real_path, entry, &meta).await;
+        }
+        return Ok(());
+    }
+
+    if mount.runtime.is_in_cooldown() {
+        return Err(cooldown_rate_limit_error(&mount));
+    }
+
+    // Local fs mount: generate ONLY 480px `sm` + metadata during indexing (no 2560px work image!).
+    if mount.cfg.kind == "fs" {
+        let _ = work_cache
+            .ensure_local_sm_only(st, real_path, &mount, driver_rel, entry, max_photo_bytes)
+            .await?;
+        return Ok(());
+    }
+
+    // Remote mounts: prefer provider thumbnail + 64 KiB EXIF header peek so indexing a whole
+    // directory triggers 0 full original downloads when thumbnails are available!
+    // Sub-480px provider previews stay in film's private cache (never polluting shared gallery).
+    let thumb_bytes_opt = if let Some(cached_sm) = st.gallery.read_cached(&sm_hash).await {
+        Some(cached_sm)
+    } else if let Some(prev_sm) = work_cache.read_preview_thumb(&sm_hash).await {
+        Some(prev_sm)
+    } else {
+        match with_op_kind(OpKind::Background, mount.driver.thumbnail(driver_rel)).await {
+            Ok(Some(remote)) => match fetch_trusted_thumbnail(&remote).await {
+                Ok(raw_thumb) => work_cache
+                    .save_remote_preview_sm(st, &sm_hash, raw_thumb, None)
+                    .await
+                    .map(|(sm, _, _, _)| sm),
+                Err(_) => None,
+            },
+            Ok(None) => None,
+            Err(e @ StorageError::RateLimited { .. }) => return Err(ApiError::from(e)),
+            Err(_) => None,
+        }
+    };
+
+    if let Some(sm_bytes) = thumb_bytes_opt {
+        let (_wall_ts, mut exif_meta) = work_cache
+            .peek_exif_header(real_path, &mount, driver_rel, entry)
+            .await?;
+        let (tw, th, dom) = tokio::task::spawn_blocking(move || {
+            if let Ok(im) = image::load_from_memory(&sm_bytes) {
+                let (dw, dh) = im.dimensions();
+                (dw as i64, dh as i64, compute_dominant_color(&im))
+            } else {
+                (0, 0, "#808080".to_string())
+            }
+        })
+        .await
+        .unwrap_or((0, 0, "#808080".to_string()));
+        if exif_meta.width <= 0 {
+            exif_meta.width = tw;
+        }
+        if exif_meta.height <= 0 {
+            exif_meta.height = th;
+        }
+        exif_meta.dominant_color = dom;
+        upsert_extracted_meta(&st.db, real_path, entry, &exif_meta).await?;
+        return Ok(());
+    }
+
+    // Remote mount without usable thumbnail: read original ONCE to populate working image (<=2560),
+    // 480px thumb, EXIF sidecar, and `photo_meta`.
+    let _ = work_cache
+        .ensure_work_from_original(st, real_path, mount, driver_rel, entry, max_photo_bytes)
+        .await?;
+    Ok(())
+}
+
 struct FetchedCandidates {
     analyzed: Vec<AnalyzedPhoto>,
-    /// Disk-cached raw bytes for remote downloads so Phase 2 never re-downloads from upstream.
-    cached_files: HashMap<String, PathBuf>,
     skipped_corrupt: Vec<String>,
 }
 
 /// Phase 1: Fetches & analyzes candidate photos WITHOUT retaining full-resolution bitmaps in RAM.
-/// - Render-time ACL re-verification per photo
-/// - Per-mount concurrency & pacing (`OpKind::Background`)
+/// - Render-time ACL + directory password re-verification per photo
+/// - Per-mount concurrency & 115 pacing (`OpKind::Background`)
 /// - Immediate stop without auto-retry on 115 / mount rate-limiting
-/// - Local `gallery` `lg` cache or remote provider thumbnail preference for large files
+/// - Prefers work cache -> gallery `lg`/`sm` cache -> remote provider thumbnail (0 full reads for
+///   unselected remote photos), falling back to single-pass `ensure_work_from_original`
 /// - 1-at-a-time decode semaphore so peak RAM stays well below 1.5 GB even on 60 × 48MP pools
-/// - Remote bytes cached to `src_cache_dir` so Phase 2 never re-downloads from remote mounts.
 #[allow(clippy::too_many_arguments)]
 async fn fetch_and_analyze_candidates(
     st: &AppState,
     owner: &Principal,
     cfg: &FilmConfig,
+    work_cache: &Arc<FilmWorkCache>,
+    pinned_work: &mut Vec<WorkPinGuard>,
     paths: &[String],
     month_bounds: Option<(i64, i64)>,
     provided_boxes: &HashMap<String, PhotoBoxes>,
-    src_cache_dir: &Path,
     decode_sem: &Arc<Semaphore>,
     cancel_flag: &Arc<AtomicBool>,
 ) -> Result<FetchedCandidates, FilmExecErr> {
@@ -1754,7 +2155,6 @@ async fn fetch_and_analyze_candidates(
     }
 
     let mut analyzed = Vec::with_capacity(unique_paths.len());
-    let mut cached_files: HashMap<String, PathBuf> = HashMap::new();
     let mut skipped_corrupt = Vec::new();
 
     // Pre-fetch embeddings and photo_meta for these paths.
@@ -1815,25 +2215,24 @@ async fn fetch_and_analyze_candidates(
         }
     }
 
-    let cache_seq = Arc::new(AtomicUsize::new(0));
+    let total_candidates = unique_paths.len();
+    let mut failed_candidates = 0usize;
 
-    for (mount_name, mpaths) in by_mount {
+    'mount_loop: for (mount_name, mpaths) in by_mount {
         let mount = st.vfs.get(&mount_name).ok_or_else(|| {
             FilmExecErr::fail(
                 "mount_unavailable",
                 format!("挂载点 {mount_name} 不存在或已停用"),
             )
         })?;
-        // Local fs reads are fast so sequential (`conc = 1`) avoids holding multiple large files in RAM;
         // 115 stays strictly sequential (`conc = 1`) so rate-limit stops on the very first error;
-        // other remote mounts fetch at most 2 in flight (still decoded 1 at a time via `decode_sem`).
-        let conc = if is_p115_kind(&mount.cfg.kind) || mount.cfg.kind == "fs" {
-            1
-        } else {
-            2
-        };
+        // local fs and other remote mounts pipeline up to 2 items (`decode_sem(1)` still strictly
+        // bounds full-res decoding to 1 photo at a time so 48MP RAM never doubles, while
+        // `encode_sem(2)` keeps peak RSS tight without extra blocking-pool malloc arenas).
+        let conc = if is_p115_kind(&mount.cfg.kind) { 1 } else { 2 };
 
         let mut results = Vec::with_capacity(mpaths.len());
+        let mut short_circuited = false;
         if conc == 1 {
             for p in mpaths {
                 if cancel_flag.load(Ordering::SeqCst) {
@@ -1843,12 +2242,11 @@ async fn fetch_and_analyze_candidates(
                     st,
                     owner,
                     cfg,
+                    work_cache,
                     &p,
                     provided_boxes.get(&p).cloned().unwrap_or_default(),
                     meta_map.get(&p),
                     embed_map.get(&p).cloned(),
-                    src_cache_dir,
-                    &cache_seq,
                     decode_sem,
                 )
                 .await;
@@ -1857,7 +2255,15 @@ async fn fetch_and_analyze_candidates(
                     Err(e @ PhotoFetchErr::RateLimited(_)) => return Err(e.into_exec_err()),
                     Err(e @ PhotoFetchErr::PermissionDenied(_)) => return Err(e.into_exec_err()),
                     Err(e @ PhotoFetchErr::DiskFull) => return Err(e.into_exec_err()),
-                    Err(e) => results.push(Err((p, e))),
+                    Err(e) => {
+                        results.push(Err((p, e)));
+                        failed_candidates += 1;
+                        if total_candidates.saturating_sub(failed_candidates) < MIN_PHOTOS_REQUIRED
+                        {
+                            short_circuited = true;
+                            break;
+                        }
+                    }
                 }
             }
         } else {
@@ -1865,23 +2271,21 @@ async fn fetch_and_analyze_candidates(
                 let st = st.clone();
                 let owner = owner.clone();
                 let cfg = cfg.clone();
+                let wc = Arc::clone(work_cache);
                 let pbox = provided_boxes.get(&p).cloned().unwrap_or_default();
                 let meta = meta_map.get(&p).cloned();
                 let emb = embed_map.get(&p).cloned();
-                let cdir = src_cache_dir.to_path_buf();
-                let cseq = Arc::clone(&cache_seq);
                 let dsem = Arc::clone(decode_sem);
                 async move {
                     let res = analyze_one_candidate(
                         &st,
                         &owner,
                         &cfg,
+                        &wc,
                         &p,
                         pbox,
                         meta.as_ref(),
                         emb,
-                        &cdir,
-                        &cseq,
                         &dsem,
                     )
                     .await;
@@ -1899,16 +2303,24 @@ async fn fetch_and_analyze_candidates(
                     Err(e @ PhotoFetchErr::RateLimited(_)) => return Err(e.into_exec_err()),
                     Err(e @ PhotoFetchErr::PermissionDenied(_)) => return Err(e.into_exec_err()),
                     Err(e @ PhotoFetchErr::DiskFull) => return Err(e.into_exec_err()),
-                    Err(e) => results.push(Err((p, e))),
+                    Err(e) => {
+                        results.push(Err((p, e)));
+                        failed_candidates += 1;
+                        if total_candidates.saturating_sub(failed_candidates) < MIN_PHOTOS_REQUIRED
+                        {
+                            short_circuited = true;
+                            break;
+                        }
+                    }
                 }
             }
         }
 
         for r in results {
             match r {
-                Ok((ap, cached_path_opt)) => {
-                    if let Some(cp) = cached_path_opt {
-                        cached_files.insert(ap.path.clone(), cp);
+                Ok((ap, pin_opt)) => {
+                    if let Some(pin) = pin_opt {
+                        pinned_work.push(pin);
                     }
                     analyzed.push(ap);
                 }
@@ -1920,6 +2332,9 @@ async fn fetch_and_analyze_candidates(
                 }
                 Err((_, e)) => return Err(e.into_exec_err()),
             }
+        }
+        if short_circuited {
+            break 'mount_loop;
         }
     }
 
@@ -1976,7 +2391,6 @@ async fn fetch_and_analyze_candidates(
 
     Ok(FetchedCandidates {
         analyzed,
-        cached_files,
         skipped_corrupt,
     })
 }
@@ -2004,6 +2418,31 @@ enum PhotoFetchErr {
 }
 
 impl PhotoFetchErr {
+    fn from_api_err(e: ApiError, real_path: &str) -> Self {
+        if e.status == StatusCode::TOO_MANY_REQUESTS {
+            Self::RateLimited(format!(
+                "网盘触发访问限流，已停止读取且不自动重试：{}",
+                e.message
+            ))
+        } else if e.status == StatusCode::FORBIDDEN || e.status == StatusCode::UNAUTHORIZED {
+            Self::PermissionDenied(e.message)
+        } else if e.error_code.as_deref() == Some("disk_full")
+            || e.status == StatusCode::INSUFFICIENT_STORAGE
+        {
+            Self::DiskFull
+        } else if e.status == StatusCode::NOT_FOUND {
+            Self::NotFound(format!("照片已被删除或不存在：{real_path}"))
+        } else if e.status == StatusCode::UNPROCESSABLE_ENTITY
+            || e.status == StatusCode::PAYLOAD_TOO_LARGE
+            || e.error_code.as_deref() == Some("photo_corrupt")
+            || e.error_code.as_deref() == Some("photo_too_large")
+        {
+            Self::Corrupt(e.message)
+        } else {
+            Self::Other(e.message)
+        }
+    }
+
     fn into_exec_err(self) -> FilmExecErr {
         match self {
             PhotoFetchErr::PermissionDenied(m) => FilmExecErr::fail("permission_denied", m),
@@ -2019,103 +2458,28 @@ impl PhotoFetchErr {
     }
 }
 
-struct RawPhotoFetch {
+struct AnalysisPhotoFetch {
     bytes: Vec<u8>,
     modified_unix: Option<i64>,
-    downloaded_from_remote: bool,
-    /// True when bytes came from a derived cache (local gallery WebP cache OR remote provider
-    /// thumbnail) that may have stripped EXIF headers, so background analysis should backfill
-    /// shooting-location wall-clock EXIF from the first 64 KiB of the original file.
-    needs_exif_backfill: bool,
+    orig_dims: Option<(u32, u32)>,
+    exif_wall_clock_ts: Option<i64>,
+    pin_guard: Option<WorkPinGuard>,
 }
 
-/// Peeks at most the first 64 KiB of the original photo file to extract its EXIF shooting-location
-/// wall-clock timestamp (`DateTimeOriginal` / `DateTimeDigitized` / `DateTime` without applying
-/// `OffsetTimeOriginal`). Used during background analysis when a gallery WebP cache hit or
-/// remote provider thumbnail stripped EXIF. Enforces 115 pacing (`acquire_cover_slot`) and stops
-/// immediately on `RateLimited` / cooldown.
-async fn peek_exif_wall_clock_ts(
-    st: &AppState,
-    real_path: &str,
-) -> Result<Option<i64>, PhotoFetchErr> {
-    let real_no_slash = real_path.trim_start_matches('/');
-    let Ok((mount, rel)) = st.vfs.resolve_in(real_no_slash, false) else {
-        return Ok(None);
-    };
-    if mount.runtime.is_in_cooldown() {
-        let cd = mount.runtime.snapshot();
-        return Err(PhotoFetchErr::RateLimited(cd.message.unwrap_or_else(
-            || "网盘触发访问限流，已停止读取，请稍后再试".into(),
-        )));
-    }
-    let _pacing_permit = if is_p115_kind(&mount.cfg.kind) {
-        Some(
-            mount
-                .runtime
-                .acquire_cover_slot()
-                .await
-                .map_err(|e| match e {
-                    StorageError::RateLimited { message, .. } => PhotoFetchErr::RateLimited(
-                        format!("网盘触发访问限流，已停止读取且不自动重试：{message}"),
-                    ),
-                    other => {
-                        tracing::warn!(
-                            path = real_path,
-                            error = %other,
-                            "acquire_cover_slot failed during EXIF peek"
-                        );
-                        PhotoFetchErr::Other(format!("获取网盘读取配额失败：{real_path}"))
-                    }
-                })?,
-        )
-    } else {
-        None
-    };
-    let mut stream = match with_op_kind(
-        OpKind::Background,
-        mount.driver.read(
-            &rel,
-            Some(ByteRange {
-                start: 0,
-                end: Some(65_536),
-            }),
-        ),
-    )
-    .await
-    {
-        Ok(s) => s,
-        Err(StorageError::RateLimited { message, .. }) => {
-            return Err(PhotoFetchErr::RateLimited(format!(
-                "网盘触发访问限流，已停止读取且不自动重试：{message}"
-            )));
-        }
-        Err(_) => return Ok(None),
-    };
-    let mut buf = Vec::with_capacity(16 * 1024);
-    while let Some(chunk_res) = stream.next().await {
-        match chunk_res {
-            Ok(chunk) => {
-                let take = (65_536usize.saturating_sub(buf.len())).min(chunk.len());
-                buf.extend_from_slice(&chunk[..take]);
-                if buf.len() >= 65_536 {
-                    break;
-                }
-            }
-            Err(_) => break,
-        }
-    }
-    Ok(parse_exif_wall_clock_ts(&buf))
-}
-
-async fn read_photo_raw_bytes(
+/// Phase-1 photo fetch for scoring/dedup/time analysis ONLY:
+/// Prefers local work cache -> gallery `lg`/`sm` cache -> remote provider thumbnail (so unselected
+/// remote photos never download full originals!), falling back to single-pass
+/// `ensure_work_from_original` when neither cache nor remote thumbnail is available.
+async fn read_photo_for_analysis(
     st: &AppState,
     owner: &Principal,
     cfg: &FilmConfig,
+    work_cache: &Arc<FilmWorkCache>,
     real_path: &str,
-) -> Result<RawPhotoFetch, PhotoFetchErr> {
+) -> Result<AnalysisPhotoFetch, PhotoFetchErr> {
     let real_no_slash = real_path.trim_start_matches('/');
 
-    // 1. Render-time ACL re-check!
+    // 1. Render-time ACL & directory password re-check!
     if !st.perms(owner, real_no_slash).has(READ | DOWNLOAD) {
         return Err(PhotoFetchErr::PermissionDenied(format!(
             "无权读取照片 {real_path}（访问权限已被收回）"
@@ -2135,7 +2499,7 @@ async fn read_photo_raw_bytes(
         )));
     }
 
-    // Stat the entry under OpKind::Background.
+    // Stat entry under OpKind::Background (fresh size/mtime ensures replaced files invalidate cache!).
     let entry = with_op_kind(OpKind::Background, mount.driver.stat(&rel))
         .await
         .map_err(|e| match e {
@@ -2155,41 +2519,144 @@ async fn read_photo_raw_bytes(
         return Err(PhotoFetchErr::Corrupt("路径是目录而非照片".into()));
     }
 
-    let is_remote = mount.cfg.kind != "fs";
+    let work_hash = FilmWorkCache::work_hash(real_path, entry.size, entry.modified_unix);
+    let lg_hash =
+        GalleryEngine::cache_hash(real_path, entry.size, entry.modified_unix, ThumbSize::Lg);
+    let sm_hash =
+        GalleryEngine::cache_hash(real_path, entry.size, entry.modified_unix, ThumbSize::Sm);
 
-    // 2. Try local gallery `lg` WebP cache first (fast, zero remote bandwidth).
-    let lg_hash = crate::gallery::media::GalleryEngine::cache_hash(
-        real_path,
-        entry.size,
-        entry.modified_unix,
-        ThumbSize::Lg,
-    );
+    // 2. Priority 1: Shared film working-image cache hit (0 upstream reads!).
+    //    Refresh LRU timestamp on hit so recently used working images are never evicted ahead of
+    //    older ones, and prefer the companion 480px `sm` WebP for 256px scoring.
+    if work_cache.touch_cached_work(&work_hash).await {
+        let pin = work_cache.pin(&work_hash);
+        let sidecar = work_cache.read_meta(&work_hash).await.unwrap_or_default();
+        let exif_wall_clock_ts = if sidecar.exif_checked {
+            sidecar.exif_wall_clock_ts
+        } else {
+            work_cache
+                .peek_exif_header(real_path, &mount, &rel, &entry)
+                .await
+                .map_err(|e| PhotoFetchErr::from_api_err(e, real_path))?
+                .0
+        };
+        let orig_dims =
+            (sidecar.orig_w > 0 && sidecar.orig_h > 0).then_some((sidecar.orig_w, sidecar.orig_h));
+        let analysis_bytes = if let Some(sm) = st.gallery.read_cached(&sm_hash).await {
+            sm
+        } else {
+            work_cache
+                .read_cached_work(&work_hash)
+                .await
+                .unwrap_or_default()
+        };
+        if !analysis_bytes.is_empty() {
+            return Ok(AnalysisPhotoFetch {
+                bytes: analysis_bytes,
+                modified_unix: entry.modified_unix,
+                orig_dims,
+                exif_wall_clock_ts,
+                pin_guard: Some(pin),
+            });
+        }
+    }
+
+    // 3. Priority 2 & 3: Local gallery `lg` (1440) or `sm` (480) cache hit (used for scoring ONLY).
     if let Some(cached) = st.gallery.read_cached(&lg_hash).await {
-        return Ok(RawPhotoFetch {
+        let exif_wall_clock_ts = match parse_exif_wall_clock_ts(&cached) {
+            Some(ts) => Some(ts),
+            None => {
+                work_cache
+                    .peek_exif_header(real_path, &mount, &rel, &entry)
+                    .await
+                    .map_err(|e| PhotoFetchErr::from_api_err(e, real_path))?
+                    .0
+            }
+        };
+        return Ok(AnalysisPhotoFetch {
             bytes: cached,
             modified_unix: entry.modified_unix,
-            downloaded_from_remote: false,
-            needs_exif_backfill: true,
+            orig_dims: None,
+            exif_wall_clock_ts,
+            pin_guard: None,
         });
     }
 
-    // 3. For large remote photos, prefer provider's remote thumbnail when resolution is sufficient.
-    if is_remote && entry.size > cfg.thumb_prefer_threshold_bytes {
+    if let Some(cached) = st.gallery.read_cached(&sm_hash).await {
+        let sidecar = work_cache.read_meta(&work_hash).await.unwrap_or_default();
+        let exif_wall_clock_ts = if sidecar.exif_checked {
+            sidecar.exif_wall_clock_ts
+        } else {
+            match parse_exif_wall_clock_ts(&cached) {
+                Some(ts) => Some(ts),
+                None => {
+                    work_cache
+                        .peek_exif_header(real_path, &mount, &rel, &entry)
+                        .await
+                        .map_err(|e| PhotoFetchErr::from_api_err(e, real_path))?
+                        .0
+                }
+            }
+        };
+        let orig_dims =
+            (sidecar.orig_w > 0 && sidecar.orig_h > 0).then_some((sidecar.orig_w, sidecar.orig_h));
+        return Ok(AnalysisPhotoFetch {
+            bytes: cached,
+            modified_unix: entry.modified_unix,
+            orig_dims,
+            exif_wall_clock_ts,
+            pin_guard: None,
+        });
+    }
+
+    // 3b. Film-private `< 480px` preview thumb cache hit (remote mounts).
+    if mount.cfg.kind != "fs" {
+        if let Some(cached) = work_cache.read_preview_thumb(&sm_hash).await {
+            let exif_wall_clock_ts = work_cache
+                .peek_exif_header(real_path, &mount, &rel, &entry)
+                .await
+                .map_err(|e| PhotoFetchErr::from_api_err(e, real_path))?
+                .0;
+            return Ok(AnalysisPhotoFetch {
+                bytes: cached,
+                modified_unix: entry.modified_unix,
+                orig_dims: None,
+                exif_wall_clock_ts,
+                pin_guard: None,
+            });
+        }
+    }
+
+    // 4. Priority 4 (remote mounts): Use provider thumbnail for scoring/selection so unselected
+    //    remote photos NEVER download full originals! Sub-480px previews go only into film's
+    //    private cache (never polluting shared public gallery cache).
+    if mount.cfg.kind != "fs" {
         match with_op_kind(OpKind::Background, mount.driver.thumbnail(&rel)).await {
             Ok(Some(remote_thumb)) => {
                 if let Ok(tbytes) = fetch_trusted_thumbnail(&remote_thumb).await {
-                    if let Ok(reader) =
-                        image::ImageReader::new(std::io::Cursor::new(&tbytes)).with_guessed_format()
+                    let exif_from_thumb = parse_exif_wall_clock_ts(&tbytes);
+                    if let Some((sm_bytes, tw, th, _wrote_shared)) = work_cache
+                        .save_remote_preview_sm(st, &sm_hash, tbytes, None)
+                        .await
                     {
-                        if let Ok((tw, th)) = reader.into_dimensions() {
-                            if tw.max(th) >= 1080 || tw.min(th) >= 720 {
-                                return Ok(RawPhotoFetch {
-                                    bytes: tbytes,
-                                    modified_unix: entry.modified_unix,
-                                    downloaded_from_remote: true,
-                                    needs_exif_backfill: true,
-                                });
-                            }
+                        if tw.max(th) >= 64 {
+                            let exif_wall_clock_ts = match exif_from_thumb {
+                                Some(ts) => Some(ts),
+                                None => {
+                                    work_cache
+                                        .peek_exif_header(real_path, &mount, &rel, &entry)
+                                        .await
+                                        .map_err(|e| PhotoFetchErr::from_api_err(e, real_path))?
+                                        .0
+                                }
+                            };
+                            return Ok(AnalysisPhotoFetch {
+                                bytes: sm_bytes,
+                                modified_unix: entry.modified_unix,
+                                orig_dims: None,
+                                exif_wall_clock_ts,
+                                pin_guard: None,
+                            });
                         }
                     }
                 }
@@ -2204,128 +2671,78 @@ async fn read_photo_raw_bytes(
         }
     }
 
-    // 4. Fallback: read original bytes within single-photo byte cap.
-    if entry.size > cfg.max_photo_bytes {
-        return Err(PhotoFetchErr::Corrupt(format!(
-            "单张照片超过大小限制（{} MiB）",
-            cfg.max_photo_bytes / (1024 * 1024)
-        )));
+    // 5a. Local fs mount: generate ONLY 480px `sm` + metadata in Phase 1 (no 2560px working image
+    //     for unselected candidates!). Phase 2 generates working images ONLY for selected photos.
+    if mount.cfg.kind == "fs" {
+        let (sm_bytes, meta) = work_cache
+            .ensure_local_sm_only(st, real_path, &mount, &rel, &entry, cfg.max_photo_bytes)
+            .await
+            .map_err(|e| PhotoFetchErr::from_api_err(e, real_path))?;
+        let orig_dims = (meta.orig_w > 0 && meta.orig_h > 0).then_some((meta.orig_w, meta.orig_h));
+        return Ok(AnalysisPhotoFetch {
+            bytes: sm_bytes,
+            modified_unix: entry.modified_unix,
+            orig_dims,
+            exif_wall_clock_ts: meta.exif_wall_clock_ts,
+            pin_guard: None,
+        });
     }
-    let _pacing_permit = if is_p115_kind(&mount.cfg.kind) {
-        Some(
-            mount
-                .runtime
-                .acquire_cover_slot()
-                .await
-                .map_err(|e| match e {
-                    StorageError::RateLimited { message, .. } => PhotoFetchErr::RateLimited(
-                        format!("网盘触发访问限流，已停止读取且不自动重试：{message}"),
-                    ),
-                    other => {
-                        tracing::warn!(
-                            path = real_path,
-                            error = %other,
-                            "acquire_cover_slot failed"
-                        );
-                        PhotoFetchErr::Other(format!("获取网盘读取配额失败：{real_path}"))
-                    }
-                })?,
-        )
-    } else {
-        None
-    };
-    let mut stream = with_op_kind(OpKind::Background, mount.driver.read(&rel, None))
+
+    // 5b. Remote mount without usable thumbnail: read original ONCE into the shared working-image
+    //     cache (populating `work` + `sm` + `meta.json` + `photo_meta`) so Phase 2 and subsequent
+    //     runs hit `work_cache` with 0 additional original reads!
+    let pin = work_cache.pin(&work_hash);
+    let bundle = work_cache
+        .ensure_work_from_original(st, real_path, mount, &rel, &entry, cfg.max_photo_bytes)
         .await
-        .map_err(|e| match e {
-            StorageError::RateLimited { message, .. } => PhotoFetchErr::RateLimited(format!(
-                "网盘触发访问限流，已停止读取且不自动重试：{message}"
-            )),
-            StorageError::NotFound(_) => {
-                PhotoFetchErr::NotFound(format!("照片已被删除或不存在：{real_path}"))
-            }
-            other => {
-                tracing::warn!(path = real_path, error = %other, "driver read failed");
-                PhotoFetchErr::Other(format!("下载照片失败：{real_path}"))
-            }
-        })?;
+        .map_err(|e| PhotoFetchErr::from_api_err(e, real_path))?;
 
-    let mut buf = Vec::with_capacity((entry.size as usize).min(4 * 1024 * 1024));
-    let limit = cfg.max_photo_bytes as usize;
-    while let Some(chunk) = stream.try_next().await.map_err(|e| {
-        tracing::warn!(path = real_path, error = %e, "photo stream chunk error");
-        PhotoFetchErr::Other(format!("读取照片内容中断：{real_path}"))
-    })? {
-        if buf.len() + chunk.len() > limit {
-            return Err(PhotoFetchErr::Corrupt("照片体积超出单张限制".into()));
-        }
-        buf.extend_from_slice(&chunk);
-    }
-
-    Ok(RawPhotoFetch {
-        bytes: buf,
+    let orig_dims = (bundle.meta.orig_w > 0 && bundle.meta.orig_h > 0)
+        .then_some((bundle.meta.orig_w, bundle.meta.orig_h));
+    // Use the tiny 480px `sm_bytes` generated in the same pass for Phase-1 256px scoring so we
+    // avoid re-decoding the 2560px working image just to downsample it!
+    let analysis_bytes = if !bundle.sm_bytes.is_empty() {
+        bundle.sm_bytes
+    } else {
+        bundle.work_bytes
+    };
+    Ok(AnalysisPhotoFetch {
+        bytes: analysis_bytes,
         modified_unix: entry.modified_unix,
-        downloaded_from_remote: is_remote,
-        needs_exif_backfill: false,
+        orig_dims,
+        exif_wall_clock_ts: bundle.meta.exif_wall_clock_ts,
+        pin_guard: Some(pin),
     })
 }
 
-/// Phase 1 per-photo helper: fetches raw bytes, caches remote downloads to disk, decodes
-/// under the 1-at-a-time decode semaphore, computes features/boxes on a tiny thumbnail, and
-/// IMMEDIATELY drops the full-resolution bitmap so peak RAM stays tiny!
+/// Phase 1 per-photo helper: fetches analysis image (preferring caches / remote thumb, or building
+/// shared work image once), decodes under the 1-at-a-time decode semaphore, computes features/boxes
+/// on a tiny 256px thumbnail, and IMMEDIATELY drops the larger bitmap so peak RAM stays tiny!
 #[allow(clippy::too_many_arguments)]
 async fn analyze_one_candidate(
     st: &AppState,
     owner: &Principal,
     cfg: &FilmConfig,
+    work_cache: &Arc<FilmWorkCache>,
     real_path: &str,
     provided_boxes: PhotoBoxes,
     cached_meta: Option<&(Option<i64>, bool, String)>,
     embedding: Option<Vec<f32>>,
-    src_cache_dir: &Path,
-    cache_seq: &Arc<AtomicUsize>,
     decode_sem: &Arc<Semaphore>,
-) -> Result<(AnalyzedPhoto, Option<PathBuf>), PhotoFetchErr> {
-    let fetched = read_photo_raw_bytes(st, owner, cfg, real_path).await?;
+) -> Result<(AnalyzedPhoto, Option<WorkPinGuard>), PhotoFetchErr> {
+    let fetched = read_photo_for_analysis(st, owner, cfg, work_cache, real_path).await?;
     let bytes = fetched.bytes;
     let mod_unix = fetched.modified_unix;
-
-    // Persist remote downloads to per-job disk cache so Phase 2 never re-downloads from upstream!
-    let cached_path = if fetched.downloaded_from_remote {
-        let seq = cache_seq.fetch_add(1, Ordering::Relaxed);
-        let p = src_cache_dir.join(format!("remote_{seq:04}.bin"));
-        if let Err(e) = tokio::fs::write(&p, &bytes).await {
-            tracing::warn!(error = %e, "write remote photo cache failed");
-            if e.raw_os_error() == Some(libc::ENOSPC) {
-                return Err(PhotoFetchErr::DiskFull);
-            }
-            None
-        } else {
-            Some(p)
-        }
-    } else {
-        None
-    };
+    let orig_dims = fetched.orig_dims;
+    let pre_exif_wall_ts = fetched.exif_wall_clock_ts;
+    let pin_guard = fetched.pin_guard;
 
     let featured = cached_meta.is_some_and(|m| m.1);
     let text_hint = cached_meta.map(|m| m.2.clone()).unwrap_or_default();
     let db_taken_at = cached_meta.and_then(|m| m.0);
     let real_path_owned = real_path.to_string();
 
-    // If bytes came from the gallery WebP cache or a remote provider thumbnail (which typically
-    // strip EXIF), first check if the fetched bytes themselves carry EXIF; if not, peek the first
-    // 64 KiB of the original file (enforcing 115 pacing & rate-limit stop) so photos with
-    // `OffsetTimeOriginal` still recover true shooting-location wall-clock time instead of using
-    // UTC `photo_meta.taken_at` or upload `modified_unix`.
-    let pre_exif_wall_ts = if fetched.needs_exif_backfill {
-        match parse_exif_wall_clock_ts(&bytes) {
-            Some(ts) => Some(ts),
-            None => peek_exif_wall_clock_ts(st, real_path).await?,
-        }
-    } else {
-        None
-    };
-
-    // Acquire strict 1-at-a-time decode semaphore BEFORE decoding huge images!
+    // Acquire strict 1-at-a-time decode semaphore BEFORE decoding!
     let _decode_permit = decode_sem
         .acquire()
         .await
@@ -2342,19 +2759,19 @@ async fn analyze_one_candidate(
                 dyn_img.apply_orientation(orient);
             }
         }
-        // Zero-copy move for RGB8 images (avoids doubling RAM on 48MP photos!).
         let rgb = dyn_img.into_rgb8();
-        let (w, h) = rgb.dimensions();
-        if w < 16 || h < 16 {
+        let (dw, dh) = rgb.dimensions();
+        if dw < 16 || dh < 16 {
             return Err(PhotoFetchErr::Corrupt("图片尺寸过小".into()));
         }
+        let (w, h) = orig_dims.unwrap_or((dw, dh));
 
         // Immediately downsample to max 256px for scoring + box estimation, then DROP full-res!
-        let max_e = w.max(h);
+        let max_e = dw.max(dh);
         let tiny = if max_e > 256 {
             let scale = 256.0 / max_e as f32;
-            let nw = ((w as f32 * scale).round() as u32).max(16);
-            let nh = ((h as f32 * scale).round() as u32).max(16);
+            let nw = ((dw as f32 * scale).round() as u32).max(16);
+            let nh = ((dh as f32 * scale).round() as u32).max(16);
             image::imageops::resize(&rgb, nw, nh, image::imageops::FilterType::Triangle)
         } else {
             rgb.clone()
@@ -2364,10 +2781,6 @@ async fn analyze_one_candidate(
         let (quality_score, dhash, color_hist) =
             analyze_image_features(&tiny, featured, &text_hint);
         let boxes = fill_missing_boxes(&tiny, &provided_boxes);
-        // Timestamp resolution rules (shooting-location wall-clock seconds):
-        // 1. EXIF DateTimeOriginal/Digitized/DateTime -> use wall-clock directly (NO +8h shift).
-        // 2. Fallback `photo_meta.taken_at` ONLY when EXIF header wasn't available.
-        // 3. No EXIF (screenshots / chat saves) -> convert UTC `modified_unix` to local wall-clock (+8h default).
         let taken_at = exif_wall_ts.or(db_taken_at);
         let wall_modified_unix = mod_unix.map(utc_to_local_wall_clock);
 
@@ -2390,27 +2803,29 @@ async fn analyze_one_candidate(
     .await
     .map_err(|_| PhotoFetchErr::Other("图片解码线程异常".into()))??;
 
-    Ok((ap, cached_path))
+    Ok((ap, pin_guard))
 }
 
-/// Phase 2: Sequentially loads ONLY the selected `plan.photos` (typically 16..27 photos),
-/// decoding 1 photo at a time, immediately resizing to <= 1920px long edge, and dropping
-/// full-resolution buffers before moving to the next photo.
-///
-/// When `refresh_boxes_and_framing` is `true` (used for `Materialized` rerenders), updates
-/// each photo's dimensions & missing boxes and recomputes `shot.framed` so photo swaps to
-/// intact-text or wide-subject photos automatically switch to Polaroid frame mode!
+/// Phase 2: Sequentially loads ONLY the selected `plan.photos` (typically 16..27 photos) for final
+/// rendering using the dedicated film working image (`<= 2560px` WebP q=85):
+/// - Enforces render-time ACL & directory password BEFORE any cache read.
+/// - Pins every working image hash into `pinned_work` so LRU eviction never deletes active assets.
+/// - Hits `work_cache` with 0 upstream reads when cached; otherwise reads original ONCE into
+///   `work_cache` (enforcing 115 pacing and stopping immediately on `RateLimited`).
+/// - Only falls back to 1440 gallery cache / remote preview / 480 thumb when the original genuinely
+///   cannot be obtained (NOT on `RateLimited` or `PermissionDenied`), returning user-visible notices.
 #[allow(clippy::too_many_arguments)]
 async fn load_selected_photos(
     st: &AppState,
     owner: &Principal,
     cfg: &FilmConfig,
+    work_cache: &Arc<FilmWorkCache>,
+    pinned_work: &mut Vec<WorkPinGuard>,
     plan: &mut FilmPlan,
-    cached_files: &HashMap<String, PathBuf>,
     decode_sem: &Arc<Semaphore>,
     cancel_flag: &Arc<AtomicBool>,
     refresh_boxes_and_framing: bool,
-) -> Result<Vec<LoadedPhoto>, FilmExecErr> {
+) -> Result<(Vec<LoadedPhoto>, Vec<String>), FilmExecErr> {
     let mut need_frame_bg: HashSet<usize> = HashSet::new();
     for s in &plan.shots {
         if s.framed || matches!(s.layout, LayoutKind::Frame | LayoutKind::Stack3) {
@@ -2422,13 +2837,15 @@ async fn load_selected_photos(
 
     let mut loaded_idx_by_path: HashMap<String, (usize, u32, u32, PhotoBoxes)> = HashMap::new();
     let mut out: Vec<LoadedPhoto> = Vec::with_capacity(plan.photos.len());
+    let mut fallback_notices: Vec<String> = Vec::new();
+    let mut dims_changed = false;
 
     for (idx, pp) in plan.photos.iter_mut().enumerate() {
         if cancel_flag.load(Ordering::SeqCst) {
             return Err(FilmExecErr::Cancelled);
         }
 
-        // Always enforce render-time ACL before using cached or freshly read photo bytes.
+        // Always enforce render-time ACL & directory password BEFORE using any cache or VFS bytes.
         let real_no_slash = pp.path.trim_start_matches('/');
         if !st.perms(owner, real_no_slash).has(READ | DOWNLOAD) {
             return Err(FilmExecErr::fail(
@@ -2445,33 +2862,248 @@ async fn load_selected_photos(
             }
             let mut cloned = out[prev_idx].clone();
             cloned.boxes = pp.boxes.clone();
-            if need_frame_bg.contains(&idx) && cloned.frame_bg_small.is_none() {
-                cloned = LoadedPhoto::from_rgb(cloned.rgb, pp.boxes.clone(), true);
+            if need_frame_bg.contains(&idx) {
+                cloned.ensure_frame_bg();
             }
             out.push(cloned);
             continue;
         }
 
-        // Read from Phase 1 disk cache (remote mounts: zero re-download!) or from VFS (local fs / rerender).
-        let bytes = if let Some(cpath) = cached_files.get(&pp.path) {
-            tokio::fs::read(cpath).await.map_err(|e| {
-                tracing::warn!(path = %pp.path, error = %e, "read cached photo failed");
-                FilmExecErr::fail("io_error", format!("读取照片缓存失败：{}", pp.path))
-            })?
-        } else {
-            read_photo_raw_bytes(st, owner, cfg, &pp.path)
-                .await
-                .map_err(PhotoFetchErr::into_exec_err)?
-                .bytes
-        };
+        let (mount, rel) = st.vfs.resolve_in(real_no_slash, false).map_err(|e| {
+            tracing::warn!(path = %pp.path, error = %e.message, "vfs resolve_in failed");
+            FilmExecErr::fail("photo_not_found", format!("无法定位照片：{}", pp.path))
+        })?;
+
+        let entry = with_op_kind(OpKind::Background, mount.driver.stat(&rel))
+            .await
+            .map_err(|e| match e {
+                StorageError::RateLimited { message, .. } => FilmExecErr::fail(
+                    "rate_limited",
+                    format!("网盘触发访问限流，已停止读取且不自动重试：{message}"),
+                ),
+                StorageError::NotFound(_) => FilmExecErr::fail(
+                    "photo_not_found",
+                    format!("照片已被删除或不存在：{}", pp.path),
+                ),
+                other => {
+                    tracing::warn!(path = %pp.path, error = %other, "driver stat failed");
+                    FilmExecErr::fail("fetch_failed", format!("读取照片信息失败：{}", pp.path))
+                }
+            })?;
+        if entry.is_dir {
+            return Err(FilmExecErr::fail("photo_corrupt", "路径是目录而非照片"));
+        }
+
+        let work_hash = FilmWorkCache::work_hash(&pp.path, entry.size, entry.modified_unix);
+        let sm_hash =
+            GalleryEngine::cache_hash(&pp.path, entry.size, entry.modified_unix, ThumbSize::Sm);
+        pinned_work.push(work_cache.pin(&work_hash));
+        let disk_work_path = work_cache.work_path(&work_hash);
+
+        // 1. Prefer cached working image on disk (0 extra RAM copy, updating LRU timestamp!);
+        //    else build it ONCE from original; else (only when original genuinely cannot be
+        //    fetched, never on RateLimited/PermissionDenied) fall back with notice.
+        let (bytes_opt, work_path_opt, meta_orig_dims, sm_preview_bytes, is_work_webp) =
+            if work_cache.touch_cached_work(&work_hash).await {
+                let m = work_cache.read_meta(&work_hash).await.unwrap_or_default();
+                let dims = (m.orig_w > 0 && m.orig_h > 0).then_some((m.orig_w, m.orig_h));
+                let sm = st.gallery.read_cached(&sm_hash).await;
+                (None, Some(disk_work_path.clone()), dims, sm, true)
+            } else {
+                match work_cache
+                    .ensure_work_from_original(
+                        st,
+                        &pp.path,
+                        Arc::clone(&mount),
+                        &rel,
+                        &entry,
+                        cfg.max_photo_bytes,
+                    )
+                    .await
+                {
+                    Ok(bundle) => {
+                        let dims = (bundle.meta.orig_w > 0 && bundle.meta.orig_h > 0)
+                            .then_some((bundle.meta.orig_w, bundle.meta.orig_h));
+                        let sm = (!bundle.sm_bytes.is_empty()).then_some(bundle.sm_bytes);
+                        if work_cache.has_cached_work(&work_hash).await {
+                            (None, Some(disk_work_path.clone()), dims, sm, true)
+                        } else {
+                            (Some(bundle.work_bytes), None, dims, sm, true)
+                        }
+                    }
+                    Err(api_err) => {
+                        // Never silently degrade on 115 rate limit, permission denial, or disk full.
+                        if api_err.status == StatusCode::TOO_MANY_REQUESTS
+                            || api_err.status == StatusCode::FORBIDDEN
+                            || api_err.status == StatusCode::UNAUTHORIZED
+                            || api_err.error_code.as_deref() == Some("disk_full")
+                            || api_err.status == StatusCode::INSUFFICIENT_STORAGE
+                        {
+                            return Err(
+                                PhotoFetchErr::from_api_err(api_err, &pp.path).into_exec_err()
+                            );
+                        }
+
+                        // Attempt fallback to 1440 cache -> remote preview -> 480 cache.
+                        let lg_hash = GalleryEngine::cache_hash(
+                            &pp.path,
+                            entry.size,
+                            entry.modified_unix,
+                            ThumbSize::Lg,
+                        );
+                        let fallback = if let Some(b) = st.gallery.read_cached(&lg_hash).await {
+                            Some((b, "1440 缓存图"))
+                        } else if mount.cfg.kind != "fs" {
+                            match with_op_kind(OpKind::Background, mount.driver.thumbnail(&rel))
+                                .await
+                            {
+                                Ok(Some(remote)) => fetch_trusted_thumbnail(&remote)
+                                    .await
+                                    .ok()
+                                    .map(|b| (b, "网盘预览图")),
+                                Err(StorageError::RateLimited { message, .. }) => {
+                                    return Err(FilmExecErr::fail(
+                                        "rate_limited",
+                                        format!(
+                                            "网盘触发访问限流，已停止读取且不自动重试：{message}"
+                                        ),
+                                    ));
+                                }
+                                _ => st
+                                    .gallery
+                                    .read_cached(&sm_hash)
+                                    .await
+                                    .map(|b| (b, "480 缩略图")),
+                            }
+                        } else {
+                            st.gallery
+                                .read_cached(&sm_hash)
+                                .await
+                                .map(|b| (b, "480 缩略图"))
+                        };
+
+                        if let Some((fb_bytes, source_label)) = fallback {
+                            let fname = pp.path.rsplit('/').next().unwrap_or(&pp.path);
+                            fallback_notices.push(format!(
+                                "照片「{fname}」无法读取原图（{}），最终画面已退回使用{source_label}，清晰度可能略低",
+                                api_err.message
+                            ));
+                            (Some(fb_bytes), None, None, None, false)
+                        } else {
+                            return Err(
+                                PhotoFetchErr::from_api_err(api_err, &pp.path).into_exec_err()
+                            );
+                        }
+                    }
+                }
+            };
 
         let existing_boxes = pp.boxes.clone();
+        let want_bg = need_frame_bg.contains(&idx);
         let _decode_permit = decode_sem
             .acquire()
             .await
             .map_err(|_| FilmExecErr::fail("internal_error", "解码队列不可用"))?;
 
-        let (working_rgb, orig_w, orig_h, final_boxes) = tokio::task::spawn_blocking(move || {
+        let (loaded_photo, orig_w, orig_h, final_boxes) = tokio::task::spawn_blocking(move || {
+            if is_work_webp {
+                let header_dims = if let Some(ref wp) = work_path_opt {
+                    image::ImageReader::open(wp)
+                        .ok()
+                        .and_then(|r| r.with_guessed_format().ok())
+                        .and_then(|r| r.into_dimensions().ok())
+                } else if let Some(ref bytes) = bytes_opt {
+                    image::ImageReader::new(std::io::Cursor::new(bytes))
+                        .with_guessed_format()
+                        .ok()
+                        .and_then(|r| r.into_dimensions().ok())
+                } else {
+                    None
+                };
+                if let Some((dw, dh)) = header_dims {
+                    if dw < 16 || dh < 16 {
+                        return Err(PhotoFetchErr::Corrupt("图片尺寸过小".into()));
+                    }
+                    let preview_rgb = if let Some(sm_b) = sm_preview_bytes {
+                        image::load_from_memory(&sm_b).map(|im| im.into_rgb8()).ok()
+                    } else {
+                        None
+                    };
+                    let preview_rgb = match preview_rgb {
+                        Some(p) => Arc::new(p),
+                        None => {
+                            let full_bytes_owned;
+                            let slice: &[u8] = if let Some(ref wp) = work_path_opt {
+                                full_bytes_owned = std::fs::read(wp).map_err(|_| {
+                                    PhotoFetchErr::Corrupt("工作图缓存读取失败".into())
+                                })?;
+                                &full_bytes_owned
+                            } else {
+                                bytes_opt.as_deref().unwrap_or(&[])
+                            };
+                            let full = image::load_from_memory(slice)
+                                .map_err(|_| {
+                                    PhotoFetchErr::Corrupt("图片文件已损坏或格式不支持".into())
+                                })?
+                                .into_rgb8();
+                            let max_e = dw.max(dh);
+                            let p = if max_e > 480 {
+                                let sc = 480.0 / max_e as f32;
+                                image::imageops::resize(
+                                    &full,
+                                    ((dw as f32 * sc).round() as u32).max(16),
+                                    ((dh as f32 * sc).round() as u32).max(16),
+                                    image::imageops::FilterType::Triangle,
+                                )
+                            } else {
+                                full
+                            };
+                            Arc::new(p)
+                        }
+                    };
+                    let (ow, oh) = meta_orig_dims.unwrap_or((dw, dh));
+                    let boxes = if refresh_boxes_and_framing {
+                        fill_missing_boxes(&preview_rgb, &existing_boxes)
+                    } else {
+                        existing_boxes
+                    };
+                    let lp = if let Some(wp) = work_path_opt {
+                        LoadedPhoto::from_work_path(
+                            wp,
+                            dw,
+                            dh,
+                            ow,
+                            oh,
+                            preview_rgb,
+                            boxes.clone(),
+                            want_bg,
+                        )
+                    } else {
+                        LoadedPhoto::from_work_webp(
+                            Arc::new(bytes_opt.unwrap_or_default()),
+                            dw,
+                            dh,
+                            ow,
+                            oh,
+                            preview_rgb,
+                            boxes.clone(),
+                            want_bg,
+                        )
+                    };
+                    return Ok((lp, ow, oh, boxes));
+                }
+            }
+
+            let bytes = match bytes_opt {
+                Some(b) => b,
+                None => match work_path_opt.and_then(|wp| std::fs::read(wp).ok()) {
+                    Some(b) => b,
+                    None => {
+                        return Err(PhotoFetchErr::Corrupt("图片文件已损坏或格式不支持".into()))
+                    }
+                },
+            };
+
             let (orientation, _exif) = parse_exif_and_orientation(&bytes);
             let mut dyn_img = image::load_from_memory(&bytes)
                 .map_err(|_| PhotoFetchErr::Corrupt("图片文件已损坏或格式不支持".into()))?;
@@ -2482,15 +3114,17 @@ async fn load_selected_photos(
                 }
             }
             let rgb = dyn_img.into_rgb8();
-            let (w, h) = rgb.dimensions();
-            if w < 16 || h < 16 {
+            let (dw, dh) = rgb.dimensions();
+            if dw < 16 || dh < 16 {
                 return Err(PhotoFetchErr::Corrupt("图片尺寸过小".into()));
             }
-            // Resize immediately to <= 1920px long edge and DROP full-res buffer right here!
-            let working = if w.max(h) > 1920 {
-                let scale = 1920.0 / w.max(h) as f32;
-                let nw = ((w as f32 * scale).round() as u32).max(16);
-                let nh = ((h as f32 * scale).round() as u32).max(16);
+            let (ow, oh) = meta_orig_dims.unwrap_or((dw, dh));
+            // Keep landscape up to 2560px (native 1920px height on 4:3!) and portrait up to 1920px.
+            let max_edge = LoadedPhoto::max_working_edge(dw, dh);
+            let working = if dw.max(dh) > max_edge {
+                let scale = max_edge as f32 / dw.max(dh) as f32;
+                let nw = ((dw as f32 * scale).round() as u32).max(16);
+                let nh = ((dh as f32 * scale).round() as u32).max(16);
                 image::imageops::resize(&rgb, nw, nh, image::imageops::FilterType::Triangle)
             } else {
                 rgb
@@ -2500,33 +3134,33 @@ async fn load_selected_photos(
             } else {
                 existing_boxes
             };
-            Ok((working, w, h, boxes))
+            let lp = LoadedPhoto::from_rgb(working, boxes.clone(), want_bg);
+            Ok((lp, ow, oh, boxes))
         })
         .await
         .map_err(|_| FilmExecErr::fail("internal_error", "图片解码线程异常"))?
         .map_err(PhotoFetchErr::into_exec_err)?;
 
-        if refresh_boxes_and_framing {
+        if pp.width != orig_w || pp.height != orig_h {
             pp.width = orig_w;
             pp.height = orig_h;
+            dims_changed = true;
+        }
+        if refresh_boxes_and_framing {
             pp.boxes = final_boxes.clone();
         }
 
         loaded_idx_by_path.insert(pp.path.clone(), (idx, orig_w, orig_h, final_boxes));
-        out.push(LoadedPhoto::from_rgb(
-            working_rgb,
-            pp.boxes.clone(),
-            need_frame_bg.contains(&idx),
-        ));
+        out.push(loaded_photo);
     }
     trim_allocator_heaps();
 
-    // Recompute `shot.framed` on rerender (including rewind shots!) after swapped photos have updated dims & boxes.
-    if refresh_boxes_and_framing {
+    // Recompute `shot.framed` on rerender (or when Phase 2 work-image dimensions updated Phase 1 thumb dims).
+    if refresh_boxes_and_framing || dims_changed {
         recompute_plan_framing(plan, &mut out);
     }
 
-    Ok(out)
+    Ok((out, fallback_notices))
 }
 
 fn recompute_plan_framing(plan: &mut FilmPlan, loaded: &mut [LoadedPhoto]) {
@@ -2552,9 +3186,7 @@ fn recompute_plan_framing(plan: &mut FilmPlan, loaded: &mut [LoadedPhoto]) {
         if s.framed {
             for &pi in &s.photo_indices {
                 if let Some(lp) = loaded.get_mut(pi) {
-                    if lp.frame_bg_small.is_none() {
-                        *lp = LoadedPhoto::from_rgb(lp.rgb.clone(), lp.boxes.clone(), true);
-                    }
+                    lp.ensure_frame_bg();
                 }
             }
         }
@@ -2825,10 +3457,19 @@ pub fn apply_rerender_patches(
     }
     cap_fast_template_frames(&plan.template, &plan.photos, &mut plan.shots);
 
-    // Apply validated caption edits.
-    for cap in &mut plan.captions {
+    // Apply validated caption edits and track which 1-based sentences / slot IDs changed.
+    let mut edited_caption_nums: HashSet<usize> = HashSet::new();
+    let mut edited_caption_ids: HashSet<String> = HashSet::new();
+    for (idx, cap) in plan.captions.iter_mut().enumerate() {
         if let Some(ov) = caption_patches.get(&cap.id) {
             if let Some(ref t) = ov.text {
+                let changed = normalize_caption_for_repeat_check(t)
+                    != normalize_caption_for_repeat_check(&cap.text)
+                    || t != &cap.text;
+                if changed {
+                    edited_caption_nums.insert(idx + 1);
+                    edited_caption_ids.insert(cap.id.clone());
+                }
                 cap.text = t.clone();
             }
             if let Some(s) = ov.style {
@@ -2841,6 +3482,22 @@ pub fn apply_rerender_patches(
                 cap.deco = d;
             }
         }
+    }
+
+    // Always clear previous render's preview-fallback notices when creating a new version
+    // (the worker's `load_selected_photos` recomputes exact live fallback notices for THIS render),
+    // and prune stale "unchanged sentence" / "overlength caption" notices for manually edited slots.
+    if let Some(mut m) = plan
+        .ai_meta
+        .as_ref()
+        .and_then(|v| serde_json::from_value::<FilmAiMeta>(v.clone()).ok())
+    {
+        m.notices.retain(|n| !is_fallback_preview_notice(n));
+        if !edited_caption_nums.is_empty() {
+            prune_edited_caption_notices(&mut m, &edited_caption_nums, &edited_caption_ids);
+        }
+        finalize_ai_meta(&mut m);
+        plan.ai_meta = serde_json::to_value(&m).ok();
     }
 
     // If music changed, re-align all shot & caption timestamps onto the new track's beat table!
@@ -2885,4 +3542,92 @@ pub fn apply_rerender_patches(
 
     plan.schema_version = FILM_SCHEMA_VERSION;
     Ok(plan)
+}
+
+fn is_fallback_preview_notice(notice: &str) -> bool {
+    notice.contains("退回使用") && (notice.starts_with("照片「") || notice.contains("无法读取原图"))
+}
+
+fn extract_sentence_number(segment: &str) -> Option<usize> {
+    let rest = segment.split_once('第')?.1;
+    let digits: String = rest
+        .trim_start()
+        .chars()
+        .take_while(|c| c.is_ascii_digit())
+        .collect();
+    if digits.is_empty() {
+        return None;
+    }
+    let after = rest.trim_start().strip_prefix(&digits)?.trim_start();
+    if !after.starts_with('句') {
+        return None;
+    }
+    digits.parse::<usize>().ok()
+}
+
+fn prune_edited_caption_notices(
+    ai_meta: &mut FilmAiMeta,
+    edited_nums: &HashSet<usize>,
+    edited_ids: &HashSet<String>,
+) {
+    let mut updated = Vec::with_capacity(ai_meta.notices.len());
+    for notice in ai_meta.notices.drain(..) {
+        if notice.contains("未能换成功") {
+            // Standard format:
+            // "AI 重写后以下文案仍与上一版相同，未能换成功：第 1 句（标题）、第 3 句（结尾）（已保留原句，可在右侧手动修改）"
+            if let Some((prefix, rest)) = notice.split_once("未能换成功：") {
+                let (list_part, suffix) = if let Some((l, s)) = rest.split_once("（已保留原句")
+                {
+                    (l, format!("（已保留原句{s}"))
+                } else {
+                    (rest, String::new())
+                };
+                let remaining: Vec<&str> = list_part
+                    .split('、')
+                    .map(str::trim)
+                    .filter(|seg| !seg.is_empty())
+                    .filter(|seg| {
+                        extract_sentence_number(seg).is_none_or(|n| !edited_nums.contains(&n))
+                    })
+                    .collect();
+                if !remaining.is_empty() {
+                    updated.push(format!(
+                        "{prefix}未能换成功：{}{suffix}",
+                        remaining.join("、")
+                    ));
+                }
+                continue;
+            }
+            // Fallback format (e.g. "第 1 句未能换成功" or "第 1 句、第 3 句未能换成功"):
+            let mut mentioned = Vec::new();
+            let mut cursor = notice.as_str();
+            while let Some(pos) = cursor.find('第') {
+                let sub = &cursor[pos..];
+                if let Some(n) = extract_sentence_number(sub) {
+                    mentioned.push(n);
+                }
+                cursor = &sub['第'.len_utf8()..];
+            }
+            if !mentioned.is_empty() && mentioned.iter().all(|n| edited_nums.contains(n)) {
+                continue;
+            }
+        } else if notice.contains("部分 AI 文案超长") {
+            if let Some((prefix, rest)) = notice.split_once('（') {
+                if let Some((slots_str, tail)) = rest.split_once('）') {
+                    let remaining: Vec<&str> = slots_str
+                        .split(',')
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty() && !edited_ids.contains(*s))
+                        .collect();
+                    if remaining.is_empty() {
+                        continue;
+                    }
+                    updated.push(format!("{prefix}（{}）{tail}", remaining.join(", ")));
+                    continue;
+                }
+            }
+        }
+        updated.push(notice);
+    }
+    ai_meta.notices = updated;
 }

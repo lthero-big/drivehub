@@ -1,7 +1,7 @@
 // Typed API client, authenticated media URLs, batch launch handoff, and global background
 // job tracker for One-Click Film (RHEA-988).
 import { useEffect, useSyncExternalStore } from "react";
-import { call, tokens } from "./api";
+import { call, pathPassword, tokens } from "./api";
 import {
   createComposeController,
   createFilmTracker,
@@ -186,6 +186,9 @@ export interface FilmDirIndexStatus {
   total: number;
   done: number;
   failed: number;
+  rate_limited?: boolean;
+  error_message?: string | null;
+  retry_after_secs?: number | null;
 }
 
 export interface FilmMonthSubfolder {
@@ -406,6 +409,8 @@ export function filmThumbUrl(path: string): string {
   q.set("path", path);
   const t = tokens.get();
   if (t) q.set("access_token", t.access_token);
+  const pw = pathPassword.get();
+  if (pw) q.set("path_password", pw);
   return `/api/films/thumb?${q.toString()}`;
 }
 
