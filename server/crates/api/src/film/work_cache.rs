@@ -151,6 +151,7 @@ pub struct FilmWorkCache {
     max_bytes: AtomicU64,
     decode_sem: Arc<Semaphore>,
     encode_sem: Arc<Semaphore>,
+    local_thumb_sem: Arc<Semaphore>,
     work_in_flight: Arc<Mutex<HashMap<String, InFlightSlot<WorkInFlightVal>>>>,
     thumb_in_flight: Arc<Mutex<HashMap<String, InFlightSlot<ThumbInFlightVal>>>>,
     next_job_id: AtomicU64,
@@ -164,11 +165,17 @@ pub struct FilmWorkCache {
 
 impl FilmWorkCache {
     pub fn new(dir: PathBuf, max_bytes: u64, decode_sem: Arc<Semaphore>) -> Arc<Self> {
+        let local_thumb_conc = std::env::var("DRIVEHUB_THUMB_CONCURRENCY")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(4)
+            .clamp(1, 16);
         Arc::new(Self {
             dir: Mutex::new(dir),
             max_bytes: AtomicU64::new(max_bytes),
             decode_sem,
-            encode_sem: Arc::new(Semaphore::new(2)),
+            encode_sem: Arc::new(Semaphore::new(1)),
+            local_thumb_sem: Arc::new(Semaphore::new(local_thumb_conc)),
             work_in_flight: Arc::new(Mutex::new(HashMap::new())),
             thumb_in_flight: Arc::new(Mutex::new(HashMap::new())),
             next_job_id: AtomicU64::new(1),
@@ -225,6 +232,72 @@ impl FilmWorkCache {
         self.cache_dir()
             .join(prefix)
             .join(format!("{hash}.meta.json"))
+    }
+
+    /// Private film-only preview thumbnail path for remote provider thumbnails whose long edge
+    /// is `< 480px`. Keeping them separate ensures low-res provider previews never pollute the
+    /// shared public gallery 480px cache.
+    pub fn preview_thumb_path(&self, sm_hash: &str) -> PathBuf {
+        let prefix = &sm_hash[..2];
+        self.cache_dir()
+            .join("preview_thumbs")
+            .join(prefix)
+            .join(format!("{sm_hash}.webp"))
+    }
+
+    pub async fn read_preview_thumb(&self, sm_hash: &str) -> Option<Vec<u8>> {
+        let p = self.preview_thumb_path(sm_hash);
+        tokio::fs::read(&p).await.ok().filter(|b| !b.is_empty())
+    }
+
+    pub async fn write_preview_thumb(&self, sm_hash: &str, bytes: &[u8]) {
+        let dst = self.preview_thumb_path(sm_hash);
+        if let Some(parent) = dst.parent() {
+            if tokio::fs::create_dir_all(parent).await.is_err() {
+                return;
+            }
+        }
+        let tmp = dst.with_extension(format!("webp.tmp.{:08x}", rand::random::<u32>()));
+        if tokio::fs::write(&tmp, bytes).await.is_ok()
+            && tokio::fs::rename(&tmp, &dst).await.is_err()
+        {
+            let _ = tokio::fs::remove_file(&tmp).await;
+        }
+    }
+
+    pub async fn remove_preview_thumb(&self, sm_hash: &str) {
+        let _ = tokio::fs::remove_file(self.preview_thumb_path(sm_hash)).await;
+    }
+
+    /// Encodes a remote provider thumbnail to `<= 480px` WebP and stores it safely:
+    /// - Only writes to the shared gallery 480px cache (`st.gallery`) when the decoded provider
+    ///   thumbnail's long edge is `>= 480px` (or `>= orig_long_edge` if known and `< 480px`).
+    /// - Smaller provider thumbnails (`< 480px`) are stored ONLY in film's private
+    ///   `preview_thumbs/` cache so public galleries never receive blurry thumbnails.
+    ///
+    /// Returns `Some((webp_bytes, raw_w, raw_h, wrote_shared_gallery))`.
+    pub async fn save_remote_preview_sm(
+        &self,
+        st: &AppState,
+        sm_hash: &str,
+        raw_thumb: Vec<u8>,
+        known_orig_long_edge: Option<u32>,
+    ) -> Option<(Vec<u8>, u32, u32, bool)> {
+        let (sm_bytes, raw_w, raw_h) =
+            tokio::task::spawn_blocking(move || derive_sm_webp_with_dims(&raw_thumb))
+                .await
+                .ok()?
+                .ok()?;
+        let long_edge = raw_w.max(raw_h);
+        let qualifies_for_shared = long_edge >= ThumbSize::Sm.max_edge()
+            || known_orig_long_edge.is_some_and(|orig| orig > 0 && long_edge >= orig);
+        if qualifies_for_shared {
+            let _ = st.gallery.write_cache(sm_hash, &sm_bytes).await;
+            self.remove_preview_thumb(sm_hash).await;
+        } else {
+            self.write_preview_thumb(sm_hash, &sm_bytes).await;
+        }
+        Some((sm_bytes, raw_w, raw_h, qualifies_for_shared))
     }
 
     /// Pins `hash` so LRU eviction will not delete this working image while the guard is held.
@@ -478,7 +551,7 @@ impl FilmWorkCache {
             None
         };
 
-        let mut stream = with_op_kind(
+        let mut stream = match with_op_kind(
             OpKind::Background,
             mount.driver.read(
                 driver_rel,
@@ -489,9 +562,23 @@ impl FilmWorkCache {
             ),
         )
         .await
-        .map_err(ApiError::from)?;
+        {
+            Ok(s) => s,
+            Err(e @ StorageError::RateLimited { .. }) => return Err(ApiError::from(e)),
+            Err(other) => {
+                // Non-rate-limit read failures degrade to "no EXIF taken_at" without marking
+                // `exif_checked = true`, so preview-backed flows still succeed and retry later.
+                tracing::debug!(
+                    path = %real_path,
+                    error = %other,
+                    "peek_exif_header ignored non-rate-limit read error"
+                );
+                return Ok((None, ExtractedMeta::default()));
+            }
+        };
 
         let mut buf = Vec::with_capacity(16 * 1024);
+        let mut read_err = false;
         while let Some(chunk_res) = stream.next().await {
             match chunk_res {
                 Ok(chunk) => {
@@ -501,20 +588,128 @@ impl FilmWorkCache {
                         break;
                     }
                 }
-                Err(_) => break,
+                Err(other) => {
+                    tracing::debug!(
+                        path = %real_path,
+                        error = %other,
+                        "peek_exif_header stream interrupted by non-rate-limit error"
+                    );
+                    read_err = true;
+                    break;
+                }
             }
         }
 
         let wall_ts = parse_exif_wall_clock_ts(&buf);
         let (_, extracted) = parse_exif_and_orientation(&buf);
 
-        // Merge with any existing sidecar (preserving orig_w/orig_h if present).
-        let mut sidecar = self.read_meta(&hash).await.unwrap_or_default();
-        sidecar.exif_wall_clock_ts = wall_ts;
-        sidecar.exif_checked = true;
-        let _ = self.write_meta(&hash, &sidecar).await;
+        if !read_err {
+            // Merge with any existing sidecar (preserving orig_w/orig_h if present).
+            let mut sidecar = self.read_meta(&hash).await.unwrap_or_default();
+            sidecar.exif_wall_clock_ts = wall_ts;
+            sidecar.exif_checked = true;
+            let _ = self.write_meta(&hash, &sidecar).await;
+        }
 
         Ok((wall_ts, extracted))
+    }
+
+    /// Local-disk fast path: reads a local `fs` photo and generates ONLY the 480px `sm` WebP
+    /// thumbnail + EXIF metadata sidecar + `photo_meta` (NO 2560px working image!).
+    /// Used by local picker (`/api/films/thumb`), local private indexing, and local Phase-1
+    /// candidate analysis so unselected local photos never pay 2560px WebP encode cost.
+    /// Large files (`>= 12 MiB`, e.g. 48MP) serialize through `decode_sem(1)` to cap peak RSS,
+    /// while normal photos use `local_thumb_sem` (default 4, matching `GalleryEngine`).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn ensure_local_sm_only(
+        &self,
+        st: &AppState,
+        real_path: &str,
+        mount: &Mount,
+        driver_rel: &str,
+        entry: &Entry,
+        max_photo_bytes: u64,
+    ) -> ApiResult<(Vec<u8>, WorkImageMeta)> {
+        let work_hash = Self::work_hash(real_path, entry.size, entry.modified_unix);
+        let sm_hash =
+            GalleryEngine::cache_hash(real_path, entry.size, entry.modified_unix, ThumbSize::Sm);
+
+        if let Some(cached_sm) = st.gallery.read_cached(&sm_hash).await {
+            let sidecar = self.read_meta(&work_hash).await.unwrap_or_default();
+            if sidecar.exif_checked && sidecar.orig_w > 0 && sidecar.orig_h > 0 {
+                return Ok((cached_sm, sidecar));
+            }
+        }
+
+        if entry.size > max_photo_bytes {
+            return Err(ApiError(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                format!(
+                    "单张照片超过大小限制（{} MiB）",
+                    max_photo_bytes / (1024 * 1024)
+                ),
+            )
+            .with_code("photo_too_large"));
+        }
+
+        let large_original = entry.size >= 12 * 1024 * 1024;
+        let _decode_permit = if large_original {
+            Some(self.decode_sem.acquire().await.map_err(|_| {
+                ApiError(StatusCode::INTERNAL_SERVER_ERROR, "解码队列不可用".into())
+            })?)
+        } else {
+            None
+        };
+        let _thumb_permit = if !large_original {
+            Some(self.local_thumb_sem.acquire().await.map_err(|_| {
+                ApiError(StatusCode::INTERNAL_SERVER_ERROR, "缩略图队列不可用".into())
+            })?)
+        } else {
+            None
+        };
+
+        let mut stream = with_op_kind(OpKind::Background, mount.driver.read(driver_rel, None))
+            .await
+            .map_err(ApiError::from)?;
+        let limit = max_photo_bytes as usize;
+        let mut raw = Vec::with_capacity((entry.size as usize).min(limit));
+        while let Some(chunk_res) = stream.try_next().await.transpose() {
+            match chunk_res {
+                Ok(chunk) => {
+                    if raw.len().saturating_add(chunk.len()) > limit {
+                        return Err(ApiError(
+                            StatusCode::PAYLOAD_TOO_LARGE,
+                            "照片体积超出单张限制".into(),
+                        )
+                        .with_code("photo_too_large"));
+                    }
+                    raw.extend_from_slice(&chunk);
+                }
+                Err(e) => {
+                    return Err(ApiError(
+                        StatusCode::BAD_GATEWAY,
+                        format!("读取照片内容中断：{e}"),
+                    ));
+                }
+            }
+        }
+
+        let (sm_webp, work_meta, extracted_meta) =
+            tokio::task::spawn_blocking(move || decode_and_encode_sm_only(raw))
+                .await
+                .map_err(|e| {
+                    ApiError(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        format!("图片缩略图线程异常: {e}"),
+                    )
+                })??;
+
+        let _ = st.gallery.write_cache(&sm_hash, &sm_webp).await;
+        self.remove_preview_thumb(&sm_hash).await;
+        let _ = self.write_meta(&work_hash, &work_meta).await;
+        let _ = upsert_extracted_meta(&st.db, real_path, entry, &extracted_meta).await;
+
+        Ok((sm_webp, work_meta))
     }
 
     /// Reads the original photo ONCE (deduplicated across concurrent callers via single-flight,
@@ -533,6 +728,158 @@ impl FilmWorkCache {
         driver_rel: &str,
         entry: &Entry,
         max_photo_bytes: u64,
+    ) -> ApiResult<WorkImageBundle> {
+        self.ensure_work_internal(
+            st,
+            real_path,
+            mount,
+            driver_rel,
+            entry,
+            max_photo_bytes,
+            None,
+        )
+        .await
+    }
+
+    /// Remote-without-thumbnail fast-return variant for `/api/films/thumb`:
+    /// Reads the remote original ONCE (under `work_in_flight` so concurrent or subsequent
+    /// `ensure_work_from_original` calls never re-read the original!), immediately returns the
+    /// 480px `sm` WebP as soon as decode finishes, and completes 2560px working-image encoding
+    /// asynchronously in the background.
+    #[allow(clippy::too_many_arguments)]
+    async fn ensure_remote_sm_with_bg_work(
+        self: &Arc<Self>,
+        st: &AppState,
+        real_path: &str,
+        mount: Arc<Mount>,
+        driver_rel: &str,
+        entry: &Entry,
+        max_photo_bytes: u64,
+    ) -> ApiResult<Vec<u8>> {
+        let sm_hash =
+            GalleryEngine::cache_hash(real_path, entry.size, entry.modified_unix, ThumbSize::Sm);
+        let work_hash = Self::work_hash(real_path, entry.size, entry.modified_unix);
+
+        if let Some(sm) = st.gallery.read_cached(&sm_hash).await {
+            return Ok(sm);
+        }
+        if let Some(work_bytes) = self.read_cached_work(&work_hash).await {
+            let sm = tokio::task::spawn_blocking(move || derive_sm_webp(&work_bytes))
+                .await
+                .map_err(|e| {
+                    ApiError(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        format!("sm thumb worker panicked: {e}"),
+                    )
+                })??;
+            let _ = st.gallery.write_cache(&sm_hash, &sm).await;
+            self.remove_preview_thumb(&sm_hash).await;
+            return Ok(sm);
+        }
+        if mount.runtime.is_in_cooldown() {
+            return Err(cooldown_rate_limit_error(&mount));
+        }
+
+        let (sm_tx, sm_rx) = tokio::sync::oneshot::channel::<ApiResult<Vec<u8>>>();
+        let started_new = {
+            let mut map = self.work_in_flight.lock().unwrap();
+            if map.contains_key(&work_hash) {
+                false
+            } else {
+                let job_id = self.next_job_id.fetch_add(1, Ordering::Relaxed);
+                let (tx, rx) = watch::channel(None);
+                let waiter_dropped = Arc::new(Notify::new());
+                map.insert(
+                    work_hash.clone(),
+                    InFlightSlot {
+                        id: job_id,
+                        rx: rx.clone(),
+                        waiter_dropped: Arc::clone(&waiter_dropped),
+                    },
+                );
+                let guard = InFlightSlotGuard {
+                    map: Arc::clone(&self.work_in_flight),
+                    key: work_hash.clone(),
+                    id: job_id,
+                };
+                let me = Arc::clone(self);
+                let st_bg = st.clone();
+                let real_bg = real_path.to_string();
+                let mount_bg = Arc::clone(&mount);
+                let rel_bg = driver_rel.to_string();
+                let entry_bg = entry.clone();
+                let wh_bg = work_hash.clone();
+                let smh_bg = sm_hash.clone();
+                let notify_bg = Arc::clone(&waiter_dropped);
+
+                tokio::spawn(async move {
+                    let _guard = guard;
+                    // Keep one internal watch receiver alive once upstream starts so the
+                    // background 2560px work-image encode always finishes even after the HTTP
+                    // thumb response returns early via `sm_tx`.
+                    let _keep_rx = rx;
+                    match me
+                        .generate_work_single(
+                            &st_bg,
+                            &real_bg,
+                            &mount_bg,
+                            &rel_bg,
+                            &entry_bg,
+                            &wh_bg,
+                            &smh_bg,
+                            max_photo_bytes,
+                            job_id,
+                            &tx,
+                            &notify_bg,
+                            Some(sm_tx),
+                        )
+                        .await
+                    {
+                        Some(Ok(bundle)) => {
+                            let _ = tx.send(Some(Ok(bundle)));
+                        }
+                        Some(Err(err)) => {
+                            let _ = tx.send(Some(Err(SharedErr::from_api(err))));
+                        }
+                        None => {}
+                    }
+                });
+                true
+            }
+        };
+
+        if started_new {
+            match sm_rx.await {
+                Ok(res) => return res,
+                Err(_) => {
+                    if let Some(sm) = st.gallery.read_cached(&sm_hash).await {
+                        return Ok(sm);
+                    }
+                    return Err(ApiError(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "缩略图读取已取消，请稍后重试".into(),
+                    ));
+                }
+            }
+        }
+
+        // Another caller already started `work_in_flight` for this exact photo: await it!
+        let bundle = self
+            .ensure_work_from_original(st, real_path, mount, driver_rel, entry, max_photo_bytes)
+            .await?;
+        Ok(bundle.sm_bytes)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn ensure_work_internal(
+        self: &Arc<Self>,
+        st: &AppState,
+        real_path: &str,
+        mount: Arc<Mount>,
+        driver_rel: &str,
+        entry: &Entry,
+        max_photo_bytes: u64,
+        early_sm_tx: Option<tokio::sync::oneshot::Sender<ApiResult<Vec<u8>>>>,
     ) -> ApiResult<WorkImageBundle> {
         let work_hash = Self::work_hash(real_path, entry.size, entry.modified_unix);
         let sm_hash =
@@ -621,6 +968,7 @@ impl FilmWorkCache {
                             job_id,
                             &tx,
                             &notify_bg,
+                            early_sm_tx,
                         )
                         .await
                     {
@@ -685,7 +1033,16 @@ impl FilmWorkCache {
         job_id: u64,
         tx: &watch::Sender<Option<WorkInFlightVal>>,
         waiter_dropped: &Notify,
+        mut early_sm_tx: Option<tokio::sync::oneshot::Sender<ApiResult<Vec<u8>>>>,
     ) -> Option<ApiResult<WorkImageBundle>> {
+        let has_early_sm = early_sm_tx.is_some();
+        let mut fail_early = |err: ApiError| -> Option<ApiResult<WorkImageBundle>> {
+            if let Some(stx) = early_sm_tx.take() {
+                let _ = stx.send(Err(err.clone()));
+            }
+            Some(Err(err))
+        };
+
         // Re-check disk cache first.
         if let Some(work_bytes) = self.read_cached_work(work_hash).await {
             let meta = self.read_meta(work_hash).await.unwrap_or_default();
@@ -696,18 +1053,22 @@ impl FilmWorkCache {
                     match tokio::task::spawn_blocking(move || derive_sm_webp(&wb)).await {
                         Ok(Ok(sm)) => {
                             let _ = st.gallery.write_cache(sm_hash, &sm).await;
+                            self.remove_preview_thumb(sm_hash).await;
                             sm
                         }
-                        Ok(Err(e)) => return Some(Err(e)),
+                        Ok(Err(e)) => return fail_early(e),
                         Err(e) => {
-                            return Some(Err(ApiError(
+                            return fail_early(ApiError(
                                 StatusCode::INTERNAL_SERVER_ERROR,
                                 format!("sm thumb worker panicked: {e}"),
-                            )))
+                            ))
                         }
                     }
                 }
             };
+            if let Some(stx) = early_sm_tx.take() {
+                let _ = stx.send(Ok(sm_bytes.clone()));
+            }
             return Some(Ok(WorkImageBundle {
                 work_hash: work_hash.to_string(),
                 work_bytes,
@@ -717,17 +1078,20 @@ impl FilmWorkCache {
         }
 
         if entry.size > max_photo_bytes {
-            return Some(Err(ApiError(
-                StatusCode::PAYLOAD_TOO_LARGE,
-                format!(
-                    "单张照片超过大小限制（{} MiB）",
-                    max_photo_bytes / (1024 * 1024)
-                ),
-            )
-            .with_code("photo_too_large")));
+            return fail_early(
+                ApiError(
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    format!(
+                        "单张照片超过大小限制（{} MiB）",
+                        max_photo_bytes / (1024 * 1024)
+                    ),
+                )
+                .with_code("photo_too_large"),
+            );
         }
 
-        if Self::abandon_if_no_waiters(&self.work_in_flight, work_hash, job_id, tx) {
+        if !has_early_sm && Self::abandon_if_no_waiters(&self.work_in_flight, work_hash, job_id, tx)
+        {
             return None;
         }
 
@@ -744,16 +1108,18 @@ impl FilmWorkCache {
             .await?
             {
                 Ok(p) => p,
-                Err(e) => return Some(Err(ApiError::from(e))),
+                Err(e) => return fail_early(ApiError::from(e)),
             };
 
             loop {
-                if Self::abandon_if_no_waiters(&self.work_in_flight, work_hash, job_id, tx) {
+                if !has_early_sm
+                    && Self::abandon_if_no_waiters(&self.work_in_flight, work_hash, job_id, tx)
+                {
                     return None;
                 }
                 let wait = match mount.runtime.cover_pacing_wait().await {
                     Ok(w) => w,
-                    Err(e) => return Some(Err(ApiError::from(e))),
+                    Err(e) => return fail_early(ApiError::from(e)),
                 };
                 if !wait.is_zero() {
                     Self::wait_cancellable(
@@ -767,7 +1133,9 @@ impl FilmWorkCache {
                     .await?;
                     continue;
                 }
-                if Self::abandon_if_no_waiters(&self.work_in_flight, work_hash, job_id, tx) {
+                if !has_early_sm
+                    && Self::abandon_if_no_waiters(&self.work_in_flight, work_hash, job_id, tx)
+                {
                     return None;
                 }
                 match mount.runtime.try_commit_cover_start().await {
@@ -783,46 +1151,65 @@ impl FilmWorkCache {
                         )
                         .await?;
                     }
-                    Err(e) => return Some(Err(ApiError::from(e))),
+                    Err(e) => return fail_early(ApiError::from(e)),
                 }
             }
             Some(permit)
         } else {
             if mount.runtime.is_in_cooldown() {
-                return Some(Err(cooldown_rate_limit_error(mount)));
+                return fail_early(cooldown_rate_limit_error(mount));
             }
             None
         };
 
-        if Self::abandon_if_no_waiters(&self.work_in_flight, work_hash, job_id, tx) {
+        if !has_early_sm && Self::abandon_if_no_waiters(&self.work_in_flight, work_hash, job_id, tx)
+        {
             return None;
         }
+
+        // For very large originals (>= 12 MiB, e.g. 48MP photos), acquire `decode_sem` BEFORE
+        // buffering raw bytes so concurrent tasks never stack multiple 20+ MiB raw files +
+        // 144 MiB decoded bitmaps simultaneously in RAM.
+        let large_original = entry.size >= 12 * 1024 * 1024;
+        let mut decode_permit = if large_original {
+            match self.decode_sem.acquire().await {
+                Ok(p) => Some(p),
+                Err(_) => {
+                    return fail_early(ApiError(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "解码队列不可用".into(),
+                    ));
+                }
+            }
+        } else {
+            None
+        };
 
         // Read original bytes ONCE from storage driver under OpKind::Background.
         let mut stream =
             match with_op_kind(OpKind::Background, mount.driver.read(driver_rel, None)).await {
                 Ok(s) => s,
-                Err(e) => return Some(Err(ApiError::from(e))),
+                Err(e) => return fail_early(ApiError::from(e)),
             };
         let limit = max_photo_bytes as usize;
-        let mut raw = Vec::with_capacity((entry.size as usize).min(4 * 1024 * 1024));
+        let init_cap = (entry.size as usize).min(limit);
+        let mut raw = Vec::with_capacity(init_cap);
         while let Some(chunk_res) = stream.try_next().await.transpose() {
             match chunk_res {
                 Ok(chunk) => {
                     if raw.len().saturating_add(chunk.len()) > limit {
-                        return Some(Err(ApiError(
-                            StatusCode::PAYLOAD_TOO_LARGE,
-                            "照片体积超出单张限制".into(),
-                        )
-                        .with_code("photo_too_large")));
+                        return fail_early(
+                            ApiError(StatusCode::PAYLOAD_TOO_LARGE, "照片体积超出单张限制".into())
+                                .with_code("photo_too_large"),
+                        );
                     }
                     raw.extend_from_slice(&chunk);
                 }
                 Err(e) => {
-                    return Some(Err(ApiError(
+                    return fail_early(ApiError(
                         StatusCode::BAD_GATEWAY,
                         format!("读取照片内容中断：{e}"),
-                    )));
+                    ));
                 }
             }
         }
@@ -830,37 +1217,50 @@ impl FilmWorkCache {
         drop(_mount_permit);
 
         // Stage 1: Strict 1-at-a-time full-res decode -> immediately downscale to <=2560 and DROP
-        // full-res buffer so 48MP photos never double RAM!
-        let decode_permit = match self.decode_sem.acquire().await {
-            Ok(p) => p,
-            Err(_) => {
-                return Some(Err(ApiError(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "解码队列不可用".into(),
-                )));
-            }
-        };
+        // full-res buffer so 48MP photos never double RAM! Also build 480px `sm_webp` right away
+        // (~5 ms) so remote-without-preview `/api/films/thumb` returns IMMEDIATELY while 2560px
+        // WebP encoding completes in the background!
+        if decode_permit.is_none() {
+            decode_permit = match self.decode_sem.acquire().await {
+                Ok(p) => Some(p),
+                Err(_) => {
+                    return fail_early(ApiError(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "解码队列不可用".into(),
+                    ));
+                }
+            };
+        }
         let decoded =
             match tokio::task::spawn_blocking(move || decode_and_downscale_work(raw)).await {
                 Ok(Ok(d)) => d,
                 Ok(Err(e)) => {
                     drop(decode_permit);
-                    return Some(Err(e));
+                    return fail_early(e);
                 }
                 Err(e) => {
                     drop(decode_permit);
-                    return Some(Err(ApiError(
+                    return fail_early(ApiError(
                         StatusCode::INTERNAL_SERVER_ERROR,
                         format!("图片解码线程异常: {e}"),
-                    )));
+                    ));
                 }
             };
-        // Full-res buffer has been dropped inside `decode_and_downscale_work`; release `decode_sem`
-        // before WebP encoding so pipelined work stays fast without doubling 48MP memory!
         drop(decode_permit);
 
-        // Stage 2: Encode work image (<=2560 WebP q=85) + sm thumb (<=480 WebP q=78) from the
-        // already-small `<=2560` image under bounded `encode_sem`.
+        // Persist crisp 480px `sm` thumb immediately and wake any early thumb caller BEFORE
+        // encoding the 2560px working image!
+        let sm_webp = decoded.sm_webp.clone();
+        if let Err(e) = st.gallery.write_cache(sm_hash, &sm_webp).await {
+            tracing::warn!(path = %real_path, error = %e, "failed to write 480px sm thumb cache");
+        } else {
+            self.remove_preview_thumb(sm_hash).await;
+        }
+        if let Some(stx) = early_sm_tx.take() {
+            let _ = stx.send(Ok(sm_webp.clone()));
+        }
+
+        // Stage 2: Encode 2560px work image (WebP q=85) under bounded `encode_sem`.
         let _encode_permit = match self.encode_sem.acquire().await {
             Ok(p) => p,
             Err(_) => {
@@ -870,7 +1270,7 @@ impl FilmWorkCache {
                 )));
             }
         };
-        let encoded = match tokio::task::spawn_blocking(move || encode_work_and_sm(decoded)).await {
+        let encoded = match tokio::task::spawn_blocking(move || encode_work_only(decoded)).await {
             Ok(Ok(e)) => e,
             Ok(Err(e)) => return Some(Err(e)),
             Err(e) => {
@@ -882,7 +1282,7 @@ impl FilmWorkCache {
         };
         drop(_encode_permit);
 
-        // Persist working image + sidecar atomically, plus 480px sm cache and photo_meta.
+        // Persist working image + sidecar atomically, plus `photo_meta`.
         if let Err(e) = self
             .write_work_image(work_hash, &encoded.work_webp, Some(&encoded.work_meta))
             .await
@@ -895,9 +1295,6 @@ impl FilmWorkCache {
                 )
                 .with_code("disk_full")));
             }
-        }
-        if let Err(e) = st.gallery.write_cache(sm_hash, &encoded.sm_webp).await {
-            tracing::warn!(path = %real_path, error = %e, "failed to write 480px sm thumb cache");
         }
         if let Err(e) =
             upsert_extracted_meta(&st.db, real_path, entry, &encoded.extracted_meta).await
@@ -969,7 +1366,15 @@ impl FilmWorkCache {
                     )
                 })??;
             let _ = st.gallery.write_cache(&sm_hash, &sm).await;
+            self.remove_preview_thumb(&sm_hash).await;
             return Ok((sm, etag));
+        }
+
+        // 3b. Film-private `< 480px` preview thumb hit (0 upstream reads, works in cooldown,
+        //     without polluting shared public gallery cache).
+        if let Some(prev_bytes) = self.read_preview_thumb(&sm_hash).await {
+            let prev_etag = GalleryEngine::etag_for(&format!("preview:{sm_hash}"));
+            return Ok((prev_bytes, prev_etag));
         }
 
         // 4. Cooldown fast-fail before queuing.
@@ -1088,7 +1493,8 @@ impl FilmWorkCache {
         }
 
         // On remote mounts, ALWAYS prefer provider thumbnail so browsing 200-photo directories
-        // triggers 0 full original downloads.
+        // triggers 0 full original downloads. Sub-480px previews stay in film's private cache so
+        // they never pollute the shared public gallery cache.
         if mount.cfg.kind != "fs" {
             if mount.runtime.is_in_cooldown() {
                 return Some(Err(cooldown_rate_limit_error(&mount)));
@@ -1096,11 +1502,16 @@ impl FilmWorkCache {
             match with_op_kind(OpKind::Background, mount.driver.thumbnail(driver_rel)).await {
                 Ok(Some(remote)) => {
                     if let Ok(raw_thumb) = fetch_trusted_thumbnail(&remote).await {
-                        if let Ok(Ok(sm)) =
-                            tokio::task::spawn_blocking(move || derive_sm_webp(&raw_thumb)).await
+                        if let Some((sm, _tw, _th, wrote_shared)) = self
+                            .save_remote_preview_sm(st, sm_hash, raw_thumb, None)
+                            .await
                         {
-                            let _ = st.gallery.write_cache(sm_hash, &sm).await;
-                            return Some(Ok((sm, etag.to_string())));
+                            let out_etag = if wrote_shared {
+                                etag.to_string()
+                            } else {
+                                GalleryEngine::etag_for(&format!("preview:{sm_hash}"))
+                            };
+                            return Some(Ok((sm, out_etag)));
                         }
                     }
                 }
@@ -1116,16 +1527,40 @@ impl FilmWorkCache {
             return None;
         }
 
-        // Fallback (local fs or remote without usable thumbnail): read original ONCE to generate
-        // BOTH work image (<=2560) and sm thumb (480) + photo_meta! Cancel cleanly if all HTTP
-        // waiters disconnect while queued for 115 pacing.
-        let bundle_res = Self::wait_cancellable(
+        // Local fs mount: generate ONLY 480px `sm` + metadata (no 2560px working image!), matching
+        // old picker speed while keeping 48MP photos bounded.
+        if mount.cfg.kind == "fs" {
+            let sm_res = Self::wait_cancellable(
+                &self.thumb_in_flight,
+                sm_hash,
+                job_id,
+                tx,
+                waiter_dropped,
+                self.ensure_local_sm_only(
+                    st,
+                    real_path,
+                    &mount,
+                    driver_rel,
+                    entry,
+                    max_photo_bytes,
+                ),
+            )
+            .await?;
+            return match sm_res {
+                Ok((sm, _meta)) => Some(Ok((sm, etag.to_string()))),
+                Err(e) => Some(Err(e)),
+            };
+        }
+
+        // Remote mount without usable provider thumbnail: read original ONCE, return 480px `sm`
+        // immediately once decoded, and encode the 2560px working image in the background!
+        let sm_res = Self::wait_cancellable(
             &self.thumb_in_flight,
             sm_hash,
             job_id,
             tx,
             waiter_dropped,
-            self.ensure_work_from_original(
+            self.ensure_remote_sm_with_bg_work(
                 st,
                 real_path,
                 mount,
@@ -1136,8 +1571,8 @@ impl FilmWorkCache {
         )
         .await?;
 
-        match bundle_res {
-            Ok(bundle) => Some(Ok((bundle.sm_bytes, etag.to_string()))),
+        match sm_res {
+            Ok(sm) => Some(Ok((sm, etag.to_string()))),
             Err(e) => Some(Err(e)),
         }
     }
@@ -1155,6 +1590,7 @@ pub fn cooldown_rate_limit_error(mount: &Mount) -> ApiError {
 
 struct DecodedWorkStage {
     work_img: DynamicImage,
+    sm_webp: Vec<u8>,
     work_meta: WorkImageMeta,
     extracted_meta: ExtractedMeta,
 }
@@ -1164,6 +1600,51 @@ struct EncodedWorkStage {
     sm_webp: Vec<u8>,
     work_meta: WorkImageMeta,
     extracted_meta: ExtractedMeta,
+}
+
+fn decode_and_encode_sm_only(raw: Vec<u8>) -> ApiResult<(Vec<u8>, WorkImageMeta, ExtractedMeta)> {
+    let (orientation, mut extracted_meta) = parse_exif_and_orientation(&raw);
+    let exif_wall_clock_ts = parse_exif_wall_clock_ts(&raw);
+
+    let mut dyn_img = image::load_from_memory(&raw).map_err(|e| {
+        ApiError(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            format!("图片文件已损坏或格式不支持: {e}"),
+        )
+        .with_code("photo_corrupt")
+    })?;
+    drop(raw);
+
+    if let Some(orient) = orientation {
+        if orient != Orientation::NoTransforms {
+            dyn_img.apply_orientation(orient);
+        }
+    }
+
+    let (orig_w, orig_h) = dyn_img.dimensions();
+    if orig_w < 16 || orig_h < 16 {
+        return Err(ApiError(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "图片尺寸过小".into(),
+        ));
+    }
+
+    extracted_meta.width = orig_w as i64;
+    extracted_meta.height = orig_h as i64;
+
+    let sm_img = downscale_no_alpha_bloat(dyn_img, ThumbSize::Sm.max_edge());
+    extracted_meta.dominant_color = compute_dominant_color(&sm_img);
+    let sm_webp = encode_webp_exact(&sm_img, ThumbSize::Sm.quality())?;
+    drop(sm_img);
+
+    let work_meta = WorkImageMeta {
+        orig_w,
+        orig_h,
+        exif_wall_clock_ts,
+        exif_checked: true,
+    };
+
+    Ok((sm_webp, work_meta, extracted_meta))
 }
 
 fn decode_and_downscale_work(raw: Vec<u8>) -> ApiResult<DecodedWorkStage> {
@@ -1200,6 +1681,33 @@ fn decode_and_downscale_work(raw: Vec<u8>) -> ApiResult<DecodedWorkStage> {
     // without DynamicImage::resize's extra RGBA8 conversion copy (saves ~50-190 MB peak RAM!).
     let work_img = downscale_no_alpha_bloat(dyn_img, WORK_IMAGE_MAX_EDGE);
 
+    // Derive crisp 480px `sm_webp` immediately (~5 ms) so remote-without-preview thumb callers
+    // can return right away while 2560px WebP encoding runs in the background.
+    let (w, h) = work_img.dimensions();
+    let sm_edge = ThumbSize::Sm.max_edge();
+    let sm_img = if w > sm_edge || h > sm_edge {
+        let scale = sm_edge as f64 / w.max(h) as f64;
+        let nw = ((w as f64 * scale).round() as u32).max(1);
+        let nh = ((h as f64 * scale).round() as u32).max(1);
+        if let Some(rgb) = work_img.as_rgb8() {
+            DynamicImage::ImageRgb8(downscale_rgb_fast(rgb, nw, nh))
+        } else if let Some(rgba) = work_img.as_rgba8() {
+            DynamicImage::ImageRgba8(image::imageops::resize(
+                rgba,
+                nw,
+                nh,
+                image::imageops::FilterType::Triangle,
+            ))
+        } else {
+            work_img.resize(sm_edge, sm_edge, image::imageops::FilterType::Triangle)
+        }
+    } else {
+        work_img.clone()
+    };
+    extracted_meta.dominant_color = compute_dominant_color(&sm_img);
+    let sm_webp = encode_webp_exact(&sm_img, ThumbSize::Sm.quality())?;
+    drop(sm_img);
+
     let work_meta = WorkImageMeta {
         orig_w,
         orig_h,
@@ -1209,9 +1717,110 @@ fn decode_and_downscale_work(raw: Vec<u8>) -> ApiResult<DecodedWorkStage> {
 
     Ok(DecodedWorkStage {
         work_img,
+        sm_webp,
         work_meta,
         extracted_meta,
     })
+}
+
+#[inline]
+fn trim_work_heaps() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    unsafe {
+        extern "C" {
+            fn malloc_trim(pad: usize) -> std::os::raw::c_int;
+        }
+        let _ = malloc_trim(0);
+    }
+}
+
+/// Fast single-pass zero-intermediate-buffer RGB8 downscaler:
+/// - Integer box-area averaging when downscaling >= 2x (e.g. 48MP 8000x6000 -> 2560x1920 or
+///   2560x1920 -> 480x360): sharp alias-free output with 0 intermediate buffer (saves 46 MB on 48MP).
+/// - Fixed-point bilinear interpolation when downscaling < 2x (e.g. 4000x3000 -> 2560x1920):
+///   ~4x faster than `image::imageops::resize` with 0 intermediate buffer (saves 23 MB on 12MP).
+fn downscale_rgb_fast(src: &image::RgbImage, nw: u32, nh: u32) -> image::RgbImage {
+    let (sw, sh) = src.dimensions();
+    let sw_u = sw as usize;
+    let sh_u = sh as usize;
+    let dw_u = nw as usize;
+    let dh_u = nh as usize;
+    let sraw = src.as_raw();
+    let mut dst = vec![0u8; dw_u * dh_u * 3];
+
+    if sw_u >= dw_u * 2 || sh_u >= dh_u * 2 {
+        let mut x_bounds: Vec<(usize, usize)> = Vec::with_capacity(dw_u);
+        for dx in 0..dw_u {
+            let x0 = (dx * sw_u) / dw_u;
+            let x1 = (((dx + 1) * sw_u) / dw_u).max(x0 + 1).min(sw_u);
+            x_bounds.push((x0, x1));
+        }
+        for dy in 0..dh_u {
+            let y0 = (dy * sh_u) / dh_u;
+            let y1 = (((dy + 1) * sh_u) / dh_u).max(y0 + 1).min(sh_u);
+            let dst_row = dy * dw_u * 3;
+            for (dx, &(x0, x1)) in x_bounds.iter().enumerate() {
+                let mut sr = 0u32;
+                let mut sg = 0u32;
+                let mut sb = 0u32;
+                for sy in y0..y1 {
+                    let row_off = sy * sw_u * 3;
+                    for sx in x0..x1 {
+                        let off = row_off + sx * 3;
+                        sr += sraw[off] as u32;
+                        sg += sraw[off + 1] as u32;
+                        sb += sraw[off + 2] as u32;
+                    }
+                }
+                let cnt = ((y1 - y0) * (x1 - x0)) as u32;
+                let doff = dst_row + dx * 3;
+                dst[doff] = ((sr + cnt / 2) / cnt) as u8;
+                dst[doff + 1] = ((sg + cnt / 2) / cnt) as u8;
+                dst[doff + 2] = ((sb + cnt / 2) / cnt) as u8;
+            }
+        }
+    } else {
+        let x_scale = sw as f32 / nw as f32;
+        let y_scale = sh as f32 / nh as f32;
+        let max_sx = (sw_u - 1) as f32;
+        let max_sy = (sh_u - 1) as f32;
+        let mut x_lut: Vec<(usize, usize, u32, u32)> = Vec::with_capacity(dw_u);
+        for dx in 0..dw_u {
+            let sx = ((dx as f32 + 0.5) * x_scale - 0.5).clamp(0.0, max_sx);
+            let x0 = sx as usize;
+            let x1 = (x0 + 1).min(sw_u - 1);
+            let fx = ((sx - x0 as f32) * 256.0) as u32;
+            x_lut.push((x0 * 3, x1 * 3, 256 - fx, fx));
+        }
+        for dy in 0..dh_u {
+            let sy = ((dy as f32 + 0.5) * y_scale - 0.5).clamp(0.0, max_sy);
+            let y0 = sy as usize;
+            let y1 = (y0 + 1).min(sh_u - 1);
+            let fy = ((sy - y0 as f32) * 256.0) as u32;
+            let ify = 256 - fy;
+            let row0 = y0 * sw_u * 3;
+            let row1 = y1 * sw_u * 3;
+            let dst_row = dy * dw_u * 3;
+            for (dx, &(x0o, x1o, ifx, fx)) in x_lut.iter().enumerate() {
+                let p00 = row0 + x0o;
+                let p10 = row0 + x1o;
+                let p01 = row1 + x0o;
+                let p11 = row1 + x1o;
+                let r0 = sraw[p00] as u32 * ifx + sraw[p10] as u32 * fx;
+                let r1 = sraw[p01] as u32 * ifx + sraw[p11] as u32 * fx;
+                let g0 = sraw[p00 + 1] as u32 * ifx + sraw[p10 + 1] as u32 * fx;
+                let g1 = sraw[p01 + 1] as u32 * ifx + sraw[p11 + 1] as u32 * fx;
+                let b0 = sraw[p00 + 2] as u32 * ifx + sraw[p10 + 2] as u32 * fx;
+                let b1 = sraw[p01 + 2] as u32 * ifx + sraw[p11 + 2] as u32 * fx;
+                let doff = dst_row + dx * 3;
+                dst[doff] = ((r0 * ify + r1 * fy + 32768) >> 16) as u8;
+                dst[doff + 1] = ((g0 * ify + g1 * fy + 32768) >> 16) as u8;
+                dst[doff + 2] = ((b0 * ify + b1 * fy + 32768) >> 16) as u8;
+            }
+        }
+    }
+
+    image::RgbImage::from_raw(nw, nh, dst).expect("downscale_rgb_fast buffer size")
 }
 
 fn downscale_no_alpha_bloat(img: DynamicImage, max_edge: u32) -> DynamicImage {
@@ -1222,61 +1831,41 @@ fn downscale_no_alpha_bloat(img: DynamicImage, max_edge: u32) -> DynamicImage {
     let scale = max_edge as f64 / w.max(h) as f64;
     let nw = ((w as f64 * scale).round() as u32).max(1);
     let nh = ((h as f64 * scale).round() as u32).max(1);
-    if img.color().has_alpha() {
+    let huge = (w as u64) * (h as u64) >= 12_000_000;
+    let out = if img.color().has_alpha() {
         let rgba = img.into_rgba8();
         let resized = image::imageops::resize(&rgba, nw, nh, image::imageops::FilterType::Triangle);
         drop(rgba);
         DynamicImage::ImageRgba8(resized)
     } else {
         let rgb = img.into_rgb8();
-        let resized = image::imageops::resize(&rgb, nw, nh, image::imageops::FilterType::Triangle);
+        let resized = downscale_rgb_fast(&rgb, nw, nh);
         drop(rgb);
         DynamicImage::ImageRgb8(resized)
+    };
+    if huge {
+        trim_work_heaps();
     }
+    out
 }
 
-fn encode_work_and_sm(mut stage: DecodedWorkStage) -> ApiResult<EncodedWorkStage> {
-    let (w, h) = stage.work_img.dimensions();
-    let sm_edge = ThumbSize::Sm.max_edge();
-    let sm_img = if w > sm_edge || h > sm_edge {
-        let scale = sm_edge as f64 / w.max(h) as f64;
-        let nw = ((w as f64 * scale).round() as u32).max(1);
-        let nh = ((h as f64 * scale).round() as u32).max(1);
-        if let Some(rgb) = stage.work_img.as_rgb8() {
-            DynamicImage::ImageRgb8(image::imageops::resize(
-                rgb,
-                nw,
-                nh,
-                image::imageops::FilterType::Triangle,
-            ))
-        } else if let Some(rgba) = stage.work_img.as_rgba8() {
-            DynamicImage::ImageRgba8(image::imageops::resize(
-                rgba,
-                nw,
-                nh,
-                image::imageops::FilterType::Triangle,
-            ))
-        } else {
-            stage
-                .work_img
-                .resize(sm_edge, sm_edge, image::imageops::FilterType::Triangle)
-        }
-    } else {
-        stage.work_img.clone()
-    };
-    stage.extracted_meta.dominant_color = compute_dominant_color(&sm_img);
-    let sm_webp = encode_webp_exact(&sm_img, ThumbSize::Sm.quality())?;
-    drop(sm_img);
+fn encode_work_only(stage: DecodedWorkStage) -> ApiResult<EncodedWorkStage> {
     let work_webp = encode_webp_exact(&stage.work_img, WORK_IMAGE_WEBP_QUALITY)?;
+    drop(stage.work_img);
+    trim_work_heaps();
     Ok(EncodedWorkStage {
         work_webp,
-        sm_webp,
+        sm_webp: stage.sm_webp,
         work_meta: stage.work_meta,
         extracted_meta: stage.extracted_meta,
     })
 }
 
 pub fn derive_sm_webp(bytes: &[u8]) -> ApiResult<Vec<u8>> {
+    derive_sm_webp_with_dims(bytes).map(|(sm, _, _)| sm)
+}
+
+pub fn derive_sm_webp_with_dims(bytes: &[u8]) -> ApiResult<(Vec<u8>, u32, u32)> {
     let (orientation, _) = parse_exif_and_orientation(bytes);
     let mut img = image::load_from_memory(bytes).map_err(|e| {
         ApiError(
@@ -1289,16 +1878,16 @@ pub fn derive_sm_webp(bytes: &[u8]) -> ApiResult<Vec<u8>> {
             img.apply_orientation(orient);
         }
     }
-    encode_webp_resized(&img, ThumbSize::Sm.max_edge(), ThumbSize::Sm.quality())
-}
-
-fn encode_webp_resized(img: &DynamicImage, max_edge: u32, quality: f32) -> ApiResult<Vec<u8>> {
     let (w, h) = img.dimensions();
-    if w <= max_edge && h <= max_edge {
-        return encode_webp_exact(img, quality);
+    if w < 16 || h < 16 {
+        return Err(ApiError(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "图片尺寸过小".into(),
+        ));
     }
-    let resized = img.resize(max_edge, max_edge, image::imageops::FilterType::CatmullRom);
-    encode_webp_exact(&resized, quality)
+    let sm_img = downscale_no_alpha_bloat(img, ThumbSize::Sm.max_edge());
+    let sm = encode_webp_exact(&sm_img, ThumbSize::Sm.quality())?;
+    Ok((sm, w, h))
 }
 
 fn encode_webp_exact(img: &DynamicImage, quality: f32) -> ApiResult<Vec<u8>> {

@@ -175,17 +175,33 @@ impl drivehub_storage::StorageDriver for CountingDriver {
     async fn stat(&self, path: &str) -> drivehub_storage::Result<drivehub_storage::Entry> {
         let key = path.trim_matches('/');
         let files = self.files.lock().unwrap();
-        let f = files
-            .get(key)
-            .ok_or_else(|| drivehub_storage::StorageError::NotFound(key.to_string()))?;
-        drivehub_storage::mark_upstream_api_success();
-        Ok(drivehub_storage::Entry {
-            path: key.to_string(),
-            name: f.name.clone(),
-            is_dir: false,
-            size: f.reported_size,
-            modified_unix: f.modified_unix,
-        })
+        if let Some(f) = files.get(key) {
+            drivehub_storage::mark_upstream_api_success();
+            return Ok(drivehub_storage::Entry {
+                path: key.to_string(),
+                name: f.name.clone(),
+                is_dir: false,
+                size: f.reported_size,
+                modified_unix: f.modified_unix,
+            });
+        }
+        let dir_prefix = if key.is_empty() {
+            String::new()
+        } else {
+            format!("{key}/")
+        };
+        if key.is_empty() || files.keys().any(|k| k.starts_with(&dir_prefix)) {
+            drivehub_storage::mark_upstream_api_success();
+            let name = key.rsplit('/').next().unwrap_or(key).to_string();
+            return Ok(drivehub_storage::Entry {
+                path: key.to_string(),
+                name,
+                is_dir: true,
+                size: 0,
+                modified_unix: None,
+            });
+        }
+        Err(drivehub_storage::StorageError::NotFound(key.to_string()))
     }
 
     async fn read(
@@ -1051,13 +1067,28 @@ async fn source_replacement_orientation_no_upscale_and_acl_password_revocation()
         .unwrap()
         .as_secs() as i64;
     let wh_small = FilmWorkCache::work_hash("/loc/small_rot.jpg", m_small.len(), Some(mtime_small));
-    let w_small_bytes = st
+    assert!(
+        !st.films.work_cache().has_cached_work(&wh_small).await,
+        "local fs /api/films/thumb must generate only 480px sm thumb, NOT 2560px work image"
+    );
+    // Explicitly generating the working image (as film Phase 2 does for selected photos) must
+    // apply EXIF orientation=6 and never upscale smaller originals:
+    let (loc_mount, loc_rel) = st.vfs.resolve_in("loc/small_rot.jpg", false).unwrap();
+    let loc_entry = loc_mount.driver.stat(&loc_rel).await.unwrap();
+    let bundle = st
         .films
         .work_cache()
-        .read_cached_work(&wh_small)
+        .ensure_work_from_original(
+            &st,
+            "/loc/small_rot.jpg",
+            loc_mount,
+            &loc_rel,
+            &loc_entry,
+            st.films.config().max_photo_bytes,
+        )
         .await
-        .expect("work image must be generated on first read");
-    let w_small_img = image::load_from_memory(&w_small_bytes).unwrap();
+        .expect("work image must be generated for selected photo");
+    let w_small_img = image::load_from_memory(&bundle.work_bytes).unwrap();
     assert_eq!(
         w_small_img.dimensions(),
         (400, 600),
@@ -1458,5 +1489,316 @@ async fn copy_only_ai_reports_unchanged_sentences_in_notices() {
             s.contains("未能换成功") && s.contains("第 1 句")
         }),
         "expected notice naming unchanged sentence 1, got: {notices:?}"
+    );
+}
+
+/// 8. Sub-480px remote provider thumbnail must stay usable in film picker WITHOUT polluting the
+///    shared public gallery 480px cache: public gallery still builds a crisp 480px thumb.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn small_remote_preview_does_not_pollute_public_gallery_cache() {
+    let (_tmp, st, app, admin_tok) = setup_app().await;
+    // Provider returns a tiny 100x75 preview, while the original photo is 1200x900!
+    let (thumb_url, thumb_host) =
+        spawn_thumb_server(encode_jpeg(&make_synth_image(100, 75, 42))).await;
+    let orig_bytes = encode_jpeg(&make_synth_image(1200, 900, 99));
+    let mtime = Some(1_780_400_000);
+    let mut files = HashMap::new();
+    files.insert(
+        "album/tiny_prev.jpg".to_string(),
+        MockFile {
+            name: "tiny_prev.jpg".to_string(),
+            reported_size: orig_bytes.len() as u64,
+            bytes: orig_bytes,
+            modified_unix: mtime,
+            thumbnail: Some(drivehub_storage::RemoteThumbnail {
+                url: thumb_url,
+                trusted_hosts: vec![],
+                allow_loopback_host: Some(thumb_host),
+                headers: vec![],
+            }),
+            fail_full_read: false,
+        },
+    );
+    let driver = CountingDriver::new("webdav", files);
+    st.vfs.insert_mount_for_test(
+        mount_cfg("rem_tiny", "webdav", HashMap::new()),
+        driver.clone(),
+    );
+
+    // 1. Film picker fetches `/api/films/thumb` -> succeeds using the 100px provider preview
+    //    with 0 original reads!
+    let (s_picker, picker_bytes) = req_with_headers(
+        &app,
+        Method::GET,
+        "/api/films/thumb?path=/rem_tiny/album/tiny_prev.jpg",
+        Some(&admin_tok),
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(s_picker, StatusCode::OK);
+    let picker_img = image::load_from_memory(&picker_bytes).unwrap();
+    assert_eq!(picker_img.dimensions(), (100, 75));
+    assert_eq!(
+        driver.full_reads.load(Ordering::SeqCst),
+        0,
+        "picker must not download original when provider preview exists"
+    );
+
+    // Shared gallery `sm` cache MUST NOT have been polluted by the 100px preview!
+    let sm_hash = GalleryEngine::cache_hash(
+        "/rem_tiny/album/tiny_prev.jpg",
+        driver
+            .files
+            .lock()
+            .unwrap()
+            .get("album/tiny_prev.jpg")
+            .unwrap()
+            .reported_size,
+        mtime,
+        ThumbSize::Sm,
+    );
+    assert!(
+        !st.gallery.has_cached(&sm_hash).await,
+        "100px remote preview must NOT be written into shared public gallery 480px cache"
+    );
+
+    // 2. Create a public gallery over `/rem_tiny/album` and fetch its `sm` thumbnail ->
+    //    must generate from the 1200x900 original and return a crisp 480px long-edge WebP!
+    let (sg, gal) = req_json(
+        &app,
+        Method::POST,
+        "/api/galleries",
+        Some(&admin_tok),
+        Some(json!({
+            "title": "Public Tiny Preview Guard",
+            "root_path": "/rem_tiny/album",
+            "slug": "tiny-preview-guard",
+            "public_access": "public"
+        })),
+    )
+    .await;
+    assert!(sg.is_success(), "create gallery failed: {sg} {gal}");
+    let (s_gal_thumb, gal_bytes) = req_with_headers(
+        &app,
+        Method::GET,
+        "/api/g/tiny-preview-guard/thumb/tiny_prev.jpg?size=sm",
+        None,
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(s_gal_thumb, StatusCode::OK);
+    let gal_img = image::load_from_memory(&gal_bytes).unwrap();
+    let (gw, gh) = gal_img.dimensions();
+    assert_eq!(
+        gw.max(gh),
+        480,
+        "public gallery sm thumb must be crisp 480px long edge, got {gw}x{gh}"
+    );
+}
+
+/// 9. Rerendering after manually editing an unchanged caption and/or recovering an original photo
+///    clears the resolved notices while preserving still-valid notices.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rerender_clears_resolved_caption_and_fallback_notices_and_keeps_active() {
+    let (_tmp, st, app, admin_tok) = setup_app().await;
+    let mut files = HashMap::new();
+    let mut paths = Vec::new();
+    for i in 0..20u32 {
+        let name = format!("n_{i:02}.jpg");
+        let bytes = encode_jpeg(&make_synth_image(800, 600, 700 + i));
+        let path = format!("/rem_notice/album/{name}");
+        let mtime = Some(1_780_500_000 + i as i64 * 1800);
+        if i == 0 {
+            let lg_hash =
+                GalleryEngine::cache_hash(&path, bytes.len() as u64, mtime, ThumbSize::Lg);
+            let webp = webp::Encoder::from_rgb(make_synth_image(800, 600, 700).as_raw(), 800, 600)
+                .encode(82.0)
+                .to_vec();
+            st.gallery.write_cache(&lg_hash, &webp).await.unwrap();
+        }
+        files.insert(
+            format!("album/{name}"),
+            MockFile {
+                name,
+                reported_size: bytes.len() as u64,
+                bytes,
+                modified_unix: mtime,
+                thumbnail: None,
+                fail_full_read: i == 0,
+            },
+        );
+        paths.push(path);
+    }
+
+    let driver = CountingDriver::new("webdav", files);
+    st.vfs.insert_mount_for_test(
+        mount_cfg("rem_notice", "webdav", HashMap::new()),
+        driver.clone(),
+    );
+
+    // 1. Create initial film where `n_00.jpg` falls back to 1440 cache.
+    let (s1, j1) = req_json(
+        &app,
+        Method::POST,
+        "/api/films",
+        Some(&admin_tok),
+        Some(json!({
+            "template_id": TEMPLATE_DAILY_FILM,
+            "photo_paths": paths,
+            "explicit_order": true,
+            "use_ai": false
+        })),
+    )
+    .await;
+    assert_eq!(s1, StatusCode::CREATED);
+    let id1 = j1["id"].as_i64().unwrap();
+    let d1 = wait_job_plan_and_cancel_render(&app, &admin_tok, id1).await;
+    let caps = d1["plan"]["captions"].as_array().unwrap();
+    let cap1_id = caps[0]["id"].as_str().unwrap().to_string();
+    let cap3_id = caps[2]["id"].as_str().unwrap().to_string();
+
+    // Inject multi-sentence unchanged notice + an unrelated valid notice alongside the live
+    // fallback notice into job 1's saved plan_json (simulating a finished job with all 3 notices).
+    let (raw_plan,): (String,) = sqlx::query_as("SELECT plan_json FROM film_jobs WHERE id = ?")
+        .bind(id1)
+        .fetch_one(&st.db)
+        .await
+        .unwrap();
+    let mut stored: Value = serde_json::from_str(&raw_plan).unwrap();
+    let plan_obj = if stored.get("plan").is_some() {
+        stored.get_mut("plan").unwrap()
+    } else {
+        &mut stored
+    };
+    let notices_arr = plan_obj
+        .get_mut("ai_meta")
+        .and_then(|m| m.get_mut("notices"))
+        .and_then(Value::as_array_mut)
+        .expect("notices array");
+    assert!(
+        notices_arr
+            .iter()
+            .any(|v| v.as_str().unwrap_or("").contains("n_00.jpg")
+                && v.as_str().unwrap_or("").contains("退回使用")),
+        "job 1 must initially record fallback notice for n_00.jpg"
+    );
+    notices_arr.push(json!(
+        "AI 重写后以下文案仍与上一版相同，未能换成功：第 1 句（标题）、第 3 句（镜头字幕）（已保留原句，可在右侧手动修改）"
+    ));
+    notices_arr.push(json!("其他有效提示信息"));
+    sqlx::query("UPDATE film_jobs SET plan_json = ? WHERE id = ?")
+        .bind(serde_json::to_string(&stored).unwrap())
+        .bind(id1)
+        .execute(&st.db)
+        .await
+        .unwrap();
+
+    // 2. Recover original for `n_00.jpg`, manually edit sentence 1 ONLY, and rerender!
+    driver
+        .files
+        .lock()
+        .unwrap()
+        .get_mut("album/n_00.jpg")
+        .unwrap()
+        .fail_full_read = false;
+
+    let (s2, j2) = req_json(
+        &app,
+        Method::POST,
+        &format!("/api/films/{id1}/rerender"),
+        Some(&admin_tok),
+        Some(json!({
+            "mode": "patch",
+            "captions": {
+                cap1_id.clone(): { "text": "手动改后的新标题" }
+            }
+        })),
+    )
+    .await;
+    assert_eq!(s2, StatusCode::CREATED, "rerender 1 failed: {j2}");
+    let id2 = j2["id"].as_i64().unwrap();
+    // Wait until the worker actually finishes Phase 2 (`load_selected_photos`) and enters rendering
+    // so live fallback notice recomputation is genuinely verified!
+    let mut d2 = json!({});
+    for _ in 0..600 {
+        let (_, det) = req_json(
+            &app,
+            Method::GET,
+            &format!("/api/films/{id2}"),
+            Some(&admin_tok),
+            None,
+        )
+        .await;
+        if det["stage"] == "rendering" || det["status"] == "done" || det["status"] == "failed" {
+            d2 = det;
+            let _ = req_json(
+                &app,
+                Method::POST,
+                &format!("/api/films/{id2}/cancel"),
+                Some(&admin_tok),
+                None,
+            )
+            .await;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_ne!(d2["status"], "failed", "rerender 1 must not fail: {d2}");
+    let notices2: Vec<String> = d2["plan"]["ai_meta"]["notices"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str().map(String::from))
+        .collect();
+    assert!(
+        !notices2.iter().any(|n| n.contains("退回使用")),
+        "recovered original must clear stale fallback notice, got: {notices2:?}"
+    );
+    assert!(
+        !notices2.iter().any(|n| n.contains("第 1 句")),
+        "manually edited sentence 1 must be pruned from unchanged notice, got: {notices2:?}"
+    );
+    assert!(
+        notices2
+            .iter()
+            .any(|n| n.contains("未能换成功") && n.contains("第 3 句")),
+        "unedited sentence 3 must remain in unchanged notice, got: {notices2:?}"
+    );
+    assert!(
+        notices2.iter().any(|n| n == "其他有效提示信息"),
+        "unrelated valid notice must be preserved, got: {notices2:?}"
+    );
+
+    // 3. Now manually edit sentence 3 and rerender -> unchanged notice must disappear completely!
+    let (s3, j3) = req_json(
+        &app,
+        Method::POST,
+        &format!("/api/films/{id2}/rerender"),
+        Some(&admin_tok),
+        Some(json!({
+            "mode": "patch",
+            "captions": {
+                cap3_id: { "text": "手动改后的第三句" }
+            }
+        })),
+    )
+    .await;
+    assert_eq!(s3, StatusCode::CREATED, "rerender 2 failed: {j3}");
+    let d3 = wait_job_plan_and_cancel_render(&app, &admin_tok, j3["id"].as_i64().unwrap()).await;
+    let notices3: Vec<String> = d3["plan"]["ai_meta"]["notices"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str().map(String::from))
+        .collect();
+    assert!(
+        !notices3.iter().any(|n| n.contains("未能换成功")),
+        "all edited sentences must remove unchanged notice completely, got: {notices3:?}"
+    );
+    assert!(
+        notices3.iter().any(|n| n == "其他有效提示信息"),
+        "unrelated valid notice must still be preserved, got: {notices3:?}"
     );
 }

@@ -25,7 +25,7 @@ use crate::film::schema::{
 use image::{imageops::FilterType, RgbImage};
 use rand::{rngs::StdRng, Rng, SeedableRng};
 use rayon::prelude::*;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc,
@@ -48,12 +48,13 @@ pub struct RenderOutput {
 
 /// Prepared per-photo asset: landscape photos keep up to 2560px long edge (so 4:3 fills
 /// 1080×1920 at native 1:1 height without upscaling blur), while portrait photos cap at 1920px
-/// long edge (already >= 1080×1920). When constructed via `from_work_webp`, only the compact
-/// encoded WebP (~0.4 MB) and a small 480px preview (~0.5 MB) stay resident in RAM while
-/// `RenderContext` decodes full-res pixels on demand into a bounded 4-slot LRU cache.
+/// long edge (already >= 1080×1920). When constructed via `from_work_path` / `from_work_webp`,
+/// full-res pixels are NOT held eagerly for all 20 photos — `RenderContext` decodes them on
+/// demand with per-photo single-flight locking into a bounded 5-slot LRU cache (~73 MB max).
 #[derive(Clone)]
 pub struct LoadedPhoto {
     pub rgb: Option<Arc<RgbImage>>,
+    pub work_path: Option<PathBuf>,
     pub work_webp: Option<Arc<Vec<u8>>>,
     pub work_w: u32,
     pub work_h: u32,
@@ -61,7 +62,7 @@ pub struct LoadedPhoto {
     pub orig_w: u32,
     pub orig_h: u32,
     pub boxes: crate::film::schema::PhotoBoxes,
-    /// Compact blurred backdrop at `W/8 × H/8` (~65 KB vs 6.2 MB full-res).
+    /// Compact blurred backdrop at `W/8 × H/8` (~97 KB vs 6.2 MB full-res).
     pub frame_bg_small: Option<RgbImage>,
 }
 
@@ -98,6 +99,7 @@ impl LoadedPhoto {
         };
         Self {
             rgb: Some(Arc::new(working)),
+            work_path: None,
             work_webp: None,
             work_w,
             work_h,
@@ -109,7 +111,49 @@ impl LoadedPhoto {
         }
     }
 
-    /// Creates a memory-efficient lazy-decoded `LoadedPhoto` backed by a cached EXIF-oriented
+    /// Creates a memory-efficient lazy-decoded `LoadedPhoto` backed by a pinned on-disk
+    /// EXIF-oriented WebP working image plus a tiny `<= 480px` preview for setup analysis.
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_work_path(
+        work_path: PathBuf,
+        raw_work_w: u32,
+        raw_work_h: u32,
+        orig_w: u32,
+        orig_h: u32,
+        preview_rgb: Arc<RgbImage>,
+        boxes: crate::film::schema::PhotoBoxes,
+        need_frame_bg: bool,
+    ) -> Self {
+        let max_edge = Self::max_working_edge(raw_work_w, raw_work_h);
+        let (work_w, work_h) = if raw_work_w.max(raw_work_h) > max_edge {
+            let scale = max_edge as f32 / raw_work_w.max(raw_work_h) as f32;
+            (
+                ((raw_work_w as f32 * scale).round() as u32).max(16),
+                ((raw_work_h as f32 * scale).round() as u32).max(16),
+            )
+        } else {
+            (raw_work_w.max(16), raw_work_h.max(16))
+        };
+        let frame_bg_small = if need_frame_bg {
+            Some(build_blurred_backdrop_small(&preview_rgb))
+        } else {
+            None
+        };
+        Self {
+            rgb: None,
+            work_path: Some(work_path),
+            work_webp: None,
+            work_w,
+            work_h,
+            preview_rgb: Some(preview_rgb),
+            orig_w,
+            orig_h,
+            boxes,
+            frame_bg_small,
+        }
+    }
+
+    /// Creates a memory-efficient lazy-decoded `LoadedPhoto` backed by an in-memory EXIF-oriented
     /// WebP working image plus a tiny `<= 480px` preview for caption/clutter/backdrop analysis.
     #[allow(clippy::too_many_arguments)]
     pub fn from_work_webp(
@@ -139,6 +183,7 @@ impl LoadedPhoto {
         };
         Self {
             rgb: None,
+            work_path: None,
             work_webp: Some(work_webp),
             work_w,
             work_h,
@@ -171,7 +216,11 @@ impl LoadedPhoto {
         if let Some(ref r) = self.rgb {
             return Arc::clone(r);
         }
-        if let Some(ref bytes) = self.work_webp {
+        let disk_bytes = self.work_path.as_ref().and_then(|p| std::fs::read(p).ok());
+        let bytes_opt = disk_bytes
+            .as_deref()
+            .or_else(|| self.work_webp.as_deref().map(Vec::as_slice));
+        if let Some(bytes) = bytes_opt {
             if let Ok(dyn_img) = image::load_from_memory(bytes) {
                 let rgb = dyn_img.into_rgb8();
                 let (dw, dh) = rgb.dimensions();
@@ -195,13 +244,29 @@ impl LoadedPhoto {
     }
 }
 
-const DECODED_LRU_CAPACITY: usize = 3;
+#[inline]
+fn trim_render_heaps() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    unsafe {
+        extern "C" {
+            fn malloc_trim(pad: usize) -> std::os::raw::c_int;
+        }
+        let _ = malloc_trim(0);
+    }
+}
+
+/// 5-slot LRU covers Stack3 (3 photos) + cross-shot whip transition (up to 2 adjacent photos)
+/// without evicting active photos mid-transition.
+const DECODED_LRU_CAPACITY: usize = 5;
 
 /// Precomputed static lookup tables & overlay masks for a render session.
 pub struct RenderContext {
     pub plan: FilmPlan,
     pub photos: Vec<LoadedPhoto>,
     decoded_cache: std::sync::Mutex<Vec<(usize, Arc<RgbImage>)>>,
+    /// Per-photo single-flight decode locks so multiple Rayon threads hitting a new shot never
+    /// decode the same 2560px working image concurrently.
+    photo_decode_locks: Vec<std::sync::Mutex<()>>,
     pub captions: Vec<PreparedCaption>,
     pub fonts: Arc<FontBank>,
     pub lut: [[f32; 3]; 256],
@@ -224,7 +289,7 @@ impl RenderContext {
 
     pub fn new_cancellable(
         plan: FilmPlan,
-        photos: Vec<LoadedPhoto>,
+        mut photos: Vec<LoadedPhoto>,
         cancel_flag: Option<&AtomicBool>,
     ) -> Option<Self> {
         let fonts = global_fonts();
@@ -291,10 +356,36 @@ impl RenderContext {
             None
         };
 
+        // Pre-populate compact 97 KB blurred backdrops for any shot that can render a backdrop,
+        // then drop `preview_rgb` (~0.5 MB each) on lazy-backed photos since caption setup is done.
+        for s in &plan.shots {
+            if s.framed
+                || matches!(
+                    s.layout,
+                    LayoutKind::Frame | LayoutKind::Stack3 | LayoutKind::Duo
+                )
+            {
+                for &pi in &s.photo_indices {
+                    if let Some(lp) = photos.get_mut(pi) {
+                        lp.ensure_frame_bg();
+                    }
+                }
+            }
+        }
+        for lp in &mut photos {
+            if lp.work_path.is_some() || lp.work_webp.is_some() {
+                lp.preview_rgb = None;
+            }
+        }
+        let photo_decode_locks = (0..photos.len())
+            .map(|_| std::sync::Mutex::new(()))
+            .collect();
+
         Some(Self {
             plan,
             photos,
             decoded_cache: std::sync::Mutex::new(Vec::with_capacity(DECODED_LRU_CAPACITY)),
+            photo_decode_locks,
             captions,
             fonts,
             lut,
@@ -518,7 +609,18 @@ impl RenderContext {
                 return res;
             }
         }
-        // Decode outside the mutex so Rayon workers rendering other photos never block.
+        // Single-flight per photo index: threads requesting the same newly-entered photo wait
+        // here so it is decoded ONCE instead of 4x concurrently across Rayon workers.
+        let _decode_guard = self.photo_decode_locks[photo_idx].lock().unwrap();
+        {
+            let mut cache = self.decoded_cache.lock().unwrap();
+            if let Some(pos) = cache.iter().position(|(idx, _)| *idx == photo_idx) {
+                let entry = cache.remove(pos);
+                let res = Arc::clone(&entry.1);
+                cache.push(entry);
+                return res;
+            }
+        }
         let decoded = photo.decode_full_rgb();
         let mut cache = self.decoded_cache.lock().unwrap();
         if let Some(pos) = cache.iter().position(|(idx, _)| *idx == photo_idx) {
@@ -531,20 +633,26 @@ impl RenderContext {
             cache.remove(0);
         }
         cache.push((photo_idx, Arc::clone(&decoded)));
+        drop(cache);
+        trim_render_heaps();
         decoded
+    }
+
+    pub fn clear_decoded_cache(&self) {
+        self.decoded_cache.lock().unwrap().clear();
     }
 
     fn render_framed_photo(&self, photo_idx: usize, u: f32, _z: f32) -> Vec<u8> {
         let photo = &self.photos[photo_idx];
+        let im = self.resolve_photo_rgb(photo_idx);
         let bg_small = photo
             .frame_bg_small
             .as_ref()
             .cloned()
-            .unwrap_or_else(|| build_blurred_backdrop_small(photo.preview_or_rgb()));
+            .unwrap_or_else(|| build_blurred_backdrop_small(&im));
         let mut out =
             image::imageops::resize(&bg_small, W as u32, H as u32, FilterType::Triangle).into_raw();
 
-        let im = self.resolve_photo_rgb(photo_idx);
         let (iw, ih) = im.dimensions();
         let w_ratio = if ih > iw { 0.80 } else { 0.94 };
         let card_iw = (W as f32 * w_ratio).round() as usize;
@@ -643,11 +751,10 @@ impl RenderContext {
         // Pre-fill each slot with a darkened blurred backdrop so slots are never stark black voids.
         for (n, &pi) in s.photo_indices.iter().take(3).enumerate() {
             let photo = &self.photos[pi];
-            let bg_small = photo
-                .frame_bg_small
-                .as_ref()
-                .cloned()
-                .unwrap_or_else(|| build_blurred_backdrop_small(photo.preview_or_rgb()));
+            let bg_small = photo.frame_bg_small.as_ref().cloned().unwrap_or_else(|| {
+                let im = self.resolve_photo_rgb(pi);
+                build_blurred_backdrop_small(&im)
+            });
             let bg =
                 image::imageops::resize(&bg_small, W as u32, (ph + 2) as u32, FilterType::Triangle);
             let oy = (n * (ph + gap)) as i32;
@@ -1315,7 +1422,7 @@ fn draw_contain_in_cell(
         .frame_bg_small
         .as_ref()
         .cloned()
-        .unwrap_or_else(|| build_blurred_backdrop_small(photo.preview_or_rgb()));
+        .unwrap_or_else(|| build_blurred_backdrop_small(src));
     let bg = image::imageops::resize(
         &bg_small,
         cell_w as u32,
