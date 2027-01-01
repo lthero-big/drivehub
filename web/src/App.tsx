@@ -14,6 +14,7 @@ import { Layout } from "./components/Layout";
 import { FilesArea } from "./components/Editor";
 import { UploadQueue } from "./components/UploadQueue";
 import { ShareFolderDock } from "./components/ShareFolder";
+import { FilmProgressDock } from "./components/FilmProgressDock";
 import { MoveQueue } from "./components/MoveQueue";
 import { CommandPalette } from "./components/CommandPalette";
 import { UpdateBanner } from "./components/UpdateBanner";
@@ -32,6 +33,7 @@ const AuditPage = lazy(() => import("./pages/admin/Audit").then((m) => ({ defaul
 const StatsPage = lazy(() => import("./pages/Stats").then((m) => ({ default: m.StatsPage })));
 const SharesPage = lazy(() => import("./pages/Shares").then((m) => ({ default: m.SharesPage })));
 const GalleriesPage = lazy(() => import("./pages/Galleries").then((m) => ({ default: m.GalleriesPage })));
+const FilmsPage = lazy(() => import("./pages/Films").then((m) => ({ default: m.FilmsPage })));
 const GalleryPublicPage = lazy(() => import("./pages/GalleryPublic").then((m) => ({ default: m.GalleryPublicPage })));
 const SharePublicPage = lazy(() => import("./pages/SharePublic").then((m) => ({ default: m.SharePublicPage })));
 const PickupBox = lazy(() => import("./pages/SharePublic").then((m) => ({ default: m.PickupBox })));
@@ -226,6 +228,8 @@ function DriveHubApp() {
         return me ? <SharesPage /> : null;
       case "galleries":
         return me ? <GalleriesPage /> : null;
+      case "films":
+        return me ? <FilmsPage subRoute={route.rest} /> : null;
       case "stats":
         return me ? <StatsPage /> : null;
       case "account":
@@ -278,6 +282,7 @@ function DriveHubApp() {
         </div>
       </div>
       <div className="dh-queue-stack pointer-events-none fixed right-3 bottom-3 z-40 flex w-[calc(100vw-1.5rem)] max-w-sm flex-col items-end gap-3">
+        <FilmProgressDock enabled={!!me} activeRoute={route.name} />
         <ShareFolderDock enabled={!!me} />
         <UploadQueue />
       </div>

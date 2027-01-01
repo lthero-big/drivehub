@@ -4,6 +4,7 @@ import {
   Copy,
   DatabaseZap,
   ExternalLink,
+  Film,
   Flame,
   Globe,
   Images,
@@ -32,6 +33,7 @@ import {
   type WarmupStatus,
 } from "../lib/gallery";
 import { go } from "../lib/router";
+import { filmLaunch } from "../lib/films";
 import { copy } from "../lib/shares";
 import { errMsg, fmtTime } from "../lib/util";
 import { GalleryFormModal } from "../components/GalleryFormModal";
@@ -606,6 +608,17 @@ export function GalleriesPage() {
                     data-visit-gallery={g.slug}
                   >
                     <ExternalLink className="size-3.5" /> 访问展厅
+                  </Button>
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    onClick={() => {
+                      filmLaunch.send({ mode: "month", sourceDir: g.root_path });
+                      go("#/films");
+                    }}
+                    data-film-from-gallery={g.slug}
+                  >
+                    <Film className="size-3.5" /> 一键成片
                   </Button>
                   <Button
                     size="sm"

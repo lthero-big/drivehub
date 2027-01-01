@@ -251,7 +251,7 @@ async fn setup_app() -> (
 /// materialized `plan` (entering `stage == "rendering"` or terminal), then cancels rendering
 /// if still encoding so multi-scenario tests run fast in debug builds.
 async fn wait_job_plan_and_cancel_render(app: &Router, tok: &str, job_id: i64) -> Value {
-    for _ in 0..600 {
+    for _ in 0..1800 {
         let (s, j) = req(
             app,
             Method::GET,

@@ -633,6 +633,42 @@ pub fn place_caption_and_deco(
     empty_rects: &[PixelRect],
     occupied: &[PixelRect],
 ) -> ResolvedPlacement {
+    place_caption_and_deco_ex(
+        pref_cx,
+        pref_cy,
+        text_w,
+        text_h,
+        deco_size,
+        subject_rects,
+        &[],
+        text_rects,
+        &[],
+        empty_rects,
+        occupied,
+    )
+}
+
+/// Extended placement solver separating:
+/// - `strict_subject_rects`: faces/people/text subjects (strictly avoided)
+/// - `soft_subject_rects`: landscape/architecture subjects (lightly discouraged as tie-breaker when
+///   allowed to overlap, e.g. big burst words when no clean sky pocket exists)
+/// - `photo_text_rects`: actual text/signage detected inside photos (highest avoidance priority —
+///   e.g. storefront signs in Stack3 collages)
+/// - `structural_avoid_rects`: Polaroid white borders and Duo/Stack3 cell divider strips
+#[allow(clippy::too_many_arguments)]
+pub fn place_caption_and_deco_ex(
+    pref_cx: f32,
+    pref_cy: f32,
+    text_w: f32,
+    text_h: f32,
+    deco_size: Option<f32>,
+    strict_subject_rects: &[PixelRect],
+    soft_subject_rects: &[PixelRect],
+    photo_text_rects: &[PixelRect],
+    structural_avoid_rects: &[PixelRect],
+    empty_rects: &[PixelRect],
+    occupied: &[PixelRect],
+) -> ResolvedPlacement {
     const SAFE_X0: f32 = 44.0;
     const SAFE_X1: f32 = FILM_WIDTH as f32 - 44.0;
     const SAFE_Y0: f32 = 96.0;
@@ -643,7 +679,7 @@ pub fn place_caption_and_deco(
     let clamp_cx = |x: f32| x.clamp(SAFE_X0 + half_w, SAFE_X1 - half_w);
     let clamp_cy = |y: f32| y.clamp(SAFE_Y0 + half_h, SAFE_Y1 - half_h);
 
-    let mut candidates: Vec<(f32, f32)> = Vec::with_capacity(96);
+    let mut candidates: Vec<(f32, f32)> = Vec::with_capacity(112);
     candidates.push((clamp_cx(pref_cx), clamp_cy(pref_cy)));
 
     for er in empty_rects {
@@ -677,7 +713,7 @@ pub fn place_caption_and_deco(
     }
 
     // Explicit escape edges just above, below, left, and right of every obstacle & occupied rect.
-    for sr in subject_rects {
+    for sr in strict_subject_rects.iter().chain(soft_subject_rects.iter()) {
         let scy = clamp_cy((sr.y0 + sr.y1) * 0.5);
         candidates.push((clamp_cx(pref_cx), clamp_cy(sr.y0 - half_h - 18.0)));
         candidates.push((clamp_cx(pref_cx), clamp_cy(sr.y1 + half_h + 18.0)));
@@ -686,7 +722,7 @@ pub fn place_caption_and_deco(
         candidates.push((clamp_cx(sr.x0 - half_w - 18.0), scy));
         candidates.push((clamp_cx(sr.x1 + half_w + 18.0), scy));
     }
-    for tr in text_rects {
+    for tr in photo_text_rects.iter().chain(structural_avoid_rects.iter()) {
         let tcy = clamp_cy((tr.y0 + tr.y1) * 0.5);
         candidates.push((clamp_cx(pref_cx), clamp_cy(tr.y0 - half_h - 18.0)));
         candidates.push((clamp_cx(pref_cx), clamp_cy(tr.y1 + half_h + 18.0)));
@@ -719,34 +755,49 @@ pub fn place_caption_and_deco(
             }
         }
 
-        // Very high penalty: overlapping ANY subject box (especially upper face/head zone).
-        for sr in subject_rects {
-            let face_rect = PixelRect::new(sr.x0, sr.y0, sr.x1, sr.y0 + sr.height() * 0.55);
-            let ov_face = rect.expanded(6.0).intersection_area(face_rect);
-            if ov_face > 0.0 {
-                cost += 700.0 + (ov_face / area) * 1400.0;
-            }
-            let ov_sub = rect.expanded(4.0).intersection_area(*sr);
-            if ov_sub > 0.0 {
-                cost += 350.0 + (ov_sub / area) * 700.0;
+        // Strict high penalty: overlapping ANY intact photo text/signage box (highest visual priority!).
+        for tr in photo_text_rects {
+            let ov = rect.expanded(8.0).intersection_area(*tr);
+            if ov > 0.0 {
+                cost += 1800.0 + (ov / area) * 3600.0;
             }
         }
 
-        // Strict high penalty: overlapping ANY intact photo text box, Polaroid white border,
-        // or Duo/Stack3 cell divider strip.
-        for tr in text_rects {
-            let ov = rect.expanded(6.0).intersection_area(*tr);
+        // Structural avoidance: Polaroid white borders & Duo/Stack3 cell divider strips.
+        for av in structural_avoid_rects {
+            let ov = rect.expanded(6.0).intersection_area(*av);
             if ov > 0.0 {
                 cost += 1200.0 + (ov / area) * 2400.0;
             }
         }
 
-        // Bonus for landing inside empty regions.
+        // Very high penalty: overlapping strict subjects (especially upper face/head zone).
+        for sr in strict_subject_rects {
+            let face_rect = PixelRect::new(sr.x0, sr.y0, sr.x1, sr.y0 + sr.height() * 0.55);
+            let ov_face = rect.expanded(6.0).intersection_area(face_rect);
+            if ov_face > 0.0 {
+                cost += 750.0 + (ov_face / area) * 1500.0;
+            }
+            let ov_sub = rect.expanded(4.0).intersection_area(*sr);
+            if ov_sub > 0.0 {
+                cost += 380.0 + (ov_sub / area) * 760.0;
+            }
+        }
+
+        // Gentle preference against covering soft subjects (landscape/architecture) when clean space exists.
+        for sr in soft_subject_rects {
+            let ov = rect.intersection_area(*sr);
+            if ov > 0.0 {
+                cost += 18.0 + (ov / area) * 45.0;
+            }
+        }
+
+        // Bonus for landing inside clean empty regions (including least-text Stack3 cells).
         let mut empty_bonus = 0.0f32;
         for er in empty_rects {
             empty_bonus = empty_bonus.max(rect.intersection_area(*er) / area);
         }
-        cost -= empty_bonus * 24.0;
+        cost -= empty_bonus * 48.0;
 
         // Gentle distance tie-breaker keeping captions close to template anchor when clear.
         let dist = (cx - pref_cx).hypot(cy - pref_cy) / 1000.0;
@@ -797,14 +848,20 @@ pub fn place_caption_and_deco(
                     cost += 1200.0 + (ov / darea) * 1800.0;
                 }
             }
-            for sr in subject_rects {
+            for sr in strict_subject_rects {
                 let ov = dr.intersection_area(*sr);
                 if ov > 0.0 {
                     cost += 350.0 + (ov / darea) * 700.0;
                 }
             }
-            for tr in text_rects {
+            for tr in photo_text_rects {
                 let ov = dr.intersection_area(*tr);
+                if ov > 0.0 {
+                    cost += 550.0 + (ov / darea) * 1100.0;
+                }
+            }
+            for av in structural_avoid_rects {
+                let ov = dr.intersection_area(*av);
                 if ov > 0.0 {
                     cost += 400.0 + (ov / darea) * 800.0;
                 }

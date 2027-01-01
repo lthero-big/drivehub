@@ -3052,6 +3052,129 @@
         }
       }
     },
+    "/api/films/months": {
+      "get": {
+        "tags": [
+          "film::api"
+        ],
+        "summary": "Lists monthly photo counts inside a directory (zero photo-byte reads; uses gallery EXIF index\nwhen available and falls back to file modification time with an explicit flag).",
+        "operationId": "list_film_months",
+        "parameters": [
+          {
+            "name": "path",
+            "in": "query",
+            "description": "User-visible directory path to inspect (e.g. `\"/local/Photos\"`).",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FilmMonthsResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/films/months/index": {
+      "post": {
+        "tags": [
+          "film::api"
+        ],
+        "summary": "Starts private background EXIF & thumbnail indexing for a directory WITHOUT creating or\nexposing any public gallery.",
+        "operationId": "start_film_dir_index",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/FilmIndexDirRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FilmDirIndexStatus"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/films/music": {
       "get": {
         "tags": [
@@ -3660,6 +3783,74 @@
         }
       }
     },
+    "/api/films/thumb": {
+      "get": {
+        "tags": [
+          "film::api"
+        ],
+        "summary": "Returns a small cached WebP thumbnail (max 480px) for a photo in the user's VFS,\nreusing DriveHub's gallery thumbnail cache, single-flight dedup, and concurrency limiter.",
+        "operationId": "stream_film_thumb",
+        "parameters": [
+          {
+            "name": "path",
+            "in": "query",
+            "description": "User-visible photo path (e.g. `\"/local/trip/a.jpg\"`).",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "WebP thumbnail (max 480px)"
+          },
+          "304": {
+            "description": "Not modified"
+          },
+          "400": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/films/{id}": {
       "get": {
         "tags": [
@@ -3840,6 +4031,62 @@
         }
       }
     },
+    "/api/films/{id}/cover": {
+      "get": {
+        "tags": [
+          "film::api"
+        ],
+        "summary": "Returns a cached portrait JPEG cover frame (320px wide) for a completed film job.",
+        "operationId": "stream_film_cover",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Film job ID",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Portrait JPEG cover image"
+          },
+          "401": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/films/{id}/rerender": {
       "post": {
         "tags": [
@@ -3911,6 +4158,192 @@
             }
           },
           "404": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "507": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/films/{id}/retry": {
+      "post": {
+        "tags": [
+          "film::api"
+        ],
+        "summary": "Retries a failed or cancelled film job by creating a new queued job with the same saved plan.",
+        "operationId": "retry_film",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Failed or cancelled film job ID",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          }
+        ],
+        "responses": {
+          "201": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FilmJobSummary"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "507": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/films/{id}/save": {
+      "post": {
+        "tags": [
+          "film::api"
+        ],
+        "summary": "Saves a completed film MP4 into a user-selected DriveHub directory (with ACL, quota, audit & index updates).",
+        "operationId": "save_film_to_drive",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Film job ID",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SaveFilmRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SaveFilmResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "409": {
             "description": "",
             "content": {
               "application/json": {
@@ -10901,6 +11334,13 @@
             ],
             "description": "Preserve exact input order instead of rule-based reordering (useful for custom/AI order)."
           },
+          "idempotency_key": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Optional client-generated idempotency key preventing duplicate jobs on rapid double-clicks."
+          },
           "month": {
             "type": [
               "string",
@@ -11352,6 +11792,49 @@
           }
         }
       },
+      "FilmDirIndexStatus": {
+        "type": "object",
+        "required": [
+          "path",
+          "running",
+          "total",
+          "done",
+          "failed"
+        ],
+        "properties": {
+          "done": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "failed": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "path": {
+            "type": "string"
+          },
+          "running": {
+            "type": "boolean"
+          },
+          "total": {
+            "type": "integer",
+            "minimum": 0
+          }
+        }
+      },
+      "FilmIndexDirRequest": {
+        "type": "object",
+        "required": [
+          "path"
+        ],
+        "properties": {
+          "path": {
+            "type": "string",
+            "description": "User-visible directory path to privately index (never creates or exposes a public gallery)."
+          }
+        },
+        "additionalProperties": false
+      },
       "FilmJobDetail": {
         "allOf": [
           {
@@ -11398,6 +11881,12 @@
                 "$ref": "#/components/schemas/FilmAiMeta",
                 "description": "Structured AI generation provenance & notices (when available)."
               }
+            ]
+          },
+          "cover_url": {
+            "type": [
+              "string",
+              "null"
             ]
           },
           "created_at": {
@@ -11529,6 +12018,131 @@
               "null"
             ],
             "format": "int64"
+          }
+        }
+      },
+      "FilmMonthBucket": {
+        "type": "object",
+        "required": [
+          "month",
+          "count",
+          "indexed_count",
+          "sufficient",
+          "missing"
+        ],
+        "properties": {
+          "count": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "indexed_count": {
+            "type": "integer",
+            "description": "Number of photos in this month whose timestamp came from gallery EXIF index (`photo_meta.taken_at`).",
+            "minimum": 0
+          },
+          "missing": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "month": {
+            "type": "string",
+            "description": "`\"YYYY-MM\"` wall-clock month bucket."
+          },
+          "sufficient": {
+            "type": "boolean"
+          }
+        }
+      },
+      "FilmMonthSubfolder": {
+        "type": "object",
+        "required": [
+          "name",
+          "path"
+        ],
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "path": {
+            "type": "string"
+          }
+        }
+      },
+      "FilmMonthsResponse": {
+        "type": "object",
+        "required": [
+          "path",
+          "total_photos",
+          "indexed_photos",
+          "indexed_without_taken_at",
+          "unindexed_photos",
+          "uses_mtime_fallback",
+          "subfolders",
+          "months"
+        ],
+        "properties": {
+          "gallery_id": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
+          },
+          "gallery_title": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "index_status": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/FilmDirIndexStatus",
+                "description": "Live private indexing progress for this directory (when active or recently completed)."
+              }
+            ]
+          },
+          "indexed_photos": {
+            "type": "integer",
+            "description": "Photos with an EXIF capture timestamp (`photo_meta.taken_at IS NOT NULL`).",
+            "minimum": 0
+          },
+          "indexed_without_taken_at": {
+            "type": "integer",
+            "description": "Photos already indexed in `photo_meta` whose EXIF contains no capture timestamp (grouped by file mtime).",
+            "minimum": 0
+          },
+          "months": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/FilmMonthBucket"
+            }
+          },
+          "path": {
+            "type": "string"
+          },
+          "subfolders": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/FilmMonthSubfolder"
+            },
+            "description": "Immediate readable subdirectories under `path` (helpful when a directory has no direct photos)."
+          },
+          "total_photos": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "unindexed_photos": {
+            "type": "integer",
+            "description": "Photos not yet present in `photo_meta` (grouped by file mtime until indexed).",
+            "minimum": 0
+          },
+          "uses_mtime_fallback": {
+            "type": "boolean",
+            "description": "True when at least one photo fell back to file modification time (either unindexed or lacking EXIF taken_at)."
           }
         }
       },
@@ -14692,6 +15306,55 @@
               "null"
             ],
             "format": "int64"
+          }
+        }
+      },
+      "SaveFilmRequest": {
+        "type": "object",
+        "required": [
+          "dir"
+        ],
+        "properties": {
+          "dir": {
+            "type": "string",
+            "description": "Target directory in the user's VFS (e.g. `\"/local/Films\"`)."
+          },
+          "filename": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Optional target filename (defaults to `<title>_<id>.mp4`; `.mp4` is ensured)."
+          },
+          "overwrite": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "Whether to overwrite an existing file with the same name (defaults to `false`; auto-suffixes when default name collides)."
+          }
+        },
+        "additionalProperties": false
+      },
+      "SaveFilmResponse": {
+        "type": "object",
+        "required": [
+          "path",
+          "name",
+          "size"
+        ],
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "path": {
+            "type": "string",
+            "description": "User-visible VFS path of the saved MP4 file."
+          },
+          "size": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
           }
         }
       },

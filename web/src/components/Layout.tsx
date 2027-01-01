@@ -6,6 +6,7 @@ import {
   ChevronRight,
   ChevronsUpDown,
   Cpu,
+  Film,
   FolderLock,
   FolderOpen,
   HardDrive,
@@ -540,6 +541,11 @@ export function Layout({
           </NavLink>
         )}
         {me && (
+          <NavLink mini={mini} href="#/films" icon={<Film />} active={at("films")}>
+            一键成片
+          </NavLink>
+        )}
+        {me && (
           <NavLink mini={mini} href="#/stats" icon={<BarChart3 />} active={at("stats")}>
             访问统计
           </NavLink>
@@ -858,6 +864,7 @@ export function Layout({
     stats: "访问统计",
     shares: "我的分享",
     galleries: "公开展厅",
+    films: "一键成片",
     files: "文件",
     search: "搜索",
     tasks: "任务中心",

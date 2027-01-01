@@ -1226,6 +1226,375 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/films": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Lists the current user's film jobs (admins may pass `?all=true` to inspect all jobs). */
+        get: operations["list_films"];
+        put?: never;
+        /** Creates a new one-click film render job and enqueues it on the global single-render queue. */
+        post: operations["create_film"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/films/ai/config": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Returns non-sensitive film AI capability flags, active model names, budget status,
+         *     and estimated per-call music composition cost for any authenticated user.
+         */
+        get: operations["get_film_ai_config"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/films/months": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Lists monthly photo counts inside a directory (zero photo-byte reads; uses gallery EXIF index
+         *     when available and falls back to file modification time with an explicit flag).
+         */
+        get: operations["list_film_months"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/films/months/index": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Starts private background EXIF & thumbnail indexing for a directory WITHOUT creating or
+         *     exposing any public gallery.
+         */
+        post: operations["start_film_dir_index"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/films/music": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Lists available music tracks (including Stage 1 synthesized test tracks marked `is_test: true`). */
+        get: operations["list_music"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/films/music/compose": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Manually invokes AI music composition (`lyria-4`) with strict `(owner_id, idempotency_key)`
+         *     deduplication, real beat/climax alignment, and automatic library fallback on misalignment.
+         */
+        post: operations["compose_music"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/films/music/compose/estimate": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Returns estimated cost and budget availability before manually triggering AI music composition. */
+        get: operations["estimate_compose_music"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/films/music/{id}/audio": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Streams a music track audio file (with HTTP Range support) for previewing. */
+        get: operations["stream_music_audio"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/films/templates": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Lists built-in film templates and the current user's saved custom templates. */
+        get: operations["list_templates"];
+        put?: never;
+        /** Saves a validated custom film template owned by the current user. */
+        post: operations["save_template"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/films/templates/design": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Uses the configured AI provider to design a new film template from a one-sentence description.
+         *     Strictly validated against existing building blocks; not auto-saved (user can try or save it).
+         */
+        post: operations["design_template"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/films/templates/validate": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Strictly validates a versioned template JSON against building-block, photo-count,
+         *     and duration constraints.
+         */
+        post: operations["validate_template_endpoint"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/films/templates/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /** Deletes a custom film template owned by the current user. */
+        delete: operations["delete_template"];
+        options?: never;
+        head?: never;
+        /** Renames or updates a custom film template owned by the current user. */
+        patch: operations["update_template"];
+        trace?: never;
+    };
+    "/api/films/thumb": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Returns a small cached WebP thumbnail (max 480px) for a photo in the user's VFS,
+         *     reusing DriveHub's gallery thumbnail cache, single-flight dedup, and concurrency limiter.
+         */
+        get: operations["stream_film_thumb"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/films/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Gets detailed status, queue position, and saved render plan for a single film job. */
+        get: operations["get_film"];
+        put?: never;
+        post?: never;
+        /** Deletes a film job record and its rendered MP4 file (cancels first if still active). */
+        delete: operations["delete_film"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/films/{id}/cancel": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Cancels a queued or running film render job. */
+        post: operations["cancel_film"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/films/{id}/cover": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Returns a cached portrait JPEG cover frame (320px wide) for a completed film job. */
+        get: operations["stream_film_cover"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/films/{id}/rerender": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Re-renders a film from its saved complete plan after editing captions, swapping photos,
+         *     or changing music/seed, creating a new version linked via `source_job_id` while preserving
+         *     the previous version until explicitly deleted.
+         */
+        post: operations["rerender_film"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/films/{id}/retry": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Retries a failed or cancelled film job by creating a new queued job with the same saved plan. */
+        post: operations["retry_film"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/films/{id}/save": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Saves a completed film MP4 into a user-selected DriveHub directory (with ACL, quota, audit & index updates). */
+        post: operations["save_film_to_drive"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/films/{id}/video": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Streams a completed film MP4 (`video/mp4`) with HTTP Range support. */
+        get: operations["stream_film_video"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/fs/copy": {
         parameters: {
             query?: never;
@@ -2631,6 +3000,52 @@ export interface components {
             total_photos: number;
             would_exceed_budget: boolean;
         };
+        /**
+         * @description Film AI & music composition settings (RHEA-987).
+         *     Model names and per-call music pricing are runtime-configurable, never hardcoded.
+         */
+        AiFilmConfig: {
+            /** @description Whether film text/vision AI has a usable configured provider + credentials. */
+            configured: boolean;
+            /** @description Gemini thinkingLevel for copywriting (`none` | `low` | `medium` | `high`, default `medium`). */
+            copy_thinking_level: string;
+            /** @description Gemini thinkingLevel for director/arrangement (`none` | `low` | `medium` | `high`, default `low`). */
+            director_thinking_level: string;
+            /** @description Optional model override for film director/vision/copy/template (defaults to active `vision_model`). */
+            model?: string | null;
+            /** @description `Api-Revision` header for `/v1beta/interactions` (default `2026-05-20`). */
+            music_api_revision: string;
+            /** @description Whether AI music composition has a usable configured provider + credentials. */
+            music_configured: boolean;
+            /** @description Model for AI music composition (default `lyria-4`). */
+            music_model: string;
+            /**
+             * Format: double
+             * @description Per-call USD price for AI music composition (default `0.10`).
+             */
+            music_price_per_call_usd: number;
+            /** @description Provider for AI music composition (default `gemini`). */
+            music_provider: string;
+            /** @description Optional provider override for film director/vision/copy/template (defaults to active `vision_provider`). */
+            provider?: string | null;
+            /** @description Gemini thinkingLevel for vision box detection (`none` | `low` | `medium` | `high`, default `low`). */
+            vision_thinking_level: string;
+        };
+        /** @description Patch payload for `AiSettingsPatch.film`. */
+        AiFilmPatch: {
+            copy_thinking_level?: string | null;
+            director_thinking_level?: string | null;
+            /** @description Empty string clears override and inherits `vision_model`. */
+            model?: string | null;
+            music_api_revision?: string | null;
+            music_model?: string | null;
+            /** Format: double */
+            music_price_per_call_usd?: number | null;
+            music_provider?: string | null;
+            /** @description Empty string clears override and inherits `vision_provider`. */
+            provider?: string | null;
+            vision_thinking_level?: string | null;
+        };
         /** @description Progress snapshot for an asynchronous gallery AI batch job (caption or embed). */
         AiJobStatus: {
             done: number;
@@ -2749,6 +3164,7 @@ export interface components {
             embed_dim?: number | null;
             embed_model?: string | null;
             embed_provider?: string | null;
+            film?: null | components["schemas"]["AiFilmPatch"];
             gemini_api_key?: string | null;
             gemini_base_url?: string | null;
             /** @description Custom per-1M token USD pricing overrides keyed by model id. */
@@ -2782,6 +3198,8 @@ export interface components {
             /** @description Active embedding provider id (`gemini`, `openai`, `deepseek`, `qwen`, `siliconflow`, `openrouter`, `ollama`, `openai_compatible`). */
             embed_provider: string;
             embedding_configured: boolean;
+            /** @description One-click film AI & music composition settings. */
+            film: components["schemas"]["AiFilmConfig"];
             gemini_base_url: string;
             gemini_key_hint?: string | null;
             /** @description `db` | `env` | `none` */
@@ -2807,6 +3225,11 @@ export interface components {
             /** @description `editorial` | `diary` | `concise` */
             vision_style: string;
         };
+        /**
+         * @description Per-stage AI provenance recorded on a film job for UI badges & auditability.
+         * @enum {string}
+         */
+        AiStageSource: "rule_only" | "ai" | "partial_fallback" | "rule_fallback" | "manual" | "builtin" | "custom";
         /** @description Response body for `POST /api/admin/ai/test`. */
         AiTestResp: {
             embedding: components["schemas"]["AiEmbedTestResult"];
@@ -2999,10 +3422,47 @@ export interface components {
             open_registration: boolean;
             require_email_verification: boolean;
         };
+        CancelFilmResponse: {
+            cancelled: boolean;
+            /** Format: int64 */
+            id: number;
+            status: string;
+        };
         Captcha: {
             id: string;
             /** @description SVG image of the question */
             svg: string;
+        };
+        CaptionOverride: {
+            color?: null | components["schemas"]["TextColor"];
+            deco?: null | components["schemas"]["DecoKind"];
+            style?: null | components["schemas"]["TextStyle"];
+            text?: string | null;
+        };
+        CaptionSlotSpec: {
+            /** Format: float */
+            anchor_x: number;
+            /** Format: float */
+            anchor_y: number;
+            color: components["schemas"]["TextColor"];
+            deco?: components["schemas"]["DecoKind"];
+            default_text: string;
+            /** Format: double */
+            end_beat: number;
+            /** Format: float */
+            font_size: number;
+            id: string;
+            is_side_note?: boolean;
+            max_chars: number;
+            /** Format: float */
+            max_width?: number;
+            /** Format: float */
+            stagger_speed?: number;
+            /** Format: double */
+            start_beat: number;
+            style: components["schemas"]["TextStyle"];
+            /** Format: float */
+            tilt_deg?: number;
         };
         ChangePwBody: {
             new_password: string;
@@ -3049,6 +3509,34 @@ export interface components {
             /** @enum {string} */
             status: "invalid";
         };
+        ComposeMusicRequest: {
+            /** Format: int64 */
+            film_job_id?: number | null;
+            /** @description Client-generated idempotency key (1–128 safe ASCII chars) guaranteeing zero double-charge. */
+            idempotency_key: string;
+            /** @description Optional extra style/mood prompt cue. */
+            prompt_hint?: string | null;
+            template?: unknown;
+            template_id?: string | null;
+        };
+        ComposeMusicResponse: {
+            alignment_ok: boolean;
+            charged: boolean;
+            /** Format: double */
+            charged_cost_usd: number;
+            /** Format: double */
+            detected_bpm?: number | null;
+            fallback_used: boolean;
+            /** @description ID of the composed audio asset (differs from `track.id` when alignment failed and fallback was used). */
+            generated_track_id?: string | null;
+            idempotency_key: string;
+            model: string;
+            notice?: string | null;
+            provider: string;
+            reused_idempotency: boolean;
+            /** @description Effective music track ready to use (either the newly composed track or fallback library track). */
+            track: components["schemas"]["MusicTrack"];
+        };
         CoverCacheReq: {
             /** @description Remote https:// image URL returned by search or pasted by admin. */
             url: string;
@@ -3070,6 +3558,41 @@ export interface components {
         };
         CoverSearchResp: {
             items: components["schemas"]["CoverSearchItem"][];
+        };
+        CreateFilmRequest: {
+            /** @description Optional per-slot caption overrides (`slot_id -> override`). */
+            captions?: {
+                [key: string]: components["schemas"]["CaptionOverride"];
+            } | null;
+            /** @description Preserve exact input order instead of rule-based reordering (useful for custom/AI order). */
+            explicit_order?: boolean | null;
+            /** @description Optional client-generated idempotency key preventing duplicate jobs on rapid double-clicks. */
+            idempotency_key?: string | null;
+            month?: string | null;
+            /** @description Music track id (defaults to matching track for selected template). */
+            music_id?: string | null;
+            /** @description Optional semantic boxes per user-visible photo path (for smart crop & avoidance). */
+            photo_boxes?: {
+                [key: string]: components["schemas"]["PhotoBoxes"];
+            } | null;
+            /** @description Explicit list of user-visible photo paths (e.g. `["/local/a.jpg", ...]`). */
+            photo_paths?: string[] | null;
+            /**
+             * Format: int64
+             * @description Optional reproducible random seed (auto-generated if omitted).
+             */
+            seed?: number | null;
+            /** @description Or scan a directory (optionally filtered by `month: "YYYY-MM"`). */
+            source_dir?: string | null;
+            /** @description Optional inline custom template JSON (strictly validated; mutually overrides `template_id`). */
+            template?: unknown;
+            /** @description Built-in or saved template id (default: `fast_beat`). */
+            template_id?: string | null;
+            /** @description Marks inline template as AI-designed for provenance display. */
+            template_is_ai?: boolean | null;
+            title?: string | null;
+            /** @description Optional AI switch: `None` = auto (use AI when configured), `false` = rule-only, `true` = request AI with fallback notice. */
+            use_ai?: boolean | null;
         };
         /** @description Request body for `POST /api/galleries`. */
         CreateGalleryBody: {
@@ -3100,6 +3623,23 @@ export interface components {
             /** @description `public` | `password` | `private` */
             visibility?: string | null;
         };
+        /** @enum {string} */
+        DecoKind: "none" | "sparkle" | "heart" | "wave" | "sun" | "moon";
+        DesignTemplateRequest: {
+            music_id?: string | null;
+            /** Format: double */
+            preferred_bpm?: number | null;
+            /** @description One-sentence natural-language description of the desired film template. */
+            prompt: string;
+        };
+        DesignTemplateResponse: {
+            ai_generated: boolean;
+            /** Format: double */
+            estimated_cost_usd: number;
+            model: string;
+            template: components["schemas"]["FilmTemplate"];
+            validation: components["schemas"]["TemplateValidationSummary"];
+        };
         /** @description Effective configuration (config file / env merged with admin settings). */
         Effective: {
             /** @description The server can install updates itself (binary with data dir, or Docker with socket). */
@@ -3125,6 +3665,188 @@ export interface components {
             error_code?: string | null;
             /** Format: int64 */
             retry_after_secs?: number | null;
+        };
+        FilmAiConfigResponse: {
+            ai_configured: boolean;
+            budget: components["schemas"]["AiBudgetStatus"];
+            model: string;
+            music_compose_configured: boolean;
+            /** Format: double */
+            music_estimated_cost_usd: number;
+            music_model: string;
+            music_provider: string;
+            provider: string;
+        };
+        /** @description Structured AI provenance & fallback metadata persisted in `FilmPlan::ai_meta`. */
+        FilmAiMeta: {
+            ai_components?: string[];
+            copy: components["schemas"]["AiStageSource"];
+            director: components["schemas"]["AiStageSource"];
+            models_used?: string[];
+            music: components["schemas"]["MusicProvenance"];
+            notices?: string[];
+            template: components["schemas"]["AiStageSource"];
+            /** Format: double */
+            total_estimated_cost_usd?: number;
+            used_ai: boolean;
+            vision: components["schemas"]["AiStageSource"];
+        };
+        FilmDirIndexStatus: {
+            done: number;
+            failed: number;
+            path: string;
+            running: boolean;
+            total: number;
+        };
+        FilmIndexDirRequest: {
+            /** @description User-visible directory path to privately index (never creates or exposes a public gallery). */
+            path: string;
+        };
+        FilmJobDetail: components["schemas"]["FilmJobSummary"] & {
+            plan?: null | components["schemas"]["FilmPlan"];
+        };
+        FilmJobSummary: {
+            ai_meta?: null | components["schemas"]["FilmAiMeta"];
+            cover_url?: string | null;
+            /** Format: int64 */
+            created_at: number;
+            /** Format: double */
+            duration_secs?: number | null;
+            error_code?: string | null;
+            error_message?: string | null;
+            /** Format: int64 */
+            finished_at?: number | null;
+            /** Format: double */
+            fps?: number | null;
+            /** Format: int64 */
+            height?: number | null;
+            /** Format: int64 */
+            id: number;
+            /** Format: double */
+            loudness_lufs?: number | null;
+            music_id: string;
+            /** Format: int64 */
+            output_size?: number | null;
+            /** Format: int64 */
+            owner_id: number;
+            /** Format: double */
+            progress: number;
+            queue_position?: number | null;
+            /** Format: int64 */
+            source_job_id?: number | null;
+            stage: string;
+            /** Format: int64 */
+            started_at?: number | null;
+            status: string;
+            template_id: string;
+            title: string;
+            /** Format: double */
+            true_peak_dbtp?: number | null;
+            /** Format: int64 */
+            updated_at: number;
+            video_url?: string | null;
+            /** Format: int64 */
+            width?: number | null;
+        };
+        FilmMonthBucket: {
+            count: number;
+            /** @description Number of photos in this month whose timestamp came from gallery EXIF index (`photo_meta.taken_at`). */
+            indexed_count: number;
+            missing: number;
+            /** @description `"YYYY-MM"` wall-clock month bucket. */
+            month: string;
+            sufficient: boolean;
+        };
+        FilmMonthSubfolder: {
+            name: string;
+            path: string;
+        };
+        FilmMonthsResponse: {
+            /** Format: int64 */
+            gallery_id?: number | null;
+            gallery_title?: string | null;
+            index_status?: null | components["schemas"]["FilmDirIndexStatus"];
+            /** @description Photos with an EXIF capture timestamp (`photo_meta.taken_at IS NOT NULL`). */
+            indexed_photos: number;
+            /** @description Photos already indexed in `photo_meta` whose EXIF contains no capture timestamp (grouped by file mtime). */
+            indexed_without_taken_at: number;
+            months: components["schemas"]["FilmMonthBucket"][];
+            path: string;
+            /** @description Immediate readable subdirectories under `path` (helpful when a directory has no direct photos). */
+            subfolders: components["schemas"]["FilmMonthSubfolder"][];
+            total_photos: number;
+            /** @description Photos not yet present in `photo_meta` (grouped by file mtime until indexed). */
+            unindexed_photos: number;
+            /** @description True when at least one photo fell back to file modification time (either unindexed or lacking EXIF taken_at). */
+            uses_mtime_fallback: boolean;
+        };
+        FilmMusicListResponse: {
+            tracks: components["schemas"]["MusicTrack"][];
+        };
+        FilmPlan: {
+            /** @description Reserved for Stage 2 AI provenance metadata. */
+            ai_meta?: unknown;
+            /**
+             * @description Semantic boxes for ALL candidate photos (including those not chosen in this render),
+             *     preserved so rerendering with a new template or seed retains boxes on newly picked photos.
+             */
+            candidate_boxes?: {
+                [key: string]: components["schemas"]["PhotoBoxes"];
+            };
+            /** @description Original candidate pool saved so rerender with a new template or seed can re-pick cleanly. */
+            candidate_paths?: string[];
+            captions: components["schemas"]["PlanCaption"][];
+            date_label: string;
+            /** Format: double */
+            duration_secs: number;
+            /** @description Whether this job was created with `explicit_order = true` (preserved on template/seed rerender). */
+            explicit_order?: boolean;
+            /**
+             * Format: double
+             * @description Audio timestamp (seconds) corresponding to beat 0 (`track.beats[0]`).
+             */
+            music_beat0_secs?: number;
+            /** Format: double */
+            music_bpm: number;
+            music_id: string;
+            music_is_test: boolean;
+            photos: components["schemas"]["PlanPhoto"][];
+            reused_photos?: components["schemas"]["ReusedPhotoNote"][];
+            /** Format: int32 */
+            schema_version: number;
+            /** Format: int64 */
+            seed: number;
+            shots: components["schemas"]["PlanShot"][];
+            skipped_corrupt_photos?: string[];
+            template: components["schemas"]["FilmTemplate"];
+            template_id: string;
+            /** Format: int32 */
+            total_frames: number;
+        };
+        FilmTemplate: {
+            /**
+             * @description True when this template was generated via AI template design (`POST /api/films/templates/design`),
+             *     persisted across save / reuse / rerender so provenance stays `ai`.
+             */
+            ai_designed?: boolean;
+            /** Format: double */
+            bpm: number;
+            caption_slots?: components["schemas"]["CaptionSlotSpec"][];
+            description?: string;
+            grade: components["schemas"]["GradeKind"];
+            id: string;
+            music_prompt?: string | null;
+            name: string;
+            overlay?: components["schemas"]["OverlayKind"][];
+            /** Format: int32 */
+            schema_version?: number;
+            sections?: components["schemas"]["TemplateSection"][];
+            shots: components["schemas"]["TemplateShot"][];
+            text_styles: components["schemas"]["TextStyle"][];
+            why?: string | null;
+        };
+        FilmTemplatesResponse: {
+            templates: components["schemas"]["TemplateListItem"][];
         };
         ForgotBody: {
             email: string;
@@ -3196,6 +3918,8 @@ export interface components {
             password?: string | null;
             path: string;
         };
+        /** @enum {string} */
+        GradeKind: "neutral" | "vivid_pop" | "warm_film" | "cinematic_teal_orange" | "clean_daylight";
         GroupBody: {
             name: string;
         };
@@ -3220,6 +3944,8 @@ export interface components {
             source_url: string;
             update_available: boolean;
         };
+        /** @enum {string} */
+        LayoutKind: "single" | "stack3" | "frame" | "duo";
         LinkTicketResp: {
             /** Format: int64 */
             expires_in: number;
@@ -3237,6 +3963,9 @@ export interface components {
             email?: string | null;
             provider: string;
             subject: string;
+        };
+        ListFilmsResponse: {
+            items: components["schemas"]["FilmJobSummary"][];
         };
         ListResp: {
             /** @description Whether the current principal may create shares in this directory. */
@@ -3282,6 +4011,8 @@ export interface components {
             released_at?: string;
             version: string;
         };
+        /** @enum {string} */
+        MotionKind: "push" | "pull" | "up" | "down" | "pan" | "still";
         /** @description Mount point definition (stored in SQLite `mounts`). */
         MountConfig: {
             /** @description Automatically run recursive background indexing on save/changes (default: true for `fs`, false for remote drives). */
@@ -3381,6 +4112,61 @@ export interface components {
             /** @description Optional human-verification URL surfaced by drivers such as PikPak. */
             verification_url?: string | null;
         };
+        MusicComposeEstimateResponse: {
+            api_revision: string;
+            budget: components["schemas"]["AiBudgetStatus"];
+            configured: boolean;
+            currency: string;
+            /** Format: double */
+            estimated_cost_usd: number;
+            model: string;
+            provider: string;
+            warning?: string | null;
+            would_exceed_budget: boolean;
+        };
+        MusicProvenance: {
+            /** @description Whether the original audio asset contained C2PA Content Credentials. */
+            c2pa_in_source?: boolean;
+            /** @description Mixing/loudnorm + AAC re-encoding into MP4 invalidates/strips source ID3/C2PA; reported honestly. */
+            c2pa_preserved_in_mp4?: boolean;
+            is_ai_generated?: boolean;
+            /** @description `library_ai` | `composed_ai` | `library` | `test_synth` */
+            kind: string;
+            model?: string | null;
+            source_label?: string | null;
+            synthid_watermarked?: boolean;
+        };
+        MusicSection: {
+            /** Format: double */
+            end_secs: number;
+            name: string;
+            /** Format: double */
+            start_secs: number;
+        };
+        MusicTrack: {
+            /** @description Strictly increasing beat timestamps (seconds) from beat 0 onward. */
+            beats: number[];
+            /** Format: double */
+            bpm: number;
+            description: string;
+            /** Format: double */
+            duration_secs: number;
+            /** @description True when C2PA Content Credentials were detected in the raw source audio file. */
+            has_c2pa?: boolean;
+            id: string;
+            /** @description True when generated by an AI music model (used for provenance badge). */
+            is_ai_generated?: boolean;
+            /** @description True for synthesized Stage 1 test audio tracks; false for official/composed tracks. */
+            is_test: boolean;
+            sections: components["schemas"]["MusicSection"][];
+            /** @description Human-readable origin label (e.g. `AI 生成（Google lyria-4）`). */
+            source?: string | null;
+            /** @description Suggested template ID (`fast_beat` | `daily_film` | `travel_epic` | custom). */
+            suggested_template?: string | null;
+            /** @description True when the audio carries an imperceptible SynthID watermark. */
+            synthid_watermarked?: boolean;
+            title: string;
+        };
         NameBody: {
             name: string;
         };
@@ -3455,6 +4241,11 @@ export interface components {
             role?: string | null;
             username: string;
         };
+        /**
+         * @description Normalized bounding box `[ymin, xmin, ymax, xmax]` in `0..=1000` coordinates
+         *     (matching the vision schema in `ref/see.py`).
+         */
+        NormBox: number[];
         OAuthCheckResult: {
             /** Format: int64 */
             at: number;
@@ -3540,6 +4331,8 @@ export interface components {
             /** @description Microsoft OAuth2 authorize URL to redirect the admin's browser to. */
             url: string;
         };
+        /** @enum {string} */
+        OverlayKind: "vignette" | "grain" | "light_leak" | "date_stamp" | "letterbox";
         P115QrPollResp: {
             /** @description Non-sensitive account display hint (e.g. username or user ID) when confirmed. */
             account_hint?: string | null;
@@ -3629,6 +4422,92 @@ export interface components {
         };
         PathBody: {
             path: string;
+        };
+        /**
+         * @description Optional semantic boxes for smart cropping & caption avoidance.
+         *     Backward-compatible with Stage 1 payloads (`subject`, `text`, `empty`); Stage 2 extends
+         *     with `subject_type` and `what`.
+         */
+        PhotoBoxes: {
+            empty?: null | components["schemas"]["NormBox"];
+            subject?: null | components["schemas"]["NormBox"];
+            subject_type?: null | components["schemas"]["SubjectKind"];
+            text?: null | components["schemas"]["NormBox"];
+            what?: string | null;
+        };
+        PhotoSwap: {
+            boxes?: null | components["schemas"]["PhotoBoxes"];
+            /** @description Index into `plan.photos` to replace. */
+            index: number;
+            /** @description User-visible path of the replacement photo. */
+            new_path: string;
+        };
+        PlanCaption: {
+            /** Format: float */
+            anchor_x: number;
+            /** Format: float */
+            anchor_y: number;
+            color: components["schemas"]["TextColor"];
+            deco: components["schemas"]["DecoKind"];
+            /** Format: double */
+            end_beat: number;
+            /** Format: double */
+            end_secs: number;
+            /** Format: float */
+            font_size: number;
+            id: string;
+            is_side_note: boolean;
+            /** Format: float */
+            max_width: number;
+            /** Format: float */
+            stagger_speed: number;
+            /** Format: double */
+            start_beat: number;
+            /** Format: double */
+            start_secs: number;
+            style: components["schemas"]["TextStyle"];
+            text: string;
+            /** Format: float */
+            tilt_deg: number;
+        };
+        PlanPhoto: {
+            boxes?: components["schemas"]["PhotoBoxes"];
+            force_frame?: boolean;
+            /** Format: int32 */
+            height: number;
+            /** @description Real normalized VFS path (`/<mount>/...`). */
+            path: string;
+            /** Format: float */
+            quality_score: number;
+            /** Format: int64 */
+            taken_at?: number | null;
+            /** Format: int32 */
+            width: number;
+        };
+        PlanShot: {
+            beat_pulse: boolean;
+            /** Format: double */
+            end_beat: number;
+            /** Format: int32 */
+            end_frame: number;
+            /** Format: double */
+            end_secs: number;
+            /** @description Effective framed rendering (true when layout == Frame OR auto-switched for intact text_box). */
+            framed: boolean;
+            index: number;
+            layout: components["schemas"]["LayoutKind"];
+            motion: components["schemas"]["MotionKind"];
+            /** @description Indices into `FilmPlan::photos`. */
+            photo_indices: number[];
+            rewind: boolean;
+            section: components["schemas"]["SectionKind"];
+            /** Format: double */
+            start_beat: number;
+            /** Format: int32 */
+            start_frame: number;
+            /** Format: double */
+            start_secs: number;
+            transition: components["schemas"]["TransitionKind"];
         };
         PolicyBody: {
             /**
@@ -3768,9 +4647,39 @@ export interface components {
             new_name: string;
             path: string;
         };
+        RerenderFilmRequest: {
+            captions?: {
+                [key: string]: components["schemas"]["CaptionOverride"];
+            } | null;
+            mode?: null | components["schemas"]["RerenderMode"];
+            music_id?: string | null;
+            photo_swaps?: components["schemas"]["PhotoSwap"][] | null;
+            /** @description When true (or in `all` mode without explicit `music_id`), rotates to another matching library track. */
+            rotate_music?: boolean | null;
+            /** Format: int64 */
+            seed?: number | null;
+            template_id?: string | null;
+            title?: string | null;
+            /** @description Optional AI switch for regeneration modes (`None` = auto, `false` = rule-only). */
+            use_ai?: boolean | null;
+        };
+        /**
+         * @description Rerender mode for `POST /api/films/{id}/rerender` ("换一版").
+         * @enum {string}
+         */
+        RerenderMode: "patch" | "copy_only" | "selection_only" | "all";
         ResetBody: {
             new_password: string;
             token: string;
+        };
+        /**
+         * @description Records non-adjacent photo reuse triggered only when `20 <= valid_photos < template.unique_photo_slots()`.
+         *     Intentional `rewind` shots are never listed here.
+         */
+        ReusedPhotoNote: {
+            photo_path: string;
+            reason: string;
+            shot_index: number;
         };
         RoleBody: {
             description?: string | null;
@@ -3788,6 +4697,26 @@ export interface components {
             subject: string;
             /** Format: int64 */
             subject_id?: number | null;
+        };
+        SaveFilmRequest: {
+            /** @description Target directory in the user's VFS (e.g. `"/local/Films"`). */
+            dir: string;
+            /** @description Optional target filename (defaults to `<title>_<id>.mp4`; `.mp4` is ensured). */
+            filename?: string | null;
+            /** @description Whether to overwrite an existing file with the same name (defaults to `false`; auto-suffixes when default name collides). */
+            overwrite?: boolean | null;
+        };
+        SaveFilmResponse: {
+            name: string;
+            /** @description User-visible VFS path of the saved MP4 file. */
+            path: string;
+            /** Format: int64 */
+            size: number;
+        };
+        SaveTemplateRequest: {
+            /** @description Optional explicit display name override. */
+            name?: string | null;
+            template: unknown;
         };
         /** @description Lightweight AI/search readiness capabilities advertised on `GET /api/g/{slug}`. */
         SearchCapabilities: {
@@ -3820,6 +4749,8 @@ export interface components {
             took_ms: number;
             total: number;
         };
+        /** @enum {string} */
+        SectionKind: "intro" | "verse" | "day" | "build" | "quick" | "hero" | "tri" | "climax" | "city" | "calm" | "again" | "rewind" | "ending";
         Settings: {
             /** @description Allow self-service registration (default off). */
             open_registration: boolean;
@@ -3843,6 +4774,12 @@ export interface components {
             filename: string;
             format: string;
         };
+        /**
+         * @description Semantic subject category returned by AI vision (`see`) so cropping strictly preserves
+         *     people and intact text while allowing normal crops on large architecture/landscape boxes.
+         * @enum {string}
+         */
+        SubjectKind: "person" | "text" | "architecture" | "landscape" | "object";
         TagBody: {
             /** @description gray | red | orange | yellow | green | teal | blue | indigo | purple | pink */
             color?: string | null;
@@ -3867,6 +4804,58 @@ export interface components {
             /** Format: int64 */
             updated_at: number;
         };
+        TemplateListItem: {
+            /** Format: double */
+            bpm: number;
+            builtin: boolean;
+            definition: components["schemas"]["FilmTemplate"];
+            description: string;
+            /** Format: double */
+            estimated_duration_secs: number;
+            grade: components["schemas"]["GradeKind"];
+            id: string;
+            name: string;
+            overlay: components["schemas"]["OverlayKind"][];
+            text_styles: components["schemas"]["TextStyle"][];
+            /** Format: double */
+            total_beats: number;
+            unique_photo_slots: number;
+        };
+        TemplateSection: {
+            /** Format: double */
+            beats: number;
+            name: components["schemas"]["SectionKind"];
+        };
+        TemplateShot: {
+            beat_pulse?: boolean;
+            /** Format: double */
+            beats: number;
+            caption?: boolean;
+            layout: components["schemas"]["LayoutKind"];
+            motion: components["schemas"]["MotionKind"];
+            photos: number;
+            pick?: string | null;
+            /**
+             * @description Intentional rewind flashback shot (reuses earlier selected photos by design;
+             *     does not count as pool-shortage photo reuse).
+             */
+            rewind?: boolean;
+            section: components["schemas"]["SectionKind"];
+            transition: components["schemas"]["TransitionKind"];
+        };
+        TemplateValidationSummary: {
+            errors: string[];
+            /** Format: double */
+            estimated_duration_secs: number;
+            /** Format: double */
+            total_beats: number;
+            unique_photo_slots: number;
+            valid: boolean;
+        };
+        /** @enum {string} */
+        TextColor: "white" | "yellow" | "coral" | "mint" | "sky";
+        /** @enum {string} */
+        TextStyle: "serif" | "cute" | "pop" | "brush" | "hand" | "bubble";
         TicketBody: {
             /** @description 6-digit TOTP code (legacy clients keep sending this field). */
             code?: string | null;
@@ -3895,6 +4884,8 @@ export interface components {
             /** @description Single-use recovery code (case/space/hyphen insensitive). */
             recovery_code?: string | null;
         };
+        /** @enum {string} */
+        TransitionKind: "none" | "punch" | "whipL" | "whipR" | "whipU" | "zoom" | "flash" | "fade" | "glitch" | "spin";
         /** @description Request body for `POST /api/g/{slug}/unlock`. */
         UnlockBody: {
             password: string;
@@ -3991,6 +4982,11 @@ export interface components {
             /** Format: int64 */
             updated_at: number;
         };
+        UpdateTemplateRequest: {
+            description?: string | null;
+            name?: string | null;
+            template?: unknown;
+        };
         UploadSession: {
             /** Format: int64 */
             chunk_size: number;
@@ -4003,6 +4999,10 @@ export interface components {
             path: string;
             /** Format: int64 */
             size: number;
+        };
+        ValidateTemplateRequest: {
+            music_id?: string | null;
+            template: unknown;
         };
         /** @description Response of GET /api/version. */
         VersionInfo: {
@@ -6167,6 +7167,1196 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content?: never;
+            };
+        };
+    };
+    list_films: {
+        parameters: {
+            query?: {
+                /** @description Admin-only flag to list jobs across all users. */
+                all?: boolean | null;
+                limit?: number | null;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ListFilmsResponse"];
+                };
+            };
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
+    create_film: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CreateFilmRequest"];
+            };
+        };
+        responses: {
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["FilmJobSummary"];
+                };
+            };
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            507: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
+    get_film_ai_config: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["FilmAiConfigResponse"];
+                };
+            };
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
+    list_film_months: {
+        parameters: {
+            query: {
+                /** @description User-visible directory path to inspect (e.g. `"/local/Photos"`). */
+                path: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["FilmMonthsResponse"];
+                };
+            };
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
+    start_film_dir_index: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["FilmIndexDirRequest"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["FilmDirIndexStatus"];
+                };
+            };
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
+    list_music: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["FilmMusicListResponse"];
+                };
+            };
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
+    compose_music: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ComposeMusicRequest"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ComposeMusicResponse"];
+                };
+            };
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            402: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            412: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            502: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            504: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
+    estimate_compose_music: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MusicComposeEstimateResponse"];
+                };
+            };
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
+    stream_music_audio: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Music track ID */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Audio stream */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Partial audio stream */
+            206: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
+    list_templates: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["FilmTemplatesResponse"];
+                };
+            };
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
+    save_template: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SaveTemplateRequest"];
+            };
+        };
+        responses: {
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TemplateListItem"];
+                };
+            };
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
+    design_template: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["DesignTemplateRequest"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DesignTemplateResponse"];
+                };
+            };
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            402: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            412: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            502: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            504: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
+    validate_template_endpoint: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ValidateTemplateRequest"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TemplateValidationSummary"];
+                };
+            };
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TemplateValidationSummary"];
+                };
+            };
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
+    delete_template: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Custom template ID */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Deleted */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
+    update_template: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Custom template ID */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["UpdateTemplateRequest"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TemplateListItem"];
+                };
+            };
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
+    stream_film_thumb: {
+        parameters: {
+            query: {
+                /** @description User-visible photo path (e.g. `"/local/trip/a.jpg"`). */
+                path: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description WebP thumbnail (max 480px) */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Not modified */
+            304: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
+    get_film: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Film job ID */
+                id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["FilmJobDetail"];
+                };
+            };
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
+    delete_film: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Film job ID */
+                id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Deleted */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
+    cancel_film: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Film job ID */
+                id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CancelFilmResponse"];
+                };
+            };
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
+    stream_film_cover: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Film job ID */
+                id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Portrait JPEG cover image */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
+    rerender_film: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Base film job ID */
+                id: number;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RerenderFilmRequest"];
+            };
+        };
+        responses: {
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["FilmJobSummary"];
+                };
+            };
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            507: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
+    retry_film: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Failed or cancelled film job ID */
+                id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["FilmJobSummary"];
+                };
+            };
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            507: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
+    save_film_to_drive: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Film job ID */
+                id: number;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SaveFilmRequest"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SaveFilmResponse"];
+                };
+            };
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            507: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
+    stream_film_video: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Film job ID */
+                id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description MP4 video stream */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Partial MP4 video stream */
+            206: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
             };
         };
     };

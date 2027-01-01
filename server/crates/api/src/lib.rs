@@ -442,6 +442,9 @@ impl AppState {
         gallery::api::admin_ai_embed_batch,
         gallery::api::admin_ai_jobs,
         film::api::get_film_ai_config,
+        film::api::list_film_months,
+        film::api::start_film_dir_index,
+        film::api::stream_film_thumb,
         film::api::list_templates,
         film::api::save_template,
         film::api::update_template,
@@ -456,8 +459,11 @@ impl AppState {
         film::api::create_film,
         film::api::get_film,
         film::api::stream_film_video,
+        film::api::stream_film_cover,
         film::api::cancel_film,
         film::api::rerender_film,
+        film::api::save_film_to_drive,
+        film::api::retry_film,
         film::api::delete_film
     ),
     components(schemas(
@@ -929,8 +935,11 @@ pub fn router(mut state: AppState, web_dir: Option<PathBuf>) -> Router {
             post(gallery::api::admin_ai_embed_batch),
         )
         .route("/galleries/{id}/ai/jobs", get(gallery::api::admin_ai_jobs))
-        // One-click short-film engine (RHEA-986 & RHEA-987)
+        // One-click short-film engine (RHEA-986, RHEA-987, RHEA-988)
         .route("/films/ai/config", get(film::api::get_film_ai_config))
+        .route("/films/months", get(film::api::list_film_months))
+        .route("/films/months/index", post(film::api::start_film_dir_index))
+        .route("/films/thumb", get(film::api::stream_film_thumb))
         .route(
             "/films/templates",
             get(film::api::list_templates).post(film::api::save_template),
@@ -963,8 +972,11 @@ pub fn router(mut state: AppState, web_dir: Option<PathBuf>) -> Router {
             get(film::api::get_film).delete(film::api::delete_film),
         )
         .route("/films/{id}/video", get(film::api::stream_film_video))
+        .route("/films/{id}/cover", get(film::api::stream_film_cover))
         .route("/films/{id}/cancel", post(film::api::cancel_film))
         .route("/films/{id}/rerender", post(film::api::rerender_film))
+        .route("/films/{id}/save", post(film::api::save_film_to_drive))
+        .route("/films/{id}/retry", post(film::api::retry_film))
         .layer(DefaultBodyLimit::disable())
         .layer(middleware::from_fn_with_state(state.clone(), auth::authn))
         .layer(middleware::from_fn(version_gate));

@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type DragEvent, type MouseEvent as RMouseEvent, type PointerEvent as RPointerEvent, type ReactNode, type RefObject } from "react";
 import { createPortal } from "react-dom";
 import {
-  ArrowDownAZ, Check, CheckSquare, ClipboardCopy, Clock, Copy, Download, ExternalLink, Eye, FileArchive, Filter, FolderInput, FolderPlus, FolderUp, Grid2x2, Images, Info, KeyRound, Link2, List,
+  ArrowDownAZ, Check, CheckSquare, ClipboardCopy, Clock, Copy, Download, ExternalLink, Eye, FileArchive, Film, Filter, FolderInput, FolderPlus, FolderUp, Grid2x2, Images, Info, KeyRound, Link2, List,
   MoreHorizontal, Pencil, RefreshCw, Share2, Shield, Star, StarOff, Trash2, Upload, X, Lock, Tag as TagIcon,
 } from "lucide-react";
 import { ApiError, client, fileUrl, ok, pathPassword, rawFetch, zipUrl, type FsItem } from "../lib/api";
@@ -32,6 +32,7 @@ import { FileBreadcrumb } from "./FileBreadcrumb";
 import { moveQueue, useMoveQueue } from "../lib/moveQueue";
 import { useApp } from "../lib/app";
 import { filesHref, go } from "../lib/router";
+import { filmLaunch } from "../lib/films";
 import { fromDataTransfer, fromFileList, uploads, useUploads } from "../lib/uploads";
 import { binSpot, hasExternalFiles, isInternalDrag, isOverBin, PhCard, PhRow, placeholdersFor, setUploadOrigin, TrashZone } from "./DragUpload";
 import { baseName, cx, errMsg, fmtSize, fmtTime, joinPath, kindOf } from "../lib/util";
@@ -1501,6 +1502,29 @@ export function FileBrowser({
         {many.length === 1 && !i.mount_kind && <MenuItem icon={<ExternalLink />} onClick={run(() => openInNewTab(i))}>在新标签页打开</MenuItem>}
         <MenuItem icon={many.length > 1 || i.is_dir ? <FileArchive /> : <Download />} onClick={run(() => download(many))}>{many.length > 1 || i.is_dir ? "打包下载" : "下载"}</MenuItem>
         {canShareHere && <MenuItem icon={<Share2 />} onClick={run(() => setSharing(many))}>分享{many.length > 1 ? ` ${many.length} 项` : ""}…</MenuItem>}
+        {me && many.some((x) => !x.is_dir && kindOf(x.name) === "image") && (
+          <MenuItem
+            icon={<Film />}
+            onClick={run(() => {
+              const imgs = many.filter((x) => !x.is_dir && kindOf(x.name) === "image").map((x) => x.path);
+              filmLaunch.send({ mode: "manual", photoPaths: imgs, sourceDir: path });
+              go("#/films");
+            })}
+          >
+            一键成片（已选 {many.filter((x) => !x.is_dir && kindOf(x.name) === "image").length} 张照片）
+          </MenuItem>
+        )}
+        {me && many.length === 1 && i.is_dir && (
+          <MenuItem
+            icon={<Film />}
+            onClick={run(() => {
+              filmLaunch.send({ mode: "month", sourceDir: i.path });
+              go("#/films");
+            })}
+          >
+            用此文件夹一键成片…
+          </MenuItem>
+        )}
         {me && many.length === 1 && i.is_dir && <MenuItem icon={<Images />} onClick={run(() => setPublishGalleryPath(i.path))}>发布为公开展厅…</MenuItem>}
         <MenuSep />
         {!isRoot && many.length === 1 && <MenuItem icon={<Pencil />} kbd="F2" onClick={run(() => rename(i))}>重命名</MenuItem>}
@@ -2177,6 +2201,32 @@ export function FileBrowser({
           {selected.length === 1 && <DockBtn icon={<Eye />} label="打开" onClick={() => open(selected[0])} />}
           <DockBtn icon={selected.length === 1 && !selected[0].is_dir ? <Download /> : <FileArchive />} label={selected.length === 1 && !selected[0].is_dir ? "下载" : "打包下载"} onClick={() => download(selected)} />
           {canShareHere && <DockBtn icon={<Share2 />} label="分享" onClick={() => setSharing(selected)} />}
+          {me && selected.some((x) => !x.is_dir && kindOf(x.name) === "image") && (
+            <DockBtn
+              icon={<Film />}
+              label="一键成片"
+              onClick={() => {
+                const imgs = selected
+                  .filter((x) => !x.is_dir && kindOf(x.name) === "image")
+                  .map((x) => x.path);
+                filmLaunch.send({ mode: "manual", photoPaths: imgs, sourceDir: path });
+                setSel(new Set());
+                go("#/films");
+              }}
+            />
+          )}
+          {me && selected.length === 1 && selected[0].is_dir && (
+            <DockBtn
+              className="max-sm:hidden"
+              icon={<Film />}
+              label="一键成片"
+              onClick={() => {
+                filmLaunch.send({ mode: "month", sourceDir: selected[0].path });
+                setSel(new Set());
+                go("#/films");
+              }}
+            />
+          )}
           {me && selected.length === 1 && selected[0].is_dir && <DockBtn className="max-sm:hidden" icon={<Images />} label="发布展厅" onClick={() => setPublishGalleryPath(selected[0].path)} />}
           {!isRoot && selected.length === 1 && <DockBtn icon={<Pencil />} label="重命名" onClick={() => rename(selected[0])} />}
           {!isRoot && <DockBtn icon={<FolderInput />} label="移动到…" onClick={() => setPicker("move")} />}

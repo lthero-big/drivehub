@@ -44,9 +44,51 @@ pub enum DayNightPhase {
     Unknown,
 }
 
+/// Bright / dark luminance thresholds for refining dusk (17:00–19:30) photos:
+/// - Summer 18:xx photos that are still bright daylight (`luma >= 0.44`) are classified as `Day`
+///   so they never land after night scenes or mix into night collages.
+/// - Winter 17:xx photos that are already dark (`luma <= 0.24`) are classified as `Night`.
+pub const DUSK_BRIGHT_DAY_LUMA: f32 = 0.44;
+pub const DUSK_DARK_NIGHT_LUMA: f32 = 0.24;
+
+/// Estimates mean perceived luminance in `[0.0, 1.0]` from an `AnalyzedPhoto`'s 24-bin RGB
+/// histogram (`[R0..R7, G0..G7, B0..B7]`). Returns `None` for zeroed/uninitialized histograms.
+pub fn estimate_luma_from_hist(hist: &[f32; 24]) -> Option<f32> {
+    let channel_mean = |slice: &[f32]| -> Option<f32> {
+        let mut sum_w = 0.0f32;
+        let mut sum_v = 0.0f32;
+        for (bin, &w) in slice.iter().enumerate() {
+            if w > 0.0 && w.is_finite() {
+                let center = (bin as f32 + 0.5) / 8.0;
+                sum_w += w;
+                sum_v += w * center;
+            }
+        }
+        if sum_w > 1e-6 {
+            Some(sum_v / sum_w)
+        } else {
+            None
+        }
+    };
+    let r = channel_mean(&hist[0..8])?;
+    let g = channel_mean(&hist[8..16])?;
+    let b = channel_mean(&hist[16..24])?;
+    Some((0.299 * r + 0.587 * g + 0.114 * b).clamp(0.0, 1.0))
+}
+
 /// Classifies a wall-clock timestamp into `Day` (05:00–17:00), `Dusk` (17:00–19:30),
 /// `Night` (19:30–05:00), or `Unknown` (missing/invalid timestamp).
 pub fn classify_day_night(wall_clock_ts: Option<i64>) -> DayNightPhase {
+    classify_day_night_with_luma(wall_clock_ts, None)
+}
+
+/// Brightness-aware day/dusk/night classification: in the 17:00–19:30 transition window,
+/// combines photo luminance with shooting time so bright summer 18:xx photos stay `Day`
+/// and dark winter 17:xx photos become `Night`.
+pub fn classify_day_night_with_luma(
+    wall_clock_ts: Option<i64>,
+    avg_luma: Option<f32>,
+) -> DayNightPhase {
     let Some(t) = wall_clock_ts.filter(|&x| x > 946_684_800) else {
         return DayNightPhase::Unknown;
     };
@@ -54,10 +96,26 @@ pub fn classify_day_night(wall_clock_ts: Option<i64>) -> DayNightPhase {
     if (5 * 3600..17 * 3600).contains(&sec) {
         DayNightPhase::Day
     } else if (17 * 3600..(19 * 3600 + 1800)).contains(&sec) {
+        if let Some(luma) = avg_luma.filter(|v| v.is_finite()) {
+            if luma >= DUSK_BRIGHT_DAY_LUMA {
+                return DayNightPhase::Day;
+            }
+            if luma <= DUSK_DARK_NIGHT_LUMA {
+                return DayNightPhase::Night;
+            }
+        }
         DayNightPhase::Dusk
     } else {
         DayNightPhase::Night
     }
+}
+
+/// Classifies an `AnalyzedPhoto` using both its wall-clock timestamp and histogram luminance.
+pub fn classify_candidate_day_night(c: &AnalyzedPhoto) -> DayNightPhase {
+    classify_day_night_with_luma(
+        c.taken_at.or(c.modified_unix),
+        estimate_luma_from_hist(&c.color_hist),
+    )
 }
 
 /// Analyzed candidate photo ready for rule-based selection.
@@ -631,6 +689,16 @@ pub fn check_rule_day_night_order(
     plan_photos: &[PlanPhoto],
     seq: &[usize],
 ) -> Vec<String> {
+    let empty_luma = std::collections::HashMap::new();
+    check_rule_day_night_order_with_luma(template, plan_photos, seq, &empty_luma)
+}
+
+fn check_rule_day_night_order_with_luma(
+    template: &FilmTemplate,
+    plan_photos: &[PlanPhoto],
+    seq: &[usize],
+    luma_by_path: &std::collections::HashMap<&str, f32>,
+) -> Vec<String> {
     let mut errs = Vec::new();
     let mut cursor = 0usize;
     let mut entered_night = false;
@@ -649,7 +717,10 @@ pub fn check_rule_day_night_order(
         let mut has_night = false;
         for &pidx in slice {
             if let Some(p) = plan_photos.get(pidx) {
-                match classify_day_night(p.taken_at) {
+                match classify_day_night_with_luma(
+                    p.taken_at,
+                    luma_by_path.get(p.path.as_str()).copied(),
+                ) {
                     DayNightPhase::Day => has_day = true,
                     DayNightPhase::Night => has_night = true,
                     DayNightPhase::Dusk | DayNightPhase::Unknown => {}
@@ -739,6 +810,14 @@ fn swap_unfit_multi_cell_photos(
         .filter_map(|&pidx| plan_photos.get(pidx).map(|p| p.path.clone()))
         .collect();
 
+    let luma_by_path: std::collections::HashMap<&str, f32> = candidates
+        .iter()
+        .filter_map(|c| estimate_luma_from_hist(&c.color_hist).map(|l| (c.path.as_str(), l)))
+        .collect();
+    let photo_phase = |p: &PlanPhoto| {
+        classify_day_night_with_luma(p.taken_at, luma_by_path.get(p.path.as_str()).copied())
+    };
+
     for i in 0..n {
         let lay = slot_layouts[i];
         if !matches!(lay, LayoutKind::Duo | LayoutKind::Stack3) {
@@ -748,8 +827,9 @@ fn swap_unfit_multi_cell_photos(
             continue;
         }
 
-        let phase_i = classify_day_night(plan_photos[seq[i]].taken_at);
-        let base_errs = check_rule_day_night_order(template, plan_photos, seq).len();
+        let phase_i = photo_phase(&plan_photos[seq[i]]);
+        let base_errs =
+            check_rule_day_night_order_with_luma(template, plan_photos, seq, &luma_by_path).len();
 
         // Priority 1: closest Single/Frame slot with the SAME DayNightPhase that fits `lay`
         // and does not introduce any Day -> Night or collage-mixing violation.
@@ -764,9 +844,11 @@ fn swap_unfit_multi_cell_photos(
             if seq[j] == seq[i] || !fits_multi_cell_layout(&plan_photos[seq[j]], lay) {
                 continue;
             }
-            let phase_j = classify_day_night(plan_photos[seq[j]].taken_at);
+            let phase_j = photo_phase(&plan_photos[seq[j]]);
             seq.swap(i, j);
-            let new_errs = check_rule_day_night_order(template, plan_photos, seq).len();
+            let new_errs =
+                check_rule_day_night_order_with_luma(template, plan_photos, seq, &luma_by_path)
+                    .len();
             seq.swap(i, j);
             if new_errs > base_errs {
                 continue;
@@ -797,7 +879,7 @@ fn swap_unfit_multi_cell_photos(
             if !fits_multi_cell_layout(&pp, lay) {
                 continue;
             }
-            let c_phase = classify_day_night(pp.taken_at);
+            let c_phase = classify_candidate_day_night(c);
             let tier = if c_phase == phase_i {
                 0u8
             } else if matches!(c_phase, DayNightPhase::Dusk | DayNightPhase::Unknown) {
@@ -809,7 +891,9 @@ fn swap_unfit_multi_cell_photos(
             plan_photos.push(pp);
             let old_pidx = seq[i];
             seq[i] = cand_pidx;
-            let new_errs = check_rule_day_night_order(template, plan_photos, seq).len();
+            let new_errs =
+                check_rule_day_night_order_with_luma(template, plan_photos, seq, &luma_by_path)
+                    .len();
             seq[i] = old_pidx;
             plan_photos.pop();
             if new_errs > base_errs {
@@ -850,7 +934,15 @@ fn enforce_rule_day_night_order(
     plan_photos: &mut Vec<PlanPhoto>,
     seq: &mut [usize],
 ) {
-    if check_rule_day_night_order(template, plan_photos, seq).is_empty() {
+    let luma_by_path: std::collections::HashMap<&str, f32> = candidates
+        .iter()
+        .filter_map(|c| estimate_luma_from_hist(&c.color_hist).map(|l| (c.path.as_str(), l)))
+        .collect();
+    let photo_phase = |p: &PlanPhoto| {
+        classify_day_night_with_luma(p.taken_at, luma_by_path.get(p.path.as_str()).copied())
+    };
+
+    if check_rule_day_night_order_with_luma(template, plan_photos, seq, &luma_by_path).is_empty() {
         return;
     }
 
@@ -860,7 +952,7 @@ fn enforce_rule_day_night_order(
     let mut dusk_vals = Vec::new();
     let mut night_vals = Vec::new();
     for (pos, &pidx) in seq.iter().enumerate() {
-        match classify_day_night(plan_photos[pidx].taken_at) {
+        match photo_phase(&plan_photos[pidx]) {
             DayNightPhase::Day => {
                 known_positions.push(pos);
                 day_vals.push(pidx);
@@ -885,7 +977,7 @@ fn enforce_rule_day_night_order(
         seq[pos] = pidx;
     }
 
-    if check_rule_day_night_order(template, plan_photos, seq).is_empty() {
+    if check_rule_day_night_order_with_luma(template, plan_photos, seq, &luma_by_path).is_empty() {
         return;
     }
 
@@ -912,7 +1004,7 @@ fn enforce_rule_day_night_order(
             continue;
         }
         let phases: Vec<DayNightPhase> = (start..end)
-            .map(|k| classify_day_night(plan_photos[seq[k]].taken_at))
+            .map(|k| photo_phase(&plan_photos[seq[k]]))
             .collect();
         let day_cnt = phases.iter().filter(|&&p| p == DayNightPhase::Day).count();
         let night_cnt = phases
@@ -929,7 +1021,7 @@ fn enforce_rule_day_night_order(
         };
 
         for k in start..end {
-            if classify_day_night(plan_photos[seq[k]].taken_at) != remove_phase {
+            if photo_phase(&plan_photos[seq[k]]) != remove_phase {
                 continue;
             }
             // (a) Try an unused spare candidate matching `target_phase` (preferring one that fits `lay`),
@@ -939,18 +1031,18 @@ fn enforce_rule_day_night_order(
                 .enumerate()
                 .filter(|(_, c)| !used_paths.contains(&c.path))
                 .filter(|(_, c)| {
-                    let ph = classify_day_night(c.taken_at.or(c.modified_unix));
+                    let ph = classify_candidate_day_night(c);
                     ph == target_phase || matches!(ph, DayNightPhase::Dusk | DayNightPhase::Unknown)
                 })
                 .max_by(|(_, a), (_, b)| {
                     let pa = candidate_to_plan_photo(a);
                     let pb = candidate_to_plan_photo(b);
                     let ka = (
-                        u8::from(classify_day_night(pa.taken_at) == target_phase),
+                        u8::from(classify_candidate_day_night(a) == target_phase),
                         u8::from(fits_multi_cell_layout(&pa, lay)),
                     );
                     let kb = (
-                        u8::from(classify_day_night(pb.taken_at) == target_phase),
+                        u8::from(classify_candidate_day_night(b) == target_phase),
                         u8::from(fits_multi_cell_layout(&pb, lay)),
                     );
                     ka.cmp(&kb)
@@ -973,14 +1065,14 @@ fn enforce_rule_day_night_order(
             let swap_candidate = if remove_phase == DayNightPhase::Night {
                 (end..seq.len()).find(|&j| {
                     matches!(
-                        classify_day_night(plan_photos[seq[j]].taken_at),
+                        photo_phase(&plan_photos[seq[j]]),
                         DayNightPhase::Dusk | DayNightPhase::Unknown
                     )
                 })
             } else {
                 (0..start).rev().find(|&j| {
                     matches!(
-                        classify_day_night(plan_photos[seq[j]].taken_at),
+                        photo_phase(&plan_photos[seq[j]]),
                         DayNightPhase::Dusk | DayNightPhase::Unknown
                     )
                 })
@@ -995,7 +1087,7 @@ fn enforce_rule_day_night_order(
             let collage_set: std::collections::HashSet<usize> =
                 seq[start..end].iter().copied().collect();
             if let Some(rep_pidx) = (0..plan_photos.len())
-                .filter(|&pidx| classify_day_night(plan_photos[pidx].taken_at) == target_phase)
+                .filter(|&pidx| photo_phase(&plan_photos[pidx]) == target_phase)
                 .max_by(|&a, &b| {
                     let not_in_a = u8::from(!collage_set.contains(&a));
                     let not_in_b = u8::from(!collage_set.contains(&b));
@@ -1178,18 +1270,23 @@ fn order_with_adjacent_diversity(
         return selected;
     }
 
+    let cand_phase = |ci: usize| classify_candidate_day_night(&candidates[ci]);
+
     selected.sort_by_key(|&i| {
         let t = candidates[i].sort_time();
-        let phase = if t > 946_684_800 {
+        let phase_rank = match cand_phase(i) {
+            DayNightPhase::Day => 0u8,
+            DayNightPhase::Unknown => 1u8,
+            DayNightPhase::Dusk => 2u8,
+            DayNightPhase::Night => 3u8,
+        };
+        let tod = if t > 946_684_800 {
             time_of_day_phase_secs(t)
         } else {
             12 * 3600 // undated photos default to mid-day slot
         };
-        (phase, t, i)
+        (phase_rank, tod, t, i)
     });
-
-    let cand_phase =
-        |ci: usize| classify_day_night(candidates[ci].taken_at.or(candidates[ci].modified_unix));
 
     // Local sliding-window greedy ordering: keeps global Day -> Dusk -> Night arc while breaking
     // adjacent visual similarity, and never lets a Night photo jump ahead of remaining Day photos.

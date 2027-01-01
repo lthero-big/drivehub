@@ -393,7 +393,7 @@ export function Pager({
 export function PageHeader({ title, desc, actions }: { title: ReactNode; desc?: ReactNode; actions?: ReactNode }) {
   return (
     <div className="flex flex-wrap items-end gap-3 pb-3">
-      <div className="min-w-0 flex-1">
+      <div className="min-w-[220px] max-w-full flex-1">
         <h1 className="text-[24px] leading-tight font-semibold tracking-tight sm:text-[28px]">{title}</h1>
         {desc && <p className="mt-1.5 text-sm text-muted">{desc}</p>}
       </div>
