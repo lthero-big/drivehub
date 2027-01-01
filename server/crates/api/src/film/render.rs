@@ -46,12 +46,18 @@ pub struct RenderOutput {
     pub loudness: AudioLoudnessStats,
 }
 
-/// Prepared per-photo asset in RAM: landscape photos keep up to 2560px long edge (so 4:3 fills
+/// Prepared per-photo asset: landscape photos keep up to 2560px long edge (so 4:3 fills
 /// 1080×1920 at native 1:1 height without upscaling blur), while portrait photos cap at 1920px
-/// long edge (already >= 1080×1920) to keep peak RSS compact.
+/// long edge (already >= 1080×1920). When constructed via `from_work_webp`, only the compact
+/// encoded WebP (~0.4 MB) and a small 480px preview (~0.5 MB) stay resident in RAM while
+/// `RenderContext` decodes full-res pixels on demand into a bounded 4-slot LRU cache.
 #[derive(Clone)]
 pub struct LoadedPhoto {
-    pub rgb: RgbImage,
+    pub rgb: Option<Arc<RgbImage>>,
+    pub work_webp: Option<Arc<Vec<u8>>>,
+    pub work_w: u32,
+    pub work_h: u32,
+    pub preview_rgb: Option<Arc<RgbImage>>,
     pub orig_w: u32,
     pub orig_h: u32,
     pub boxes: crate::film::schema::PhotoBoxes,
@@ -84,25 +90,118 @@ impl LoadedPhoto {
         } else {
             rgb
         };
+        let (work_w, work_h) = working.dimensions();
         let frame_bg_small = if need_frame_bg {
             Some(build_blurred_backdrop_small(&working))
         } else {
             None
         };
         Self {
-            rgb: working,
+            rgb: Some(Arc::new(working)),
+            work_webp: None,
+            work_w,
+            work_h,
+            preview_rgb: None,
             orig_w,
             orig_h,
             boxes,
             frame_bg_small,
         }
     }
+
+    /// Creates a memory-efficient lazy-decoded `LoadedPhoto` backed by a cached EXIF-oriented
+    /// WebP working image plus a tiny `<= 480px` preview for caption/clutter/backdrop analysis.
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_work_webp(
+        work_webp: Arc<Vec<u8>>,
+        raw_work_w: u32,
+        raw_work_h: u32,
+        orig_w: u32,
+        orig_h: u32,
+        preview_rgb: Arc<RgbImage>,
+        boxes: crate::film::schema::PhotoBoxes,
+        need_frame_bg: bool,
+    ) -> Self {
+        let max_edge = Self::max_working_edge(raw_work_w, raw_work_h);
+        let (work_w, work_h) = if raw_work_w.max(raw_work_h) > max_edge {
+            let scale = max_edge as f32 / raw_work_w.max(raw_work_h) as f32;
+            (
+                ((raw_work_w as f32 * scale).round() as u32).max(16),
+                ((raw_work_h as f32 * scale).round() as u32).max(16),
+            )
+        } else {
+            (raw_work_w.max(16), raw_work_h.max(16))
+        };
+        let frame_bg_small = if need_frame_bg {
+            Some(build_blurred_backdrop_small(&preview_rgb))
+        } else {
+            None
+        };
+        Self {
+            rgb: None,
+            work_webp: Some(work_webp),
+            work_w,
+            work_h,
+            preview_rgb: Some(preview_rgb),
+            orig_w,
+            orig_h,
+            boxes,
+            frame_bg_small,
+        }
+    }
+
+    pub fn work_dims(&self) -> (u32, u32) {
+        (self.work_w, self.work_h)
+    }
+
+    pub fn preview_or_rgb(&self) -> &RgbImage {
+        self.preview_rgb
+            .as_deref()
+            .or(self.rgb.as_deref())
+            .expect("LoadedPhoto has neither preview_rgb nor rgb")
+    }
+
+    pub fn ensure_frame_bg(&mut self) {
+        if self.frame_bg_small.is_none() {
+            self.frame_bg_small = Some(build_blurred_backdrop_small(self.preview_or_rgb()));
+        }
+    }
+
+    fn decode_full_rgb(&self) -> Arc<RgbImage> {
+        if let Some(ref r) = self.rgb {
+            return Arc::clone(r);
+        }
+        if let Some(ref bytes) = self.work_webp {
+            if let Ok(dyn_img) = image::load_from_memory(bytes) {
+                let rgb = dyn_img.into_rgb8();
+                let (dw, dh) = rgb.dimensions();
+                if dw != self.work_w || dh != self.work_h {
+                    let resized = image::imageops::resize(
+                        &rgb,
+                        self.work_w,
+                        self.work_h,
+                        FilterType::Triangle,
+                    );
+                    return Arc::new(resized);
+                }
+                return Arc::new(rgb);
+            }
+        }
+        Arc::clone(
+            self.preview_rgb
+                .as_ref()
+                .expect("LoadedPhoto has no image source"),
+        )
+    }
 }
+
+const DECODED_LRU_CAPACITY: usize = 3;
 
 /// Precomputed static lookup tables & overlay masks for a render session.
 pub struct RenderContext {
     pub plan: FilmPlan,
     pub photos: Vec<LoadedPhoto>,
+    decoded_cache: std::sync::Mutex<Vec<(usize, Arc<RgbImage>)>>,
     pub captions: Vec<PreparedCaption>,
     pub fonts: Arc<FontBank>,
     pub lut: [[f32; 3]; 256],
@@ -195,6 +294,7 @@ impl RenderContext {
         Some(Self {
             plan,
             photos,
+            decoded_cache: std::sync::Mutex::new(Vec::with_capacity(DECODED_LRU_CAPACITY)),
             captions,
             fonts,
             lut,
@@ -372,7 +472,8 @@ impl RenderContext {
                     self.render_framed_photo(pi, u, z)
                 } else {
                     let mut buf = vec![0u8; FRAME_BYTES];
-                    draw_cover_affine(&mut buf, W, H, &self.photos[pi], z, px, py, rot);
+                    let im = self.resolve_photo_rgb(pi);
+                    draw_cover_affine(&mut buf, W, H, &im, &self.photos[pi].boxes, z, px, py, rot);
                     buf
                 }
             }
@@ -403,17 +504,47 @@ impl RenderContext {
         shot_motion_transform(&self.plan, self.beat_dur, k, s, t, u)
     }
 
+    fn resolve_photo_rgb(&self, photo_idx: usize) -> Arc<RgbImage> {
+        let photo = &self.photos[photo_idx];
+        if let Some(ref r) = photo.rgb {
+            return Arc::clone(r);
+        }
+        {
+            let mut cache = self.decoded_cache.lock().unwrap();
+            if let Some(pos) = cache.iter().position(|(idx, _)| *idx == photo_idx) {
+                let entry = cache.remove(pos);
+                let res = Arc::clone(&entry.1);
+                cache.push(entry);
+                return res;
+            }
+        }
+        // Decode outside the mutex so Rayon workers rendering other photos never block.
+        let decoded = photo.decode_full_rgb();
+        let mut cache = self.decoded_cache.lock().unwrap();
+        if let Some(pos) = cache.iter().position(|(idx, _)| *idx == photo_idx) {
+            let entry = cache.remove(pos);
+            let res = Arc::clone(&entry.1);
+            cache.push(entry);
+            return res;
+        }
+        if cache.len() >= DECODED_LRU_CAPACITY {
+            cache.remove(0);
+        }
+        cache.push((photo_idx, Arc::clone(&decoded)));
+        decoded
+    }
+
     fn render_framed_photo(&self, photo_idx: usize, u: f32, _z: f32) -> Vec<u8> {
         let photo = &self.photos[photo_idx];
         let bg_small = photo
             .frame_bg_small
             .as_ref()
             .cloned()
-            .unwrap_or_else(|| build_blurred_backdrop_small(&photo.rgb));
+            .unwrap_or_else(|| build_blurred_backdrop_small(photo.preview_or_rgb()));
         let mut out =
             image::imageops::resize(&bg_small, W as u32, H as u32, FilterType::Triangle).into_raw();
 
-        let im = &photo.rgb;
+        let im = self.resolve_photo_rgb(photo_idx);
         let (iw, ih) = im.dimensions();
         let w_ratio = if ih > iw { 0.80 } else { 0.94 };
         let card_iw = (W as f32 * w_ratio).round() as usize;
@@ -516,7 +647,7 @@ impl RenderContext {
                 .frame_bg_small
                 .as_ref()
                 .cloned()
-                .unwrap_or_else(|| build_blurred_backdrop_small(&photo.rgb));
+                .unwrap_or_else(|| build_blurred_backdrop_small(photo.preview_or_rgb()));
             let bg =
                 image::imageops::resize(&bg_small, W as u32, (ph + 2) as u32, FilterType::Triangle);
             let oy = (n * (ph + gap)) as i32;
@@ -531,7 +662,8 @@ impl RenderContext {
             let e = ease_out_4(((elapsed - s0) / 0.28) as f32);
             let z = 1.03 + 0.05 * (elapsed / dur) as f32;
             let photo = &self.photos[pi];
-            let (sw, sh) = photo.rgb.dimensions();
+            let (sw, sh) = photo.work_dims();
+            let im = self.resolve_photo_rgb(pi);
             let mut strip = vec![0u8; W * (ph + 2) * 3];
             let strict_subj = crop_subject_box(&photo.boxes);
             if protected_fits_cover(
@@ -543,9 +675,9 @@ impl RenderContext {
                 strict_subj,
                 photo.boxes.text,
             ) {
-                draw_cover_affine(&mut strip, W, ph + 2, photo, z, 0.0, 0.0, 0.0);
+                draw_cover_affine(&mut strip, W, ph + 2, &im, &photo.boxes, z, 0.0, 0.0, 0.0);
             } else {
-                draw_contain_in_cell(&mut strip, W, ph + 2, photo, 10);
+                draw_contain_in_cell(&mut strip, W, ph + 2, &im, photo, 10);
             }
             let ox = ((1.0 - e) * if n % 2 == 1 { W as f32 } else { -(W as f32) }).round() as i32;
             let oy = (n * (ph + gap)) as i32;
@@ -566,7 +698,8 @@ impl RenderContext {
         for (n, &pi) in s.photo_indices.iter().take(2).enumerate() {
             let (z, px, py) = duo_cell_transform(s.motion, n, u);
             let photo = &self.photos[pi];
-            let (sw, sh) = photo.rgb.dimensions();
+            let (sw, sh) = photo.work_dims();
+            let im = self.resolve_photo_rgb(pi);
             let mut half = vec![0u8; W * ph * 3];
             let strict_subj = crop_subject_box(&photo.boxes);
             if protected_fits_cover(
@@ -578,9 +711,9 @@ impl RenderContext {
                 strict_subj,
                 photo.boxes.text,
             ) {
-                draw_cover_affine(&mut half, W, ph, photo, z, px, py, 0.0);
+                draw_cover_affine(&mut half, W, ph, &im, &photo.boxes, z, px, py, 0.0);
             } else {
-                draw_contain_in_cell(&mut half, W, ph, photo, 12);
+                draw_contain_in_cell(&mut half, W, ph, &im, photo, 12);
             }
             let oy = (n * (ph + gap)) as i32;
             blit_rect(&mut out, W, H, &half, W, ph, 0, oy);
@@ -1046,13 +1179,14 @@ fn draw_cover_affine(
     dst: &mut [u8],
     dst_w: usize,
     dst_h: usize,
-    photo: &LoadedPhoto,
+    src: &RgbImage,
+    boxes: &crate::film::schema::PhotoBoxes,
     z: f32,
     px: f32,
     py: f32,
     rot_rad: f32,
 ) {
-    let (sw, sh) = photo.rgb.dimensions();
+    let (sw, sh) = src.dimensions();
     let vp = solve_cover_crop(
         sw,
         sh,
@@ -1061,10 +1195,10 @@ fn draw_cover_affine(
         z,
         px,
         py,
-        crop_subject_box(&photo.boxes),
-        photo.boxes.text,
+        crop_subject_box(boxes),
+        boxes.text,
     );
-    let raw = photo.rgb.as_raw();
+    let raw = src.as_raw();
     let sw_u = sw as usize;
     let sh_u = sh as usize;
     let cos = rot_rad.cos() / vp.scale;
@@ -1172,6 +1306,7 @@ fn draw_contain_in_cell(
     dst: &mut [u8],
     cell_w: usize,
     cell_h: usize,
+    src: &RgbImage,
     photo: &LoadedPhoto,
     pad: usize,
 ) {
@@ -1180,7 +1315,7 @@ fn draw_contain_in_cell(
         .frame_bg_small
         .as_ref()
         .cloned()
-        .unwrap_or_else(|| build_blurred_backdrop_small(&photo.rgb));
+        .unwrap_or_else(|| build_blurred_backdrop_small(photo.preview_or_rgb()));
     let bg = image::imageops::resize(
         &bg_small,
         cell_w as u32,
@@ -1189,7 +1324,7 @@ fn draw_contain_in_cell(
     );
     dst.copy_from_slice(bg.as_raw());
 
-    let (sw, sh) = photo.rgb.dimensions();
+    let (sw, sh) = src.dimensions();
     let (ox, oy, rw, rh) = contain_fit_in_cell(sw, sh, cell_w, cell_h, pad);
     let border = 6usize;
 
@@ -1208,7 +1343,7 @@ fn draw_contain_in_cell(
         }
     }
 
-    let resized = image::imageops::resize(&photo.rgb, rw as u32, rh as u32, FilterType::Triangle);
+    let resized = image::imageops::resize(src, rw as u32, rh as u32, FilterType::Triangle);
     blit_rect(
         dst,
         cell_w,
@@ -1224,15 +1359,18 @@ fn draw_contain_in_cell(
 fn build_blurred_backdrop_small(img: &RgbImage) -> RgbImage {
     let bw = W / 8;
     let bh = H / 8;
-    let dummy = LoadedPhoto {
-        rgb: img.clone(),
-        orig_w: img.width(),
-        orig_h: img.height(),
-        boxes: Default::default(),
-        frame_bg_small: None,
-    };
     let mut small = vec![0u8; bw * bh * 3];
-    draw_cover_affine(&mut small, bw, bh, &dummy, 1.25, 0.0, 0.0, 0.0);
+    draw_cover_affine(
+        &mut small,
+        bw,
+        bh,
+        img,
+        &Default::default(),
+        1.25,
+        0.0,
+        0.0,
+        0.0,
+    );
     let sm_img = RgbImage::from_raw(bw as u32, bh as u32, small).unwrap();
     let mut blurred = image::imageops::blur(&sm_img, 7.5);
     for b in blurred.as_mut().iter_mut() {
@@ -1652,7 +1790,7 @@ fn mapped_window_boxes_for_shot_at(
             let Some(photo) = photos.get(pi) else {
                 return wb;
             };
-            let (sw, sh) = photo.rgb.dimensions();
+            let (sw, sh) = photo.work_dims();
             if s.framed || s.layout == LayoutKind::Frame {
                 let (border_avoid, outer_empties) = frame_border_zones_at(sw, sh, u);
                 wb.structural_avoid.extend(border_avoid);
@@ -1711,7 +1849,7 @@ fn mapped_window_boxes_for_shot_at(
                 let Some(photo) = photos.get(pi) else {
                     continue;
                 };
-                let (sw, sh) = photo.rgb.dimensions();
+                let (sw, sh) = photo.work_dims();
                 let oy = n * (ph + gap);
                 let (z, px, py) = duo_cell_transform(s.motion, n, u);
                 if protected_fits_cover(
@@ -1797,7 +1935,7 @@ fn mapped_window_boxes_for_shot_at(
                 let Some(photo) = photos.get(pi) else {
                     continue;
                 };
-                let (sw, sh) = photo.rgb.dimensions();
+                let (sw, sh) = photo.work_dims();
                 let oy = n * (ph + gap);
                 let mut text_area = 0.0f32;
                 let mut cell_empty: Option<PixelRect> = None;
@@ -1874,7 +2012,7 @@ fn mapped_window_boxes_for_shot_at(
                 cells.push(CellInfo {
                     oy,
                     explicit_text_ratio: text_area / cell_area,
-                    clutter_score: estimate_text_clutter_score(&photo.rgb),
+                    clutter_score: estimate_text_clutter_score(photo.preview_or_rgb()),
                     empty_rect: cell_empty,
                 });
             }
@@ -2126,7 +2264,8 @@ fn estimate_caption_bg_luma(
             let Some(photo) = photos.get(pi) else {
                 continue;
             };
-            let (pw, ph) = photo.rgb.dimensions();
+            let img = photo.preview_or_rgb();
+            let (pw, ph) = img.dimensions();
             if pw < 4 || ph < 4 {
                 continue;
             }
@@ -2140,7 +2279,7 @@ fn estimate_caption_bg_luma(
             while y < y1 {
                 let mut x = x0;
                 while x < x1 {
-                    let p = photo.rgb.get_pixel(x, y);
+                    let p = img.get_pixel(x, y);
                     let luma =
                         (0.299 * p[0] as f64 + 0.587 * p[1] as f64 + 0.114 * p[2] as f64) / 255.0;
                     sum += luma;

@@ -1251,7 +1251,7 @@ impl FilmEngine {
                         let _ = update_job_stage(&st.db, job.id, "vision", 0.15).await;
                         let vision_refs: Vec<(usize, &image::RgbImage)> = vision_indices
                             .iter()
-                            .map(|&i| (i, &loaded[i].rgb))
+                            .map(|&i| (i, loaded[i].preview_or_rgb()))
                             .collect();
                         match run_ai_vision(&st.db, acfg, &vision_refs).await {
                             Ok(vis) => {
@@ -1263,7 +1263,8 @@ impl FilmEngine {
                                         (output.plan.photos.get_mut(i), loaded.get_mut(i))
                                     {
                                         // Out-of-bounds or missing coordinates filled via heuristic estimation.
-                                        let merged = fill_missing_boxes(&lp.rgb, &raw_boxes);
+                                        let merged =
+                                            fill_missing_boxes(lp.preview_or_rgb(), &raw_boxes);
                                         pp.boxes = merged.clone();
                                         lp.boxes = merged.clone();
                                         output.plan.candidate_boxes.insert(pp.path.clone(), merged);
@@ -2204,7 +2205,10 @@ async fn fetch_and_analyze_candidates(
         }
     }
 
-    for (mount_name, mpaths) in by_mount {
+    let total_candidates = unique_paths.len();
+    let mut failed_candidates = 0usize;
+
+    'mount_loop: for (mount_name, mpaths) in by_mount {
         let mount = st.vfs.get(&mount_name).ok_or_else(|| {
             FilmExecErr::fail(
                 "mount_unavailable",
@@ -2213,10 +2217,12 @@ async fn fetch_and_analyze_candidates(
         })?;
         // 115 stays strictly sequential (`conc = 1`) so rate-limit stops on the very first error;
         // local fs and other remote mounts pipeline up to 2 items (`decode_sem(1)` still strictly
-        // bounds full-res decoding to 1 photo at a time so 48MP RAM never doubles!).
+        // bounds full-res decoding to 1 photo at a time so 48MP RAM never doubles, while
+        // `encode_sem(2)` keeps peak RSS tight without extra blocking-pool malloc arenas).
         let conc = if is_p115_kind(&mount.cfg.kind) { 1 } else { 2 };
 
         let mut results = Vec::with_capacity(mpaths.len());
+        let mut short_circuited = false;
         if conc == 1 {
             for p in mpaths {
                 if cancel_flag.load(Ordering::SeqCst) {
@@ -2239,7 +2245,15 @@ async fn fetch_and_analyze_candidates(
                     Err(e @ PhotoFetchErr::RateLimited(_)) => return Err(e.into_exec_err()),
                     Err(e @ PhotoFetchErr::PermissionDenied(_)) => return Err(e.into_exec_err()),
                     Err(e @ PhotoFetchErr::DiskFull) => return Err(e.into_exec_err()),
-                    Err(e) => results.push(Err((p, e))),
+                    Err(e) => {
+                        results.push(Err((p, e)));
+                        failed_candidates += 1;
+                        if total_candidates.saturating_sub(failed_candidates) < MIN_PHOTOS_REQUIRED
+                        {
+                            short_circuited = true;
+                            break;
+                        }
+                    }
                 }
             }
         } else {
@@ -2279,7 +2293,15 @@ async fn fetch_and_analyze_candidates(
                     Err(e @ PhotoFetchErr::RateLimited(_)) => return Err(e.into_exec_err()),
                     Err(e @ PhotoFetchErr::PermissionDenied(_)) => return Err(e.into_exec_err()),
                     Err(e @ PhotoFetchErr::DiskFull) => return Err(e.into_exec_err()),
-                    Err(e) => results.push(Err((p, e))),
+                    Err(e) => {
+                        results.push(Err((p, e)));
+                        failed_candidates += 1;
+                        if total_candidates.saturating_sub(failed_candidates) < MIN_PHOTOS_REQUIRED
+                        {
+                            short_circuited = true;
+                            break;
+                        }
+                    }
                 }
             }
         }
@@ -2300,6 +2322,9 @@ async fn fetch_and_analyze_candidates(
                 }
                 Err((_, e)) => return Err(e.into_exec_err()),
             }
+        }
+        if short_circuited {
+            break 'mount_loop;
         }
     }
 
@@ -2491,7 +2516,9 @@ async fn read_photo_for_analysis(
         GalleryEngine::cache_hash(real_path, entry.size, entry.modified_unix, ThumbSize::Sm);
 
     // 2. Priority 1: Shared film working-image cache hit (0 upstream reads!).
-    if let Some(work_bytes) = work_cache.read_cached_work(&work_hash).await {
+    //    For Phase-1 scoring (256px), prefer the companion 480px `sm` WebP when present so we
+    //    never decode a 2560px image just to compute a 256px quality score!
+    if work_cache.has_cached_work(&work_hash).await {
         let pin = work_cache.pin(&work_hash);
         let sidecar = work_cache.read_meta(&work_hash).await.unwrap_or_default();
         let exif_wall_clock_ts = if sidecar.exif_checked {
@@ -2505,13 +2532,23 @@ async fn read_photo_for_analysis(
         };
         let orig_dims =
             (sidecar.orig_w > 0 && sidecar.orig_h > 0).then_some((sidecar.orig_w, sidecar.orig_h));
-        return Ok(AnalysisPhotoFetch {
-            bytes: work_bytes,
-            modified_unix: entry.modified_unix,
-            orig_dims,
-            exif_wall_clock_ts,
-            pin_guard: Some(pin),
-        });
+        let analysis_bytes = if let Some(sm) = st.gallery.read_cached(&sm_hash).await {
+            sm
+        } else {
+            work_cache
+                .read_cached_work(&work_hash)
+                .await
+                .unwrap_or_default()
+        };
+        if !analysis_bytes.is_empty() {
+            return Ok(AnalysisPhotoFetch {
+                bytes: analysis_bytes,
+                modified_unix: entry.modified_unix,
+                orig_dims,
+                exif_wall_clock_ts,
+                pin_guard: Some(pin),
+            });
+        }
     }
 
     // 3. Priority 2 & 3: Local gallery `lg` (1440) or `sm` (480) cache hit (used for scoring ONLY).
@@ -2616,8 +2653,15 @@ async fn read_photo_for_analysis(
 
     let orig_dims = (bundle.meta.orig_w > 0 && bundle.meta.orig_h > 0)
         .then_some((bundle.meta.orig_w, bundle.meta.orig_h));
+    // Use the tiny 480px `sm_bytes` generated in the same pass for Phase-1 256px scoring so we
+    // avoid re-decoding the 2560px working image just to downsample it!
+    let analysis_bytes = if !bundle.sm_bytes.is_empty() {
+        bundle.sm_bytes
+    } else {
+        bundle.work_bytes
+    };
     Ok(AnalysisPhotoFetch {
-        bytes: bundle.work_bytes,
+        bytes: analysis_bytes,
         modified_unix: entry.modified_unix,
         orig_dims,
         exif_wall_clock_ts: bundle.meta.exif_wall_clock_ts,
@@ -2772,8 +2816,8 @@ async fn load_selected_photos(
             }
             let mut cloned = out[prev_idx].clone();
             cloned.boxes = pp.boxes.clone();
-            if need_frame_bg.contains(&idx) && cloned.frame_bg_small.is_none() {
-                cloned = LoadedPhoto::from_rgb(cloned.rgb, pp.boxes.clone(), true);
+            if need_frame_bg.contains(&idx) {
+                cloned.ensure_frame_bg();
             }
             out.push(cloned);
             continue;
@@ -2805,17 +2849,20 @@ async fn load_selected_photos(
         }
 
         let work_hash = FilmWorkCache::work_hash(&pp.path, entry.size, entry.modified_unix);
+        let sm_hash =
+            GalleryEngine::cache_hash(&pp.path, entry.size, entry.modified_unix, ThumbSize::Sm);
         pinned_work.push(work_cache.pin(&work_hash));
 
         // 1. Prefer cached working image; else build it ONCE from original; else (only when
         //    original genuinely cannot be fetched, never on RateLimited/PermissionDenied) fall
         //    back to 1440 cache / remote thumbnail / 480 cache with a user-visible notice.
-        let (bytes, meta_orig_dims) = if let Some(cached) =
+        let (bytes, meta_orig_dims, sm_preview_bytes, is_work_webp) = if let Some(cached) =
             work_cache.read_cached_work(&work_hash).await
         {
             let m = work_cache.read_meta(&work_hash).await.unwrap_or_default();
             let dims = (m.orig_w > 0 && m.orig_h > 0).then_some((m.orig_w, m.orig_h));
-            (cached, dims)
+            let sm = st.gallery.read_cached(&sm_hash).await;
+            (cached, dims, sm, true)
         } else {
             match work_cache
                 .ensure_work_from_original(
@@ -2831,7 +2878,8 @@ async fn load_selected_photos(
                 Ok(bundle) => {
                     let dims = (bundle.meta.orig_w > 0 && bundle.meta.orig_h > 0)
                         .then_some((bundle.meta.orig_w, bundle.meta.orig_h));
-                    (bundle.work_bytes, dims)
+                    let sm = (!bundle.sm_bytes.is_empty()).then_some(bundle.sm_bytes);
+                    (bundle.work_bytes, dims, sm, true)
                 }
                 Err(api_err) => {
                     // Never silently degrade on 115 rate limit, permission denial, or disk full.
@@ -2850,12 +2898,6 @@ async fn load_selected_photos(
                         entry.size,
                         entry.modified_unix,
                         ThumbSize::Lg,
-                    );
-                    let sm_hash = GalleryEngine::cache_hash(
-                        &pp.path,
-                        entry.size,
-                        entry.modified_unix,
-                        ThumbSize::Sm,
                     );
                     let fallback = if let Some(b) = st.gallery.read_cached(&lg_hash).await {
                         Some((b, "1440 缓存图"))
@@ -2887,10 +2929,10 @@ async fn load_selected_photos(
                     if let Some((fb_bytes, source_label)) = fallback {
                         let fname = pp.path.rsplit('/').next().unwrap_or(&pp.path);
                         fallback_notices.push(format!(
-                            "照片「{fname}」无法读取原图（{}），最终画面已退回使用{source_label}，清晰度可能略低",
-                            api_err.message
-                        ));
-                        (fb_bytes, None)
+                                "照片「{fname}」无法读取原图（{}），最终画面已退回使用{source_label}，清晰度可能略低",
+                                api_err.message
+                            ));
+                        (fb_bytes, None, None, false)
                     } else {
                         return Err(PhotoFetchErr::from_api_err(api_err, &pp.path).into_exec_err());
                     }
@@ -2899,12 +2941,70 @@ async fn load_selected_photos(
         };
 
         let existing_boxes = pp.boxes.clone();
+        let want_bg = need_frame_bg.contains(&idx);
         let _decode_permit = decode_sem
             .acquire()
             .await
             .map_err(|_| FilmExecErr::fail("internal_error", "解码队列不可用"))?;
 
-        let (working_rgb, orig_w, orig_h, final_boxes) = tokio::task::spawn_blocking(move || {
+        let (loaded_photo, orig_w, orig_h, final_boxes) = tokio::task::spawn_blocking(move || {
+            if is_work_webp {
+                let header_dims = image::ImageReader::new(std::io::Cursor::new(&bytes))
+                    .with_guessed_format()
+                    .ok()
+                    .and_then(|r| r.into_dimensions().ok());
+                if let Some((dw, dh)) = header_dims {
+                    if dw < 16 || dh < 16 {
+                        return Err(PhotoFetchErr::Corrupt("图片尺寸过小".into()));
+                    }
+                    let preview_rgb = if let Some(sm_b) = sm_preview_bytes {
+                        image::load_from_memory(&sm_b).map(|im| im.into_rgb8()).ok()
+                    } else {
+                        None
+                    };
+                    let preview_rgb = match preview_rgb {
+                        Some(p) => Arc::new(p),
+                        None => {
+                            let full = image::load_from_memory(&bytes)
+                                .map_err(|_| {
+                                    PhotoFetchErr::Corrupt("图片文件已损坏或格式不支持".into())
+                                })?
+                                .into_rgb8();
+                            let max_e = dw.max(dh);
+                            let p = if max_e > 480 {
+                                let sc = 480.0 / max_e as f32;
+                                image::imageops::resize(
+                                    &full,
+                                    ((dw as f32 * sc).round() as u32).max(16),
+                                    ((dh as f32 * sc).round() as u32).max(16),
+                                    image::imageops::FilterType::Triangle,
+                                )
+                            } else {
+                                full
+                            };
+                            Arc::new(p)
+                        }
+                    };
+                    let (ow, oh) = meta_orig_dims.unwrap_or((dw, dh));
+                    let boxes = if refresh_boxes_and_framing {
+                        fill_missing_boxes(&preview_rgb, &existing_boxes)
+                    } else {
+                        existing_boxes
+                    };
+                    let lp = LoadedPhoto::from_work_webp(
+                        Arc::new(bytes),
+                        dw,
+                        dh,
+                        ow,
+                        oh,
+                        preview_rgb,
+                        boxes.clone(),
+                        want_bg,
+                    );
+                    return Ok((lp, ow, oh, boxes));
+                }
+            }
+
             let (orientation, _exif) = parse_exif_and_orientation(&bytes);
             let mut dyn_img = image::load_from_memory(&bytes)
                 .map_err(|_| PhotoFetchErr::Corrupt("图片文件已损坏或格式不支持".into()))?;
@@ -2935,7 +3035,8 @@ async fn load_selected_photos(
             } else {
                 existing_boxes
             };
-            Ok((working, ow, oh, boxes))
+            let lp = LoadedPhoto::from_rgb(working, boxes.clone(), want_bg);
+            Ok((lp, ow, oh, boxes))
         })
         .await
         .map_err(|_| FilmExecErr::fail("internal_error", "图片解码线程异常"))?
@@ -2951,11 +3052,7 @@ async fn load_selected_photos(
         }
 
         loaded_idx_by_path.insert(pp.path.clone(), (idx, orig_w, orig_h, final_boxes));
-        out.push(LoadedPhoto::from_rgb(
-            working_rgb,
-            pp.boxes.clone(),
-            need_frame_bg.contains(&idx),
-        ));
+        out.push(loaded_photo);
     }
     trim_allocator_heaps();
 
@@ -2990,9 +3087,7 @@ fn recompute_plan_framing(plan: &mut FilmPlan, loaded: &mut [LoadedPhoto]) {
         if s.framed {
             for &pi in &s.photo_indices {
                 if let Some(lp) = loaded.get_mut(pi) {
-                    if lp.frame_bg_small.is_none() {
-                        *lp = LoadedPhoto::from_rgb(lp.rgb.clone(), lp.boxes.clone(), true);
-                    }
+                    lp.ensure_frame_bg();
                 }
             }
         }

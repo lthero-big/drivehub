@@ -164,14 +164,11 @@ pub struct FilmWorkCache {
 
 impl FilmWorkCache {
     pub fn new(dir: PathBuf, max_bytes: u64, decode_sem: Arc<Semaphore>) -> Arc<Self> {
-        let enc_conc = std::thread::available_parallelism()
-            .map(|n| n.get().clamp(1, 2))
-            .unwrap_or(2);
         Arc::new(Self {
             dir: Mutex::new(dir),
             max_bytes: AtomicU64::new(max_bytes),
             decode_sem,
-            encode_sem: Arc::new(Semaphore::new(enc_conc)),
+            encode_sem: Arc::new(Semaphore::new(2)),
             work_in_flight: Arc::new(Mutex::new(HashMap::new())),
             thumb_in_flight: Arc::new(Mutex::new(HashMap::new())),
             next_job_id: AtomicU64::new(1),
@@ -1199,18 +1196,9 @@ fn decode_and_downscale_work(raw: Vec<u8>) -> ApiResult<DecodedWorkStage> {
     extracted_meta.width = orig_w as i64;
     extracted_meta.height = orig_h as i64;
 
-    // Downscale immediately to <= 2560 long edge (never upscaling) and drop full-res buffer!
-    let work_img = if orig_w > WORK_IMAGE_MAX_EDGE || orig_h > WORK_IMAGE_MAX_EDGE {
-        let resized = dyn_img.resize(
-            WORK_IMAGE_MAX_EDGE,
-            WORK_IMAGE_MAX_EDGE,
-            image::imageops::FilterType::Triangle,
-        );
-        drop(dyn_img);
-        resized
-    } else {
-        dyn_img
-    };
+    // Downscale immediately to <= 2560 long edge (never upscaling) directly in RGB8/RGBA8
+    // without DynamicImage::resize's extra RGBA8 conversion copy (saves ~50-190 MB peak RAM!).
+    let work_img = downscale_no_alpha_bloat(dyn_img, WORK_IMAGE_MAX_EDGE);
 
     let work_meta = WorkImageMeta {
         orig_w,
@@ -1226,13 +1214,59 @@ fn decode_and_downscale_work(raw: Vec<u8>) -> ApiResult<DecodedWorkStage> {
     })
 }
 
+fn downscale_no_alpha_bloat(img: DynamicImage, max_edge: u32) -> DynamicImage {
+    let (w, h) = img.dimensions();
+    if w <= max_edge && h <= max_edge {
+        return img;
+    }
+    let scale = max_edge as f64 / w.max(h) as f64;
+    let nw = ((w as f64 * scale).round() as u32).max(1);
+    let nh = ((h as f64 * scale).round() as u32).max(1);
+    if img.color().has_alpha() {
+        let rgba = img.into_rgba8();
+        let resized = image::imageops::resize(&rgba, nw, nh, image::imageops::FilterType::Triangle);
+        drop(rgba);
+        DynamicImage::ImageRgba8(resized)
+    } else {
+        let rgb = img.into_rgb8();
+        let resized = image::imageops::resize(&rgb, nw, nh, image::imageops::FilterType::Triangle);
+        drop(rgb);
+        DynamicImage::ImageRgb8(resized)
+    }
+}
+
 fn encode_work_and_sm(mut stage: DecodedWorkStage) -> ApiResult<EncodedWorkStage> {
-    stage.extracted_meta.dominant_color = compute_dominant_color(&stage.work_img);
-    let sm_webp = encode_webp_resized(
-        &stage.work_img,
-        ThumbSize::Sm.max_edge(),
-        ThumbSize::Sm.quality(),
-    )?;
+    let (w, h) = stage.work_img.dimensions();
+    let sm_edge = ThumbSize::Sm.max_edge();
+    let sm_img = if w > sm_edge || h > sm_edge {
+        let scale = sm_edge as f64 / w.max(h) as f64;
+        let nw = ((w as f64 * scale).round() as u32).max(1);
+        let nh = ((h as f64 * scale).round() as u32).max(1);
+        if let Some(rgb) = stage.work_img.as_rgb8() {
+            DynamicImage::ImageRgb8(image::imageops::resize(
+                rgb,
+                nw,
+                nh,
+                image::imageops::FilterType::Triangle,
+            ))
+        } else if let Some(rgba) = stage.work_img.as_rgba8() {
+            DynamicImage::ImageRgba8(image::imageops::resize(
+                rgba,
+                nw,
+                nh,
+                image::imageops::FilterType::Triangle,
+            ))
+        } else {
+            stage
+                .work_img
+                .resize(sm_edge, sm_edge, image::imageops::FilterType::Triangle)
+        }
+    } else {
+        stage.work_img.clone()
+    };
+    stage.extracted_meta.dominant_color = compute_dominant_color(&sm_img);
+    let sm_webp = encode_webp_exact(&sm_img, ThumbSize::Sm.quality())?;
+    drop(sm_img);
     let work_webp = encode_webp_exact(&stage.work_img, WORK_IMAGE_WEBP_QUALITY)?;
     Ok(EncodedWorkStage {
         work_webp,
@@ -1268,23 +1302,41 @@ fn encode_webp_resized(img: &DynamicImage, max_edge: u32, quality: f32) -> ApiRe
 }
 
 fn encode_webp_exact(img: &DynamicImage, quality: f32) -> ApiResult<Vec<u8>> {
-    let encoded = if img.color().has_alpha() {
+    let mut cfg = webp::WebPConfig::new().map_err(|_| {
+        ApiError(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "webp config init failed".into(),
+        )
+    })?;
+    cfg.quality = quality;
+    // Method 0 with single-threaded encoder (`thread_level = 0`, bounded by `encode_sem`) is ~10x
+    // faster than default method 4 without spawning internal libwebp pthread arenas (+55 MB RSS).
+    cfg.method = 0;
+    cfg.thread_level = 0;
+
+    let encode_res = if img.color().has_alpha() {
         if let Some(rgba) = img.as_rgba8() {
             let (rw, rh) = rgba.dimensions();
-            webp::Encoder::from_rgba(rgba.as_raw(), rw, rh).encode(quality)
+            webp::Encoder::from_rgba(rgba.as_raw(), rw, rh).encode_advanced(&cfg)
         } else {
             let rgba = img.to_rgba8();
             let (rw, rh) = rgba.dimensions();
-            webp::Encoder::from_rgba(rgba.as_raw(), rw, rh).encode(quality)
+            webp::Encoder::from_rgba(rgba.as_raw(), rw, rh).encode_advanced(&cfg)
         }
     } else if let Some(rgb) = img.as_rgb8() {
         let (rw, rh) = rgb.dimensions();
-        webp::Encoder::from_rgb(rgb.as_raw(), rw, rh).encode(quality)
+        webp::Encoder::from_rgb(rgb.as_raw(), rw, rh).encode_advanced(&cfg)
     } else {
         let rgb = img.to_rgb8();
         let (rw, rh) = rgb.dimensions();
-        webp::Encoder::from_rgb(rgb.as_raw(), rw, rh).encode(quality)
+        webp::Encoder::from_rgb(rgb.as_raw(), rw, rh).encode_advanced(&cfg)
     };
+    let encoded = encode_res.map_err(|e| {
+        ApiError(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("webp encode failed: {e:?}"),
+        )
+    })?;
     if encoded.is_empty() {
         return Err(ApiError(
             StatusCode::INTERNAL_SERVER_ERROR,
