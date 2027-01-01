@@ -350,9 +350,27 @@ impl FilmWorkCache {
     pub async fn read_cached_work(&self, hash: &str) -> Option<Vec<u8>> {
         let p = self.work_path(hash);
         let bytes = tokio::fs::read(&p).await.ok()?;
+        self.touch_lru_and_mtime(hash, &p).await;
+        Some(bytes)
+    }
+
+    /// Checks if the working image exists on disk and refreshes its LRU timestamp (both in-memory
+    /// monotonic sequence and on-disk mtime) WITHOUT reading the entire file into RAM.
+    pub async fn touch_cached_work(&self, hash: &str) -> bool {
+        let p = self.work_path(hash);
+        match tokio::fs::metadata(&p).await {
+            Ok(m) if m.is_file() && m.len() > 0 => {
+                self.touch_lru_and_mtime(hash, &p).await;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    async fn touch_lru_and_mtime(&self, hash: &str, p: &Path) {
         self.note_access(hash);
-        let small_budget = self.max_bytes() <= 16 * 1024 * 1024;
-        let p_touch = p.clone();
+        let small_budget = self.max_bytes() <= 256 * 1024 * 1024;
+        let p_touch = p.to_path_buf();
         let _ = tokio::task::spawn_blocking(move || {
             if let Ok(meta) = std::fs::metadata(&p_touch) {
                 let stale = small_budget
@@ -369,10 +387,9 @@ impl FilmWorkCache {
             }
         })
         .await;
-        Some(bytes)
     }
 
-    /// Returns true if the working image file exists on disk.
+    /// Returns true if the working image file exists on disk (side-effect-free inspection).
     pub async fn has_cached_work(&self, hash: &str) -> bool {
         tokio::fs::try_exists(self.work_path(hash))
             .await
@@ -469,22 +486,63 @@ impl FilmWorkCache {
         Ok(count)
     }
 
-    fn abandon_if_no_waiters<V>(
+    fn abandon_if_no_waiters_with_early<V>(
         map: &Arc<Mutex<HashMap<String, InFlightSlot<V>>>>,
         key: &str,
         job_id: u64,
         tx: &watch::Sender<Option<V>>,
+        early_sm_tx: Option<&tokio::sync::oneshot::Sender<ApiResult<Vec<u8>>>>,
     ) -> bool {
         let mut g = map.lock().unwrap();
         let in_map = g.get(key).is_some_and(|e| e.id == job_id);
         let external_waiters = tx.receiver_count().saturating_sub(usize::from(in_map));
-        if external_waiters == 0 {
+        let early_alive = early_sm_tx.is_some_and(|stx| !stx.is_closed());
+        if external_waiters == 0 && !early_alive {
             if in_map {
                 g.remove(key);
             }
             true
         } else {
             false
+        }
+    }
+
+    fn abandon_if_no_waiters<V>(
+        map: &Arc<Mutex<HashMap<String, InFlightSlot<V>>>>,
+        key: &str,
+        job_id: u64,
+        tx: &watch::Sender<Option<V>>,
+    ) -> bool {
+        Self::abandon_if_no_waiters_with_early(map, key, job_id, tx, None)
+    }
+
+    async fn wait_cancellable_with_early<T, V, F>(
+        map: &Arc<Mutex<HashMap<String, InFlightSlot<V>>>>,
+        key: &str,
+        job_id: u64,
+        tx: &watch::Sender<Option<V>>,
+        waiter_dropped: &Notify,
+        early_sm_tx: Option<&tokio::sync::oneshot::Sender<ApiResult<Vec<u8>>>>,
+        fut: F,
+    ) -> Option<T>
+    where
+        F: std::future::Future<Output = T>,
+    {
+        tokio::pin!(fut);
+        loop {
+            let notified = waiter_dropped.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+
+            if Self::abandon_if_no_waiters_with_early(map, key, job_id, tx, early_sm_tx) {
+                return None;
+            }
+
+            tokio::select! {
+                biased;
+                res = &mut fut => return Some(res),
+                _ = &mut notified => {}
+            }
         }
     }
 
@@ -499,22 +557,7 @@ impl FilmWorkCache {
     where
         F: std::future::Future<Output = T>,
     {
-        tokio::pin!(fut);
-        loop {
-            let notified = waiter_dropped.notified();
-            tokio::pin!(notified);
-            notified.as_mut().enable();
-
-            if Self::abandon_if_no_waiters(map, key, job_id, tx) {
-                return None;
-            }
-
-            tokio::select! {
-                biased;
-                res = &mut fut => return Some(res),
-                _ = &mut notified => {}
-            }
-        }
+        Self::wait_cancellable_with_early(map, key, job_id, tx, waiter_dropped, None, fut).await
     }
 
     /// Peeks at most the first 64 KiB of the original file to extract EXIF wall-clock timestamp
@@ -780,11 +823,24 @@ impl FilmWorkCache {
             return Err(cooldown_rate_limit_error(&mount));
         }
 
+        struct EarlySmWaiter {
+            rx: Option<tokio::sync::oneshot::Receiver<ApiResult<Vec<u8>>>>,
+            notify: Arc<Notify>,
+        }
+        impl Drop for EarlySmWaiter {
+            fn drop(&mut self) {
+                // Drop `oneshot::Receiver` FIRST so `early_sm_tx.is_closed()` is already true
+                // before `notify_waiters()` wakes the queued background task.
+                let _ = self.rx.take();
+                self.notify.notify_waiters();
+            }
+        }
+
         let (sm_tx, sm_rx) = tokio::sync::oneshot::channel::<ApiResult<Vec<u8>>>();
-        let started_new = {
+        let started_waiter = {
             let mut map = self.work_in_flight.lock().unwrap();
             if map.contains_key(&work_hash) {
-                false
+                None
             } else {
                 let job_id = self.next_job_id.fetch_add(1, Ordering::Relaxed);
                 let (tx, rx) = watch::channel(None);
@@ -793,7 +849,7 @@ impl FilmWorkCache {
                     work_hash.clone(),
                     InFlightSlot {
                         id: job_id,
-                        rx: rx.clone(),
+                        rx,
                         waiter_dropped: Arc::clone(&waiter_dropped),
                     },
                 );
@@ -814,10 +870,11 @@ impl FilmWorkCache {
 
                 tokio::spawn(async move {
                     let _guard = guard;
-                    // Keep one internal watch receiver alive once upstream starts so the
-                    // background 2560px work-image encode always finishes even after the HTTP
-                    // thumb response returns early via `sm_tx`.
-                    let _keep_rx = rx;
+                    // Notice: NO extra watch receiver is held here, so while queued before
+                    // upstream read begins, dropping `EarlySmWaiter` (when no other caller awaits
+                    // `work_in_flight`) immediately cancels the queued 115 read! Once upstream
+                    // read starts, `generate_work_single` always finishes the background 2560px
+                    // working-image encode even after `sm_tx` returns early.
                     match me
                         .generate_work_single(
                             &st_bg,
@@ -844,12 +901,16 @@ impl FilmWorkCache {
                         None => {}
                     }
                 });
-                true
+                Some(EarlySmWaiter {
+                    rx: Some(sm_rx),
+                    notify: waiter_dropped,
+                })
             }
         };
 
-        if started_new {
-            match sm_rx.await {
+        if let Some(mut sm_waiter) = started_waiter {
+            let rx = sm_waiter.rx.as_mut().unwrap();
+            match rx.await {
                 Ok(res) => return res,
                 Err(_) => {
                     if let Some(sm) = st.gallery.read_cached(&sm_hash).await {
@@ -1035,13 +1096,15 @@ impl FilmWorkCache {
         waiter_dropped: &Notify,
         mut early_sm_tx: Option<tokio::sync::oneshot::Sender<ApiResult<Vec<u8>>>>,
     ) -> Option<ApiResult<WorkImageBundle>> {
-        let has_early_sm = early_sm_tx.is_some();
-        let mut fail_early = |err: ApiError| -> Option<ApiResult<WorkImageBundle>> {
+        fn send_early_err(
+            early_sm_tx: &mut Option<tokio::sync::oneshot::Sender<ApiResult<Vec<u8>>>>,
+            err: ApiError,
+        ) -> Option<ApiResult<WorkImageBundle>> {
             if let Some(stx) = early_sm_tx.take() {
                 let _ = stx.send(Err(err.clone()));
             }
             Some(Err(err))
-        };
+        }
 
         // Re-check disk cache first.
         if let Some(work_bytes) = self.read_cached_work(work_hash).await {
@@ -1056,12 +1119,15 @@ impl FilmWorkCache {
                             self.remove_preview_thumb(sm_hash).await;
                             sm
                         }
-                        Ok(Err(e)) => return fail_early(e),
+                        Ok(Err(e)) => return send_early_err(&mut early_sm_tx, e),
                         Err(e) => {
-                            return fail_early(ApiError(
-                                StatusCode::INTERNAL_SERVER_ERROR,
-                                format!("sm thumb worker panicked: {e}"),
-                            ))
+                            return send_early_err(
+                                &mut early_sm_tx,
+                                ApiError(
+                                    StatusCode::INTERNAL_SERVER_ERROR,
+                                    format!("sm thumb worker panicked: {e}"),
+                                ),
+                            );
                         }
                     }
                 }
@@ -1078,7 +1144,8 @@ impl FilmWorkCache {
         }
 
         if entry.size > max_photo_bytes {
-            return fail_early(
+            return send_early_err(
+                &mut early_sm_tx,
                 ApiError(
                     StatusCode::PAYLOAD_TOO_LARGE,
                     format!(
@@ -1090,80 +1157,102 @@ impl FilmWorkCache {
             );
         }
 
-        if !has_early_sm && Self::abandon_if_no_waiters(&self.work_in_flight, work_hash, job_id, tx)
-        {
+        if Self::abandon_if_no_waiters_with_early(
+            &self.work_in_flight,
+            work_hash,
+            job_id,
+            tx,
+            early_sm_tx.as_ref(),
+        ) {
             return None;
         }
 
-        // Enforce 115 concurrency & pacing (cancellable while queued).
+        // Enforce 115 concurrency & pacing (cancellable while queued for BOTH regular callers and
+        // early-sm thumb callers before upstream read begins!).
         let _mount_permit = if is_p115_kind(&mount.cfg.kind) {
-            let permit = match Self::wait_cancellable(
+            let permit = match Self::wait_cancellable_with_early(
                 &self.work_in_flight,
                 work_hash,
                 job_id,
                 tx,
                 waiter_dropped,
+                early_sm_tx.as_ref(),
                 mount.runtime.acquire_cover_permit(),
             )
             .await?
             {
                 Ok(p) => p,
-                Err(e) => return fail_early(ApiError::from(e)),
+                Err(e) => return send_early_err(&mut early_sm_tx, ApiError::from(e)),
             };
 
             loop {
-                if !has_early_sm
-                    && Self::abandon_if_no_waiters(&self.work_in_flight, work_hash, job_id, tx)
-                {
+                if Self::abandon_if_no_waiters_with_early(
+                    &self.work_in_flight,
+                    work_hash,
+                    job_id,
+                    tx,
+                    early_sm_tx.as_ref(),
+                ) {
                     return None;
                 }
                 let wait = match mount.runtime.cover_pacing_wait().await {
                     Ok(w) => w,
-                    Err(e) => return fail_early(ApiError::from(e)),
+                    Err(e) => return send_early_err(&mut early_sm_tx, ApiError::from(e)),
                 };
                 if !wait.is_zero() {
-                    Self::wait_cancellable(
+                    Self::wait_cancellable_with_early(
                         &self.work_in_flight,
                         work_hash,
                         job_id,
                         tx,
                         waiter_dropped,
+                        early_sm_tx.as_ref(),
                         tokio::time::sleep(wait),
                     )
                     .await?;
                     continue;
                 }
-                if !has_early_sm
-                    && Self::abandon_if_no_waiters(&self.work_in_flight, work_hash, job_id, tx)
-                {
+                if Self::abandon_if_no_waiters_with_early(
+                    &self.work_in_flight,
+                    work_hash,
+                    job_id,
+                    tx,
+                    early_sm_tx.as_ref(),
+                ) {
                     return None;
                 }
                 match mount.runtime.try_commit_cover_start().await {
                     Ok(None) => break,
                     Ok(Some(more)) => {
-                        Self::wait_cancellable(
+                        Self::wait_cancellable_with_early(
                             &self.work_in_flight,
                             work_hash,
                             job_id,
                             tx,
                             waiter_dropped,
+                            early_sm_tx.as_ref(),
                             tokio::time::sleep(more),
                         )
                         .await?;
                     }
-                    Err(e) => return fail_early(ApiError::from(e)),
+                    Err(e) => return send_early_err(&mut early_sm_tx, ApiError::from(e)),
                 }
             }
             Some(permit)
         } else {
             if mount.runtime.is_in_cooldown() {
-                return fail_early(cooldown_rate_limit_error(mount));
+                return send_early_err(&mut early_sm_tx, cooldown_rate_limit_error(mount));
             }
             None
         };
 
-        if !has_early_sm && Self::abandon_if_no_waiters(&self.work_in_flight, work_hash, job_id, tx)
-        {
+        if Self::abandon_if_no_waiters_with_early(
+            &self.work_in_flight,
+            work_hash,
+            job_id,
+            tx,
+            early_sm_tx.as_ref(),
+        ) {
             return None;
         }
 
@@ -1172,24 +1261,45 @@ impl FilmWorkCache {
         // 144 MiB decoded bitmaps simultaneously in RAM.
         let large_original = entry.size >= 12 * 1024 * 1024;
         let mut decode_permit = if large_original {
-            match self.decode_sem.acquire().await {
+            match Self::wait_cancellable_with_early(
+                &self.work_in_flight,
+                work_hash,
+                job_id,
+                tx,
+                waiter_dropped,
+                early_sm_tx.as_ref(),
+                self.decode_sem.acquire(),
+            )
+            .await?
+            {
                 Ok(p) => Some(p),
                 Err(_) => {
-                    return fail_early(ApiError(
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        "解码队列不可用".into(),
-                    ));
+                    return send_early_err(
+                        &mut early_sm_tx,
+                        ApiError(StatusCode::INTERNAL_SERVER_ERROR, "解码队列不可用".into()),
+                    );
                 }
             }
         } else {
             None
         };
 
-        // Read original bytes ONCE from storage driver under OpKind::Background.
+        if Self::abandon_if_no_waiters_with_early(
+            &self.work_in_flight,
+            work_hash,
+            job_id,
+            tx,
+            early_sm_tx.as_ref(),
+        ) {
+            return None;
+        }
+
+        // Point of no return: upstream read starts now; even if the thumb caller returns early
+        // via `early_sm_tx`, the background 2560px working-image encode completes cleanly!
         let mut stream =
             match with_op_kind(OpKind::Background, mount.driver.read(driver_rel, None)).await {
                 Ok(s) => s,
-                Err(e) => return fail_early(ApiError::from(e)),
+                Err(e) => return send_early_err(&mut early_sm_tx, ApiError::from(e)),
             };
         let limit = max_photo_bytes as usize;
         let init_cap = (entry.size as usize).min(limit);
@@ -1198,7 +1308,8 @@ impl FilmWorkCache {
             match chunk_res {
                 Ok(chunk) => {
                     if raw.len().saturating_add(chunk.len()) > limit {
-                        return fail_early(
+                        return send_early_err(
+                            &mut early_sm_tx,
                             ApiError(StatusCode::PAYLOAD_TOO_LARGE, "照片体积超出单张限制".into())
                                 .with_code("photo_too_large"),
                         );
@@ -1206,10 +1317,10 @@ impl FilmWorkCache {
                     raw.extend_from_slice(&chunk);
                 }
                 Err(e) => {
-                    return fail_early(ApiError(
-                        StatusCode::BAD_GATEWAY,
-                        format!("读取照片内容中断：{e}"),
-                    ));
+                    return send_early_err(
+                        &mut early_sm_tx,
+                        ApiError(StatusCode::BAD_GATEWAY, format!("读取照片内容中断：{e}")),
+                    );
                 }
             }
         }
@@ -1224,10 +1335,10 @@ impl FilmWorkCache {
             decode_permit = match self.decode_sem.acquire().await {
                 Ok(p) => Some(p),
                 Err(_) => {
-                    return fail_early(ApiError(
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        "解码队列不可用".into(),
-                    ));
+                    return send_early_err(
+                        &mut early_sm_tx,
+                        ApiError(StatusCode::INTERNAL_SERVER_ERROR, "解码队列不可用".into()),
+                    );
                 }
             };
         }
@@ -1236,14 +1347,17 @@ impl FilmWorkCache {
                 Ok(Ok(d)) => d,
                 Ok(Err(e)) => {
                     drop(decode_permit);
-                    return fail_early(e);
+                    return send_early_err(&mut early_sm_tx, e);
                 }
                 Err(e) => {
                     drop(decode_permit);
-                    return fail_early(ApiError(
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        format!("图片解码线程异常: {e}"),
-                    ));
+                    return send_early_err(
+                        &mut early_sm_tx,
+                        ApiError(
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            format!("图片解码线程异常: {e}"),
+                        ),
+                    );
                 }
             };
         drop(decode_permit);
@@ -1734,93 +1848,110 @@ fn trim_work_heaps() {
     }
 }
 
-/// Fast single-pass zero-intermediate-buffer RGB8 downscaler:
-/// - Integer box-area averaging when downscaling >= 2x (e.g. 48MP 8000x6000 -> 2560x1920 or
-///   2560x1920 -> 480x360): sharp alias-free output with 0 intermediate buffer (saves 46 MB on 48MP).
-/// - Fixed-point bilinear interpolation when downscaling < 2x (e.g. 4000x3000 -> 2560x1920):
-///   ~4x faster than `image::imageops::resize` with 0 intermediate buffer (saves 23 MB on 12MP).
-fn downscale_rgb_fast(src: &image::RgbImage, nw: u32, nh: u32) -> image::RgbImage {
+/// Exact separable area-weighted (pixel-coverage / `INTER_AREA`) RGB8 downscaler streamed
+/// row-by-row with ~150 KB scratch memory (zero 46 MB full-height intermediate buffer!).
+/// Every downscale ratio (< 2x and >= 2x alike) integrates exact fractional boundary pixel
+/// coverage, avoiding aliasing/striping on fine lines while keeping L1-cache integer speed.
+pub fn downscale_rgb_area(src: &image::RgbImage, nw: u32, nh: u32) -> image::RgbImage {
     let (sw, sh) = src.dimensions();
+    if sw == nw && sh == nh {
+        return src.clone();
+    }
     let sw_u = sw as usize;
     let sh_u = sh as usize;
     let dw_u = nw as usize;
     let dh_u = nh as usize;
     let sraw = src.as_raw();
-    let mut dst = vec![0u8; dw_u * dh_u * 3];
 
-    if sw_u >= dw_u * 2 || sh_u >= dh_u * 2 {
-        let mut x_bounds: Vec<(usize, usize)> = Vec::with_capacity(dw_u);
-        for dx in 0..dw_u {
-            let x0 = (dx * sw_u) / dw_u;
-            let x1 = (((dx + 1) * sw_u) / dw_u).max(x0 + 1).min(sw_u);
-            x_bounds.push((x0, x1));
-        }
-        for dy in 0..dh_u {
-            let y0 = (dy * sh_u) / dh_u;
-            let y1 = (((dy + 1) * sh_u) / dh_u).max(y0 + 1).min(sh_u);
-            let dst_row = dy * dw_u * 3;
-            for (dx, &(x0, x1)) in x_bounds.iter().enumerate() {
-                let mut sr = 0u32;
-                let mut sg = 0u32;
-                let mut sb = 0u32;
-                for sy in y0..y1 {
-                    let row_off = sy * sw_u * 3;
-                    for sx in x0..x1 {
-                        let off = row_off + sx * 3;
-                        sr += sraw[off] as u32;
-                        sg += sraw[off + 1] as u32;
-                        sb += sraw[off + 2] as u32;
-                    }
+    fn build_area_spans(src_len: usize, dst_len: usize) -> (Vec<(usize, usize, usize)>, Vec<u32>) {
+        let mut meta = Vec::with_capacity(dst_len);
+        let mut weights = Vec::with_capacity(dst_len * ((src_len / dst_len) + 3));
+        let scale = src_len as f64 / dst_len as f64;
+        for d in 0..dst_len {
+            let f0 = d as f64 * scale;
+            let f1 = (d + 1) as f64 * scale;
+            let span = (f1 - f0).max(1e-9);
+            let s0 = (f0.floor() as usize).min(src_len - 1);
+            let s1 = (f1.ceil() as usize).clamp(s0 + 1, src_len);
+            let w_off = weights.len();
+            let mut sum = 0u32;
+            let mut max_idx = 0usize;
+            let mut max_w = 0u32;
+            for (k, s) in (s0..s1).enumerate() {
+                let cov = ((s + 1) as f64).min(f1) - (s as f64).max(f0);
+                let w = ((cov.max(0.0) / span) * 65536.0).round() as u32;
+                weights.push(w);
+                sum += w;
+                if w >= max_w {
+                    max_w = w;
+                    max_idx = k;
                 }
-                let cnt = ((y1 - y0) * (x1 - x0)) as u32;
-                let doff = dst_row + dx * 3;
-                dst[doff] = ((sr + cnt / 2) / cnt) as u8;
-                dst[doff + 1] = ((sg + cnt / 2) / cnt) as u8;
-                dst[doff + 2] = ((sb + cnt / 2) / cnt) as u8;
+            }
+            if sum != 65536 {
+                let idx = w_off + max_idx;
+                if sum < 65536 {
+                    weights[idx] += 65536 - sum;
+                } else {
+                    weights[idx] = weights[idx].saturating_sub(sum - 65536);
+                }
+            }
+            meta.push((s0, s1 - s0, w_off));
+        }
+        (meta, weights)
+    }
+
+    let (x_meta, x_weights) = build_area_spans(sw_u, dw_u);
+    let (y_meta, y_weights) = build_area_spans(sh_u, dh_u);
+
+    let mut dst = vec![0u8; dw_u * dh_u * 3];
+    let mut hrow = vec![0u32; dw_u * 3];
+    let mut acc = vec![0u64; dw_u * 3];
+    let mut cached_sy: Option<usize> = None;
+
+    for (dy, &(sy0, sy_cnt, yw_off)) in y_meta.iter().enumerate() {
+        acc.fill(0);
+        for ky in 0..sy_cnt {
+            let wy = y_weights[yw_off + ky] as u64;
+            if wy == 0 {
+                continue;
+            }
+            let sy = sy0 + ky;
+            if cached_sy != Some(sy) {
+                let src_row = sy * sw_u * 3;
+                for (dx, &(sx0, sx_cnt, xw_off)) in x_meta.iter().enumerate() {
+                    let mut sr = 0u32;
+                    let mut sg = 0u32;
+                    let mut sb = 0u32;
+                    let base = src_row + sx0 * 3;
+                    for kx in 0..sx_cnt {
+                        let wx = x_weights[xw_off + kx];
+                        let off = base + kx * 3;
+                        sr += sraw[off] as u32 * wx;
+                        sg += sraw[off + 1] as u32 * wx;
+                        sb += sraw[off + 2] as u32 * wx;
+                    }
+                    let ho = dx * 3;
+                    hrow[ho] = sr;
+                    hrow[ho + 1] = sg;
+                    hrow[ho + 2] = sb;
+                }
+                cached_sy = Some(sy);
+            }
+            for (a, &h) in acc.iter_mut().zip(hrow.iter()) {
+                *a += (h as u64) * wy;
             }
         }
-    } else {
-        let x_scale = sw as f32 / nw as f32;
-        let y_scale = sh as f32 / nh as f32;
-        let max_sx = (sw_u - 1) as f32;
-        let max_sy = (sh_u - 1) as f32;
-        let mut x_lut: Vec<(usize, usize, u32, u32)> = Vec::with_capacity(dw_u);
-        for dx in 0..dw_u {
-            let sx = ((dx as f32 + 0.5) * x_scale - 0.5).clamp(0.0, max_sx);
-            let x0 = sx as usize;
-            let x1 = (x0 + 1).min(sw_u - 1);
-            let fx = ((sx - x0 as f32) * 256.0) as u32;
-            x_lut.push((x0 * 3, x1 * 3, 256 - fx, fx));
-        }
-        for dy in 0..dh_u {
-            let sy = ((dy as f32 + 0.5) * y_scale - 0.5).clamp(0.0, max_sy);
-            let y0 = sy as usize;
-            let y1 = (y0 + 1).min(sh_u - 1);
-            let fy = ((sy - y0 as f32) * 256.0) as u32;
-            let ify = 256 - fy;
-            let row0 = y0 * sw_u * 3;
-            let row1 = y1 * sw_u * 3;
-            let dst_row = dy * dw_u * 3;
-            for (dx, &(x0o, x1o, ifx, fx)) in x_lut.iter().enumerate() {
-                let p00 = row0 + x0o;
-                let p10 = row0 + x1o;
-                let p01 = row1 + x0o;
-                let p11 = row1 + x1o;
-                let r0 = sraw[p00] as u32 * ifx + sraw[p10] as u32 * fx;
-                let r1 = sraw[p01] as u32 * ifx + sraw[p11] as u32 * fx;
-                let g0 = sraw[p00 + 1] as u32 * ifx + sraw[p10 + 1] as u32 * fx;
-                let g1 = sraw[p01 + 1] as u32 * ifx + sraw[p11 + 1] as u32 * fx;
-                let b0 = sraw[p00 + 2] as u32 * ifx + sraw[p10 + 2] as u32 * fx;
-                let b1 = sraw[p01 + 2] as u32 * ifx + sraw[p11 + 2] as u32 * fx;
-                let doff = dst_row + dx * 3;
-                dst[doff] = ((r0 * ify + r1 * fy + 32768) >> 16) as u8;
-                dst[doff + 1] = ((g0 * ify + g1 * fy + 32768) >> 16) as u8;
-                dst[doff + 2] = ((b0 * ify + b1 * fy + 32768) >> 16) as u8;
-            }
+        let dst_row = dy * dw_u * 3;
+        for (j, &a) in acc.iter().enumerate() {
+            dst[dst_row + j] = ((a + (1u64 << 31)) >> 32).min(255) as u8;
         }
     }
 
-    image::RgbImage::from_raw(nw, nh, dst).expect("downscale_rgb_fast buffer size")
+    image::RgbImage::from_raw(nw, nh, dst).expect("downscale_rgb_area buffer size")
+}
+
+fn downscale_rgb_fast(src: &image::RgbImage, nw: u32, nh: u32) -> image::RgbImage {
+    downscale_rgb_area(src, nw, nh)
 }
 
 fn downscale_no_alpha_bloat(img: DynamicImage, max_edge: u32) -> DynamicImage {
@@ -1953,6 +2084,45 @@ fn evict_work_lru_sync(
         let Ok(sub_entry) = sub_res else { continue };
         let sub_path = sub_entry.path();
         if !sub_path.is_dir() {
+            continue;
+        }
+        if sub_path.file_name().and_then(|n| n.to_str()) == Some("preview_thumbs") {
+            // Also include private sub-480px preview thumbnails in total capacity & LRU eviction
+            // so `preview_thumbs/` can never grow unbounded.
+            if let Ok(p_buckets) = std::fs::read_dir(&sub_path) {
+                for pb in p_buckets.flatten() {
+                    let pbp = pb.path();
+                    if !pbp.is_dir() {
+                        continue;
+                    }
+                    if let Ok(pfiles) = std::fs::read_dir(&pbp) {
+                        for pf in pfiles.flatten() {
+                            let fp = pf.path();
+                            if fp.extension().and_then(|e| e.to_str()) != Some("webp") {
+                                continue;
+                            }
+                            let Some(stem) = fp.file_stem().and_then(|s| s.to_str()) else {
+                                continue;
+                            };
+                            let Ok(meta) = pf.metadata() else { continue };
+                            if !meta.is_file() {
+                                continue;
+                            }
+                            let len = meta.len();
+                            let mtime = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+                            total = total.saturating_add(len);
+                            entries.push((
+                                format!("preview:{stem}"),
+                                fp,
+                                PathBuf::new(),
+                                len,
+                                mtime,
+                                None,
+                            ));
+                        }
+                    }
+                }
+            }
             continue;
         }
         let Ok(files) = std::fs::read_dir(&sub_path) else {

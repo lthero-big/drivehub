@@ -236,11 +236,26 @@ impl LoadedPhoto {
                 return Arc::new(rgb);
             }
         }
-        Arc::clone(
-            self.preview_rgb
-                .as_ref()
-                .expect("LoadedPhoto has no image source"),
-        )
+        if let Some(ref preview) = self.preview_rgb {
+            return Arc::clone(preview);
+        }
+        tracing::warn!(
+            work_path = ?self.work_path,
+            "working image unavailable during render decode; falling back to backdrop/blank frame"
+        );
+        if let Some(ref bg) = self.frame_bg_small {
+            return Arc::new(image::imageops::resize(
+                bg,
+                self.work_w.max(16),
+                self.work_h.max(16),
+                FilterType::Triangle,
+            ));
+        }
+        Arc::new(RgbImage::from_pixel(
+            self.work_w.max(16),
+            self.work_h.max(16),
+            image::Rgb([16, 16, 18]),
+        ))
     }
 }
 
@@ -264,9 +279,10 @@ pub struct RenderContext {
     pub plan: FilmPlan,
     pub photos: Vec<LoadedPhoto>,
     decoded_cache: std::sync::Mutex<Vec<(usize, Arc<RgbImage>)>>,
-    /// Per-photo single-flight decode locks so multiple Rayon threads hitting a new shot never
-    /// decode the same 2560px working image concurrently.
-    photo_decode_locks: Vec<std::sync::Mutex<()>>,
+    /// Serializes on-demand 2560px working-image decodes across Rayon workers:
+    /// guarantees single-flight deduplication for the same photo AND prevents Stack3/transition
+    /// frames from spiking peak RSS by decoding 3-4 different 2560px WebPs simultaneously.
+    decode_lock: std::sync::Mutex<()>,
     pub captions: Vec<PreparedCaption>,
     pub fonts: Arc<FontBank>,
     pub lut: [[f32; 3]; 256],
@@ -377,15 +393,11 @@ impl RenderContext {
                 lp.preview_rgb = None;
             }
         }
-        let photo_decode_locks = (0..photos.len())
-            .map(|_| std::sync::Mutex::new(()))
-            .collect();
-
         Some(Self {
             plan,
             photos,
             decoded_cache: std::sync::Mutex::new(Vec::with_capacity(DECODED_LRU_CAPACITY)),
-            photo_decode_locks,
+            decode_lock: std::sync::Mutex::new(()),
             captions,
             fonts,
             lut,
@@ -609,9 +621,9 @@ impl RenderContext {
                 return res;
             }
         }
-        // Single-flight per photo index: threads requesting the same newly-entered photo wait
-        // here so it is decoded ONCE instead of 4x concurrently across Rayon workers.
-        let _decode_guard = self.photo_decode_locks[photo_idx].lock().unwrap();
+        // Single-flight + serialized WebP decode: avoids duplicate decodes of the same photo AND
+        // prevents Stack3 shots from decoding 3-4 different 2560px WebPs concurrently (+150 MB spike).
+        let _decode_guard = self.decode_lock.lock().unwrap();
         {
             let mut cache = self.decoded_cache.lock().unwrap();
             if let Some(pos) = cache.iter().position(|(idx, _)| *idx == photo_idx) {

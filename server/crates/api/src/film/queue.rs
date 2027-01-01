@@ -2526,9 +2526,9 @@ async fn read_photo_for_analysis(
         GalleryEngine::cache_hash(real_path, entry.size, entry.modified_unix, ThumbSize::Sm);
 
     // 2. Priority 1: Shared film working-image cache hit (0 upstream reads!).
-    //    For Phase-1 scoring (256px), prefer the companion 480px `sm` WebP when present so we
-    //    never decode a 2560px image just to compute a 256px quality score!
-    if work_cache.has_cached_work(&work_hash).await {
+    //    Refresh LRU timestamp on hit so recently used working images are never evicted ahead of
+    //    older ones, and prefer the companion 480px `sm` WebP for 256px scoring.
+    if work_cache.touch_cached_work(&work_hash).await {
         let pin = work_cache.pin(&work_hash);
         let sidecar = work_cache.read_meta(&work_hash).await.unwrap_or_default();
         let exif_wall_clock_ts = if sidecar.exif_checked {
@@ -2900,11 +2900,11 @@ async fn load_selected_photos(
         pinned_work.push(work_cache.pin(&work_hash));
         let disk_work_path = work_cache.work_path(&work_hash);
 
-        // 1. Prefer cached working image on disk (0 extra RAM copy!); else build it ONCE from
-        //    original; else (only when original genuinely cannot be fetched, never on
-        //    RateLimited/PermissionDenied) fall back to 1440 / remote preview / 480 with notice.
+        // 1. Prefer cached working image on disk (0 extra RAM copy, updating LRU timestamp!);
+        //    else build it ONCE from original; else (only when original genuinely cannot be
+        //    fetched, never on RateLimited/PermissionDenied) fall back with notice.
         let (bytes_opt, work_path_opt, meta_orig_dims, sm_preview_bytes, is_work_webp) =
-            if work_cache.has_cached_work(&work_hash).await {
+            if work_cache.touch_cached_work(&work_hash).await {
                 let m = work_cache.read_meta(&work_hash).await.unwrap_or_default();
                 let dims = (m.orig_w > 0 && m.orig_h > 0).then_some((m.orig_w, m.orig_h));
                 let sm = st.gallery.read_cached(&sm_hash).await;

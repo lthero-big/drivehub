@@ -1802,3 +1802,311 @@ async fn rerender_clears_resolved_caption_and_fallback_notices_and_keeps_active(
         "unrelated valid notice must still be preserved, got: {notices3:?}"
     );
 }
+
+/// 10. Closing picker window cancels queued 115 original reads (even with early-sm background
+///     work-image encoding); if 1 caller disconnects while another still awaits the same photo,
+///     the remaining caller gets the result with exactly 1 original read.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn p115_picker_disconnect_cancels_queued_original_reads_and_keeps_active_waiter() {
+    let (_tmp, st, app, admin_tok) = setup_app().await;
+    let mut files = HashMap::new();
+    for i in 0..9u32 {
+        let name = format!("q_{i:02}.jpg");
+        let bytes = encode_jpeg(&make_synth_image(640, 480, 900 + i));
+        files.insert(
+            format!("album/{name}"),
+            MockFile {
+                name,
+                reported_size: bytes.len() as u64,
+                bytes,
+                modified_unix: Some(1_780_600_000 + i as i64 * 60),
+                thumbnail: None, // Force original read path (`ensure_remote_sm_with_bg_work`)!
+                fail_full_read: false,
+            },
+        );
+    }
+    let driver = CountingDriver::new("p115", files);
+    *driver.read_delay.lock().unwrap() = Some(Duration::from_millis(400));
+
+    let mut opts = HashMap::new();
+    opts.insert("cover_interval_ms".into(), "100".into());
+    st.vfs
+        .insert_mount_for_test(mount_cfg("p115_cancel", "p115", opts), driver.clone());
+
+    // Part A: Launch 8 concurrent `/api/films/thumb` requests, disconnect ALL 8 after 250ms,
+    // wait 3s -> at most 3 originals may be read (only those already started before abort!).
+    let mut handles = Vec::new();
+    for i in 0..8u32 {
+        let app_c = app.clone();
+        let tok_c = admin_tok.clone();
+        handles.push(tokio::spawn(async move {
+            let _ = req_with_headers(
+                &app_c,
+                Method::GET,
+                &format!("/api/films/thumb?path=/p115_cancel/album/q_{i:02}.jpg"),
+                Some(&tok_c),
+                &[],
+                None,
+            )
+            .await;
+        }));
+    }
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    for h in handles {
+        h.abort();
+    }
+    tokio::time::sleep(Duration::from_millis(2200)).await;
+    let reads_after_cancel = driver.full_reads.load(Ordering::SeqCst);
+    assert!(
+        reads_after_cancel <= 3,
+        "closing picker must cancel queued 115 reads (expected <= 3 started, got {reads_after_cancel})"
+    );
+
+    // Part B: Two concurrent callers request the exact same uncached photo `q_08.jpg`;
+    // Caller 1 disconnects while queued/reading, Caller 2 stays -> Caller 2 succeeds with 200 OK
+    // and `q_08.jpg` is read EXACTLY ONCE!
+    let app1 = app.clone();
+    let tok1 = admin_tok.clone();
+    let h1 = tokio::spawn(async move {
+        req_with_headers(
+            &app1,
+            Method::GET,
+            "/api/films/thumb?path=/p115_cancel/album/q_08.jpg",
+            Some(&tok1),
+            &[],
+            None,
+        )
+        .await
+    });
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    let app2 = app.clone();
+    let tok2 = admin_tok.clone();
+    let h2 = tokio::spawn(async move {
+        req_with_headers(
+            &app2,
+            Method::GET,
+            "/api/films/thumb?path=/p115_cancel/album/q_08.jpg",
+            Some(&tok2),
+            &[],
+            None,
+        )
+        .await
+    });
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    h1.abort();
+
+    let (status2, bytes2) = h2.await.unwrap();
+    assert_eq!(status2, StatusCode::OK, "remaining waiter must succeed");
+    assert!(image::load_from_memory(&bytes2).is_ok());
+    let q08_reads = driver
+        .per_path_full_reads
+        .lock()
+        .unwrap()
+        .get("album/q_08.jpg")
+        .copied()
+        .unwrap_or(0);
+    assert_eq!(
+        q08_reads, 1,
+        "photo q_08.jpg must be read exactly once when 1 waiter drops and 1 stays"
+    );
+}
+
+/// 11. Exact area-weighted downscaler (`downscale_rgb_area`) must achieve PSNR within 1 dB of
+///     `FilterType::Triangle` (measured against `FilterType::Lanczos3` reference) on BOTH
+///     fine-line patterns and high-frequency textures for BOTH < 2x (4000x3000) and > 2x (5568x3712).
+#[test]
+fn downscale_rgb_area_psnr_matches_or_beats_triangle() {
+    use drivehub_api::film::work_cache::downscale_rgb_area;
+    use image::imageops::{resize, FilterType};
+
+    fn make_fine_lines(w: u32, h: u32) -> RgbImage {
+        let mut img = RgbImage::new(w, h);
+        for y in 0..h {
+            for x in 0..w {
+                let diag = ((x + y) % 5 == 0) || (x % 4 == 0) || (y % 6 == 0);
+                let v = if diag { 235u8 } else { 25u8 };
+                img.put_pixel(x, y, Rgb([v, v.saturating_sub(10), v.saturating_sub(20)]));
+            }
+        }
+        img
+    }
+
+    fn make_texture(w: u32, h: u32) -> RgbImage {
+        let mut img = RgbImage::new(w, h);
+        for y in 0..h {
+            for x in 0..w {
+                let r = (((x as f32 * 0.17).sin() * 60.0 + (y as f32 * 0.23).cos() * 60.0 + 128.0)
+                    as i32)
+                    .clamp(0, 255) as u8;
+                let g = ((((x + y) as f32 * 0.11).sin() * 55.0 + 128.0) as i32).clamp(0, 255) as u8;
+                let b = ((((x as i32 - y as i32) as f32 * 0.13).cos() * 55.0 + 128.0) as i32)
+                    .clamp(0, 255) as u8;
+                img.put_pixel(x, y, Rgb([r, g, b]));
+            }
+        }
+        img
+    }
+
+    fn psnr_db(a: &RgbImage, b: &RgbImage) -> f64 {
+        assert_eq!(a.dimensions(), b.dimensions());
+        let mut mse = 0.0f64;
+        let ar = a.as_raw();
+        let br = b.as_raw();
+        for (&pa, &pb) in ar.iter().zip(br.iter()) {
+            let d = pa as f64 - pb as f64;
+            mse += d * d;
+        }
+        mse /= ar.len() as f64;
+        if mse <= 1e-9 {
+            return 99.0;
+        }
+        10.0 * (255.0f64 * 255.0 / mse).log10()
+    }
+
+    for (sw, sh, dw, dh) in [
+        (4000u32, 3000u32, 2560u32, 1920u32),
+        (5568, 3712, 2560, 1707),
+    ] {
+        for (kind, src) in [
+            ("fine_lines", make_fine_lines(sw, sh)),
+            ("texture", make_texture(sw, sh)),
+        ] {
+            let ref_lanczos = resize(&src, dw, dh, FilterType::Lanczos3);
+            let tri = resize(&src, dw, dh, FilterType::Triangle);
+            let area = downscale_rgb_area(&src, dw, dh);
+            let p_tri = psnr_db(&ref_lanczos, &tri);
+            let p_area = psnr_db(&ref_lanczos, &area);
+            eprintln!("PSNR {kind} {sw}x{sh}->{dw}x{dh}: triangle={p_tri:.2} dB, area={p_area:.2} dB (delta={:+.2} dB)", p_area - p_tri);
+            assert!(
+                p_area + 1.0 >= p_tri,
+                "{kind} {sw}x{sh}->{dw}x{dh}: area PSNR {p_area:.2} dB is >1 dB below triangle {p_tri:.2} dB"
+            );
+        }
+    }
+}
+
+/// 12. Real film-level LRU eviction order (A -> B -> A -> C): re-using group A refreshes A's LRU
+///     timestamp via `touch_cached_work`, so group C evicts older group B first while keeping A!
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn film_work_cache_lru_evicts_older_group_b_after_a_b_a_c() {
+    let (_tmp, st, app, admin_tok) = setup_app().await;
+    let m_dir = _tmp.path().join("lru_mount");
+    std::fs::create_dir_all(&m_dir).unwrap();
+
+    // Generate 3 distinct groups (A, B, C) of 20 textured landscape photos (~400 KB WebP each,
+    // ~16 selected per film => ~6.5 MB per group). Cap cache at 14 MB so 2 groups fit and 3rd
+    // triggers LRU eviction!
+    let make_group = |prefix: &str, seed_base: u32| -> Vec<(String, String)> {
+        let mut out = Vec::new();
+        for i in 0..20u32 {
+            let name = format!("{prefix}_{i:02}.jpg");
+            let fp = m_dir.join(&name);
+            let mut img = make_synth_image(800, 600, seed_base + i);
+            for y in (0..600).step_by(2) {
+                for x in (0..800).step_by(2) {
+                    let v = ((x * 31 + y * 17 + (seed_base + i) * 13) % 255) as u8;
+                    img.put_pixel(x, y, Rgb([v, v.wrapping_add(70), v.wrapping_add(140)]));
+                }
+            }
+            std::fs::write(&fp, encode_jpeg(&img)).unwrap();
+            let meta = std::fs::metadata(&fp).unwrap();
+            let mtime = meta
+                .modified()
+                .unwrap()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs() as i64;
+            let vfs_path = format!("/lru/{name}");
+            let wh = FilmWorkCache::work_hash(&vfs_path, meta.len(), Some(mtime));
+            out.push((vfs_path, wh));
+        }
+        out
+    };
+
+    let group_a = make_group("a", 10);
+    let group_b = make_group("b", 100);
+    let group_c = make_group("c", 200);
+
+    let mut opts: HashMap<String, String> = HashMap::new();
+    opts.insert("root".into(), m_dir.to_string_lossy().to_string());
+    let (sm, _) = req_json(
+        &app,
+        Method::POST,
+        "/api/mounts",
+        Some(&admin_tok),
+        Some(json!({ "name": "lru", "kind": "fs", "options": opts })),
+    )
+    .await;
+    assert!(sm.is_success(), "add lru mount failed: {sm}");
+
+    let run_group = |group: &[(String, String)]| {
+        let app_c = app.clone();
+        let tok_c = admin_tok.clone();
+        let paths: Vec<String> = group.iter().map(|(p, _)| p.clone()).collect();
+        async move {
+            let (s, j) = req_json(
+                &app_c,
+                Method::POST,
+                "/api/films",
+                Some(&tok_c),
+                Some(json!({
+                    "template_id": TEMPLATE_DAILY_FILM,
+                    "photo_paths": paths,
+                    "explicit_order": true,
+                    "use_ai": false
+                })),
+            )
+            .await;
+            assert_eq!(s, StatusCode::CREATED);
+            let jid = j["id"].as_i64().unwrap();
+            let det = wait_job_plan_and_cancel_render(&app_c, &tok_c, jid).await;
+            assert_ne!(det["status"], "failed", "film failed: {det}");
+        }
+    };
+
+    // Measure actual size of group A (after running A) so budget fits ~2.1 groups cleanly!
+    run_group(&group_a).await;
+    let mut a_bytes = 0u64;
+    let mut a_cached = 0usize;
+    for (_, h) in &group_a {
+        if let Ok(m) = std::fs::metadata(st.films.work_cache().work_path(h)) {
+            a_bytes += m.len();
+            a_cached += 1;
+        }
+    }
+    assert!(
+        a_cached >= 14,
+        "group A should cache >= 14 selected work images"
+    );
+    // Budget = 2.2x one group's size -> A + B fit, A -> B -> A -> C must evict B before A!
+    let cap = ((a_bytes as f64) * 2.2) as u64;
+    st.films
+        .work_cache()
+        .reconfigure(st.films.work_cache().cache_dir(), cap);
+
+    // B -> A (refreshes A's LRU!) -> C (automatically triggers LRU eviction -> must evict B first!)
+    run_group(&group_b).await;
+    run_group(&group_a).await;
+    run_group(&group_c).await;
+
+    let mut a_remaining = 0usize;
+    let mut b_remaining = 0usize;
+    for (_, h) in &group_a {
+        if st.films.work_cache().has_cached_work(h).await {
+            a_remaining += 1;
+        }
+    }
+    for (_, h) in &group_b {
+        if st.films.work_cache().has_cached_work(h).await {
+            b_remaining += 1;
+        }
+    }
+    assert!(
+        a_remaining > b_remaining,
+        "after A->B->A->C, recently re-used group A ({a_remaining}) must retain MORE cached work images than older group B ({b_remaining})"
+    );
+    assert_eq!(
+        a_remaining, a_cached,
+        "group A was just used before C and must retain all {a_cached} images, got {a_remaining} (B remaining: {b_remaining})"
+    );
+}
