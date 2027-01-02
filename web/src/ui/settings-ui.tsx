@@ -33,6 +33,7 @@ import {
   type LucideIcon,
 } from "lucide-react";
 import { cx } from "../lib/util";
+import { KitSwitch, type PrefsSwitchStyle } from "./kit-switch";
 import { usePopoverPos } from "./ui";
 
 /**
@@ -563,6 +564,8 @@ export function SettingField({
 // SettingSwitch — native checkbox role="switch" (inline or full-row card)
 // ---------------------------------------------------------------------------
 
+export type SettingSwitchStyle = PrefsSwitchStyle;
+
 export interface SettingSwitchProps extends Omit<InputHTMLAttributes<HTMLInputElement>, "type" | "role" | "onChange"> {
   checked: boolean;
   onChange: (checked: boolean) => void;
@@ -571,6 +574,8 @@ export interface SettingSwitchProps extends Omit<InputHTMLAttributes<HTMLInputEl
   description?: ReactNode;
   /** "inline" fits inside SettingRow; "card" renders a full clickable framed switch row. */
   variant?: "inline" | "card";
+  /** Optional Folio Kit trial style ("default" keeps the existing native checkbox switch untouched). */
+  kitStyle?: SettingSwitchStyle;
 }
 
 export function SettingSwitch({
@@ -579,6 +584,7 @@ export function SettingSwitch({
   label,
   description,
   variant = "inline",
+  kitStyle = "default",
   className,
   id,
   ...rest
@@ -588,6 +594,23 @@ export function SettingSwitch({
   const descId = description ? `${inputId}-desc` : undefined;
 
   if (variant === "inline") {
+    if (kitStyle === "glass" || kitStyle === "mono") {
+      return (
+        <KitSwitch
+          id={inputId}
+          styleVariant={kitStyle}
+          checked={checked}
+          onChange={onChange}
+          disabled={rest.disabled}
+          aria-label={rest["aria-label"] ?? label}
+          aria-describedby={rest["aria-describedby"] ?? descId}
+          aria-labelledby={rest["aria-labelledby"]}
+          tabIndex={rest.tabIndex}
+          title={rest.title}
+          className={className}
+        />
+      );
+    }
     return (
       <input
         id={inputId}
@@ -624,16 +647,30 @@ export function SettingSwitch({
           </span>
         )}
       </span>
-      <input
-        id={inputId}
-        type="checkbox"
-        role="switch"
-        aria-describedby={descId}
-        checked={checked}
-        onChange={(e) => onChange(e.target.checked)}
-        className="dh-switch-native relative z-10"
-        {...rest}
-      />
+      {kitStyle === "glass" || kitStyle === "mono" ? (
+        <KitSwitch
+          id={inputId}
+          styleVariant={kitStyle}
+          checked={checked}
+          onChange={onChange}
+          disabled={rest.disabled}
+          aria-describedby={rest["aria-describedby"] ?? descId}
+          tabIndex={rest.tabIndex}
+          title={rest.title}
+          className="relative z-10"
+        />
+      ) : (
+        <input
+          id={inputId}
+          type="checkbox"
+          role="switch"
+          aria-describedby={descId}
+          checked={checked}
+          onChange={(e) => onChange(e.target.checked)}
+          className="dh-switch-native relative z-10"
+          {...rest}
+        />
+      )}
     </div>
   );
 }

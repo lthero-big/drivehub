@@ -5,7 +5,7 @@ import { AlertTriangle, Copy, HardDrive, KeyRound, LogOut, Monitor, Plus, Refres
 import { ApiError, call, tokens, totpApi, type Schemas } from "../lib/api";
 import { useApp } from "../lib/app";
 import { go } from "../lib/router";
-import { errMsg, fmtSize, fmtTime } from "../lib/util";
+import { cx, errMsg, fmtSize, fmtTime } from "../lib/util";
 import { BentoFocusGrid, type BentoFocusTile } from "../components/BentoFocusGrid";
 import { OAuthAccounts } from "../components/OAuthAccounts";
 import { AppearancePanel } from "../components/SkinSwitcher";
@@ -17,7 +17,8 @@ import {
   type VerifyFactorMode,
 } from "../components/TotpRecovery";
 import { SKINS, useSkin } from "../lib/theme";
-import { DisclosureRow, SectionPanel, SettingRow, SettingSwitch } from "../ui/settings-ui";
+import { normalizePrefsSwitchStyle, PREFS_SWITCH_STYLE_STORAGE_KEY } from "../ui/kit-switch";
+import { DisclosureRow, SectionPanel, SettingRow, SettingSwitch, StatusPill, type SettingSwitchStyle } from "../ui/settings-ui";
 import { ConfirmButton, Badge, Button, Card, Field, IconButton, Input, PageHeader, Pager, Progress, Select, StatCard, toast, usePaged } from "../ui/ui";
 
 type Tok = { id: number; name: string; prefix: string; created_at: number; last_used: number | null; expires_at: number | null };
@@ -72,6 +73,31 @@ export function AccountPage({ tab }: { tab: string }) {
   const pf = usePrefs();
   const [skin] = useSkin();
   const skinLabel = SKINS.find((s) => s.id === skin)?.shortLabel ?? "暖纸";
+  const [switchStyle, setSwitchStyle] = useState<SettingSwitchStyle>(() => {
+    try {
+      return normalizePrefsSwitchStyle(localStorage.getItem(PREFS_SWITCH_STYLE_STORAGE_KEY));
+    } catch {
+      return "default";
+    }
+  });
+  const updateSwitchStyle = useCallback((next: SettingSwitchStyle) => {
+    const normalized = normalizePrefsSwitchStyle(next);
+    setSwitchStyle(normalized);
+    try {
+      localStorage.setItem(PREFS_SWITCH_STYLE_STORAGE_KEY, normalized);
+    } catch {
+      // ignore private browsing quota errors
+    }
+  }, []);
+  useEffect(() => {
+    const onStorage = (e: StorageEvent) => {
+      if (e.key === PREFS_SWITCH_STYLE_STORAGE_KEY) {
+        setSwitchStyle(normalizePrefsSwitchStyle(e.newValue));
+      }
+    };
+    window.addEventListener("storage", onStorage);
+    return () => window.removeEventListener("storage", onStorage);
+  }, []);
 
   const formatTotpErr = (e: unknown, mode: VerifyFactorMode) => {
     const a = e as ApiError;
@@ -285,17 +311,55 @@ export function AccountPage({ tab }: { tab: string }) {
           <AppearancePanel />
           <SectionPanel data-prefs="" title="浏览与交互" description="本地浏览器偏好设置" flush>
             <SettingRow
+              title="开关风格"
+              badge={<StatusPill tone="accent">试用</StatusPill>}
+              description="仅作用于本页 4 个开关，默认保持原有样式"
+            >
+              <div
+                role="radiogroup"
+                aria-label="开关风格"
+                data-prefs-switch-style-group=""
+                className="inline-flex rounded-xl border border-line-2 bg-surface-2 p-0.5"
+              >
+                {(
+                  [
+                    { value: "default", label: "默认" },
+                    { value: "glass", label: "玻璃" },
+                    { value: "mono", label: "黑白" },
+                  ] as const
+                ).map(({ value, label }) => {
+                  const active = switchStyle === value;
+                  return (
+                    <button
+                      key={value}
+                      type="button"
+                      role="radio"
+                      aria-checked={active}
+                      data-prefs-switch-style={value}
+                      onClick={() => updateSwitchStyle(value)}
+                      className={cx(
+                        "inline-flex h-8 items-center rounded-lg px-2.5 text-[13px] font-medium transition-colors",
+                        active ? "bg-surface-1 text-fg shadow-elev-1" : "text-fg-3 hover:text-fg",
+                      )}
+                    >
+                      {label}
+                    </button>
+                  );
+                })}
+              </div>
+            </SettingRow>
+            <SettingRow
               title="原地打开文件"
               description="打开文件时替换当前标签页，而不是新开标签"
               hint="开启后点击文件会复用当前阅读标签，减少标签堆积。"
             >
-              <SettingSwitch label="原地打开文件" checked={pf.openInPlace} onChange={(v) => prefs.set({ openInPlace: v })} />
+              <SettingSwitch kitStyle={switchStyle} label="原地打开文件" checked={pf.openInPlace} onChange={(v) => prefs.set({ openInPlace: v })} />
             </SettingRow>
             <SettingRow
               title="图片悬停预览"
               description="在列表视图中鼠标停留在图片项上时浮现预览"
             >
-              <SettingSwitch label="图片悬停预览" checked={pf.hoverPreview} onChange={(v) => prefs.set({ hoverPreview: v })} />
+              <SettingSwitch kitStyle={switchStyle} label="图片悬停预览" checked={pf.hoverPreview} onChange={(v) => prefs.set({ hoverPreview: v })} />
             </SettingRow>
             <DisclosureRow
               title="侧栏分组默认折叠状态"
@@ -304,10 +368,10 @@ export function AccountPage({ tab }: { tab: string }) {
             >
               <div className="dh-st-rows">
                 <SettingRow title="收起侧栏「收藏」分组" description="也可直接点击侧栏分组标题切换" indent="sub">
-                  <SettingSwitch label="收起侧栏「收藏」分组" checked={pf.favsCollapsed} onChange={(v) => prefs.set({ favsCollapsed: v })} />
+                  <SettingSwitch kitStyle={switchStyle} label="收起侧栏「收藏」分组" checked={pf.favsCollapsed} onChange={(v) => prefs.set({ favsCollapsed: v })} />
                 </SettingRow>
                 <SettingRow title="收起侧栏「管理后台」分组" description="仅管理员 / 有管理权限的用户可见" indent="sub">
-                  <SettingSwitch label="收起侧栏「管理后台」分组" checked={pf.adminCollapsed} onChange={(v) => prefs.set({ adminCollapsed: v })} />
+                  <SettingSwitch kitStyle={switchStyle} label="收起侧栏「管理后台」分组" checked={pf.adminCollapsed} onChange={(v) => prefs.set({ adminCollapsed: v })} />
                 </SettingRow>
               </div>
             </DisclosureRow>
