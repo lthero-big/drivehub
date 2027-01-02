@@ -24,6 +24,10 @@ class Prefs(ctx: Context) : TokenStore, OAuthStorage {
     var username: String?
         get() = sp.getString("user", null)
         set(v) { sp.edit().putString("user", v).apply() }
+    var switchStyle: String?
+        get() = sp.getString("me_switch_style", null)
+        set(v) { sp.edit().putString("me_switch_style", v).apply() }
+
     /** Appearance: [com.drivehub.app.ui.theme.ThemeMode.key]; null = follow system. */
     var theme: String?
         get() = sp.getString("theme", null)
