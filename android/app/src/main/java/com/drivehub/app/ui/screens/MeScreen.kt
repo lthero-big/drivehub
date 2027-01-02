@@ -1,6 +1,13 @@
 package com.drivehub.app.ui.screens
 
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.selection.toggleable
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.input.key.*
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
@@ -69,9 +76,25 @@ fun MeScreen(vm: AppViewModel, onPickup: () -> Unit) {
             }
             Spacer(Modifier.height(12.dp))
             GroupCard {
-                GroupRow(Icons.Default.PhotoLibrary, "显示图片 / 视频缩略图", "15 MB 以内的媒体会下载原文件并缓存", first = true,
-                    trailing = { DhSwitch(thumbs) { vm.setThumbnails(it) } },
-                    onClick = { vm.setThumbnails(!thumbs) })
+                var style by remember(vm) {
+                    mutableStateOf(SwitchStyle.entries.find { it.key == vm.prefs.switchStyle } ?: SwitchStyle.Default)
+                }
+                ThumbnailRow(style, thumbs, vm::setThumbnails)
+                var expanded by remember { mutableStateOf(false) }
+                GroupRow(Icons.Default.Tune, "开关风格", trailing = {
+                    Box {
+                        Text(style.label, color = c.fg2)
+                        DropdownMenu(expanded, { expanded = false }) {
+                            SwitchStyle.entries.forEach { option ->
+                                DropdownMenuItem(text = { Text(option.label) }, onClick = {
+                                    vm.prefs.switchStyle = option.key
+                                    style = option
+                                    expanded = false
+                                })
+                            }
+                        }
+                    }
+                }) { expanded = true }
             }
             SectionLabel("工具")
             GroupCard {
@@ -90,5 +113,35 @@ fun MeScreen(vm: AppViewModel, onPickup: () -> Unit) {
                 modifier = Modifier.padding(top = 20.dp, bottom = 24.dp).align(Alignment.CenterHorizontally),
             )
         }
+    }
+}
+
+internal enum class SwitchStyle(val key: String?, val label: String) {
+    Default(null, "默认"), Glass("glass", "玻璃"), Mono("mono", "黑白")
+}
+
+@Composable
+internal fun GroupScope.ThumbnailRow(
+    style: SwitchStyle,
+    checked: Boolean,
+    onChange: (Boolean) -> Unit,
+    enabled: Boolean = true,
+) {
+    var focused by remember { mutableStateOf(false) }
+    Box(Modifier.onFocusChanged { focused = it.isFocused }
+        .onPreviewKeyEvent {
+            if (!enabled || it.key != Key.Spacebar) return@onPreviewKeyEvent false
+            if (it.type == KeyEventType.KeyUp) onChange(!checked)
+            true
+        }
+        .toggleable(checked, enabled = enabled, role = Role.Switch, onValueChange = onChange)) {
+        GroupRow(Icons.Default.PhotoLibrary, "显示图片 / 视频缩略图", "15 MB 以内的媒体会下载原文件并缓存",
+            first = true, trailing = {
+                if (style == SwitchStyle.Default) {
+                    Box(Modifier.clearAndSetSemantics {}) { DhSwitch(checked, onChange) }
+                } else {
+                    TrialSwitch(style, checked, enabled, focused, onChange)
+                }
+            })
     }
 }
